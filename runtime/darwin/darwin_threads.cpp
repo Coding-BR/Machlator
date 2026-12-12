@@ -428,6 +428,10 @@ extern "C" int darwin_pthread_attr_getinheritsched(const DarwinPthreadAttr* /*at
     return 0;
 }
 
+extern "C" int darwin_pthread_attr_setscope(DarwinPthreadAttr* /*attr*/, int /*scope*/) {
+    return 0;
+}
+
 // Thread scheduling attributes are accepted and not applied (thread policy is a later stage); the first calls are
 // logged with the creating thread's name so the game's requests are known.
 extern "C" int darwin_pthread_attr_setschedpolicy(DarwinPthreadAttr* attr, int pol) {

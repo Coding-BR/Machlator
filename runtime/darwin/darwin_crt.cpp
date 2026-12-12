@@ -213,6 +213,7 @@ int darwin_pthread_attr_setstacksize(DarwinPthreadAttr*, size_t);
 int darwin_pthread_attr_setdetachstate(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_setinheritsched(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_getinheritsched(const DarwinPthreadAttr*, int*);
+int darwin_pthread_attr_setscope(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_setschedpolicy(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_setschedparam(DarwinPthreadAttr*, const sched_param*);
 int darwin_pthread_attr_getschedparam(const DarwinPthreadAttr*, sched_param*);
@@ -1885,10 +1886,12 @@ void register_darwin_symbols(
     reg("_ldexp", static_cast<double (*)(double, int)>(&std::ldexp));
     reg("_ldexpf", &std::ldexpf);
     reg("_remainderf", &std::remainderf);
+    reg("_nanf", &nanf);
     reg("_div", static_cast<div_t (*)(int, int)>(&std::div));
     reg("___powidf2", +[](double a, int b) -> double { return std::pow(a, static_cast<double>(b)); });
 #if defined(__SIZEOF_INT128__)
     reg("___udivti3", +[](unsigned __int128 a, unsigned __int128 b) -> unsigned __int128 { return b ? (a / b) : 0; });
+    reg("___floattidf", +[](__int128 a) -> double { return static_cast<double>(a); });
 #endif
     reg("_fegetenv", &fegetenv);
     reg("_fesetenv", &fesetenv);
@@ -2074,6 +2077,7 @@ void register_darwin_symbols(
     reg("_pthread_attr_setdetachstate", &darwin_pthread_attr_setdetachstate);
     reg("_pthread_attr_setinheritsched", &darwin_pthread_attr_setinheritsched);
     reg("_pthread_attr_getinheritsched", &darwin_pthread_attr_getinheritsched);
+    reg("_pthread_attr_setscope", &darwin_pthread_attr_setscope);
     reg("_pthread_attr_setschedpolicy", &darwin_pthread_attr_setschedpolicy);
     reg("_pthread_attr_setschedparam", &darwin_pthread_attr_setschedparam);
     reg("_pthread_attr_getschedparam", &darwin_pthread_attr_getschedparam);

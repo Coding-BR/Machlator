@@ -376,6 +376,24 @@ void cf_array_append(CFMutableArr* a, const void* val) {
     if (a->owns_values && val) objc::retain_object(static_cast<objc::ObjcObject*>(const_cast<void*>(val)));
     a->items.push_back(const_cast<void*>(val));
 }
+struct CFRangeVal {
+    int64_t location;
+    int64_t length;
+};
+using CFComparatorFn = int64_t (*)(const void*, const void*, void*);
+void cf_array_sort_values(CFMutableArr* a, CFRangeVal range, CFComparatorFn cmp, void* context) {
+    if (!a || !cmp || cf_kind_of(a) != CfKind::kArray) return;
+    if (range.location < 0 || range.length <= 1) return;
+    const size_t n = a->items.size();
+    const size_t start = static_cast<size_t>(range.location);
+    if (start >= n) return;
+    const size_t avail = n - start;
+    const size_t count = static_cast<uint64_t>(range.length) > avail ? avail : static_cast<size_t>(range.length);
+    if (count <= 1) return;
+    std::stable_sort(a->items.begin() + static_cast<std::ptrdiff_t>(start),
+                     a->items.begin() + static_cast<std::ptrdiff_t>(start + count),
+                     [cmp, context](const void* lhs, const void* rhs) { return cmp(lhs, rhs, context) < 0; });
+}
 // SCNetworkReachability: "reachable" (kSCNetworkReachabilityFlagsReachable) while the phone has a route to the
 // internet. Connecting a UDP socket only asks the kernel for the route, nothing is sent. Until 0.3.8 the answer was
 // always "no network", though the game's own connections work since 0.2.20.
@@ -679,6 +697,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFGetTypeID", &cf_get_type_id);
     reg_cf("_CFArrayCreateMutable", &cf_array_create_mutable);
     reg_cf("_CFArrayAppendValue", &cf_array_append);
+    reg_cf("_CFArraySortValues", &cf_array_sort_values);
     reg_cf("_CFLocaleCopyPreferredLanguages", &cf_locale_preferred_langs);
     reg_cf("_CFBundleGetVersionNumber", &cf_bundle_version_number);
     reg_cf("_CFStringGetMaximumSizeForEncoding", &cf_string_max_size_for_enc);

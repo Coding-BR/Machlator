@@ -412,7 +412,7 @@ class MainActivity : Activity() {
         liveSync.forEach { it() }
         // A game that starts with Steam: the host signs in while the player looks at this screen, so "Start" does not
         // wait for the whole sign-in (user, 2026-12-08: the wait was too long). Nothing when it already runs.
-        if (steamMode && isSteamInstall() && SteamRuntime.installedVersion(this) != null && SteamHost.signedIn(this) &&
+        if (steamMode && canUseSteamMode() && SteamRuntime.installedVersion(this) != null && SteamHost.signedIn(this) &&
             !SteamHost.alive(this)) {
             runCatching { SteamHost.start(this, steamAppId(), null) }
         }
@@ -469,9 +469,9 @@ class MainActivity : Activity() {
             if (isMacAddress(savedGlobal)) macAddress = savedGlobal
         }
         appStoreCheck = p.getBoolean(LogStorage.KEY_APP_STORE_CHECK, false)
-        // On by default for a game installed from the Steam store (user, 2026-12-12). Up to 0.3.35 the default was off
-        // and every opened game saved it: a value the player did not choose follows the default.
-        steamMode = if (p.getBoolean(KEY_STEAM_MODE_CHOSEN, false)) p.getBoolean(KEY_STEAM_MODE, false) else isSteamInstall()
+        // On by default for a Steam store install, or a copied Steam bundle when the Steam client is ready.
+        steamMode = if (p.getBoolean(KEY_STEAM_MODE_CHOSEN, false)) p.getBoolean(KEY_STEAM_MODE, false)
+            else isSteamInstall() || (canUseSteamMode() && SteamRuntime.installedVersion(this) != null && SteamHost.signedIn(this))
         // First start of a build with the debug switch: an installation that already has saved settings keeps
         // behaving exactly as before (its diagnostics, flags and run limit stay applied); a fresh one starts clean.
         debugMode = if (p.contains(LogStorage.KEY_DEBUG_MODE)) p.getBoolean(LogStorage.KEY_DEBUG_MODE, false)
@@ -642,17 +642,19 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
     }
 
-    /** A game installed from the Steam store (Store tab): started with Steam or offline. */
+    /** A game installed from the Steam store (Store tab). */
     private fun isSteamInstall(): Boolean = ::game.isInitialized && game.installedBy == "steam" && steamAppId() > 0
+
+    /** Any Steam game whose Steam App ID is known (Store install or copied bundle with steam_appid.txt). */
+    private fun canUseSteamMode(): Boolean = ::game.isInitialized && hasSteamApi() && steamAppId() > 0
 
     /**
      * "Start with Steam": one switch in the Start panel of the Game tab (user, 2026-12-08: the System tab's Steam
-     * panel took too much room), only for a game installed from Steam. On: the game's Steam library talks to Valve's
-     * Steam client (the store's Steam settings download it); off: the game runs offline. The value is the same
-     * preference as before (KEY_STEAM_MODE).
+     * panel took too much room). On: the game's Steam library talks to Valve's Steam client (the store's Steam settings
+     * download it); off: the game runs offline. The value is the same preference as before (KEY_STEAM_MODE).
      */
     private fun steamToggle(): View? {
-        if (!isSteamInstall()) return null
+        if (!canUseSteamMode()) return null
         fun desc() = if (SteamRuntime.installedVersion(this) != null) {
             tr("On: the game works through the Steam client (achievements, friends, multiplayer). Off: it starts offline.",
                 "Вкл.: игра работает через клиент Steam (достижения, друзья, сетевая игра). Выкл.: запускается офлайн.",
@@ -2321,7 +2323,7 @@ class MainActivity : Activity() {
         // "Steam" mode: the game's own start screen signs the Steam host in first (user, 2026-12-10: there, before the
         // pipelines are compiled, not on this page), then the game starts with Valve's client or, if the player chooses,
         // offline. Only a Steam install shows the switch, so only one starts with Steam (a stored "on" of another game is kept).
-        val steamApp = if (steamMode && !psoWarmupOnly && isSteamInstall()) steamAppId() else 0
+        val steamApp = if (steamMode && !psoWarmupOnly && canUseSteamMode()) steamAppId() else 0
         startGameNow(psoWarmupOnly, gameRoot, exe, driver, mesa, dbg, logFile, dataDir, steamApp)
     }
 
@@ -2360,11 +2362,22 @@ class MainActivity : Activity() {
         return panel
     }
 
-    /** The game's Steam app id when it came from the Steam store (or ships steam_appid.txt); 0 otherwise. */
+    /** The game's Steam app id when it came from the Steam store or ships steam_appid.txt; 0 otherwise. */
     private fun steamAppId(): Int {
         if (!::game.isInitialized) return 0
         if (game.installedBy == "steam") game.storeAppId.toIntOrNull()?.let { if (it > 0) return it }
-        return runCatching { File(game.appDir, "Contents/MacOS/steam_appid.txt").readText().trim().toInt() }.getOrDefault(0)
+        val app = File(game.appDir)
+        val candidates = buildList {
+            add(File(app, "Contents/MacOS/steam_appid.txt"))
+            add(File(app, "Contents/Game/steam_appid.txt"))
+            gameExe().parentFile?.let { add(File(it, "steam_appid.txt")) }
+            app.parentFile?.let { add(File(it, "steam_appid.txt")) }
+        }
+        for (f in candidates) {
+            val id = runCatching { if (f.isFile) f.readText().trim().toInt() else 0 }.getOrDefault(0)
+            if (id > 0) return id
+        }
+        return 0
     }
 
     private fun startGameNow(psoWarmupOnly: Boolean, gameRoot: String, exe: File, driver: DriverStore.Driver?, mesa: Boolean,

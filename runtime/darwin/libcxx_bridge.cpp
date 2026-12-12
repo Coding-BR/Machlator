@@ -432,12 +432,23 @@ struct DarwinFileStatus {
     unsigned perms;
 };
 
+void fs_write_ec(DarwinErrorCode* ec, const std::error_code& lec) {
+    if (ec) {
+        ec->val = lec.value();
+        ec->cat = &lec.category();
+    } else if (lec) {
+        std::__throw_system_error(lec.value(), lec.message().c_str());
+    }
+}
+
+std::filesystem::path dpath_to_host(const DarwinPath* p) {
+    if (!p || !p->pn.size()) return {};
+    return remap_darwin_path(std::string(p->pn.data(), p->pn.size()).c_str());
+}
+
 DarwinFileStatus d_fs_status(const DarwinPath* p, DarwinErrorCode* ec) {
     std::error_code lec;
-    std::filesystem::path fp(std::string_view(p->pn.data(), p->pn.size()));
-    // The same place the file calls (open, stat) would look at.
-    if (!p->pn.size()) fp.clear();
-    else fp = remap_darwin_path(std::string(p->pn.data(), p->pn.size()).c_str());
+    std::filesystem::path fp = dpath_to_host(p);
     auto st = std::filesystem::status(fp, lec);
     // The game asks this per file it opens: rate-limited (it was one line per call).
     static std::atomic<uint64_t> s_calls{0};
@@ -451,6 +462,126 @@ DarwinFileStatus d_fs_status(const DarwinPath* p, DarwinErrorCode* ec) {
         ec->cat = &lec.category();
     }
     return {static_cast<int>(st.type()), static_cast<unsigned>(st.permissions())};
+}
+
+DarwinPath d_fs_absolute(const DarwinPath* p, DarwinErrorCode* ec) {
+    std::error_code lec;
+    const std::filesystem::path res = std::filesystem::absolute(dpath_to_host(p), lec);
+    fs_write_ec(ec, lec);
+    DarwinPath out;
+    out.pn.init_empty();
+    const std::string s = res.string();
+    out.pn.assign_bytes(s.data(), s.size());
+    return out;
+}
+
+bool d_fs_copy_file(const DarwinPath* from, const DarwinPath* to, unsigned opts, DarwinErrorCode* ec) {
+    std::error_code lec;
+    const std::filesystem::path dst = dpath_to_host(to);
+    const bool ok = std::filesystem::copy_file(dpath_to_host(from), dst,
+                                               static_cast<std::filesystem::copy_options>(opts), lec);
+    if (ok) note_host_path_changed(dst.string());
+    fs_write_ec(ec, lec);
+    return ok;
+}
+
+uint64_t d_fs_file_size(const DarwinPath* p, DarwinErrorCode* ec) {
+    std::error_code lec;
+    const uint64_t sz = static_cast<uint64_t>(std::filesystem::file_size(dpath_to_host(p), lec));
+    fs_write_ec(ec, lec);
+    return sz;
+}
+
+bool d_fs_create_directories(const DarwinPath* p, DarwinErrorCode* ec) {
+    std::error_code lec;
+    const std::filesystem::path dir = dpath_to_host(p);
+    const bool ok = std::filesystem::create_directories(dir, lec);
+    if (ok) note_host_path_changed(dir.string());
+    fs_write_ec(ec, lec);
+    return ok;
+}
+
+struct DarwinDirEntry {
+    DarwinPath p;
+    uint64_t size = ~uint64_t{0};
+    uint64_t nlink = ~uint64_t{0};
+    std::filesystem::file_time_type write_time = std::filesystem::file_time_type::min();
+    std::filesystem::perms sym_perms = std::filesystem::perms::unknown;
+    std::filesystem::perms non_sym_perms = std::filesystem::perms::unknown;
+    std::filesystem::file_type type = std::filesystem::file_type::none;
+    uint8_t cache_type = 0;  // directory_entry::_Empty
+};
+static_assert(sizeof(DarwinDirEntry) == 72 || sizeof(DarwinDirEntry) == 80, "DarwinDirEntry layout");
+
+struct DarwinDirStream {
+    std::filesystem::directory_iterator it;
+    std::string guest_dir;
+    DarwinDirEntry entry{};
+
+    DarwinDirStream() { entry.p.pn.init_empty(); }
+    ~DarwinDirStream() { entry.p.pn.destroy(); }
+
+    void sync_entry() {
+        if (it == std::filesystem::directory_iterator()) return;
+        const std::filesystem::directory_entry& e = *it;
+        const std::string name = e.path().filename().string();
+        std::string full = guest_dir;
+        if (!full.empty() && full.back() != '/' && !name.empty()) full += '/';
+        full += name;
+        entry.p.pn.assign_bytes(full.data(), full.size());
+        std::error_code lec;
+        const auto st = e.symlink_status(lec);
+        entry.type = lec ? std::filesystem::file_type::none : st.type();
+        // _IterSymlink = 1, _IterNonSymlink = 2, _Empty = 0
+        entry.cache_type = (entry.type == std::filesystem::file_type::none) ? 0
+                         : (entry.type == std::filesystem::file_type::symlink ? 1 : 2);
+        entry.sym_perms = lec ? std::filesystem::perms::unknown : st.permissions();
+        entry.non_sym_perms = entry.sym_perms;
+        entry.size = ~uint64_t{0};
+        entry.nlink = ~uint64_t{0};
+    }
+};
+
+void* d_fs_dir_iter_ctor(void* self, const DarwinPath* p, DarwinErrorCode* ec, unsigned opts) {
+    std::error_code lec;
+    std::filesystem::directory_iterator host_it(
+        dpath_to_host(p), static_cast<std::filesystem::directory_options>(opts), lec);
+    fs_write_ec(ec, lec);
+    auto* sp = static_cast<std::shared_ptr<DarwinDirStream>*>(self);
+    new (sp) std::shared_ptr<DarwinDirStream>();
+    if (!lec && host_it != std::filesystem::directory_iterator()) {
+        auto stream = std::make_shared<DarwinDirStream>();
+        stream->it = std::move(host_it);
+        if (p && p->pn.size()) stream->guest_dir.assign(p->pn.data(), p->pn.size());
+        stream->sync_entry();
+        *sp = std::move(stream);
+    }
+    return self;
+}
+
+void* d_fs_dir_iter_increment(void* self, DarwinErrorCode* ec) {
+    auto* sp = static_cast<std::shared_ptr<DarwinDirStream>*>(self);
+    if (sp && *sp) {
+        std::error_code lec;
+        (*sp)->it.increment(lec);
+        fs_write_ec(ec, lec);
+        if (lec || (*sp)->it == std::filesystem::directory_iterator()) {
+            sp->reset();
+        } else {
+            (*sp)->sync_entry();
+        }
+    }
+    return self;
+}
+
+const DarwinDirEntry* d_fs_dir_iter_deref(const void* self) {
+    static const DarwinDirEntry kEmpty = [] {
+        DarwinDirEntry e{};
+        e.p.pn.init_empty();
+        return e;
+    }();
+    const auto* sp = static_cast<const std::shared_ptr<DarwinDirStream>*>(self);
+    return (sp && *sp) ? &(*sp)->entry : &kEmpty;
 }
 
 DarwinString d_error_code_message(const DarwinErrorCode* ec) {
@@ -929,8 +1060,12 @@ void* _ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEED1Ev(void*);
 void _ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEED0Ev(void*);
 void _ZTv0_n24_NSt6__ndk113basic_istreamIcNS_11char_traitsIcEEED0Ev(void*);
 void* _ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE3getEv(void*);
+void* _ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE3getERc(void*, char&);
+void* _ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE3getEPcl(void*, char*, long);
+void* _ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE3getEPclc(void*, char*, long, char);
 void* _ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE4readEPcl(void*, char*, long);
 void* _ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE6ignoreEli(void*, long, int);
+void* _ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE7getlineEPcl(void*, char*, long);
 void* _ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE7getlineEPclc(void*, char*, long, char);
 void* _ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEErsERd(void*, double&);
 void* _ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEErsERf(void*, float&);
@@ -1444,6 +1579,9 @@ extern void* ndk_zti_range_err[] __asm__("_ZTISt11range_error");
 extern void* ndk_zti_dom_err[] __asm__("_ZTISt12domain_error");
 extern void* ndk_zti_inv_arg[] __asm__("_ZTISt16invalid_argument");
 extern void* ndk_zti_bad_variant[] __asm__("_ZTISt18bad_variant_access");
+void ndk_bad_optional_d1() __asm__("_ZNSt19bad_optional_accessD1Ev");
+extern void* ndk_zti_bad_optional[] __asm__("_ZTISt19bad_optional_access");
+extern void* ndk_ztv_bad_optional[] __asm__("_ZTVSt19bad_optional_access");
 extern void* ndk_zti_bad_arr[] __asm__("_ZTISt20bad_array_new_length");
 extern void* ndk_ztv_range_err[] __asm__("_ZTVSt11range_error");
 extern void* ndk_ztv_inv_arg[] __asm__("_ZTVSt16invalid_argument");
@@ -1990,6 +2128,16 @@ DarwinString* dstr_replace_pos_cstr(DarwinString* self, size_t pos, size_t n1, c
 int d_stoi(const DarwinString* s, size_t* idx, int base) { return std::stoi(std::string(s->data(), s->size()), idx, base); }
 float d_stof(const DarwinString* s, size_t* idx) { return std::stof(std::string(s->data(), s->size()), idx); }
 double d_stod(const DarwinString* s, size_t* idx) { return std::stod(std::string(s->data(), s->size()), idx); }
+size_t dstr_copy(const DarwinString* self, char* dst, size_t n, size_t pos) {
+    const size_t len = self ? self->size() : 0;
+    if (pos > len) std::__throw_out_of_range("basic_string::copy");
+    const size_t rlen = std::min(n, len - pos);
+    if (rlen > 0 && dst) std::memcpy(dst, self->data() + pos, rlen);
+    return rlen;
+}
+long long d_stoll(const DarwinString* s, size_t* idx, int base) {
+    return std::stoll(std::string(s->data(), s->size()), idx, base);
+}
 unsigned long d_stoul(const DarwinString* s, size_t* idx, int base) {
     return std::stoul(std::string(s->data(), s->size()), idx, base);
 }
@@ -2374,8 +2522,12 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTv0_n24_NSt3__113basic_istreamIcNS_11char_traitsIcEEED0Ev", &_ZTv0_n24_NSt6__ndk113basic_istreamIcNS_11char_traitsIcEEED0Ev);
     reg("__ZTv0_n24_NSt3__113basic_istreamIcNS_11char_traitsIcEEED1Ev", &d_vthunk_n24<_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEED1Ev>);
     reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE3getEv", &_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE3getEv);
+    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE3getERc", &_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE3getERc);
+    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE3getEPcl", &_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE3getEPcl);
+    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE3getEPclc", &_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE3getEPclc);
     reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE4readEPcl", &_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE4readEPcl);
     reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE6ignoreEli", &_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE6ignoreEli);
+    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE7getlineEPcl", &_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE7getlineEPcl);
     reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE7getlineEPclc", &_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE7getlineEPclc);
     reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERd", &_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEErsERd);
     reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERf", &_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEErsERf);
@@ -2637,6 +2789,9 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTISt12domain_error", ndk_zti_dom_err);
     reg("__ZTISt16invalid_argument", ndk_zti_inv_arg);
     reg("__ZTISt18bad_variant_access", ndk_zti_bad_variant);
+    reg("__ZNSt19bad_optional_accessD1Ev", &ThisReturning<&ndk_bad_optional_d1>::call);
+    reg("__ZTISt19bad_optional_access", ndk_zti_bad_optional);
+    reg("__ZTVSt19bad_optional_access", ndk_ztv_bad_optional);
     reg("__ZTISt20bad_array_new_length", ndk_zti_bad_arr);
     reg("__ZTVSt11range_error", ndk_ztv_range_err);
     reg("__ZTVSt16invalid_argument", ndk_ztv_inv_arg);
@@ -2717,10 +2872,20 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__14stofERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPm", &d_stof);
     reg("__ZNSt3__14stodERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPm", &d_stod);
     reg("__ZNSt3__15stoulERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", &d_stoul);
+    reg("__ZNSt3__15stollERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", &d_stoll);
+    reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4copyEPcmm", &dstr_copy);
     reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE6appendEPKw", &dwstr_append_cstr);
     reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE6assignEPKw", &dwstr_assign_cstr);
     reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE7reserveEm", &dwstr_reserve);
     reg("__ZNSt3__14__fs10filesystem14__current_pathEPNS_10error_codeE", &d_fs_current_path);
+    reg("__ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE", &d_fs_absolute);
+    reg("__ZNSt3__14__fs10filesystem11__copy_fileERKNS1_4pathES4_NS1_12copy_optionsEPNS_10error_codeE", &d_fs_copy_file);
+    reg("__ZNSt3__14__fs10filesystem11__file_sizeERKNS1_4pathEPNS_10error_codeE", &d_fs_file_size);
+    reg("__ZNSt3__14__fs10filesystem20__create_directoriesERKNS1_4pathEPNS_10error_codeE", &d_fs_create_directories);
+    reg("__ZNSt3__14__fs10filesystem18directory_iteratorC1ERKNS1_4pathEPNS_10error_codeENS1_17directory_optionsE",
+        &d_fs_dir_iter_ctor);
+    reg("__ZNSt3__14__fs10filesystem18directory_iterator11__incrementEPNS_10error_codeE", &d_fs_dir_iter_increment);
+    reg("__ZNKSt3__14__fs10filesystem18directory_iterator13__dereferenceEv", &d_fs_dir_iter_deref);
     reg("__ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILl1ELl1000000000EEEEE", &ndk_sleep_for);
     reg("__ZNSt3__16__sortIRNS_6__lessImmEEPmEEvT0_S5_T_", &d_sort_less<unsigned long>);
     reg("__ZNSt3__16thread20hardware_concurrencyEv", &d_hardware_concurrency);
