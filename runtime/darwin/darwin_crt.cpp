@@ -162,6 +162,7 @@ int darwin_unlink(const char*);
 int darwin_rmdir(const char*);
 int darwin_rename(const char*, const char*);
 int darwin_chmod(const char*, mode_t);
+int darwin_fchmodat(int, const char*, mode_t, int);
 int darwin_fsync(int);
 int darwin_ftruncate(int, off_t);
 int darwin_truncate(const char*, off_t);
@@ -1537,6 +1538,7 @@ void register_darwin_symbols(
     reg("_rmdir", &darwin_rmdir);
     reg("_rename", &darwin_rename);
     reg("_chmod", &darwin_chmod);
+    reg("_fchmodat", &darwin_fchmodat);
     reg("_fsync", &darwin_fsync);
     reg("_ftruncate", &darwin_ftruncate);
     reg("_truncate", &darwin_truncate);
@@ -2314,6 +2316,17 @@ void register_darwin_symbols(
     reg("_gethostname", errno_synced<&gethostname, Fails::kMinusOne>);
     reg("_inet_pton", errno_synced<&inet_pton, Fails::kMinusOne>);
     reg("_inet_ntop", errno_synced<&inet_ntop, Fails::kNull>);
+    // Imports left unresolved in the Hollow Knight: Silksong log of 2026-12-13 (GOG Galaxy's libGalaxy.dylib, Mono's
+    // libmono-native.dylib, UnityPlayer) that bionic has with the same arguments and meaning: an in_addr is four bytes
+    // in a register on both sides, an interface index and a name buffer of IF_NAMESIZE (16) are the same, sync takes
+    // nothing. getline's buffer is malloc's, which the game frees with the same free.
+    reg("_inet_ntoa", &inet_ntoa);
+    reg("_if_indextoname", errno_synced<&if_indextoname, Fails::kNull>);
+    reg("_getdomainname", errno_synced<&getdomainname, Fails::kMinusOne>);
+    reg("_getline", errno_synced<&getline, Fails::kMinusOne>);
+    reg("_sync", &sync);
+    // nexttowardf's second argument is a long double: 64 bits on arm64 macOS (passed as a double), 128 on Android.
+    reg("_nexttowardf", +[](float x, double toward) -> float { return std::nexttoward(x, static_cast<long double>(toward)); });
     reg("_in6addr_any", const_cast<in6_addr*>(&in6addr_any));
 
     // Signals & setjmp/longjmp

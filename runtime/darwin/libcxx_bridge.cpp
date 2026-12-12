@@ -38,6 +38,7 @@
 #include "../objc/objc_runtime.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_crt.hpp"
+#include "guest_pthread.hpp"
 #include "../vfs/net_vfs.hpp"
 
 #include <fcntl.h>
@@ -944,8 +945,7 @@ void d_shared_mutex_unlock_shared(DarwinSharedMutexBase* sm) {
 // identical-ABI non-string symbols (chrono, thread, locale, exceptions, etc.)
 extern "C" {
 
-void ndk_thread_join(std::thread*) __asm__("_ZNSt6__ndk16thread4joinEv");
-void ndk_thread_detach(std::thread*) __asm__("_ZNSt6__ndk16thread6detachEv");
+// std::thread's join and detach are not the NDK's: d_thread_join / d_thread_detach below (the game's pthread_t).
 void ndk_thread_dtor(std::thread*) __asm__("_ZNSt6__ndk16threadD1Ev");
 
 void ndk_shared_weak_dtor(void*) __asm__("_ZNSt6__ndk119__shared_weak_countD2Ev");
@@ -1157,6 +1157,33 @@ DarwinThreadStruct* d_thread_struct_ctor(DarwinThreadStruct* s) {
 DarwinThreadStruct* d_thread_struct_dtor(DarwinThreadStruct* s) {
     if (s) s->imp = nullptr;
     return s;
+}
+
+// std::thread::join / detach. The object holds one pthread_t (__t_), and the game's own inline constructor filled it
+// through pthread_create: since 0.3.37 that is the game's handle (guest_pthread.hpp), not bionic's pthread_t. Up to
+// 0.3.50 both calls went to the NDK's std::thread, which handed the handle to bionic's pthread_join / pthread_detach;
+// bionic ends the process on a pthread_t it never made ("invalid pthread_t passed to pthread_join"). Seen as an
+// abort() inside std::thread::join in GOG Galaxy's start (libGalaxy.dylib, Hollow Knight: Silksong, log 2026-12-13
+// 013343); every game that joins a std::thread was hit. They go through the runtime's own join / detach, which know
+// the handle, with libc++'s own rules: no thread (0) is EINVAL, a failure is a std::system_error.
+void d_thread_join(std::thread* self) {
+    auto* t = reinterpret_cast<pthread_t*>(self);
+    int ec = EINVAL;
+    if (t && *t != 0) {
+        ec = darwin_pthread_join_handle(*t, nullptr);
+        if (ec == 0) *t = 0;
+    }
+    if (ec) std::__throw_system_error(ec, "thread::join failed");
+}
+
+void d_thread_detach(std::thread* self) {
+    auto* t = reinterpret_cast<pthread_t*>(self);
+    int ec = EINVAL;
+    if (t && *t != 0) {
+        ec = darwin_pthread_detach_handle(*t);
+        if (ec == 0) *t = 0;
+    }
+    if (ec) std::__throw_system_error(ec, "thread::detach failed");
 }
 
 // std::promise<void> / std::future<void> / std::__assoc_sub_state with Apple's layout (libc++ <future>, arm64):
@@ -2454,8 +2481,8 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__119__shared_mutex_base6unlockEv", &d_shared_mutex_unlock);
     reg("__ZNSt3__119__shared_mutex_base11lock_sharedEv", &d_shared_mutex_lock_shared);
     reg("__ZNSt3__119__shared_mutex_base13unlock_sharedEv", &d_shared_mutex_unlock_shared);
-    reg("__ZNSt3__16thread4joinEv", &ndk_thread_join);
-    reg("__ZNSt3__16thread6detachEv", &ndk_thread_detach);
+    reg("__ZNSt3__16thread4joinEv", &d_thread_join);
+    reg("__ZNSt3__16thread6detachEv", &d_thread_detach);
     reg("__ZNSt3__16threadD1Ev", &ThisReturning<&ndk_thread_dtor>::call);
     reg("__ZNSt3__115__thread_structC1Ev", &ThisReturning<&d_thread_struct_ctor>::call);
     reg("__ZNSt3__115__thread_structD1Ev", &ThisReturning<&d_thread_struct_dtor>::call);

@@ -140,6 +140,28 @@ fun main(args: Array<String>) {
         check("... and goes on to the end", StoreDownload(shopW).apply { removableDrive = true }.run(v, 8, quiet, { false }) == StoreDownload.Outcome.DONE && complete(v))
     }
 
+    // A file the drive will not open for writing (on the phone: "open failed: EIO" for one damaged entry of an NTFS
+    // drive; here a folder standing where the file belongs): it is removed, made anew and downloaded again, and the
+    // download ends. When it cannot be removed (the folder holds something), the run ends saying which file it was.
+    run {
+        val x = plan(File(root, "x"))
+        check("a download to check the repair of a file ends well", StoreDownload(Shop()).run(x, 8, quiet, { false }) == StoreDownload.Outcome.DONE && complete(x))
+        val broken = File(x.dest, "d3/f3.bin")
+        broken.delete(); broken.mkdirs()
+        val shopX = Shop()
+        val lines = ArrayList<String>()
+        val outX = runCatching { StoreDownload(shopX) { synchronized(lines) { lines += it } }.run(x, 8, quiet, { false }) }
+        check("a file that cannot be opened is removed and downloaded again", outX.getOrNull() == StoreDownload.Outcome.DONE && complete(x), outX.exceptionOrNull() ?: shopX.fetched.get())
+        // The chunks the 8 workers held when the file would not open were fetched for nothing and are fetched again.
+        val own = x.files[3].chunks.size
+        check("... only that file", shopX.fetched.get() in own..own + 8, "${shopX.fetched.get()} for $own chunks")
+        check("... and the log says what was found and done", lines.any { it.contains("cannot be opened for writing") } && lines.any { it.contains("made anew") })
+
+        broken.delete(); broken.mkdirs(); File(broken, "in the way").writeText("x")
+        val outY = runCatching { StoreDownload(Shop()).run(x, 8, quiet, { false }) }
+        check("one that cannot be removed ends the run with its name", outY.exceptionOrNull()?.message?.contains("d3/f3.bin could not be written") == true, outY.exceptionOrNull() ?: outY.getOrNull())
+    }
+
     // Another version of the game in the folder, no journal (an installed game repaired): what is the same stays, also in
     // a file that is longer there; the room asked for is not that of data written over old data.
     File(work, "journal").deleteRecursively()

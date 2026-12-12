@@ -387,8 +387,25 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         }
 
         val total = plan.bytes
+        val remade = HashSet<String>()
         for (round in 1..2) {
-            when (downloadMissing(plan, threads, journal, jf, total, progress, stop)) {
+            var outcome: Outcome
+            while (true) {
+                try {
+                    outcome = downloadMissing(plan, threads, journal, jf, total, progress, stop)
+                    break
+                } catch (e: FileRemade) {
+                    // A file the drive would not open was removed and made anew ([cannotOpen]): what the journal knew
+                    // of it is taken back, and the run goes on with its chunks among the missing ones. Not twice for
+                    // one file, and not for file after file: then the drive itself is at fault.
+                    if (!remade.add(e.path) || remade.size > REMADE_LIMIT) {
+                        throw IllegalStateException("${e.path} could not be written: ${e.cause} (also after it was removed and made anew)", e.cause)
+                    }
+                    dropVanished(plan, journal, jf)
+                    log("download: ${e.path} is downloaded again from its start")
+                }
+            }
+            when (outcome) {
                 Outcome.PAUSED -> return Outcome.PAUSED
                 Outcome.UNREACHABLE -> return Outcome.UNREACHABLE
                 Outcome.DONE -> {}
@@ -678,8 +695,17 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             }
             busy.decrementAndGet()
             // Writing is not a server's failure: an error here (no room, storage gone) ends the run.
+            val ch = try {
+                channel(t.fi)
+            } catch (e: OutOfMemoryError) {
+                memoryOut(t, e)
+                return
+            } catch (e: Throwable) {
+                // The file cannot even be opened: removed and made anew when the drive lets that be done ([cannotOpen]).
+                if (failure.get() == null) failure.compareAndSet(null, cannotOpen(plan, f, e))
+                return
+            }
             try {
-                val ch = channel(t.fi)
                 val bb = ByteBuffer.wrap(buf)
                 var at = c.offset
                 // In pieces: the system copies what one call is given into a buffer of that length, kept for the thread.
@@ -691,7 +717,9 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 memoryOut(t, e)
                 return
             } catch (e: Throwable) {
-                failure.compareAndSet(null, IllegalStateException("${f.path} could not be written: $e", e))
+                // A drive pulled out in the middle of a write says so in its own words, not as a file that failed.
+                failure.compareAndSet(null, StoragePaths.missingVolume(plan.dest.path)?.let { IllegalStateException(StoragePaths.NOT_CONNECTED + it, e) }
+                    ?: IllegalStateException("${f.path} could not be written: $e", e))
                 return
             }
             onDisk.addAndGet(buf.size.toLong())
@@ -779,6 +807,54 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
     /** Data that does not match its checksum (a source may throw it for a chunk it checks itself). */
     class DamagedChunk(why: String) : java.io.IOException(why)
 
+    /** [path] (inside the destination) could not be opened, was removed and made anew empty: [run] downloads it again. */
+    private class FileRemade(val path: String, cause: Throwable) : RuntimeException("$path was removed to be downloaded again", cause)
+
+    private val remaking = Any()
+
+    /**
+     * A file of the plan that cannot be opened for writing; returns what the run ends with.
+     *
+     * User's log, 2026-12-13 (0.3.50, Disco Elysium from Epic onto an NTFS SSD, 113 chunks of 9949 left): "open
+     * failed: EIO (I/O error)" for one .bundle file, 0.8 s into the run, and so again at every "continue": the
+     * download could never end. An input/output error at open is the drive's file system refusing one entry (a record
+     * left damaged when the drive was pulled out or a write was cut off), not the network and not the store.
+     *
+     * So the file is removed and made anew, empty: when the drive lets both be done, only that entry was at fault, and
+     * [FileRemade] has [run] download the file again from its start. When it does not (the folder itself is damaged,
+     * the drive is read-only or failing), the error stands, and the log holds what was found about the file, so that a
+     * report shows which it was. A drive that is not there any more is said to be that.
+     */
+    private fun cannotOpen(plan: Plan, f: Item, e: Throwable): Throwable {
+        StoragePaths.missingVolume(plan.dest.path)?.let { return IllegalStateException(StoragePaths.NOT_CONNECTED + it, e) }
+        val file = File(plan.dest, f.path)
+        synchronized(remaking) {
+            // Several workers may meet the same file at once: it is looked at and remade once.
+            remadeOutcome[f.path]?.let { return it }
+            val dir = file.parentFile
+            fun ask(what: () -> Any?): String = runCatching { what().toString() }.getOrElse { it.toString() }
+            log("download: ${f.path} cannot be opened for writing: $e; exists ${ask { file.exists() }}, a file ${ask { file.isFile }}, " +
+                "a folder ${ask { file.isDirectory }}, ${ask { file.length() }} bytes of ${f.size}, readable ${ask { file.canRead() }}, " +
+                "writable ${ask { file.canWrite() }}; its folder: listed ${ask { dir?.list()?.size }}, names it ${ask { dir?.list()?.contains(file.name) }}, " +
+                "writable ${ask { dir?.canWrite() }}; free on the drive ${ask { plan.dest.usableSpace }}")
+            val deleted = ask { file.delete() }
+            val gone = !file.exists()
+            val made = if (gone) runCatching { dir?.mkdirs(); RandomAccessFile(file, "rw").use { } }.exceptionOrNull() else null
+            val ok = gone && made == null
+            log("download: ${f.path}: removed $deleted, " + when {
+                ok -> "made anew: it is downloaded again"
+                !gone -> "and still there: the drive does not let it go"
+                else -> "not made anew ($made): the drive does not take a new file there"
+            })
+            val outcome: Throwable = if (ok) FileRemade(f.path, e) else IllegalStateException("${f.path} could not be written: $e", e)
+            remadeOutcome[f.path] = outcome
+            return outcome
+        }
+    }
+
+    /** What [cannotOpen] ended with for each file of this run. */
+    private val remadeOutcome = HashMap<String, Throwable>()
+
     /** Checks every file not yet checked against its checksum. Returns the number of files that failed, null when stopped. */
     private fun verifyFiles(plan: Plan, journal: Journal, jf: File, total: Long, progress: (Long, Long, Int) -> Unit, stop: () -> Boolean): Int? {
         // A stop during the download leaves chunks missing: then there is nothing to verify yet.
@@ -847,6 +923,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         const val UNSYNCED_MAX = 64L shl 20
         /** A force to disk that took this long is written to the log. */
         const val SLOW_FORCE_MS = 3000L
+        /** Files of one run that may be removed and made anew because the drive would not open them ([cannotOpen]). */
+        const val REMADE_LIMIT = 8
         /** Workers asking one server at the same time: 8 workers over Steam's ~20 servers rarely meet this. */
         const val PER_SERVER = 2
         const val BACKOFF_FIRST_MS = 5_000L

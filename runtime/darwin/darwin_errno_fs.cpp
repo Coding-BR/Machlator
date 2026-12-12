@@ -1458,6 +1458,28 @@ extern "C" int darwin_chmod(const char* path, mode_t mode) {
     return r;
 }
 
+// fchmodat: the path remapped as chmod's; Darwin's AT_FDCWD (-2) and AT_SYMLINK_NOFOLLOW (0x20) converted as in
+// darwin_fstatat. Imported by GOG Galaxy's libGalaxy.dylib (Hollow Knight: Silksong, log 2026-12-13 013343).
+extern "C" int darwin_fchmodat(int dirfd, const char* path, mode_t mode, int flags) {
+    if (!path) {
+        g_darwin_errno = kDarwinEFAULT;
+        return -1;
+    }
+    const int host_dirfd = (dirfd == -2) ? AT_FDCWD : dirfd;
+    const int host_flags = (flags & 0x0020) ? AT_SYMLINK_NOFOLLOW : 0;
+    std::string mapped;
+    const char* target = path;
+    if (host_dirfd == AT_FDCWD || path[0] == '/') {
+        mapped = remap_darwin_path(path);
+        if (vfs::active()) mapped = vfs::writable_path(mapped);
+        bundle_changed(mapped);
+        target = mapped.c_str();
+    }
+    const int r = ::fchmodat(host_dirfd, target, mode, host_flags);
+    if (r < 0) sync_darwin_errno_from_host();
+    return r;
+}
+
 extern "C" int darwin_fsync(int fd) {
     int r = ::fsync(fd);
     if (r < 0) sync_darwin_errno_from_host();

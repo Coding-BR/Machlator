@@ -396,6 +396,12 @@ object StoreJob {
         "Накопитель, на который скачивается игра, не подключён. Подключите его и продолжите: скачанное останется.",
         "Накопичувач, на який завантажується гра, не підключено. Підключіть його та продовжіть: завантажене залишиться.")
 
+    /** " (file: name.ext)" when the error [m] names the file that failed ("<path> could not be written: ..."), else "". */
+    private fun fileOf(m: String): String {
+        val name = m.substringBefore(" could not be written", "").substringAfterLast('/').trim()
+        return if (name.isEmpty()) "" else tr(" (file: $name)", " (файл: $name)", " (файл: $name)")
+    }
+
     /** A download's error in a few words for its card; the whole text is in the store log. */
     fun shortError(job: Job, e: Throwable): String {
         val m = e.message ?: e.toString()
@@ -407,8 +413,26 @@ object StoreJob {
             e is OutOfMemoryError -> tr("The launcher ran out of memory. Close other apps and continue: what is downloaded stays.",
                 "Лаунчеру не хватило памяти. Закройте другие приложения и продолжите: скачанное останется.",
                 "Лаунчеру не вистачило пам'яті. Закрийте інші застосунки й продовжіть: завантажене залишиться.")
-            m.contains("could not be written") -> tr("The game's folder could not be written to.", "Не удалось записать в папку игры.",
-                "Не вдалося записати в папку гри.")
+            // The drive's own answer for a file (errno EIO at open, write or sync): its file system, not the network or
+            // the store. User's log, 2026-12-13: an NTFS SSD refused one file, and "could not be written to" told the
+            // player nothing to act on. A single file like that is removed and downloaded again (StoreDownload.cannotOpen);
+            // this is what is left when the drive does not let that be done either.
+            m.contains("EIO (") -> tr("The drive reported an input/output error${fileOf(m)}. Its file system is probably damaged (a drive " +
+                "unplugged without ejecting, a write cut short). Check the drive on a computer (in Windows: chkdsk with /f), then continue: " +
+                "what is downloaded stays.",
+                "Накопитель вернул ошибку ввода-вывода${fileOf(m)}. Скорее всего, повреждена его файловая система (накопитель вынули без " +
+                    "«извлечения», запись оборвалась). Проверьте его на компьютере (в Windows: chkdsk с ключом /f) и продолжите: скачанное останется.",
+                "Накопичувач повернув помилку введення-виведення${fileOf(m)}. Найімовірніше, пошкоджено його файлову систему (накопичувач " +
+                    "витягли без «вилучення», запис обірвався). Перевірте його на комп'ютері (у Windows: chkdsk із ключем /f) і продовжіть: " +
+                    "завантажене залишиться.")
+            m.contains("EROFS (") -> tr("The drive is open for reading only: a phone opens it that way when its file system needs checking. " +
+                "Check the drive on a computer, then continue: what is downloaded stays.",
+                "Накопитель открыт только для чтения: телефон подключает его так, когда файловую систему нужно проверить. Проверьте " +
+                    "накопитель на компьютере и продолжите: скачанное останется.",
+                "Накопичувач відкрито лише для читання: телефон підключає його так, коли файлову систему треба перевірити. Перевірте " +
+                    "накопичувач на комп'ютері й продовжіть: завантажене залишиться.")
+            m.contains("could not be written") -> tr("The game's folder could not be written to${fileOf(m)}.", "Не удалось записать в папку игры${fileOf(m)}.",
+                "Не вдалося записати в папку гри${fileOf(m)}.")
             m.contains("refuse") -> tr("$shop's servers refuse part of the game's files, also after asking for them again. Try later or sign in again.",
                 "Серверы $shop отказывают в части файлов игры, даже после повторного запроса. Попробуйте позже или войдите заново.",
                 "Сервери $shop відмовляють у частині файлів гри, навіть після повторного запиту. Спробуйте пізніше або " +
