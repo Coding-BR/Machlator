@@ -129,10 +129,7 @@ class MainActivity : Activity() {
     private var macAddress = ""
     /** True if the bundle is known to check a Mac App Store receipt (observed exit(173) even without _MASReceipt). */
     private var appStoreCheck = false
-    private var pendingLaunchLog: File? = null
-    private var pendingLaunchAtMs = 0L
     private var appStoreBox: LinearLayout? = null
-    private var appStorePanelField: EditText? = null
     /** "Steam" (Valve's client through the Steam host) or "Offline" (the runtime's offline libsteam_api), per game. */
     private var steamMode = false
 
@@ -361,7 +358,6 @@ class MainActivity : Activity() {
         refreshDrivers()
         refreshLsfg()
         loadLatestOrSelectedLog(forceLatest = true)
-        if (returnedFromGame) checkReceiptFailureAfterReturn()
     }
 
     override fun onPause() {
@@ -2128,22 +2124,6 @@ class MainActivity : Activity() {
             !exe.canRead() -> Blocker(tr("the game cannot be read", "игру нельзя прочитать", "гру не можна прочитати"),
                 tr("No read permission: ${exe.absolutePath}", "Нет прав чтения: ${exe.absolutePath}", "Немає прав читання: ${exe.absolutePath}"),
                 "", onStart = false) {}
-            isAppStoreGame() && !hasAppStoreReceipt() -> Blocker(
-                tr("no App Store receipt", "нет чека App Store", "немає чека App Store"),
-                tr("Missing Contents/_MASReceipt/receipt. Without it a Mac App Store game closes at start.",
-                    "Отсутствует файл Contents/_MASReceipt/receipt. Без него игра из Mac App Store закрывается при запуске.",
-                    "Відсутній файл Contents/_MASReceipt/receipt. Без нього гра з Mac App Store закривається під час запуску."),
-                tr("Tap: instructions", "Нажмите — инструкция", "Натисніть — інструкція"),
-                onStart = true,
-            ) { showAppStoreDialog(afterExit173 = false, startAfterSave = false) }
-            isAppStoreGame() && !isMacAddress(macAddress.trim()) -> Blocker(
-                tr("Mac network address needed", "нужен сетевой адрес Mac", "потрібна мережева адреса Mac"),
-                tr("A Mac App Store game checks the network address (en0) of the Mac it was downloaded on.",
-                    "Игра из Mac App Store проверяет сетевой адрес (en0) того Mac, на который её скачали.",
-                    "Гра з Mac App Store перевіряє мережеву адресу (en0) того Mac, на який її завантажили."),
-                tr("Tap: enter the address", "Нажмите — ввести адрес", "Натисніть — ввести адресу"),
-                onStart = true,
-            ) { showAppStoreDialog(afterExit173 = false, startAfterSave = true) }
             else -> null
         }
     }
@@ -2261,40 +2241,15 @@ class MainActivity : Activity() {
     /** The game came from the Mac App Store (has Contents/_MASReceipt or exited with 173): it checks a receipt at start. */
     private fun isAppStoreGame(): Boolean = ::game.isInitialized && (game.store == "App Store" || appStoreCheck)
 
-    private fun hasAppStoreReceipt(): Boolean =
-        ::game.isInitialized && (game.isNet || File(game.appDir, "Contents/_MASReceipt/receipt").isFile)
-
     /** Twelve hex digits ("aa:bb:cc:dd:ee:ff", '-' or no separators): what the runtime takes as the Mac's address. */
     private fun isMacAddress(text: String): Boolean {
         val digits = text.filter { it !in ":-. " }
         return digits.length == 12 && digits.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }
     }
 
-    private fun macAddressHelpText(): String = tr(
-        "On the Mac the game was downloaded on:\n" +
-            "• System Settings → Network → Wi-Fi (on MacBook) or Ethernet (on iMac / Mac mini / Mac Studio) → Details… → Hardware → MAC address (not Private Wi-Fi Address; on older macOS: Advanced → Hardware)\n" +
-            "• Or in Terminal:  networksetup -getmacaddress en0\n" +
-            "Stored only on this phone and remembered for other App Store games from the same Mac.",
-        "На том Mac, на который скачали игру:\n" +
-            "• Системные настройки → Сеть → Wi-Fi (на MacBook) или Ethernet (на iMac / Mac mini / Mac Studio) → Подробнее… → Оборудование → MAC-адрес (не «Частный адрес Wi-Fi»; в старых macOS: Дополнительно → Аппаратура)\n" +
-            "• Или в «Терминале»:  networksetup -getmacaddress en0\n" +
-            "Хранится только на этом телефоне и подставляется для других игр с этого Mac.",
-        "На тому Mac, на який завантажили гру:\n" +
-            "• Системні параметри → Мережа → Wi-Fi (на MacBook) або Ethernet (на iMac / Mac mini / Mac Studio) → Докладніше… → Обладнання → MAC-адреса (не «Приватна адреса Wi-Fi»; у старіших macOS: Додатково → Апаратура)\n" +
-            "• Або в «Терміналі»:  networksetup -getmacaddress en0\n" +
-            "Зберігається лише на цьому телефоні та підставляється для інших ігор із цього Mac.",
-    )
-
-    private fun copyMacCommand() {
-        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("macOS command", "networksetup -getmacaddress en0"))
-        Toast.makeText(this, tr("Command copied", "Команда скопирована", "Команду скопійовано"), Toast.LENGTH_SHORT).show()
-    }
-
     private fun refreshAppStoreBox() {
         val box = appStoreBox ?: return
         box.removeAllViews()
-        appStorePanelField = null
         if (!isAppStoreGame()) {
             box.visibility = View.GONE
             return
@@ -2303,213 +2258,18 @@ class MainActivity : Activity() {
         box.addView(appStorePanel())
     }
 
-    private fun checkReceiptFailureAfterReturn() {
-        val logFile = pendingLaunchLog
-        val launchedAt = pendingLaunchAtMs
-        pendingLaunchLog = null
-        if (launchedAt == 0L) return
-        Thread {
-            var exited173 = runCatching {
-                val am = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
-                am.getHistoricalProcessExitReasons(packageName, 0, 16).any {
-                    it.processName.endsWith(":game") && it.timestamp >= launchedAt - 2000L &&
-                        it.reason == android.app.ApplicationExitInfo.REASON_EXIT_SELF && it.status == 173
-                }
-            }.getOrDefault(false)
-            if (!exited173 && logFile != null && logFile.exists() && logFile.length() < 512L * 1024L) {
-                exited173 = runCatching {
-                    logFile.bufferedReader().useLines { lines ->
-                        lines.any { it.contains("Guest called exit(173)") }
-                    }
-                }.getOrDefault(false)
-            }
-            if (!exited173) return@Thread
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                if (!appStoreCheck) {
-                    appStoreCheck = true
-                    savePrefs()
-                }
-                refreshAppStoreBox()
-                refreshStatus()
-                showAppStoreDialog(afterExit173 = true, startAfterSave = true)
-            }
-        }.start()
-    }
-
-    private fun showAppStoreDialog(afterExit173: Boolean, startAfterSave: Boolean) {
-        if (isFinishing || isDestroyed) return
-        val hasReceipt = hasAppStoreReceipt()
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(10), dp(20), dp(4))
-        }
-        val msg = TextView(this).apply {
-            setTextColor(Ui.TEXT)
-            textSize = 13f
-            typeface = Ui.REGULAR
-            text = when {
-                !hasReceipt -> tr(
-                    "The game closed (exit 173) because its Mac App Store receipt is missing:\n" +
-                        "${game.appDir}/Contents/_MASReceipt/receipt\n\n" +
-                        "Copy the whole .app from the Mac again, including Contents/_MASReceipt.",
-                    "Игра закрылась (код 173), потому что нет чека Mac App Store:\n" +
-                        "${game.appDir}/Contents/_MASReceipt/receipt\n\n" +
-                        "Скопируйте .app с Mac заново целиком, вместе с папкой Contents/_MASReceipt.",
-                    "Гра закрилася (код 173), тому що немає чека Mac App Store:\n" +
-                        "${game.appDir}/Contents/_MASReceipt/receipt\n\n" +
-                        "Скопіюйте .app з Mac заново повністю, разом із текою Contents/_MASReceipt.",
-                )
-                afterExit173 && isMacAddress(macAddress.trim()) -> tr(
-                    "The game did not accept the Mac App Store receipt with address \"$macAddress\" (exit 173). " +
-                        "Make sure it is the en0 address of the exact Mac the game was downloaded on:\n\n",
-                    "Игра не приняла чек Mac App Store с адресом «$macAddress» (код 173). " +
-                        "Проверьте, что указан адрес en0 именно того Mac, на который скачали игру:\n\n",
-                    "Гра не прийняла чек Mac App Store з адресою «$macAddress» (код 173). " +
-                        "Перевірте, що вказано адресу en0 саме того Mac, на який завантажили гру:\n\n",
-                ) + macAddressHelpText()
-                else -> tr(
-                    "Mac App Store games check at start that they run on the Mac they were downloaded on. " +
-                        "Enter that Mac's network address (en0):\n\n",
-                    "Игры из Mac App Store при запуске проверяют, что работают на том Mac, на который их скачали. " +
-                        "Введите сетевой адрес (en0) этого Mac:\n\n",
-                ) + macAddressHelpText()
-            }
-        }
-        box.addView(msg)
-
-        if (!hasReceipt) {
-            AlertDialog.Builder(this)
-                .setTitle("App Store")
-                .setView(box)
-                .setNegativeButton(tr("Close", "Закрыть", "Закрити"), null)
-                .setPositiveButton(tr("Check again", "Проверить снова", "Перевірити знову")) { _, _ ->
-                    refreshAppStoreBox()
-                    refreshStatus()
-                    if (hasAppStoreReceipt()) showAppStoreDialog(afterExit173 = false, startAfterSave = true)
-                    else Toast.makeText(this, tr("Receipt still missing", "Чек по-прежнему не найден", "Чек досі не знайдено"), Toast.LENGTH_SHORT).show()
-                }
-                .show()
-            return
-        }
-
-        val field = ui.input(macAddress).apply {
-            hint = "a4:83:e7:12:34:56"
-        }
-        val status = ui.body("", Ui.DIM, 11.5f)
-        fun updateStatus() {
-            val t = field.text?.toString()?.trim() ?: ""
-            status.text = when {
-                t.isEmpty() -> tr("Enter six hex pairs, e.g. a4:83:e7:12:34:56",
-                    "Введите шесть пар 0-9 / a-f, например a4:83:e7:12:34:56",
-                    "Введіть шість пар 0-9 / a-f, наприклад a4:83:e7:12:34:56")
-                isMacAddress(t) -> tr("Address format looks valid.", "Формат адреса верный.", "Формат адреси правильний.")
-                else -> tr("Not a MAC address: six pairs of 0-9 / a-f.",
-                    "Это не MAC-адрес: нужны шесть пар 0-9 / a-f.",
-                    "Це не MAC-адреса: потрібні шість пар 0-9 / a-f.")
-            }
-            status.setTextColor(if (t.isEmpty() || isMacAddress(t)) Ui.DIM else Ui.WARN)
-        }
-        field.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun afterTextChanged(s: Editable?) { updateStatus() }
-        })
-        box.addView(field, ui.full(field, 10))
-        updateStatus()
-        box.addView(status)
-        val copyBtn = ui.ghost(tr("Copy Terminal command", "Скопировать команду для Терминала", "Скопіювати команду для Термінала")) {
-            copyMacCommand()
-        }
-        box.addView(copyBtn, ui.full(copyBtn, 6))
-
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("App Store")
-            .setView(box)
-            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
-            .setPositiveButton(
-                if (startAfterSave) tr("Save and start", "Сохранить и запустить", "Зберегти й запустити")
-                else tr("Save", "Сохранить", "Зберегти"),
-                null,
-            )
-            .create()
-        dlg.setOnShowListener {
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val entered = field.text?.toString()?.trim() ?: ""
-                if (!isMacAddress(entered)) {
-                    status.text = tr("Enter a valid MAC address (six pairs of 0-9 / a-f).",
-                        "Введите корректный MAC-адрес (шесть пар 0-9 / a-f).",
-                        "Введіть коректну MAC-адресу (шість пар 0-9 / a-f).")
-                    status.setTextColor(Ui.DANGER)
-                    return@setOnClickListener
-                }
-                macAddress = entered
-                savePrefs()
-                appStorePanelField?.let { panelField ->
-                    if (panelField.text?.toString()?.trim() != entered) panelField.setText(entered)
-                }
-                refreshStatus()
-                dlg.dismiss()
-                if (startAfterSave) launchGame(psoWarmupOnly = false)
-            }
-        }
-        dlg.show()
-    }
-
     /**
-     * Settings panel of a Mac App Store game: the receipt's presence and the network address of the Mac it was
-     * downloaded on. The game hashes that address (en0) with its receipt; another Mac's address, or none, fails the check.
+     * Settings panel of a Mac App Store game: DRM-free — the receipt check (exit 173) is bypassed by the runtime,
+     * so neither the receipt file nor the Mac's network address is required.
      */
     private fun appStorePanel(): View {
         val panel = ui.panel(Ui.ACCENT)
-        panel.addView(ui.header("", "App Store", tr("RECEIPT", "ЧЕК", "ЧЕК")))
-        val receipt = File(game.appDir, "Contents/_MASReceipt/receipt")
-        // A game run from a PC: its folder is not readable from here, so there is nothing to say about the receipt.
-        if (!game.isNet) panel.addView(if (receipt.isFile) {
-            ui.body(tr("App Store receipt found.", "Чек App Store найден.", "Чек App Store знайдено."), Ui.OK, 12f)
-        } else {
-            ui.body(tr("No App Store receipt (Contents/_MASReceipt/receipt): copy the whole .app from the Mac again, " +
-                "including the hidden _MASReceipt folder. Without it the game closes at start.",
-                "Нет чека App Store (Contents/_MASReceipt/receipt): скопируйте .app с Mac заново целиком, вместе со " +
-                    "скрытой папкой _MASReceipt. Без неё игра закрывается при запуске.",
-                "Немає чека App Store (Contents/_MASReceipt/receipt): скопіюйте .app з Mac заново повністю, разом із " +
-                    "прихованою текою _MASReceipt. Без неї гра закривається під час запуску."), Ui.WARN, 12f)
-        })
-        panel.addView(ui.label(tr("Mac's network address", "Сетевой адрес Mac", "Мережева адреса Mac"), top = 14))
-        val status = ui.body("", Ui.DIM, 11f)
-        fun showStatus() {
-            val t = macAddress.trim()
-            status.text = when {
-                t.isEmpty() -> tr("Not set: the game will close at start.", "Не задан: игра закроется при запуске.",
-                    "Не задано: гра закриється під час запуску.")
-                isMacAddress(t) -> tr("Will be given to the game.", "Будет передан игре.", "Буде передано грі.")
-                else -> tr("Not an address: six pairs of 0-9 / a-f, e.g. a4:83:e7:12:34:56.",
-                    "Это не адрес: шесть пар 0-9 / a-f, например a4:83:e7:12:34:56.",
-                    "Це не адреса: шість пар 0-9 / a-f, наприклад a4:83:e7:12:34:56.")
-            }
-            status.setTextColor(if (t.isEmpty() || isMacAddress(t)) Ui.DIM else Ui.WARN)
-        }
-        val field = ui.input(macAddress)
-        appStorePanelField = field
-        field.hint = "a4:83:e7:12:34:56"
-        field.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun afterTextChanged(s: Editable?) {
-                macAddress = s?.toString()?.trim() ?: ""
-                showStatus()
-                savePrefs()
-                refreshStatus()
-            }
-        })
-        panel.addView(field)
-        showStatus()
-        panel.addView(status)
-        panel.addView(ui.body(macAddressHelpText(), Ui.DIM, 11f))
-        val copyBtn = ui.ghost(tr("Copy Terminal command", "Скопировать команду для Терминала", "Скопіювати команду для Термінала")) {
-            copyMacCommand()
-        }
-        panel.addView(copyBtn, ui.full(copyBtn, 6))
+        panel.addView(ui.header("", "App Store", "DRM-FREE"))
+        panel.addView(ui.body(tr(
+            "DRM-free: the Mac App Store receipt check is bypassed. The game starts without a receipt and without the Mac's network address.",
+            "DRM-free: проверка чека Mac App Store пропускается. Игра запускается без чека и без сетевого адреса Mac.",
+            "DRM-free: перевірка чека Mac App Store пропускається. Гра запускається без чека і без мережевої адреси Mac."),
+            Ui.OK, 12f))
         return panel
     }
 
@@ -2560,8 +2320,6 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_MAC_ADDRESS, if (isAppStoreGame()) macAddress else "")
         }
         launchOverride = null  // the next start asks again unless a choice is kept
-        pendingLaunchLog = logFile
-        pendingLaunchAtMs = System.currentTimeMillis()
         startingGame = true
         launchSplash.visibility = View.VISIBLE
         startActivity(intent)
