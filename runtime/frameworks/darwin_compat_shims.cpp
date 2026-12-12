@@ -2834,6 +2834,24 @@ int32_t ue4_steam_zero() { return 0; }
 bool ue4_steam_false4(uint32_t, uint16_t, uint16_t, int) { return false; }
 void* ue4_steam_null2(int32_t, const char*) { return nullptr; }
 void* ue4_steam_null1(const char*) { return nullptr; }
+// DRM-free: Steamworks.NET checks GetHSteamPipe/SteamClient after SteamAPI_Init and considers
+// init failed when they return 0/null.  Return non-zero handles and a non-null sentinel so the
+// managed wrapper sets s_bInitialized = true and the game proceeds past the Steam check screen.
+static uint8_t g_steam_drm_sentinel[64] = {};
+int32_t ue4_steam_drm_handle() { return g_steam_drm_free ? 1 : 0; }
+void* ue4_steam_drm_iface() { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
+void* ue4_steam_drm_iface1(const char*) { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
+void* ue4_steam_drm_iface2(int32_t, const char*) { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
+// Flat-API stubs for the functions Steamworks.NET P/Invokes after a successful init.
+bool ue4_steam_drm_true_v(void*) { return g_steam_drm_free; }
+uint64_t ue4_steam_drm_steamid(void*) { return g_steam_drm_free ? 76561198000000001ULL : 0; }
+const char* ue4_steam_drm_name(void*) { return "Player"; }
+const char* ue4_steam_drm_lang(void*) { return "english"; }
+bool ue4_steam_drm_false_v(void*) { return false; }
+void ue4_steam_drm_void_v(void*) {}
+bool ue4_steam_drm_set_rich(void*, const char*, const char*) { return g_steam_drm_free; }
+int ue4_steam_drm_zero_v(void*) { return 0; }
+int ue4_steam_drm_zero_vi(void*, int) { return 0; }
 // SteamInternal_ContextInit: { void (*init)(void* ctx); uintptr_t counter; ctx }: the init runs once (it asks for the
 // interfaces, which are all NULL here) and the context address is returned.
 void* ue4_steam_context_init(void* data) {
@@ -4357,12 +4375,12 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_RunCallbacks", &ue4_steam_void);
     reg(st, "_SteamAPI_RegisterCallback", &ue4_steam_void2);
     reg(st, "_SteamAPI_UnregisterCallback", &ue4_steam_void1);
-    reg(st, "_SteamAPI_GetHSteamUser", &ue4_steam_zero);
+    reg(st, "_SteamAPI_GetHSteamUser", &ue4_steam_drm_handle);
     // Steamworks.NET's flat API before / around init (handles 0 = none, as the real library returns without Steam).
     reg(st, "_SteamAPI_IsSteamRunning", &ue4_steam_is_running);
     reg(st, "_SteamAPI_InitSafe", &ue4_steam_init);
     reg(st, "_SteamAPI_InitFlat", &ue4_steam_init_flat);
-    reg(st, "_SteamAPI_GetHSteamPipe", &ue4_steam_zero);
+    reg(st, "_SteamAPI_GetHSteamPipe", &ue4_steam_drm_handle);
     reg(st, "_SteamGameServer_GetHSteamPipe", &ue4_steam_zero);
     reg(st, "_SteamAPI_ReleaseCurrentThreadMemory", &ue4_steam_void);
     reg(st, "_SteamAPI_SetTryCatchCallbacks", &ue4_steam_void1);
@@ -4373,17 +4391,51 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ManualDispatch_GetNextCallback", &ue4_steam_no_callback);
     reg(st, "_SteamAPI_ManualDispatch_FreeLastCallback", &ue4_steam_void_pipe);
     reg(st, "_SteamAPI_ManualDispatch_GetAPICallResult", &ue4_steam_no_call_result);
-    reg(st, "_SteamClient", &ue4_steam_null0);
-    reg(st, "_SteamInternal_CreateInterface", &ue4_steam_null1);
+    reg(st, "_SteamClient", &ue4_steam_drm_iface);
+    reg(st, "_SteamInternal_CreateInterface", &ue4_steam_drm_iface1);
     reg(st, "_SteamGameServer_BSecure", &ue4_steam_false);
     reg(st, "_SteamGameServer_GetSteamID", &ue4_steam_zero64);
     reg(st, "_SteamGameServer_GetHSteamUser", &ue4_steam_zero);
     reg(st, "_SteamGameServer_RunCallbacks", &ue4_steam_void);
     reg(st, "_SteamGameServer_Shutdown", &ue4_steam_void);
     reg(st, "_SteamInternal_ContextInit", &ue4_steam_context_init);
-    reg(st, "_SteamInternal_FindOrCreateUserInterface", &ue4_steam_null2);
-    reg(st, "_SteamInternal_FindOrCreateGameServerInterface", &ue4_steam_null2);
+    reg(st, "_SteamInternal_FindOrCreateUserInterface", &ue4_steam_drm_iface2);
+    reg(st, "_SteamInternal_FindOrCreateGameServerInterface", &ue4_steam_drm_iface2);
     reg(st, "_SteamInternal_GameServer_Init", &ue4_steam_false4);
+    // DRM-free: global interface accessors (Steamworks.NET checks these after init).
+    reg(st, "_SteamUser", &ue4_steam_drm_iface);
+    reg(st, "_SteamFriends", &ue4_steam_drm_iface);
+    reg(st, "_SteamUtils", &ue4_steam_drm_iface);
+    reg(st, "_SteamMatchmaking", &ue4_steam_drm_iface);
+    reg(st, "_SteamUserStats", &ue4_steam_drm_iface);
+    reg(st, "_SteamApps", &ue4_steam_drm_iface);
+    reg(st, "_SteamNetworking", &ue4_steam_drm_iface);
+    reg(st, "_SteamRemoteStorage", &ue4_steam_drm_iface);
+    reg(st, "_SteamScreenshots", &ue4_steam_drm_iface);
+    reg(st, "_SteamHTTP", &ue4_steam_drm_iface);
+    reg(st, "_SteamController", &ue4_steam_drm_iface);
+    reg(st, "_SteamUGC", &ue4_steam_drm_iface);
+    reg(st, "_SteamMusic", &ue4_steam_drm_iface);
+    reg(st, "_SteamInput", &ue4_steam_drm_iface);
+    // DRM-free: Steamworks.NET flat API stubs (the first functions called after successful init).
+    reg(st, "_SteamAPI_ISteamUserStats_RequestCurrentStats", &ue4_steam_drm_true_v);
+    reg(st, "_SteamAPI_ISteamUser_GetSteamID", &ue4_steam_drm_steamid);
+    reg(st, "_SteamAPI_ISteamUser_BLoggedOn", &ue4_steam_drm_true_v);
+    reg(st, "_SteamAPI_ISteamFriends_GetPersonaName", &ue4_steam_drm_name);
+    reg(st, "_SteamAPI_ISteamFriends_SetRichPresence", &ue4_steam_drm_set_rich);
+    reg(st, "_SteamAPI_ISteamFriends_GetFriendCount", &ue4_steam_drm_zero_v);
+    reg(st, "_SteamAPI_ISteamApps_GetCurrentGameLanguage", &ue4_steam_drm_lang);
+    reg(st, "_SteamAPI_ISteamApps_BIsSubscribed", &ue4_steam_drm_true_v);
+    reg(st, "_SteamAPI_ISteamApps_BIsSubscribedApp", &ue4_steam_drm_true_v);
+    reg(st, "_SteamAPI_ISteamUtils_GetAppID", &ue4_steam_drm_zero_v);
+    reg(st, "_SteamAPI_ISteamUserStats_GetStat", &ue4_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamUserStats_SetStat", &ue4_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamUserStats_StoreStats", &ue4_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamUserStats_GetAchievement", &ue4_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamUserStats_SetAchievement", &ue4_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_FileWrite", &ue4_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_FileRead", &ue4_steam_drm_zero_vi);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_FileExists", &ue4_steam_drm_false_v);
     }
 
     // --- Run loops and threads --------------------------------------------------------------------------------------
