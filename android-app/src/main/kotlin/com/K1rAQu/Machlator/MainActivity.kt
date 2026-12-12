@@ -94,6 +94,21 @@ class MainActivity : Activity() {
     private lateinit var game: GameEntry
     private fun gameExe(): File = File(game.exePath)
 
+    /** True if the game bundles a Steam API library (steam_api.bundle, libsteam_api.dylib) or steam_appid.txt. */
+    private fun hasSteamApi(): Boolean {
+        if (!::game.isInitialized) return false
+        val contents = File(game.appDir, "Contents")
+        if (File(contents, "MacOS/steam_appid.txt").exists()) return true
+        if (File(contents, "Game/steam_appid.txt").exists()) return true
+        for (dir in listOf(File(contents, "PlugIns"), File(contents, "Frameworks"), File(contents, "MacOS"))) {
+            dir.listFiles()?.any { f ->
+                val n = f.name.lowercase(Locale.ROOT)
+                n == "steam_api.bundle" || (n.contains("steam_api") && n.endsWith(".dylib"))
+            }?.let { if (it) return true }
+        }
+        return false
+    }
+
     /** The Discord SDK library the game bundles next to its executable or in its Frameworks, null when none. */
     private fun discordSdkLibrary(): String? {
         val contents = File(game.appDir, "Contents")
@@ -1525,9 +1540,9 @@ class MainActivity : Activity() {
         col.addView(appStoreBox, ui.panelLp())
         refreshAppStoreBox()
 
-        // A game installed from Steam: "Steam DRM-free" bypasses the ownership check by pretending SteamAPI_Init succeeded.
-        // Only when Steam mode is off (the game starts offline), and only for a Steam install.
-        if (isSteamInstall()) {
+        // A game that bundles the Steam API: "Steam DRM-free" bypasses the ownership check by pretending SteamAPI_Init
+        // succeeded. Shown for any game with steam_api.bundle / libsteam_api.dylib / steam_appid.txt, not only Steam installs.
+        if (hasSteamApi()) {
             val steam = ui.panel(Ui.ACCENT)
             steam.addView(ui.header("", "Steam", "DRM-FREE"))
             val (row, _) = ui.toggle(tr("Steam DRM-free", "Steam без DRM", "Steam без DRM"),
@@ -2337,7 +2352,7 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_LSFG_DLL, lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, gameRamMb)
             putExtra(GameActivity.EXTRA_DISCORD_STUB, discordStub)
-            putExtra(GameActivity.EXTRA_STEAM_DRM_FREE, steamDrmFree && !steamMode && isSteamInstall())
+            putExtra(GameActivity.EXTRA_STEAM_DRM_FREE, steamDrmFree && steamApp == 0)
             putExtra(GameActivity.EXTRA_MAC_ADDRESS, if (isAppStoreGame()) macAddress else "")
         }
         launchOverride = null  // the next start asks again unless a choice is kept
