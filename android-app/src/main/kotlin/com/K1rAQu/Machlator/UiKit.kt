@@ -100,6 +100,33 @@ class RoundDrawable(
 }
 
 /**
+ * A rounded bar with a block sliding back and forth: something is being done and there is no number to show for it.
+ * It moves only while it is on screen.
+ */
+class BusyBar(ctx: Context, private val color: Int = Ui.ACCENT) : View(ctx) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rect = RectF()
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val r = h / 2f
+        paint.color = Ui.SURFACE_HI
+        rect.set(0f, 0f, w, h)
+        canvas.drawRoundRect(rect, r, r, paint)
+        // A block a quarter of the bar wide, there and back in 1.6 s (the same pace as the start screen's bar).
+        val t = (android.os.SystemClock.uptimeMillis() % 1600L) / 1600f
+        val p = if (t < 0.5f) t * 2f else 2f - t * 2f
+        val bw = w * 0.25f
+        val x = (w - bw) * (p * p * (3f - 2f * p))
+        paint.color = color
+        rect.set(x, 0f, x + bw, h)
+        canvas.drawRoundRect(rect, r, r, paint)
+        if (isShown) postInvalidateOnAnimation()
+    }
+}
+
+/**
  * The widgets every screen is made of.
  *
  * [touch]: the screen is used with a thumb over a running game (the in-game overlay): every control that takes a
@@ -109,6 +136,8 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
     private companion object {
         /** How long a launcher button ignores further taps after it acted (see [once]). */
         const val ONCE_MS = 500L
+        /** How long a page of a screen takes to come in when its tab is chosen (see [showPage]). */
+        const val PAGE_MS = 170L
     }
 
     private fun dp(v: Int) = (v * ctx.resources.displayMetrics.density).toInt()
@@ -165,6 +194,81 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
         addState(intArrayOf(android.R.attr.state_pressed), pressed)
         addState(intArrayOf(-android.R.attr.state_enabled), RoundDrawable(Ui.SURFACE_HI, 0, 0f, radius))
         addState(intArrayOf(), normal)
+    }
+
+    /**
+     * Makes a view that acts on a tap answer the finger at once: a soft ripple in its own rounded shape, drawn over
+     * it ([radiusDp] = the corner radius of its background). Cards, rows and the destinations of a bar had no pressed
+     * look at all: a tap on a game's card showed nothing until the next screen had been built, and read as a missed
+     * tap (user, 2026-12-13). The ripple runs on the render thread, so it moves even while this thread builds a page.
+     */
+    fun tappable(v: View, radiusDp: Float, color: Int = Ui.TEXT) {
+        v.foreground = android.graphics.drawable.RippleDrawable(
+            ColorStateList.valueOf(Ui.alpha(color, 0x24)), null, RoundDrawable(Ui.ON_ACCENT, 0, 0f, dpf(radiusDp)))
+    }
+
+    /**
+     * Shows [shown] among the pages of a screen and hides the others. [animate]: the page comes in with a short fade
+     * and a rise of a few dp, so that a change of tab reads as one (up to 0.3.49 the pages swapped in a single frame,
+     * which on a page built at that moment looked like a hitch). Not animated: the first page of a screen that opens.
+     */
+    fun showPage(pages: List<View?>, shown: View, animate: Boolean) {
+        for (p in pages) {
+            if (p == null || p === shown) continue
+            p.animate().cancel()
+            p.visibility = View.GONE
+        }
+        val was = shown.visibility == View.VISIBLE
+        shown.animate().cancel()
+        shown.visibility = View.VISIBLE
+        if (!animate || was) {
+            shown.alpha = 1f
+            shown.translationY = 0f
+            return
+        }
+        shown.alpha = 0f
+        shown.translationY = dpf(10f)
+        shown.animate().alpha(1f).translationY(0f).setDuration(PAGE_MS)
+            .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f)).start()
+    }
+
+    /**
+     * A window of the launcher's own over a screen: [content] (as a rule a [panel]) centred, at most 460 dp wide,
+     * nothing of the system's dialog look around it. [cancelable]: Back and a touch outside close it.
+     */
+    fun dialog(activity: android.app.Activity, content: View, cancelable: Boolean = true): android.app.Dialog =
+        android.app.Dialog(activity).apply {
+            setOwnerActivity(activity)
+            requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+            setContentView(android.widget.FrameLayout(activity).apply {
+                setPadding(dp(16), dp(16), dp(16), dp(16))
+                addView(content, android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
+            })
+            window?.apply {
+                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+                setLayout(minOf(activity.resources.displayMetrics.widthPixels, dp(460)), android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
+                setGravity(Gravity.CENTER)
+            }
+            setCancelable(cancelable)
+            setCanceledOnTouchOutside(cancelable)
+        }
+
+    /**
+     * A window that only says what is being done and takes every touch until it is over: [title], a line under it and
+     * a moving bar; with [onCancel] a "Cancel" button (Back does the same). Close it with dismiss().
+     */
+    fun busyDialog(activity: android.app.Activity, title: String, detail: String, onCancel: (() -> Unit)? = null): android.app.Dialog {
+        val box = panel()
+        box.addView(header("", title))
+        if (detail.isNotEmpty()) box.addView(body(detail, Ui.MUTED, 13.5f).apply { setPadding(0, 0, 0, 0) })
+        box.addView(BusyBar(ctx), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply { topMargin = dp(16) })
+        val d = dialog(activity, box, cancelable = onCancel != null)
+        if (onCancel != null) {
+            box.addView(ghost(tr("Cancel", "Отмена", "Скасувати"), Ui.MUTED) { d.cancel() }, full(View(ctx), 16))
+            d.setOnCancelListener { onCancel() }
+        }
+        return d
     }
 
     /**
@@ -301,6 +405,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
             else LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(chevron)
             isClickable = true
+            tappable(this, 10f)
             setOnClickListener {
                 val on = content.visibility != View.VISIBLE
                 paint(on)
@@ -390,6 +495,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
             if (touch) minimumHeight = dp(52)
             addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(sw)
+            tappable(this, 10f)
             setOnClickListener { sw.toggle() }
         }
         return row to sw
@@ -554,6 +660,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
             setPadding(dp(14), pad(12, 14), dp(14), pad(12, 14))
             addView(value, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(chevron)
+            tappable(this, 12f)
             setOnClickListener { fold(list.visibility != View.VISIBLE) }
         }
         fun fill(opts: List<String>, sel: Int) {
@@ -567,6 +674,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
                     setTextColor(if (i == sel) Ui.ACCENT else Ui.TEXT)
                     if (i == sel) background = RoundDrawable(Ui.ACCENT_SOFT, 0, 0f, dpf(9f))
                     setPadding(dp(12), pad(11, 14), dp(12), pad(11, 14))
+                    tappable(this, 9f)
                     setOnClickListener {
                         fill(opts, i)
                         fold(false)
@@ -729,10 +837,12 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
      * whole screen, bar included, read as leaving the app (the player's remark). Called from onCreate of each screen.
      */
     fun fadeBetweenScreens(activity: android.app.Activity) {
-        // The launcher's own animations (res/anim), 120 ms: the system's fade_in lasts half a second, and with it a
-        // game's screen opened slowly however fast it was built (user, 2026-12-10). The screen that comes up fades in
-        // over the one that stays; on the way back the one that leaves fades out over the one under it. There is no
-        // generated R class in this build, so the three are looked up by name.
+        // The launcher's own animations (res/anim), under 200 ms: the system's fade_in lasts half a second, and with
+        // it a game's screen opened slowly however fast it was built (user, 2026-12-10). The screen that comes up
+        // fades in over the one that stays, growing the last few percent into place; on the way back the one that
+        // leaves fades out the same way in reverse over the one under it, so the two directions can be told apart (a
+        // bare 120 ms fade, up to 0.3.49, read as a flicker: user, 2026-12-13). There is no generated R class in this
+        // build, so the three are looked up by name.
         fun anim(name: String): Int = activity.resources.getIdentifier(name, "anim", activity.packageName)
         val fadeIn = anim("screen_in")
         val fadeOut = anim("screen_out")
@@ -852,6 +962,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
                     maxLines = 1
                     setPadding(0, if (vertical) dp(1) else dp(4), 0, 0)
                 })
+                tappable(this, 16f)
                 setOnClickListener { onSelect(i) }
             }
             cells += cell

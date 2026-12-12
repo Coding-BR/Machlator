@@ -42,14 +42,9 @@ class PlayConfirm(
     private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
 
     fun show(e: GameEntry) {
-        // One game at a time: with a game's process alive there is nothing to ask about.
-        if (GameRemoval.gameRunning(activity)) {
-            android.widget.Toast.makeText(activity, tr("A game is already running or still closing. Return to it from its notification, or try again in a few seconds.",
-                "Игра уже запущена или ещё закрывается. Вернитесь в неё через уведомление или повторите через несколько секунд.",
-                "Гру вже запущено або вона ще закривається. Поверніться до неї через сповіщення або повторіть за кілька секунд."),
-                android.widget.Toast.LENGTH_LONG).show()
-            return
-        }
+        // One game at a time: with a game's process alive there is nothing to ask about. One that is still closing is
+        // waited for (GameClosing), and the question comes when it is gone.
+        if (GameClosing.holdsUp(activity, ui) { if (!activity.isFinishing && !activity.isDestroyed) show(e) }) return
         // The window is on screen once however often the round button was pressed.
         open?.get()?.let { d -> if (d.ownerActivity === activity && d.isShowing) return }
         var started = false

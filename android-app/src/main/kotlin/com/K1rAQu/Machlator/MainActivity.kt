@@ -692,11 +692,16 @@ class MainActivity : Activity() {
 
     private var currentTab = TAB_PLAY
 
+    /** A page has been shown: from then on a change of tab brings its page in with a short animation (UiKit.showPage). */
+    private var tabShown = false
+
     private fun selectTab(index: Int) {
+        val changed = index != currentTab
         currentTab = index
         val fresh = pages[index] == null
         val shown = page(index)
-        pages.forEach { it?.visibility = if (it === shown) View.VISIBLE else View.GONE }
+        ui.showPage(pages.asList(), shown, animate = tabShown && changed)
+        tabShown = true
         markTab(index)
         if (fresh && index != TAB_PLAY) {
             // A page made just now: filled the way onResume fills the pages that exist.
@@ -744,15 +749,27 @@ class MainActivity : Activity() {
             finish()
         }, ui.full(View(this), 8))
         // A bundle with more than one thing to start (the game and its own launcher, say): which one "Start" opens.
-        val targets = runCatching { MacBundles.launchTargets(File(game.appDir)) }.getOrDefault(emptyList())
-        if (targets.size > 1) {
-            hero.addView(ui.label(tr("What to start", "Что запускать", "Що запускати")))
-            val saved = prefs().getString(KEY_LAUNCH_TARGET, null)
-            val options = listOf(tr("Ask every time", "Спрашивать каждый раз", "Питати щоразу")) + targets.map { targetLabel(it) }
-            hero.addView(ui.select(options, (targets.indexOfFirst { it.file.absolutePath == saved } + 1).coerceAtLeast(0)) { i ->
-                prefs().edit().apply { if (i == 0) remove(KEY_LAUNCH_TARGET) else putString(KEY_LAUNCH_TARGET, targets[i - 1].file.absolutePath) }.apply()
-            }.first)
-        }
+        // The bundle is looked through off the UI thread (folders listed, a header read per file; slower still for a
+        // game on a USB drive): up to 0.3.49 that happened here, before the page's first frame. The choice appears
+        // when the answer is there, and only for a bundle that has one to make.
+        val targetsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        hero.addView(targetsBox)
+        val app = File(game.appDir)
+        val mainExe = gameExe()
+        Thread({
+            val targets = runCatching { MacBundles.launchTargets(app, mainExe) }.getOrDefault(emptyList())
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                launchTargets = targets
+                if (targets.size < 2) return@runOnUiThread
+                targetsBox.addView(ui.label(tr("What to start", "Что запускать", "Що запускати")))
+                val saved = prefs().getString(KEY_LAUNCH_TARGET, null)
+                val options = listOf(tr("Ask every time", "Спрашивать каждый раз", "Питати щоразу")) + targets.map { targetLabel(it) }
+                targetsBox.addView(ui.select(options, (targets.indexOfFirst { it.file.absolutePath == saved } + 1).coerceAtLeast(0)) { i ->
+                    prefs().edit().apply { if (i == 0) remove(KEY_LAUNCH_TARGET) else putString(KEY_LAUNCH_TARGET, targets[i - 1].file.absolutePath) }.apply()
+                }.first)
+            }
+        }, "mlr-launch-targets").start()
         col.addView(hero, ui.panelLp())
 
         val pic = ui.panel(Ui.ACCENT2)
@@ -2198,6 +2215,14 @@ class MainActivity : Activity() {
                     "Доступ ко всем файлам нужен, чтобы читать игру и писать логи.",
                     "Доступ до всіх файлів потрібен, щоб читати гру й писати логи."),
                 tr("Tap: grant access", "Нажмите — выдать доступ", "Натисніть — надати доступ")) { requestAllFilesAccess() }
+            // A game on a USB drive or a memory card that is not plugged in: nothing to add again, the drive is to be
+            // connected (up to 0.3.49 the notice said the folder did not exist and sent the player to the library).
+            !root.isDirectory && !game.isNet && StoragePaths.missingVolume(rootPath) != null ->
+                Blocker(tr("the drive is not connected", "накопитель не подключён", "накопичувач не підключено"),
+                    tr("The game is on a USB drive or a memory card that is not connected now ($rootPath). Connect it and come back to this screen.",
+                        "Игра лежит на USB-накопителе или карте памяти, которые сейчас не подключены ($rootPath). Подключите накопитель и вернитесь на этот экран.",
+                        "Гра лежить на USB-накопичувачі або карті пам'яті, які зараз не підключено ($rootPath). Підключіть накопичувач і поверніться на цей екран."),
+                    tr("Tap: check again", "Нажмите — проверить снова", "Натисніть — перевірити знову"), onStart = true) { refreshStatus() }
             !root.isDirectory -> Blocker(tr("game folder not found", "папка игры не найдена", "папку гри не знайдено"),
                 tr("$rootPath does not exist. If the game was moved, add it again in the library.",
                     "$rootPath не существует. Если игру перенесли, добавьте её заново в библиотеке.",
@@ -2223,13 +2248,18 @@ class MainActivity : Activity() {
     /** What this start opens when the bundle has more than one thing to start; null = the bundle's main executable. */
     private var launchOverride: String? = null
 
+    /** What the bundle has to start, found off the UI thread when the start page was built; null until then. */
+    private var launchTargets: List<MacBundles.LaunchTarget>? = null
+
     /**
      * True when the start may go on. False when the player is being asked what to open: the bundle has several
      * things to start and no choice is kept for it; the start is made again from the answer.
      */
     private fun launchTargetChosen(again: () -> Unit): Boolean {
         if (launchOverride != null) return true
-        val targets = runCatching { MacBundles.launchTargets(File(game.appDir)) }.getOrDefault(emptyList())
+        // What the page found when it opened; a start that comes before that answer (the library's "Play") looks
+        // itself, with the executable the library already knows (no second read of the whole bundle).
+        val targets = launchTargets ?: runCatching { MacBundles.launchTargets(File(game.appDir), gameExe()) }.getOrDefault(emptyList())
         if (targets.size < 2) return true
         val saved = prefs().getString(KEY_LAUNCH_TARGET, null)
         if (saved != null && targets.any { it.file.absolutePath == saved }) { launchOverride = saved; return true }
@@ -2261,18 +2291,11 @@ class MainActivity : Activity() {
      */
     private var startingGame = false
 
-    /** True (with a word to the player) when the game process is alive: one game at a time. */
-    private fun anotherGameRuns(): Boolean {
-        if (!GameRemoval.gameRunning(this)) return false
-        Toast.makeText(this, tr("A game is already running or still closing. Return to it from its notification, or try again in a few seconds.",
-            "Игра уже запущена или ещё закрывается. Вернитесь в неё через уведомление или повторите через несколько секунд.",
-            "Гру вже запущено або вона ще закривається. Поверніться до неї через сповіщення або повторіть за кілька секунд."),
-            Toast.LENGTH_LONG).show()
-        return true
-    }
-
     private fun launchGame(psoWarmupOnly: Boolean = false) {
-        if (startingGame || anotherGameRuns()) return
+        if (startingGame) return
+        // One game at a time. A game that is still closing (the player has just quit it) is waited for under a window
+        // of its own, and the start then goes on by itself (GameClosing); one that runs gets a word to the player.
+        if (GameClosing.holdsUp(this, ui) { if (!isFinishing && !isDestroyed) launchGame(psoWarmupOnly) }) return
         savePrefs()
         // A game from a PC: Wi-Fi and the PC answering first (NetHosts); the game process connects again by itself.
         if (game.isNet && !NetHosts.recentlyReady(game.id)) {
