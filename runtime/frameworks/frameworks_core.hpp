@@ -121,6 +121,10 @@ void hid_gamepad_feed(const VirtualGamepadState& st);
 // Whether the game has read the virtual controller through GameController (-extendedGamepad, -physicalInputProfile,
 // -capture): the HID pad is then not shown, or every press would reach the game twice.
 bool gc_gamepad_read_by_game();
+// The HID pad's io_service_t (IOHIDDeviceGetService): an IORegistry entry of the compat shims' registry, whose
+// properties are the device's (hid_service_properties: a new dictionary, +1; nullptr until the pad is attached).
+inline constexpr uint32_t kHidPadService = 0x5004;
+void* hid_service_properties();
 // CFGetTypeID of the instances of a host class registered here (IOHID objects, CFSet); 0 = none registered.
 void register_cf_type_id(const void* cls, uint64_t type_id);
 uint64_t registered_cf_type_id(const void* obj);

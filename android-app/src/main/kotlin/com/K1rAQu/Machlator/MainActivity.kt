@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -52,6 +53,8 @@ class MainActivity : Activity() {
         /** The executable "Start" opens in a bundle with several (absolute path); absent = ask. */
         private const val KEY_LAUNCH_TARGET = "launch_target"
         private const val KEY_STEAM_MODE = "steam_mode"
+        /** The player set "Start with Steam" themselves; until then it follows the default (on for a Steam install). */
+        private const val KEY_STEAM_MODE_CHOSEN = "steam_mode_chosen"
         private const val KEY_DEBUG_CLEANUP_1208 = "debug_cleanup_20261208"  // once: every debugging switch off
 
         /** GameLibrary id of the game this screen is for; without it the game opened last. */
@@ -246,6 +249,23 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         L10n.load(this)
+        // Opened by a game that quit and asked for another app of its own ([Relaunch]): that app's page, started at once.
+        val relaunchExe = intent.getStringExtra(Relaunch.EXTRA_EXE)
+        if (relaunchExe != null) {
+            intent.removeExtra(Relaunch.EXTRA_EXE)
+            val target = if (savedInstanceState == null) GameLibrary.forProgram(this, relaunchExe, intent.getStringExtra(Relaunch.EXTRA_FROM)) else null
+            if (target != null) {
+                intent.putExtra(EXTRA_GAME_ID, target.id)
+                intent.putExtra(EXTRA_AUTOSTART, true)
+                relaunchArgs = intent.getStringArrayExtra(Relaunch.EXTRA_ARGS) ?: emptyArray()
+                relaunchDataDir = intent.getStringExtra(Relaunch.EXTRA_DATA_DIR)?.takeIf { it.isNotEmpty() }
+                StoreLog.i("MLR_STORE", "relaunch: ${target.name} (${target.appDir}) with ${relaunchArgs?.size} arguments, data ${relaunchDataDir ?: "its own"}")
+            } else if (savedInstanceState == null) {
+                Toast.makeText(this, tr("The game asked to start $relaunchExe, which is not a game Machlator can open.",
+                    "Игра попросила запустить $relaunchExe, но Machlator не может открыть это как игру.",
+                    "Гра попросила запустити $relaunchExe, але Machlator не може відкрити це як гру."), Toast.LENGTH_LONG).show()
+            }
+        }
         val entry = GameLibrary.select(this, intent.getStringExtra(EXTRA_GAME_ID) ?: GameLibrary.lastGameId(this))
         if (entry == null) {
             // No such game (removed meanwhile, or the screen was opened without one): back to the library.
@@ -320,15 +340,35 @@ class MainActivity : Activity() {
             // 0.2.92 this was an empty screen until the game's own appeared). It goes away, and the page shows, only when
             // the start stops here.
             launchSplash.visibility = View.VISIBLE
-            root.post {
-                launchGame()
-                if (!startingGame) launchSplash.visibility = View.GONE
-            }
-            root.postDelayed({ if (!isFinishing && !isDestroyed && !startingGame) launchSplash.visibility = View.GONE }, 1500L)
+            root.post { startWhenNoGameRuns(0) }
+            root.postDelayed({ if (!isFinishing && !isDestroyed && !startingGame && relaunchArgs == null) launchSplash.visibility = View.GONE }, 1500L)
         }
     }
 
     private lateinit var launchSplash: LoadingView
+
+    /** Set when another app of the game asked for this one ([Relaunch]): its arguments, for the next start only. */
+    private var relaunchArgs: Array<String>? = null
+    /** With [relaunchArgs]: the data folder of the app that asked (one HOME, as on a Mac); null = this game's own. */
+    private var relaunchDataDir: String? = null
+
+    /**
+     * The autostart. After a [Relaunch] the process of the game that asked is still ending: the start waits for it
+     * (up to 30 s; a game saving as it quits takes a few), else "a game is already running" would stop it.
+     */
+    private fun startWhenNoGameRuns(tries: Int) {
+        if (isFinishing || isDestroyed) return
+        if (relaunchArgs != null && tries < 100 && GameRemoval.gameRunning(this)) {
+            launchSplash.postDelayed({ startWhenNoGameRuns(tries + 1) }, 300L)
+            return
+        }
+        launchGame()
+        if (!startingGame) {
+            launchSplash.visibility = View.GONE
+            relaunchArgs = null
+            relaunchDataDir = null
+        }
+    }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
@@ -410,7 +450,9 @@ class MainActivity : Activity() {
             if (isMacAddress(savedGlobal)) macAddress = savedGlobal
         }
         appStoreCheck = p.getBoolean(LogStorage.KEY_APP_STORE_CHECK, false)
-        steamMode = p.getBoolean(KEY_STEAM_MODE, false)
+        // On by default for a game installed from the Steam store (user, 2026-12-12). Up to 0.3.35 the default was off
+        // and every opened game saved it: a value the player did not choose follows the default.
+        steamMode = if (p.getBoolean(KEY_STEAM_MODE_CHOSEN, false)) p.getBoolean(KEY_STEAM_MODE, false) else isSteamInstall()
         // First start of a build with the debug switch: an installation that already has saved settings keeps
         // behaving exactly as before (its diagnostics, flags and run limit stay applied); a fresh one starts clean.
         debugMode = if (p.contains(LogStorage.KEY_DEBUG_MODE)) p.getBoolean(LogStorage.KEY_DEBUG_MODE, false)
@@ -600,7 +642,11 @@ class MainActivity : Activity() {
                 "Клиент Steam ещё не скачан (вкладка «Магазин», настройки Steam) — до этого игра запускается офлайн.",
                 "Клієнт Steam ще не завантажено (вкладка «Магазини», налаштування Steam) — до цього гра запускається офлайн.")
         }
-        val (row, _) = ui.toggle(tr("Start with Steam", "Запускать со Steam", "Запускати зі Steam"), desc(), steamMode) { steamMode = it; savePrefs() }
+        val (row, _) = ui.toggle(tr("Start with Steam", "Запускать со Steam", "Запускати зі Steam"), desc(), steamMode) {
+            steamMode = it
+            prefs().edit().putBoolean(KEY_STEAM_MODE_CHOSEN, true).apply()
+            savePrefs()
+        }
         // Up to 0.2.35 the text was read once, when the screen was built: a client downloaded afterwards (the store's
         // Steam settings) still showed as "not downloaded" on this screen. Read again on every return to the screen.
         val descView = ((row.getChildAt(0) as? LinearLayout)?.getChildAt(1) as? TextView)
@@ -2246,7 +2292,7 @@ class MainActivity : Activity() {
         val dir = logsDir().apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val logFile = File(dir, "machlator_${stamp}.log")
-        val dataDir = dataDir().apply { mkdirs() }
+        val dataDir = (relaunchDataDir?.let { File(it) } ?: dataDir()).apply { mkdirs() }
 
         prefs().edit().putString(LogStorage.KEY_LAST_LOG, logFile.absolutePath).apply()
         selectedLogFile = logFile
@@ -2558,7 +2604,10 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, gameRamMb)
             putExtra(GameActivity.EXTRA_DISCORD_STUB, discordStub)
             putExtra(GameActivity.EXTRA_MAC_ADDRESS, if (isAppStoreGame()) macAddress else "")
+            if (!psoWarmupOnly) relaunchArgs?.let { putExtra(GameActivity.EXTRA_GAME_ARGS, it) }
         }
+        relaunchArgs = null  // the arguments and the shared HOME were for this one start
+        relaunchDataDir = null
         launchOverride = null  // the next start asks again unless a choice is kept
         pendingLaunchLog = logFile
         pendingLaunchAtMs = System.currentTimeMillis()
@@ -2811,4 +2860,54 @@ class MainActivity : Activity() {
 
     private fun appVersion(): String =
         runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "?"
+}
+
+/**
+ * A game that quits and starts another app of its own: The Long Dark's Episode 5 build starts its WINTERMUTE build
+ * (tld_dlc/wintermute/tld.app) with the chosen episode in its arguments (2026-12-12). The runtime writes the request to
+ * <log folder>/[FILE_NAME] (the program's path, then one argument per line; spawn_prepare in game_runner.cpp); as the
+ * game process ends, [handOver] gives it to the game page of the launcher's process ([MainActivity]), which waits for
+ * that process to be gone and starts the app named, with the same HOME (on a Mac both run as the same user).
+ */
+object Relaunch {
+    const val FILE_NAME = "machlator_relaunch"
+    const val EXTRA_EXE = "relaunch_exe"
+    const val EXTRA_ARGS = "relaunch_args"
+    const val EXTRA_FROM = "relaunch_from"
+    const val EXTRA_DATA_DIR = "relaunch_data_dir"
+
+    /** The data folder (HOME's parent) of the game running in this process: the app it starts gets the same one. */
+    @Volatile var runningDataDir: String = ""
+
+    /** Any thread of the game process. False when there is no request (or it cannot be read). */
+    fun handOver(ctx: Context, file: File): Boolean {
+        val lines = runCatching { file.readLines() }.getOrNull() ?: return false
+        file.delete()
+        val exe = lines.firstOrNull()?.takeIf { it.isNotEmpty() } ?: return false
+        val intent = Intent(ctx, MainActivity::class.java)
+            .putExtra(EXTRA_EXE, exe)
+            .putExtra(EXTRA_ARGS, lines.drop(1).toTypedArray())
+            .putExtra(EXTRA_FROM, GameLibrary.current?.id ?: "")
+            .putExtra(EXTRA_DATA_DIR, runningDataDir)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val start = {
+            try {
+                ctx.startActivity(intent)
+                android.util.Log.i("MLR_RUN", "relaunch: the launcher starts $exe (${lines.size - 1} arguments)")
+                true
+            } catch (e: RuntimeException) {
+                android.util.Log.w("MLR_RUN", "relaunch: $exe was not started: $e")
+                false
+            }
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return start()
+        // Started from the main thread, and waited for: the process ends right after this returns.
+        val ok = java.util.concurrent.atomic.AtomicBoolean(false)
+        val done = java.util.concurrent.CountDownLatch(1)
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            try { ok.set(start()) } finally { done.countDown() }
+        }
+        done.await(3, java.util.concurrent.TimeUnit.SECONDS)
+        return ok.get()
+    }
 }

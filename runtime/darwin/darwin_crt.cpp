@@ -1,6 +1,8 @@
 #include "darwin_crt.hpp"
 #include "darwin_abi.hpp"
+#include "darwin_libsystem_ext.hpp"
 #include "darwin_tsd.hpp"
+#include "guest_pthread.hpp"
 #include "thread_policy.hpp"
 
 #include <arpa/inet.h>
@@ -67,6 +69,40 @@ std::vector<ExitHandler>& exit_handlers() {
     return *v;
 }
 std::atomic<void (*)()> g_process_end_hook{nullptr};
+
+// The words of a command line as sh splits them, for commands without expansions: blanks separate words, '...' keeps
+// everything, "..." keeps everything but \" \\ \$ \`, a backslash outside quotes keeps the next character.
+std::vector<std::string> shell_words(const char* cmd) {
+    std::vector<std::string> out;
+    std::string cur;
+    bool in_word = false;
+    for (const char* p = cmd; *p; ++p) {
+        const char c = *p;
+        if (c == ' ' || c == '\t' || c == '\n') {
+            if (in_word) out.push_back(std::move(cur)), cur.clear(), in_word = false;
+        } else if (c == '\'') {
+            in_word = true;
+            while (p[1] && p[1] != '\'') cur += *++p;
+            if (p[1]) ++p;
+        } else if (c == '"') {
+            in_word = true;
+            while (p[1] && p[1] != '"') {
+                ++p;
+                if (*p == '\\' && p[1] && std::strchr("\"\\$`", p[1])) ++p;
+                cur += *p;
+            }
+            if (p[1]) ++p;
+        } else if (c == '\\' && p[1]) {
+            in_word = true;
+            cur += *++p;
+        } else {
+            in_word = true;
+            cur += c;
+        }
+    }
+    if (in_word) out.push_back(std::move(cur));
+    return out;
+}
 }  // namespace
 
 int guest_cxa_atexit(void (*func)(void*), void* arg, void*) {
@@ -857,13 +893,14 @@ void darwin_perror(const char* s) {
 }
 
 // pthread calls that return an error number: the number is translated (Linux EAGAIN 11 is Darwin EDEADLK).
+// The game's pthread_t is a handle of darwin_threads.cpp (guest_pthread.hpp).
 int darwin_pthread_join(pthread_t th, void** ret) {
     MLR_LOGI("MLR_CRT", "pthread_join(th=%p)", reinterpret_cast<void*>(th));
-    return linux_errno_to_darwin(pthread_join(th, ret));
+    return darwin_pthread_join_handle(th, ret);
 }
 
 int darwin_pthread_detach(pthread_t th) {
-    return linux_errno_to_darwin(pthread_detach(th));
+    return darwin_pthread_detach_handle(th);
 }
 
 // The game's pthread keys are slots of macOS's per-thread table (darwin_tsd.cpp), not Bionic keys: code that reads
@@ -893,7 +930,8 @@ std::atomic<uint32_t> g_setschedparam_logs{0}, g_cancel_logs{0}, g_prio_range_lo
 // Name of `th` for the log. Only the calling thread is looked up: bionic aborts on a pthread_t of a thread that is
 // gone, and a log line must not be able to kill the game.
 void describe_thread(pthread_t th, char* buf, size_t n) {
-    if (pthread_equal(th, pthread_self())) {
+    th = guest_to_host(th);
+    if (th && pthread_equal(th, pthread_self())) {
         char name[32] = "?";
         pthread_getname_np(th, name, sizeof(name));
         std::snprintf(buf, n, "'%s' (self)", name);
@@ -1944,7 +1982,9 @@ void register_darwin_symbols(
     // The game's pthread_t is the host's (darwin_threads), so a thread's id is its kernel tid.
     reg("_pthread_threadid_np", +[](pthread_t t, uint64_t* id) -> int {
         if (!id) return 22;  // EINVAL
-        *id = static_cast<uint64_t>(t == 0 || pthread_equal(t, pthread_self()) ? gettid() : pthread_gettid_np(t));
+        const pthread_t h = guest_to_host(t);
+        if (t != 0 && h == 0) return 3;  // ESRCH: the thread is gone
+        *id = static_cast<uint64_t>(h == 0 || pthread_equal(h, pthread_self()) ? gettid() : pthread_gettid_np(h));
         return 0;
     });
     // Darwin clock ids, as darwin_clock_gettime; the value in nanoseconds, 0 on an unknown clock.
@@ -2038,9 +2078,9 @@ void register_darwin_symbols(
     reg("_pthread_join", &darwin_pthread_join);
     reg("_pthread_cancel", &darwin_pthread_cancel);
     reg("_pthread_detach", &darwin_pthread_detach);
-    reg("_pthread_exit", &pthread_exit);
-    reg("_pthread_self", &pthread_self);
-    reg("_pthread_equal", &pthread_equal);
+    reg("_pthread_exit", &darwin_pthread_exit);
+    reg("_pthread_self", &darwin_pthread_self);
+    reg("_pthread_equal", &darwin_pthread_equal);
     reg("_pthread_key_create", &darwin_pthread_key_create);
     reg("_pthread_key_delete", &darwin_pthread_key_delete);
     reg("_pthread_getspecific", &darwin_pthread_getspecific);
@@ -2182,8 +2222,20 @@ void register_darwin_symbols(
                  path ? path : "(null)", flags);
         return 0;
     });
-    // system(): no shell is run for the game. 127 = "the shell could not be executed", as system(3) answers then.
+    // system(): no shell is run for the game. 127 = "the shell could not be executed", as system(3) answers then. The one
+    // command taken is `open ...` (Launch Services' tool), the way a game starts another app: its words go to the
+    // spawn path (darwin::spawn_program), split as sh splits plain words and quotes.
     reg("_system", +[](const char* cmd) -> int {
+        if (cmd) {
+            std::vector<std::string> words = shell_words(cmd);
+            if (!words.empty() && (words[0] == "open" || words[0] == "/usr/bin/open")) {
+                std::vector<char*> argv;
+                for (std::string& w : words) argv.push_back(w.data());
+                argv.push_back(nullptr);
+                const int err = darwin::spawn_program(nullptr, "/usr/bin/open", argv.data(), false, __builtin_return_address(0));
+                return err == 0 ? 0 : 1 << 8;  // the exit status open(1) gives for an app it cannot open: 1
+            }
+        }
         MLR_LOGW("MLR_SYS", "system('%s') from %p: no shell here, answered 127", cmd ? cmd : "(null)",
                  __builtin_return_address(0));
         return cmd ? 127 : 0;  // system(NULL) asks whether a shell exists: no

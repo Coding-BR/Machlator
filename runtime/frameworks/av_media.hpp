@@ -72,6 +72,7 @@ struct VideoFrame {
     bool full_range = false;    // luma 0..255 (else 16..235)
     int matrix = 709;           // YCbCr matrix: 601, 709 or 2020
     std::vector<uint8_t> bgra;  // the same picture as 8-bit BGRA, tightly packed rows; empty until make_bgra
+    std::vector<uint8_t> i420;  // three planes (Y, Cb, Cr), tightly packed; empty until make_i420
     int width = 0;
     int height = 0;
     int64_t pts_us = 0;
@@ -81,6 +82,32 @@ struct VideoFrame {
     uint8_t* plane(int i) { return i == 0 ? data.data() : data.data() + y_stride * static_cast<size_t>(height); }
 };
 void make_bgra(VideoFrame& f);  // fills f.bgra (once)
+void make_i420(VideoFrame& f);  // fills f.i420 (once)
+
+// AVAssetReaderTrackOutput: one track of a movie decoded in order, as fast as it is read (no clock, no sound output).
+// Times are media times. Sound comes out as interleaved float at the rate and channel count asked for.
+class TrackDecoder {
+public:
+    // end_us: INT64_MAX for "to the end". out_rate / out_channels: 0 keeps the track's own.
+    TrackDecoder(MediaLocation where, MediaInfo info, bool video, int64_t start_us, int64_t end_us, int out_rate = 0,
+                 int out_channels = 0);
+    ~TrackDecoder();
+    TrackDecoder(const TrackDecoder&) = delete;
+    TrackDecoder& operator=(const TrackDecoder&) = delete;
+    bool open(std::string* err);
+    // 1: a picture / a block of sound; 0: the end of the range; -1: the decoder failed (error() says why).
+    int next_video(std::shared_ptr<VideoFrame>* out);
+    int next_audio(std::vector<float>* samples, int64_t* pts_us);
+    int out_rate() const;
+    int out_channels() const;
+    int64_t frame_us() const;
+    const std::string& error() const;
+    void cancel();  // a read in progress returns soon (-1)
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> d_;
+};
 
 // One movie being played: its clock, the decoding threads and the sound stream. Times here are media times (of the
 // file); a composition that stretches or squeezes the movie has item time = media time / time_scale().
@@ -183,19 +210,37 @@ private:
 // CVPixelBuffer (a host Objective-C object, so CFRetain / CFRelease / CVBufferRelease work on it) around a frame.
 void register_pixel_buffer_class(void* nsobject_class);
 constexpr uint32_t kPixelFormatNv12 = 0x34323076;  // '420v'
+constexpr uint32_t kPixelFormatNv12Full = 0x34323066;  // '420f' (pictures of either range are handed out as they are)
 constexpr uint32_t kPixelFormatBgra = 0x42475241;  // 'BGRA'
+constexpr uint32_t kPixelFormatI420 = 0x79343230;  // 'y420' (kCVPixelFormatType_420YpCbCr8Planar: Y, Cb, Cr planes)
 void* make_pixel_buffer(std::shared_ptr<VideoFrame> frame, uint32_t pixel_format);  // +1
 // What the CVPixelBuffer functions answer for a buffer (planes = 0: not planar, everything in entry 0).
 struct PixelBufferView {
     int width = 0, height = 0;
     uint32_t format = 0;
     int planes = 0;
-    uint8_t* base[2] = {};
-    size_t stride[2] = {};
-    int plane_width[2] = {}, plane_height[2] = {};
+    uint8_t* base[3] = {};
+    size_t stride[3] = {};
+    int plane_width[3] = {}, plane_height[3] = {};
     size_t bytes = 0;
 };
 bool pixel_buffer_view(const void* pb, PixelBufferView* out);  // false: not one of ours
+
+// CMSampleBuffer (a picture, or a block of sound in a CMBlockBuffer) from AVAssetReaderTrackOutput; host objects, so
+// CFRetain / CFRelease work on them. CFGetTypeID tells the three kinds apart (CVPixelBufferGetTypeID and so on).
+constexpr uint64_t kTypeIdPixelBuffer = 0x120, kTypeIdSampleBuffer = 0x121, kTypeIdBlockBuffer = 0x122;
+void* make_video_sample(void* pixel_buffer, int64_t pts_us, int64_t duration_us);  // +1; takes the buffer's reference
+void* make_audio_sample(std::vector<float> samples, int channels, int rate, int64_t pts_us);  // +1
+struct SampleView {
+    bool video = false;
+    int64_t pts_us = 0, duration_us = 0;
+    int64_t num_samples = 0;     // pictures: 1; sound: frames
+    void* image_buffer = nullptr;
+    void* block_buffer = nullptr;
+    int channels = 0, rate = 0;
+};
+bool sample_view(const void* sb, SampleView* out);  // false: not one of ours
+bool block_view(const void* bb, uint8_t** data, size_t* size);
 
 // CMFormatDescription of a track. The structures below are read by the game through the returned pointers.
 struct AudioStreamDescription {  // AudioStreamBasicDescription

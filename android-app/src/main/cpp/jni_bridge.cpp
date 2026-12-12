@@ -227,6 +227,27 @@ bool open_url_in_browser(const char* url) {
     return ok;
 }
 
+// The game ended after asking for another app (game::set_relaunch_sink) -> MachlatorJni.relaunch(file): the launcher
+// starts that app. Called on the thread that ends the process, right before it ends.
+jmethodID g_relaunch = nullptr;
+
+void relaunch_through_launcher(const char* request_file) {
+    if (!g_vm || !g_jni_class || !g_relaunch || !request_file) return;
+    run_on_jni_stack([&] {
+        VmThread vm;
+        JNIEnv* env = vm.env();
+        if (!env) return;
+        if (jstring s = env->NewStringUTF(request_file)) {
+            env->CallStaticVoidMethod(g_jni_class, g_relaunch, s);
+            if (!env->ExceptionCheck()) env->DeleteLocalRef(s);
+        }
+        if (env->ExceptionCheck()) {
+            const std::string exc = take_jni_exception(env);
+            MLR_LOGW("MLR_RUN", "relaunch: exception: %s", exc.c_str());
+        }
+    });
+}
+
 void host_http_impl(const machlator::frameworks::HostHttpRequest& req, machlator::frameworks::HostHttpResponse& resp) {
     VmThread vm;
     JNIEnv* env = vm.env();
@@ -412,6 +433,19 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetUrlOpener(JNIEnv* env, jclass cl
     if (!g_open_url) g_open_url = env->GetStaticMethodID(g_jni_class, "openUrl", "(Ljava/lang/String;)Z");
     if (env->ExceptionCheck()) env->ExceptionClear();
     machlator::frameworks::set_open_url_sink(g_open_url ? &open_url_in_browser : nullptr);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetRelaunchSink(JNIEnv* env, jclass clazz, jboolean present) {
+    if (present != JNI_TRUE) {
+        machlator::game::set_relaunch_sink(nullptr);
+        return;
+    }
+    if (!g_vm) env->GetJavaVM(&g_vm);
+    if (!g_jni_class) g_jni_class = static_cast<jclass>(env->NewGlobalRef(clazz));
+    if (!g_relaunch) g_relaunch = env->GetStaticMethodID(g_jni_class, "relaunch", "(Ljava/lang/String;)V");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    machlator::game::set_relaunch_sink(g_relaunch ? &relaunch_through_launcher : nullptr);
 }
 
 extern "C" JNIEXPORT jint JNICALL

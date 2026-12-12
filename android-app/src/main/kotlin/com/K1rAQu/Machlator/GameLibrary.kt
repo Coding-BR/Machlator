@@ -302,6 +302,44 @@ object GameLibrary {
     }
 
     /**
+     * The library's game whose program is [exe] (".../X.app/Contents/MacOS/x"), added when it is not there yet: another
+     * app of the game asked for it as it quit ([Relaunch]). A bundle added so takes the installation of the game that
+     * asked ([fromId]). Null when [exe] is not the program of a readable .app bundle.
+     */
+    fun forProgram(ctx: Context, exe: String, fromId: String?): GameEntry? {
+        val at = exe.lastIndexOf("/Contents/MacOS/")
+        if (at <= 0) return null
+        val app = File(exe.substring(0, at))
+        load(ctx).firstOrNull { File(it.appDir).absolutePath == app.absolutePath }?.let { return it }
+        val b = MacBundles.inspect(app) ?: return null
+        val from = find(ctx, fromId)
+        StoreLog.i("MLR_STORE", "library: ${app.absolutePath} added: ${from?.name ?: "a game"} starts it")
+        return add(ctx, b, from?.installedBy ?: "", from?.installDir ?: "", "", from?.storeAppId ?: "")
+    }
+
+    /**
+     * What tells apart bundles of one installation (one store download, several .app): the folder that holds the bundle,
+     * as words ("tld_dlc/episode5/tld.app" -> "Episode 5", "tld_dlc/wintermute/tld.app" -> "Wintermute"); "" for a
+     * bundle at the top of [installDir].
+     */
+    fun bundleLabel(appDir: String, installDir: String): String {
+        val rel = File(appDir).absolutePath.removePrefix(File(installDir).absolutePath).trim('/')
+        val folder = rel.split('/').dropLast(1).lastOrNull().orEmpty()
+        if (folder.isEmpty()) return ""
+        val words = StringBuilder()
+        for ((i, c) in folder.withIndex()) {
+            val prev = if (i > 0) folder[i - 1] else ' '
+            when {
+                c == '_' || c == '-' || c == ' ' -> if (words.isNotEmpty() && words.last() != ' ') words.append(' ')
+                i > 0 && c.isDigit() != prev.isDigit() && prev.isLetterOrDigit() -> words.append(' ').append(c)
+                else -> words.append(c)
+            }
+        }
+        val s = words.toString().trim()
+        return s.replaceFirstChar { it.uppercaseChar() }
+    }
+
+    /**
      * Adds a game that stays on a PC ([NetAddUi]): [bundle] is read from its mirror (files/games/<id>/netcache/tree),
      * which holds the bundle's Info.plist, executables and icons by then.
      */
@@ -457,6 +495,19 @@ object GameLibrary {
         val perDir = games.filter { it.installDir.isNotEmpty() }.groupingBy { it.installDir }.eachCount()
         val renamed = ArrayList<String>()
         val out = games.map { e ->
+            // Several bundles of one installation (The Long Dark: WINTERMUTE from Steam, its Episode 5 build and its
+            // older one, 2026-12-12: two tiles with one name): the store's title, then the bundle's folder; its version
+            // where the folder is already in the title.
+            if (e.installedBy in TITLED_STORES && e.installDir.isNotEmpty() && (perDir[e.installDir] ?: 0) > 1) {
+                val label = bundleLabel(e.appDir, e.installDir)
+                if (label.isEmpty() && e.name.isNotEmpty()) return@map e
+                val base = runCatching { storeTitleOf(ctx, e) }.getOrNull()?.trim().orEmpty().ifEmpty { e.storeTitle.substringBefore(" (").ifEmpty { e.name } }
+                val tag = if (label.isEmpty()) "" else if (base.contains(label, ignoreCase = true)) e.version else label
+                val title = if (tag.isEmpty()) base else "$base ($tag)"
+                if (title.isEmpty() || title == e.name) return@map e
+                renamed += "${e.name} -> $title"
+                return@map e.withStoreTitle(title)
+            }
             if (e.installedBy !in TITLED_STORES || e.installDir.isEmpty() || perDir[e.installDir] != 1) return@map e
             val title = runCatching { storeTitleOf(ctx, e) }.getOrNull()?.trim().orEmpty()
             if (title.isEmpty() || (title == e.storeTitle && title == e.name)) return@map e

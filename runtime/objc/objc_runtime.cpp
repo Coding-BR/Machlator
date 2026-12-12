@@ -569,6 +569,21 @@ ObjcClass* lookup_class(const char* name) {
     return (it != g_classes.end()) ? it->second : nullptr;
 }
 
+std::vector<ObjcClass*> game_classes_implementing(const char* sel) {
+    std::vector<ObjcClass*> out;
+    if (!sel) return out;
+    {
+        std::lock_guard lock(g_objc_mtx);
+        for (const auto& [name, cls] : g_classes) {
+            if (cls && cls->from_game && cls->methods.find(std::string_view(sel)) != cls->methods.end()) out.push_back(cls);
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const ObjcClass* a, const ObjcClass* b) {
+        return std::strcmp(a->name ? a->name : "", b->name ? b->name : "") < 0;
+    });
+    return out;
+}
+
 // Game-facing objc_lookUpClass / objc_getClass / NSClassFromString: a nil class silently turns every message to
 // it into a no-op (how MTLVertexDescriptor went missing until 0.1.15), so unknown names are logged once.
 ObjcClass* rt_lookup_class_logged(const char* name) {

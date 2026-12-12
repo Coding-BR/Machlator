@@ -430,16 +430,26 @@ extern "C" int darwin_sysctl(
 }
 
 extern "C" long darwin_sysconf(int name) {
-    // Darwin _SC_PAGESIZE=29, _SC_NPROCESSORS_ONLN=58, _SC_NPROCESSORS_CONF=57, _SC_CLK_TCK=3
+    // Darwin's <unistd.h> numbers, not Bionic's: _SC_ARG_MAX 1, _SC_CHILD_MAX 2, _SC_CLK_TCK 3, _SC_NGROUPS_MAX 4,
+    // _SC_OPEN_MAX 5, _SC_SAVED_IDS 7, _SC_VERSION 8, _SC_PAGESIZE 29, _SC_NPROCESSORS_CONF 57, _SC_NPROCESSORS_ONLN 58,
+    // _SC_PHYS_PAGES 200. Until 0.3.34 _SC_OPEN_MAX was unanswered (-1) and 7 was taken for it: Mono's System.Native
+    // (Paralives, File.Copy of a new game's save) checks fd < sysconf(_SC_OPEN_MAX) and aborted on every descriptor.
     long r = -1;
     switch (name) {
+        case 1: r = sysconf(_SC_ARG_MAX); break;
+        case 2: r = sysconf(_SC_CHILD_MAX); break;
+        case 3: r = sysconf(_SC_CLK_TCK); break;
+        case 4: r = sysconf(_SC_NGROUPS_MAX); break;
+        case 5: r = sysconf(_SC_OPEN_MAX); break;  // the process's RLIMIT_NOFILE soft limit, as on Darwin
+        case 7: r = 200112; break;                 // _POSIX_SAVED_IDS: Darwin has saved set-user-IDs
+        case 8: r = 200112; break;                 // _POSIX_VERSION of Darwin's headers
         case 29: r = getpagesize(); break;
         case 57: r = cpu_count_answer("sysconf(_SC_NPROCESSORS_CONF)"); break;
         case 58: r = cpu_count_answer("sysconf(_SC_NPROCESSORS_ONLN)"); break;
-        case 3: r = sysconf(_SC_CLK_TCK); break;
-        case 7: r = sysconf(_SC_OPEN_MAX); break;
+        case 200: r = static_cast<long>(get_safe_memsize_bytes() / static_cast<uint64_t>(getpagesize())); break;
         default:
             MLR_LOGW(kTag, "Unhandled Darwin sysconf(%d)", name);
+            *darwin_errno_ptr() = kDarwinEINVAL;
             return -1;
     }
     MLR_LOGI(kTag, "sysconf(%d) -> %ld", name, r);
@@ -720,6 +730,14 @@ extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
         // shims. Songs of Conquest (Unity Mono, 0.1.95): Mono's dllmap opens /usr/lib/libc.dylib for P/Invokes to
         // "libc"; it failed ("Cannot open Mach-O file"), and Mono went on into its error path.
         MLR_LOGI(kTag, "dlopen(%s) -> the runtime's libSystem (dlsym searches its shims)", path);
+        return reinterpret_cast<void*>(1);
+    }
+    if (!std::strchr(path, '/') && is_system_libc_dylib(("/usr/lib/" + std::string(path)).c_str())) {
+        // A bare file name: dyld looks for it in DYLD_FALLBACK_LIBRARY_PATH, which ends in /usr/lib, where macOS has
+        // these libraries. The Long Dark 2.56 (IL2CPP, 0.3.42 log 20261212_232301): [DllImport("libc")] in
+        // ExternalProcess.RunCommand tried libc, libc.so, ... libc.dylib, all refused, so the game could not start its
+        // WINTERMUTE build (DllNotFoundException).
+        MLR_LOGI(kTag, "dlopen(%s) -> /usr/lib/%s: the runtime's libSystem (dlsym searches its shims)", path, path);
         return reinterpret_cast<void*>(1);
     }
     if (is_system_framework_binary(path)) {

@@ -48,6 +48,7 @@
 
 #include "../core/logger.hpp"
 #include "darwin_abi.hpp"
+#include "guest_pthread.hpp"
 #include "darwin_libarchive.hpp"
 #include "../vfs/net_vfs.hpp"
 
@@ -1028,7 +1029,12 @@ pthread_t g_game_main = 0;
 std::mutex g_port_mtx;
 std::unordered_map<uint32_t, pthread_t> g_pthread_by_port;
 
+// `t` may be the game's handle (guest_pthread.hpp); the map holds host pthread_t values.
 uint32_t port_of(pthread_t t) {
+    if (t) {
+        t = guest_to_host(t);
+        if (!t) return 0;  // MACH_PORT_NULL: the thread is gone
+    }
     const pid_t tid = (t == 0 || pthread_equal(t, pthread_self())) ? gettid() : pthread_gettid_np(t);
     std::lock_guard lock(g_port_mtx);
     g_pthread_by_port[static_cast<uint32_t>(tid)] = t ? t : pthread_self();
@@ -1244,6 +1250,37 @@ int clonefile_impl(const char* src, const char* dst, uint32_t) {
     return -1;
 }
 
+// The bytes (COPYFILE_DATA 8) and the mode and times (COPYFILE_STAT 2) of `in` (whose stat is `st`) into `out`.
+int copy_fd_contents(int in, int out, const struct stat& st, uint32_t flags) {
+    int rc = 0;
+    if (flags & 8) {
+        std::vector<char> buf(1 << 20);
+        for (;;) {
+            const ssize_t n = ::read(in, buf.data(), buf.size());
+            if (n < 0) {
+                rc = fail_host();
+                break;
+            }
+            if (n == 0) break;
+            for (ssize_t done = 0; done < n;) {
+                const ssize_t w = ::write(out, buf.data() + done, static_cast<size_t>(n - done));
+                if (w < 0) {
+                    rc = fail_host();
+                    break;
+                }
+                done += w;
+            }
+            if (rc) break;
+        }
+    }
+    if (rc == 0 && (flags & 2)) {
+        ::fchmod(out, st.st_mode & 07777);
+        const timespec times[2] = {st.st_atim, st.st_mtim};
+        ::futimens(out, times);
+    }
+    return rc;
+}
+
 // copyfile(from, to, state, flags): COPYFILE_DATA 8 copies the bytes, COPYFILE_STAT 2 the mode and times; ACLs and
 // extended attributes (1, 4) are not kept on Android's files and are skipped, as macOS skips them where a volume has
 // none. COPYFILE_EXCL 1 << 17, COPYFILE_RECURSIVE 1 << 15 (a folder is refused: ENOTSUP).
@@ -1277,35 +1314,25 @@ int copyfile_impl(const char* from, const char* to, void* state, uint32_t flags)
         ::close(in);
         return r;
     }
-    int rc = 0;
-    if (flags & 8) {
-        std::vector<char> buf(1 << 20);
-        for (;;) {
-            const ssize_t n = ::read(in, buf.data(), buf.size());
-            if (n < 0) {
-                rc = fail_host();
-                break;
-            }
-            if (n == 0) break;
-            for (ssize_t done = 0; done < n;) {
-                const ssize_t w = ::write(out, buf.data() + done, static_cast<size_t>(n - done));
-                if (w < 0) {
-                    rc = fail_host();
-                    break;
-                }
-                done += w;
-            }
-            if (rc) break;
-        }
-    }
-    if (rc == 0 && (flags & 2)) {
-        ::fchmod(out, st.st_mode & 07777);
-        const timespec times[2] = {st.st_atim, st.st_mtim};
-        ::futimens(out, times);
-    }
+    const int rc = copy_fd_contents(in, out, st, flags);
     ::close(in);
     ::close(out);
     return rc;
+}
+
+// fcopyfile(from_fd, to_fd, state, flags): copyfile between two open descriptors (guest descriptors are host ones),
+// the bytes from each one's current offset, as macOS copies them. 0.3.35: unresolved, so .NET's File.Copy
+// (SystemNative_CopyFile: fcopyfile(in, out, NULL, COPYFILE_ALL)) left the copy empty: Paralives' new game is a copy
+// of Main.mod/DefaultNewGames, and loading the empty copy threw NullReferenceException in SavedGameManager.LoadNewGame.
+int fcopyfile_impl(int from_fd, int to_fd, void* state, uint32_t flags) {
+    if (state) SYS_ONCE("fcopyfile", "a copyfile_state_t is not used: the call copies as with NULL");
+    struct stat st {};
+    if (::fstat(from_fd, &st) != 0) return fail_host();
+    if (S_ISDIR(st.st_mode)) {
+        set_err(kDarwinEISDIR);
+        return -1;
+    }
+    return copy_fd_contents(from_fd, to_fd, st, flags);
 }
 
 // --- uname, confstr, getpwuid -----------------------------------------------------------------------------------------
@@ -2181,9 +2208,38 @@ void set_exec_handler(ExecPrepareFn prepare, void (*commit)()) {
     g_exec_commit = commit;
 }
 namespace {
-int posix_spawn_impl(pid_t* pid, const char* path, const void*, const void*, char* const*, char* const*) {
+SpawnFn g_spawn = nullptr;
+std::atomic<int> g_spawned_pid{70000};  // numbers given out for programs started this way (no real process)
+}  // namespace
+void set_spawn_handler(SpawnFn spawn) { g_spawn = spawn; }
+
+int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller) {
     if (pid) *pid = 0;
-    return exec_error(path, "posix_spawn", __builtin_return_address(0));  // posix_spawn returns the error number
+    if (!path || !*path) return kDarwinENOENT;
+    std::vector<std::string> args = string_list(argv);
+    if (args.empty()) args.emplace_back(path);
+    std::string text;
+    for (const std::string& a : args) text += (text.empty() ? "" : " ") + a;
+    // `open` (/usr/bin/open, or found in PATH by posix_spawnp) is Launch Services' tool: the handler reads its arguments.
+    const char* slash = std::strrchr(path, '/');
+    const bool open_tool = std::strcmp(path, "/usr/bin/open") == 0 || (search && !slash && std::strcmp(path, "open") == 0);
+    const std::string host = open_tool ? std::string("open") : remap_darwin_path(path);
+    if (!g_spawn) {
+        MLR_LOGW(kTag, "spawn('%s': %s) from %s: no runner to take it", path, text.c_str(), caller_text(caller).c_str());
+        return exec_error(path, "posix_spawn", caller);
+    }
+    MLR_LOGI(kTag, "spawn('%s': %s) from %s", path, text.c_str(), caller_text(caller).c_str());
+    const int err = g_spawn(host, args);
+    if (err == 0 && pid) *pid = g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
+    return err;
+}
+
+namespace {
+int posix_spawn_impl(pid_t* pid, const char* path, const void*, const void*, char* const* argv, char* const*) {
+    return spawn_program(pid, path, argv, false, __builtin_return_address(0));  // returns the error number
+}
+int posix_spawnp_impl(pid_t* pid, const char* path, const void*, const void*, char* const* argv, char* const*) {
+    return spawn_program(pid, path, argv, true, __builtin_return_address(0));
 }
 
 // --- NSVersionOfLinkTimeLibrary(name): the current_version of the library the main executable was linked with, from
@@ -2326,10 +2382,14 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_mach_thread_self", +[]() -> uint32_t { return port_of(pthread_self()); });
     reg(sys, "_pthread_mach_thread_np", +[](pthread_t t) -> uint32_t { return port_of(t); });
     reg(sys, "_pthread_from_mach_thread_np", +[](uint32_t port) -> pthread_t {
-        if (port == static_cast<uint32_t>(gettid())) return pthread_self();
-        std::lock_guard lock(g_port_mtx);
-        auto it = g_pthread_by_port.find(port);
-        return it == g_pthread_by_port.end() ? 0 : it->second;
+        if (port == static_cast<uint32_t>(gettid())) return guest_pthread_self();
+        pthread_t host = 0;
+        {
+            std::lock_guard lock(g_port_mtx);
+            auto it = g_pthread_by_port.find(port);
+            if (it != g_pthread_by_port.end()) host = it->second;
+        }
+        return host ? guest_of_host(host) : 0;
     });
     reg(sys, "_thread_suspend", +[](uint32_t t) -> int { return mach_thread_suspend(t); });
     reg(sys, "_thread_resume", +[](uint32_t t) -> int { return mach_thread_resume(t); });
@@ -2358,12 +2418,14 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_pthread_get_stackaddr_np", +[](pthread_t t) -> void* {
         uint8_t* lo = nullptr;
         size_t size = 0;
-        return thread_stack(t ? t : pthread_self(), &lo, &size) ? lo + size : nullptr;
+        const pthread_t h = t ? guest_to_host(t) : pthread_self();
+        return h && thread_stack(h, &lo, &size) ? lo + size : nullptr;
     });
     reg(sys, "_pthread_get_stacksize_np", +[](pthread_t t) -> size_t {
         uint8_t* lo = nullptr;
         size_t size = 0;
-        return thread_stack(t ? t : pthread_self(), &lo, &size) ? size : 0;
+        const pthread_t h = t ? guest_to_host(t) : pthread_self();
+        return h && thread_stack(h, &lo, &size) ? size : 0;
     });
     reg(sys, "_pthread_attr_set_qos_class_np", &darwin_pthread_attr_set_qos_class_np);
     reg(sys, "_pthread_get_qos_class_np", &darwin_pthread_get_qos_class_np);
@@ -2430,6 +2492,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_fsctl", &fsctl_impl);
     reg(sys, "_clonefile", &clonefile_impl);
     reg(sys, "_copyfile", &copyfile_impl);
+    reg(sys, "_fcopyfile", &fcopyfile_impl);
     reg(sys, "_fopen$DARWIN_EXTSN", &darwin_fopen);
 
     // System, users, time
@@ -2502,7 +2565,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_execle", &mlr_darwin_execle);
     reg(sys, "_execvp", &execv_impl);
     reg(sys, "_posix_spawn", &posix_spawn_impl);
-    reg(sys, "_posix_spawnp", &posix_spawn_impl);
+    reg(sys, "_posix_spawnp", &posix_spawnp_impl);
     reg(sys, "_posix_spawn_file_actions_addopen", +[](void*, int, const char*, int, mode_t) -> int { return 0; });
     reg(sys, "_posix_spawn_file_actions_addclose", +[](void*, int) -> int { return 0; });
 

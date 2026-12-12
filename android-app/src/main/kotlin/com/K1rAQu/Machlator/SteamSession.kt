@@ -51,7 +51,9 @@ class SteamSession(private val log: (String) -> Unit = {}) {
                /** The store's small picture of the game (231x87), as a path under [PICTURES]; "" when there is none. */
                val picture: String = "",
                /** For an add-on (type "DLC"): the app id of the game it belongs to. */
-               val parent: Int = 0) {
+               val parent: Int = 0,
+               /** What Steam's own launcher offers to start on a Mac (appinfo config/launch with oslist macos). */
+               val macLaunch: List<Launch> = emptyList()) {
         val isGame: Boolean get() = type.equals("game", ignoreCase = true)
         val isAddOn: Boolean get() = type.equals("dlc", ignoreCase = true)
         val pictureUrl: String? get() = if (picture.isEmpty()) null else "$PICTURES/$appId/$picture"
@@ -89,6 +91,12 @@ class SteamSession(private val log: (String) -> Unit = {}) {
         val macBytes: Long get() = (macDepots + depots.filter { it.os.isEmpty() })
             .filter { (it.language.isEmpty() || it.language == "english") && it.dlcAppId == 0 && (it.fromAppId == 0 || it.fromAppId == appId) }.sumOf { it.bytes }
     }
+
+    /**
+     * One entry of Steam's launch options: [app] is the .app bundle it starts, as a path inside the install folder
+     * ("tld.app", "Game/Game.app"); [description] what Steam's launcher shows for it ("" for the default entry).
+     */
+    class Launch(val app: String, val description: String, val type: String)
 
     class SignedIn(val account: String, val refreshToken: String)
 
@@ -337,7 +345,33 @@ class SteamSession(private val log: (String) -> Unit = {}) {
             }
             return Game(appId, name, text(kv, "common", "type"), text(kv, "common", "oslist"), depots, text(kv, "common", "osextended"),
                 text(kv, "common", "small_capsule", "english").takeIf { p -> p.isNotEmpty() && !p.contains("..") && p.all { it.isLetterOrDigit() || it in "/._-" } } ?: "",
-                text(kv, "common", "parent").toIntOrNull() ?: 0)
+                text(kv, "common", "parent").toIntOrNull() ?: 0, macLaunch(kv))
+        }
+
+        /**
+         * The macOS entries of appinfo config/launch: { "0" { "executable" "tld.app" "description" "..." "type"
+         * "default" "config" { "oslist" "macos" "betakey" "..." } } ... }. Entries of a beta branch are left out (the
+         * download is the public branch), and so are those whose executable is not inside a .app bundle.
+         */
+        fun macLaunch(kv: KeyValue): List<Launch> {
+            val out = ArrayList<Launch>()
+            for (e in child(child(kv, "config"), "launch")?.children.orEmpty()) {
+                val os = text(e, "config", "oslist").split(',').map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+                if (os.isNotEmpty() && "macos" !in os) continue  // no oslist: kept only when it names a .app (below)
+                if (text(e, "config", "betakey").isNotEmpty()) continue
+                val app = appOf(text(e, "executable")) ?: continue
+                val desc = text(e, "description_loc", "english").ifEmpty { text(e, "description") }
+                out += Launch(app, desc.trim(), text(e, "type"))
+            }
+            return out.distinctBy { it.app.lowercase() }
+        }
+
+        /** "tld_dlc\\wintermute\\tld.app/Contents/MacOS/tld" -> "tld_dlc/wintermute/tld.app"; null without a .app part. */
+        fun appOf(executable: String): String? {
+            val parts = executable.replace('\\', '/').split('/').filter { it.isNotEmpty() && it != "." }
+            val i = parts.indexOfFirst { it.endsWith(".app", ignoreCase = true) }
+            if (i < 0 || parts.take(i + 1).any { it == ".." }) return null
+            return parts.take(i + 1).joinToString("/")
         }
     }
 }

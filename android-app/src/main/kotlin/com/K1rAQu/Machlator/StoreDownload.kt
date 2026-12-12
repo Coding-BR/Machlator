@@ -114,6 +114,12 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         val content: String,
     ) {
         val bytes: Long get() = files.sumOf { it.size }
+        /**
+         * The bundles the store's own launcher starts, as paths inside [dest] with what it calls them (Steam's launch
+         * options); empty when the store says nothing. Used to name the tiles when the folder holds several .app bundles
+         * (The Long Dark from Steam: the game and WINTERMUTE, 2026-12-12).
+         */
+        @Volatile var launchApps: List<Pair<String, String>> = emptyList()
         /** The wrapper of a Windows game (eON, Cider, Wine) the file list shows; null for none. Read once. */
         val wrapper: WrapperCheck.Found? by lazy { WrapperCheck.check(files.map { it.path } + folders) }
     }

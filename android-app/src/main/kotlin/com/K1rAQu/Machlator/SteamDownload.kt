@@ -227,6 +227,8 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
         }
         val content = "steam ${game.appId} " + used.joinToString(",") { "${it.id}:${it.manifestId}" }
         val plan = StoreDownload.layOut(game.name, dest, journalDir, byPath.values, folders, linkItems, notes, content)
+        plan.launchApps = game.macLaunch.map { it.app to it.description }
+        log("steam: launch options for macOS: " + game.macLaunch.joinToString("; ") { "${it.app} '${it.description}' (${it.type})" }.ifEmpty { "none" })
         log("steam: plan for ${game.name}: ${plan.files.size} files, ${plan.bytes} bytes, $content; left out: $notes; " +
             "${plan.links.size} links as copies, ${plan.skippedLinks.size} links left out")
         return Prepared(plan, session, keys, servers, apps, reconnect)

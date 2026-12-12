@@ -9,7 +9,9 @@
 #include <media/NdkMediaExtractor.h>
 #include <media/NdkMediaFormat.h>
 #include <pthread.h>
+#include <linux/memfd.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -21,6 +23,7 @@
 
 #include "../core/logger.hpp"
 #include "../objc/objc_runtime.hpp"
+#include "frameworks_core.hpp"
 
 namespace machlator::frameworks::av {
 namespace {
@@ -59,9 +62,15 @@ uint32_t audio_fourcc_for_mime(const std::string& mime) {
 // Byte sources open in extractors. The media framework copies a data source's callbacks and may still call them from
 // one of its own threads after the extractor is deleted, so what they get is a key into this table and not a pointer:
 // once the entry is gone they answer "failed".
+// What the extractor asked of a source, for the log when it finds no tracks.
+struct ReadStats {
+    std::atomic<uint32_t> reads{0}, fails{0}, sizes{0};
+    std::atomic<int64_t> first_fail_at{-1}, first_fail_n{0}, max_end{0};
+};
 struct OpenBytes {
     std::shared_ptr<ByteSource> bytes;
     std::shared_ptr<std::atomic<bool>> stop;
+    std::shared_ptr<ReadStats> stats = std::make_shared<ReadStats>();
 };
 std::mutex g_open_bytes_mu;
 std::unordered_map<uintptr_t, std::shared_ptr<OpenBytes>> g_open_bytes;
@@ -69,6 +78,48 @@ std::shared_ptr<OpenBytes> open_bytes(void* key) {
     std::lock_guard<std::mutex> lk(g_open_bytes_mu);
     const auto it = g_open_bytes.find(reinterpret_cast<uintptr_t>(key));
     return it == g_open_bytes.end() ? nullptr : it->second;
+}
+
+// A sealed memfd holding all of a byte source, made once per source while it lives (the probe and the player open the
+// same asset); returns a new descriptor of it, or -1.
+struct MemoryCopy {
+    std::weak_ptr<ByteSource> owner;
+    int fd = -1;
+};
+std::mutex g_copies_mu;
+std::unordered_map<const ByteSource*, MemoryCopy> g_copies;
+
+int memory_copy_of(const std::shared_ptr<ByteSource>& bytes, const std::shared_ptr<std::atomic<bool>>& stop, std::string* err) {
+    std::lock_guard<std::mutex> lk(g_copies_mu);
+    for (auto it = g_copies.begin(); it != g_copies.end();) {
+        if (it->second.owner.expired()) {
+            close(it->second.fd);
+            it = g_copies.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (auto it = g_copies.find(bytes.get()); it != g_copies.end()) return fcntl(it->second.fd, F_DUPFD_CLOEXEC, 0);
+    const int64_t total = bytes->size(stop.get());
+    const int fd = static_cast<int>(syscall(__NR_memfd_create, "mlr-movie", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+    if (fd < 0 || total <= 0) {
+        if (err) *err = "no in-memory copy (memfd_create errno " + std::to_string(errno) + ")";
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    std::vector<uint8_t> buf(1 << 20);
+    for (int64_t at = 0; at < total;) {
+        const int64_t got = bytes->read_at(at, buf.data(), static_cast<size_t>(std::min<int64_t>(total - at, buf.size())), stop.get());
+        if (got <= 0 || pwrite(fd, buf.data(), static_cast<size_t>(got), at) != got) {
+            if (err) *err = "in-memory copy stopped at byte " + std::to_string(at) + " of " + std::to_string(total);
+            close(fd);
+            return -1;
+        }
+        at += got;
+    }
+    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL);
+    g_copies[bytes.get()] = MemoryCopy{bytes, fd};
+    return fcntl(fd, F_DUPFD_CLOEXEC, 0);
 }
 
 // An opened movie and its extractor (closed together).
@@ -112,18 +163,58 @@ struct Source {
             const auto o = open_bytes(key);
             if (!o || at < 0) return -1;
             const int64_t got = o->bytes->read_at(at, buf, n, o->stop.get());
+            ReadStats& s = *o->stats;
+            s.reads.fetch_add(1, std::memory_order_relaxed);
+            int64_t end = at + static_cast<int64_t>(n), seen = s.max_end.load(std::memory_order_relaxed);
+            while (end > seen && !s.max_end.compare_exchange_weak(seen, end, std::memory_order_relaxed)) {}
+            if (got < static_cast<int64_t>(n)) {
+                int64_t none = -1;
+                if (s.fails.fetch_add(1, std::memory_order_relaxed) == 0 &&
+                    s.first_fail_at.compare_exchange_strong(none, at, std::memory_order_relaxed)) {
+                    s.first_fail_n.store(static_cast<int64_t>(n) * 1000000 + std::max<int64_t>(got, -1) + 1, std::memory_order_relaxed);
+                }
+            }
             return got > 0 ? static_cast<ssize_t>(got) : -1;  // -1: the end as well (NdkMediaDataSource.h)
         });
         AMediaDataSource_setGetSize(ds, +[](void* key) -> ssize_t {
             const auto o = open_bytes(key);
+            if (o) o->stats->sizes.fetch_add(1, std::memory_order_relaxed);
             return o ? static_cast<ssize_t>(o->bytes->size(o->stop.get())) : -1;
         });
         AMediaDataSource_setClose(ds, +[](void*) {});
         const media_status_t s = AMediaExtractor_setDataSourceCustom(ex, ds);
-        if (s != AMEDIA_OK) {
-            if (err) *err = "AMediaExtractor_setDataSourceCustom failed (" + std::to_string(int(s)) + ")";
+        if (s == AMEDIA_OK && AMediaExtractor_getTrackCount(ex) > 0) return true;
+        // The platform's extractor found nothing through the callbacks although the bytes read here are a movie
+        // (Paralives, 0.3.36: an H.264 + AAC MP4 of 80 MB, 0 tracks). What it asked for goes to the log, and the same
+        // bytes are handed to it as a file descriptor: a sealed in-memory copy, made once per asset.
+        {
+            std::shared_ptr<ReadStats> st;
+            {
+                std::lock_guard<std::mutex> lk(g_open_bytes_mu);
+                st = g_open_bytes[ds_key]->stats;
+            }
+            const int64_t fn = st->first_fail_n.load();
+            MLR_LOGW(kTag, "movie: the extractor %s through the resource loader (status %d; %u reads up to byte %lld of %lld, "
+                     "%u size queries, %u short reads, first at %lld: %lld asked, %lld given); trying an in-memory copy",
+                     s == AMEDIA_OK ? "found no tracks" : "refused the data", int(s), st->reads.load(),
+                     static_cast<long long>(st->max_end.load()), static_cast<long long>(bytes->size(stop.get())),
+                     st->sizes.load(), st->fails.load(), static_cast<long long>(st->first_fail_at.load()),
+                     static_cast<long long>(fn / 1000000), static_cast<long long>(fn % 1000000 - 1));
+        }
+        const int copy = memory_copy_of(bytes, stop, err);
+        if (copy < 0) return false;
+        AMediaExtractor_delete(ex);
+        ex = AMediaExtractor_new();
+        fd = copy;
+        struct stat cst{};
+        fstat(fd, &cst);
+        const media_status_t s2 = ex ? AMediaExtractor_setDataSourceFd(ex, fd, 0, cst.st_size) : AMEDIA_ERROR_UNKNOWN;
+        if (s2 != AMEDIA_OK) {
+            if (err) *err = "AMediaExtractor_setDataSourceFd on the in-memory copy failed (" + std::to_string(int(s2)) + ")";
             return false;
         }
+        MLR_LOGI(kTag, "movie: in-memory copy of %lld bytes: %zu track(s)", static_cast<long long>(cst.st_size),
+                 AMediaExtractor_getTrackCount(ex));
         return true;
     }
     bool open_file(const std::string& path, std::string* err) {
@@ -268,6 +359,80 @@ std::shared_ptr<VideoFrame> frame_from_bytes(const uint8_t* src, size_t size, in
     return f;
 }
 
+// For the log when the extractor finds no track in an MP4: the top-level boxes, and inside moov each track's handler
+// and sample description (the codec's four-character code), e.g. "ftyp moov[trak(vide vp08) trak(soun Opus)] mdat".
+std::string mp4_outline(ByteSource& src, int64_t size, const std::atomic<bool>* stop) {
+    auto be32 = [](const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; };
+    auto cc = [](const uint8_t* p) {
+        std::string s(reinterpret_cast<const char*>(p), 4);
+        for (char& c : s) {
+            if (c < 0x20 || c > 0x7e) c = '?';
+        }
+        return s;
+    };
+    // Box header at `at`: type and size (0 if unreadable).
+    auto header = [&](int64_t at, int64_t end, std::string* type, int64_t* len, int64_t* body) -> bool {
+        uint8_t h[16];
+        if (at + 8 > end || src.read_at(at, h, 16, stop) < 8) return false;
+        uint64_t n = be32(h);
+        *body = at + 8;
+        if (n == 1) {
+            n = (uint64_t(be32(h + 8)) << 32) | be32(h + 12);
+            *body = at + 16;
+        } else if (n == 0) {
+            n = static_cast<uint64_t>(end - at);
+        }
+        if (n < 8 || at + static_cast<int64_t>(n) > end) return false;
+        *type = cc(h + 4);
+        *len = static_cast<int64_t>(n);
+        return true;
+    };
+    // The child box `want` of the box body [from, end).
+    auto child = [&](int64_t from, int64_t end, const char* want, int64_t* body, int64_t* bend) -> bool {
+        std::string t;
+        int64_t len = 0, b = 0;
+        for (int64_t at = from; header(at, end, &t, &len, &b); at += len) {
+            if (t == want) {
+                *body = b;
+                *bend = at + len;
+                return true;
+            }
+        }
+        return false;
+    };
+    std::string out;
+    std::string t;
+    int64_t len = 0, body = 0;
+    int boxes = 0;
+    for (int64_t at = 0; boxes < 32 && header(at, size, &t, &len, &body); at += len, ++boxes) {
+        out += (out.empty() ? "" : " ") + t;
+        if (t != "moov") continue;
+        out += "[";
+        std::string tt;
+        int64_t tl = 0, tb = 0;
+        bool first = true;
+        for (int64_t a = body; header(a, at + len, &tt, &tl, &tb); a += tl) {
+            out += (first ? "" : " ") + tt;
+            first = false;
+            if (tt != "trak") continue;
+            int64_t mb, me, nb, ne, sb, se, db, de, hb, he;
+            std::string handler = "?", codec = "?";
+            uint8_t buf[16];
+            if (child(tb, a + tl, "mdia", &mb, &me)) {
+                if (child(mb, me, "hdlr", &hb, &he) && src.read_at(hb + 8, buf, 4, stop) == 4) handler = cc(buf);
+                if (child(mb, me, "minf", &nb, &ne) && child(nb, ne, "stbl", &sb, &se) && child(sb, se, "stsd", &db, &de) &&
+                    src.read_at(db + 8, buf, 8, stop) == 8) {
+                    codec = cc(buf + 4);
+                }
+            }
+            out += "(" + handler + " " + codec + ")";
+        }
+        out += "]";
+    }
+    if (out.empty()) out = "(none readable)";
+    return out;
+}
+
 bool byte_layout_known(int color) {
     return color == 19 || color == 21 || color == 0x7FA30C04 || color == 0x7FA30C06 || color == 0x7FA30C09 ||
            color == 0x7F420888;
@@ -333,6 +498,25 @@ MediaInfo probe(const MediaLocation& where, const std::shared_ptr<std::atomic<bo
     if (!src.open(where, stop, &info.error)) return info;
     AMediaFormat* vf = nullptr;
     if (src.select("video/", &vf, &info.video_mime) < 0) {
+        // What the extractor did see, for the log: the tracks and their types (a codec Android does not know, such as
+        // ProRes, shows up under a type of its own).
+        const size_t n = AMediaExtractor_getTrackCount(src.ex);
+        std::string tracks;
+        for (size_t i = 0; i < n; ++i) {
+            AMediaFormat* f = AMediaExtractor_getTrackFormat(src.ex, i);
+            const char* mime = nullptr;
+            if (f) AMediaFormat_getString(f, AMEDIAFORMAT_KEY_MIME, &mime);
+            tracks += (tracks.empty() ? "" : ", ") + std::string(mime ? mime : "?");
+            if (f) AMediaFormat_delete(f);
+        }
+        const int64_t size = where.bytes ? where.bytes->size(stop.get()) : -1;
+        uint8_t head[16] = {};
+        const int64_t got = where.bytes ? where.bytes->read_at(0, head, sizeof(head), stop.get()) : -1;
+        char hex[3 * sizeof(head) + 1] = {};
+        for (int64_t i = 0; i < got && i < static_cast<int64_t>(sizeof(head)); ++i) std::snprintf(hex + i * 3, 4, "%02x ", head[i]);
+        MLR_LOGE(kTag, "movie: no video track among %zu track(s) [%s]; %lld bytes, first bytes %s; MP4 boxes: %s", n,
+                 tracks.empty() ? "none" : tracks.c_str(), static_cast<long long>(size), got > 0 ? hex : "(unreadable)",
+                 where.bytes ? mp4_outline(*where.bytes, size, stop.get()).c_str() : "(a file)");
         info.error = "no video track";
         return info;
     }
@@ -1032,6 +1216,362 @@ void Playback::audio_thread() {
     AMediaCodec_delete(codec);
 }
 
+void make_i420(VideoFrame& f) {
+    if (!f.i420.empty() || f.width <= 0 || f.height <= 0 || f.data.empty()) return;
+    const int w = f.width, h = f.height, cw = w / 2, ch = h / 2;
+    std::vector<uint8_t> out(static_cast<size_t>(w) * h + 2 * static_cast<size_t>(cw) * ch);
+    for (int y = 0; y < h; ++y) std::memcpy(out.data() + static_cast<size_t>(w) * y, f.plane(0) + f.y_stride * y, w);
+    uint8_t* cb = out.data() + static_cast<size_t>(w) * h;
+    uint8_t* cr = cb + static_cast<size_t>(cw) * ch;
+    for (int y = 0; y < ch; ++y) {
+        const uint8_t* uv = f.plane(1) + f.uv_stride * y;
+        uint8_t* u = cb + static_cast<size_t>(cw) * y;
+        uint8_t* v = cr + static_cast<size_t>(cw) * y;
+        int x = 0;
+        for (; x + 16 <= cw; x += 16) {
+            const uint8x16x2_t p = vld2q_u8(uv + 2 * x);
+            vst1q_u8(u + x, p.val[0]);
+            vst1q_u8(v + x, p.val[1]);
+        }
+        for (; x < cw; ++x) {
+            u[x] = uv[2 * x];
+            v[x] = uv[2 * x + 1];
+        }
+    }
+    f.i420 = std::move(out);
+}
+
+// --- TrackDecoder (AVAssetReaderTrackOutput) -----------------------------------------------------------------------
+struct TrackDecoder::Impl {
+    MediaLocation where;
+    MediaInfo info;
+    bool video = true;
+    int64_t start_us = 0, end_us = INT64_MAX;
+    int64_t frame_us = 33333;
+    const std::shared_ptr<std::atomic<bool>> stop = std::make_shared<std::atomic<bool>>(false);
+    std::string error;
+
+    Source src;
+    AMediaFormat* fmt = nullptr;
+    AMediaCodec* codec = nullptr;
+    AImageReader* reader = nullptr;
+    bool to_surface = false;
+    bool input_eos = false, done = false;
+    // Pictures
+    int color = 21, stride = 0, slice = 0, matrix = 709;
+    bool full_range = false;
+    uint32_t frames_out = 0, surface_lost = 0, lost = 0;
+    // Sound
+    int in_rate = 0, in_channels = 0, encoding = 2;
+    int want_rate = 0, want_channels = 0;
+    std::vector<float> last_frame;  // the last input frame (resampling across buffers), want_channels wide
+    double resample_at = 1.0;
+    uint32_t blocks_out = 0;
+
+    ~Impl() { close_codec(); if (fmt) AMediaFormat_delete(fmt); }
+    void close_codec() {
+        if (codec) {
+            AMediaCodec_stop(codec);
+            AMediaCodec_delete(codec);
+            codec = nullptr;
+        }
+        if (reader) {
+            AImageReader_delete(reader);
+            reader = nullptr;
+        }
+    }
+    bool fail(const std::string& why) {
+        if (error.empty()) error = why;
+        MLR_LOGE(kTag, "asset reader '%s', %s track: %s", where.path.c_str(), video ? "video" : "sound", why.c_str());
+        return false;
+    }
+    bool start_video_codec(bool surface) {
+        codec = AMediaCodec_createDecoderByType(info.video_mime.c_str());
+        if (!codec) return false;
+        to_surface = false;
+        if (surface) {
+            ANativeWindow* window = nullptr;
+            if (AImageReader_new(info.width, info.height, AIMAGE_FORMAT_YUV_420_888, 4, &reader) == AMEDIA_OK &&
+                AImageReader_getWindow(reader, &window) == AMEDIA_OK &&
+                AMediaCodec_configure(codec, fmt, window, nullptr, 0) == AMEDIA_OK && AMediaCodec_start(codec) == AMEDIA_OK) {
+                to_surface = true;
+                return true;
+            }
+            close_codec();
+            codec = AMediaCodec_createDecoderByType(info.video_mime.c_str());
+            if (!codec) return false;
+        }
+        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, 21);  // COLOR_FormatYUV420SemiPlanar
+        color = 21;
+        stride = info.width;
+        slice = info.height;
+        if (AMediaCodec_configure(codec, fmt, nullptr, nullptr, 0) != AMEDIA_OK || AMediaCodec_start(codec) != AMEDIA_OK) {
+            close_codec();
+            return false;
+        }
+        return true;
+    }
+    bool open() {
+        if (!src.open(where, stop, &error)) return fail(error.empty() ? "the movie did not open" : error);
+        if (src.select(video ? "video/" : "audio/", &fmt, nullptr) < 0) return fail("no such track in the movie");
+        frame_us = info.fps > 0.0f ? static_cast<int64_t>(1e6 / info.fps) : 33333;
+        matrix = info.height >= 720 ? 709 : 601;
+        if (start_us > 0) AMediaExtractor_seekTo(src.ex, start_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+        if (video) {
+            if (!start_video_codec(true)) return fail("the " + info.video_mime + " decoder did not start");
+        } else {
+            codec = AMediaCodec_createDecoderByType(info.audio_mime.c_str());
+            if (!codec || AMediaCodec_configure(codec, fmt, nullptr, nullptr, 0) != AMEDIA_OK || AMediaCodec_start(codec) != AMEDIA_OK) {
+                close_codec();
+                return fail("the " + info.audio_mime + " decoder did not start");
+            }
+            in_rate = info.audio_rate;
+            in_channels = std::max(1, info.audio_channels);
+            if (want_rate <= 0) want_rate = in_rate;
+            if (want_channels <= 0) want_channels = in_channels;
+        }
+        char name[128] = {};
+        char* n = nullptr;
+        if (AMediaCodec_getName(codec, &n) == AMEDIA_OK && n) {
+            std::snprintf(name, sizeof(name), "%s", n);
+            AMediaCodec_releaseName(codec, n);
+        }
+        if (video) {
+            MLR_LOGI(kTag, "asset reader '%s': video %dx%d %s on %s (%s), from %.3f s", where.path.c_str(), info.width, info.height,
+                     info.video_mime.c_str(), name, to_surface ? "to an image reader" : "to byte buffers", start_us / 1e6);
+        } else {
+            MLR_LOGI(kTag, "asset reader '%s': sound %s on %s, %d Hz %d ch out as float %d Hz %d ch, from %.3f s", where.path.c_str(),
+                     info.audio_mime.c_str(), name, in_rate, in_channels, want_rate, want_channels, start_us / 1e6);
+        }
+        return true;
+    }
+
+    int next_video(std::shared_ptr<VideoFrame>* out) {
+        auto quiet_since = std::chrono::steady_clock::now();
+        while (!done) {
+            if (stop->load(std::memory_order_acquire)) return -1;
+            // The image reader gave nothing three times in a row: byte buffers, from the key frame before.
+            if (to_surface && surface_lost >= 3 && frames_out == 0) {
+                MLR_LOGW(kTag, "asset reader: the image reader gives no pictures; decoding to byte buffers");
+                close_codec();
+                if (!start_video_codec(false)) return fail("the decoder did not start to byte buffers either"), -1;
+                AMediaExtractor_seekTo(src.ex, start_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+                input_eos = false;
+                surface_lost = 0;
+            }
+            feed_decoder(codec, src.ex, &input_eos);
+            AMediaCodecBufferInfo bi{};
+            const ssize_t oi = AMediaCodec_dequeueOutputBuffer(codec, &bi, 10000);
+            if (oi == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                if (AMediaFormat* of = AMediaCodec_getOutputFormat(codec)) {
+                    AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_COLOR_FORMAT, &color);
+                    AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_STRIDE, &stride);
+                    AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_SLICE_HEIGHT, &slice);
+                    int32_t standard = 0, range = 0;
+                    if (AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_COLOR_STANDARD, &standard) && standard > 0) {
+                        matrix = standard == 1 ? 709 : standard == 6 ? 2020 : 601;
+                    }
+                    if (AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_COLOR_RANGE, &range)) full_range = range == 1;
+                    AMediaFormat_delete(of);
+                }
+                continue;
+            }
+            if (oi < 0) {
+                if (std::chrono::steady_clock::now() - quiet_since > std::chrono::seconds(10)) {
+                    return fail("no picture from the decoder in 10 s"), -1;
+                }
+                continue;
+            }
+            quiet_since = std::chrono::steady_clock::now();
+            const bool eos = (bi.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+            const int64_t pts = bi.presentationTimeUs;
+            const bool picture = !(eos && bi.size <= 0) && pts + frame_us / 2 >= start_us && pts < end_us;
+            std::shared_ptr<VideoFrame> frame;
+            std::string why;
+            if (picture && to_surface) {
+                AMediaCodec_releaseOutputBuffer(codec, static_cast<size_t>(oi), true);
+                AImage* img = nullptr;
+                media_status_t st = AMEDIA_OK;
+                for (int i = 0; i < 200 && !stop->load(std::memory_order_acquire); ++i) {
+                    st = AImageReader_acquireNextImage(reader, &img);
+                    if (st == AMEDIA_OK && img) break;
+                    img = nullptr;
+                    usleep(1000);
+                }
+                if (img) {
+                    frame = frame_from_image(img, info.width, info.height, pts, &why);
+                    AImage_delete(img);
+                } else {
+                    why = "no image in 200 ms (last status " + std::to_string(static_cast<int>(st)) + ")";
+                }
+                if (!frame && frames_out == 0 && surface_lost++ == 0) start_us = std::max(start_us, pts);
+            } else if (picture) {
+                size_t cap = 0;
+                const uint8_t* buf = AMediaCodec_getOutputBuffer(codec, static_cast<size_t>(oi), &cap);
+                if (buf && byte_layout_known(color)) {
+                    frame = frame_from_bytes(buf + bi.offset, static_cast<size_t>(bi.size), color, stride, slice, info.width,
+                                             info.height, pts);
+                } else if (lost == 0) {
+                    MLR_LOGE(kTag, "asset reader: decoder colour format 0x%x is not one this reads", color);
+                }
+                AMediaCodec_releaseOutputBuffer(codec, static_cast<size_t>(oi), false);
+            } else {
+                AMediaCodec_releaseOutputBuffer(codec, static_cast<size_t>(oi), false);
+            }
+            if (picture && !frame && ++lost <= 4) {
+                MLR_LOGW(kTag, "asset reader: picture at %.3f s lost (%s)", pts / 1e6, why.empty() ? "no image" : why.c_str());
+            }
+            if (eos || (!(eos && bi.size <= 0) && pts >= end_us)) done = true;
+            if (frame) {
+                frame->matrix = matrix;
+                frame->full_range = full_range;
+                if (frames_out++ == 0) MLR_LOGI(kTag, "asset reader: first picture (%.3f s)", pts / 1e6);
+                *out = std::move(frame);
+                return 1;
+            }
+        }
+        MLR_LOGI(kTag, "asset reader: video track read to its end (%u pictures, %u lost)", frames_out, lost);
+        return 0;
+    }
+
+    // One decoder buffer of sound as interleaved float, in want_channels channels.
+    void to_float(const uint8_t* in, size_t frames, std::vector<float>* outv) {
+        const int ic = std::max(1, in_channels), oc = want_channels;
+        outv->resize(frames * oc);
+        float* o = outv->data();
+        for (size_t f = 0; f < frames; ++f) {
+            float s[8] = {};
+            for (int c = 0; c < ic && c < 8; ++c) {
+                if (encoding == 4) {
+                    std::memcpy(&s[c], in + (f * ic + c) * 4, 4);
+                } else {
+                    int16_t v;
+                    std::memcpy(&v, in + (f * ic + c) * 2, 2);
+                    s[c] = v / 32768.0f;
+                }
+            }
+            if (oc == ic) {
+                for (int c = 0; c < oc; ++c) o[f * oc + c] = c < 8 ? s[c] : 0.0f;
+            } else if (oc == 1) {
+                float sum = 0.0f;
+                for (int c = 0; c < std::min(ic, 8); ++c) sum += s[c];
+                o[f] = sum / static_cast<float>(std::min(ic, 8));
+            } else if (ic == 1) {
+                for (int c = 0; c < oc; ++c) o[f * oc + c] = s[0];
+            } else if (oc == 2) {  // FL FR FC LFE BL BR ...: a plain downmix
+                const float c3 = s[2] * 0.7071f;
+                o[f * 2] = ic > 2 ? (s[0] + c3 + s[4] * 0.7071f) * 0.6f : s[0];
+                o[f * 2 + 1] = ic > 2 ? (s[1] + c3 + s[5] * 0.7071f) * 0.6f : s[1];
+            } else {
+                for (int c = 0; c < oc; ++c) o[f * oc + c] = c < ic && c < 8 ? s[c] : 0.0f;
+            }
+        }
+    }
+
+    int next_audio(std::vector<float>* samples, int64_t* pts_out) {
+        auto quiet_since = std::chrono::steady_clock::now();
+        std::vector<float> block;
+        while (!done) {
+            if (stop->load(std::memory_order_acquire)) return -1;
+            feed_decoder(codec, src.ex, &input_eos);
+            AMediaCodecBufferInfo bi{};
+            const ssize_t oi = AMediaCodec_dequeueOutputBuffer(codec, &bi, 10000);
+            if (oi == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                if (AMediaFormat* of = AMediaCodec_getOutputFormat(codec)) {
+                    int32_t r = in_rate, c = in_channels, e = encoding;
+                    AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_SAMPLE_RATE, &r);
+                    AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &c);
+                    AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_PCM_ENCODING, &e);
+                    AMediaFormat_delete(of);
+                    if (r != in_rate || c != in_channels) {
+                        MLR_LOGI(kTag, "asset reader: decoder gives %d Hz %d ch (the file said %d Hz %d ch)", r, c, in_rate, in_channels);
+                        last_frame.clear();
+                    }
+                    in_rate = r > 0 ? r : in_rate;
+                    in_channels = c > 0 ? c : in_channels;
+                    encoding = e;
+                }
+                continue;
+            }
+            if (oi < 0) {
+                if (std::chrono::steady_clock::now() - quiet_since > std::chrono::seconds(10)) {
+                    return fail("no sound from the decoder in 10 s"), -1;
+                }
+                continue;
+            }
+            quiet_since = std::chrono::steady_clock::now();
+            const bool eos = (bi.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+            size_t cap = 0;
+            const uint8_t* buf = AMediaCodec_getOutputBuffer(codec, static_cast<size_t>(oi), &cap);
+            const size_t bytes_per = encoding == 4 ? 4 : 2;
+            const size_t frames = buf && bi.size > 0 ? static_cast<size_t>(bi.size) / (bytes_per * std::max(1, in_channels)) : 0;
+            const int64_t pts = bi.presentationTimeUs;
+            const int64_t len_us = in_rate > 0 ? static_cast<int64_t>(frames) * 1000000 / in_rate : 0;
+            const bool wanted = frames > 0 && pts + len_us > start_us && pts < end_us;
+            if (wanted) to_float(buf + bi.offset, frames, &block);
+            AMediaCodec_releaseOutputBuffer(codec, static_cast<size_t>(oi), false);
+            if (eos || pts >= end_us) done = true;
+            if (!wanted) continue;
+            const int oc = want_channels;
+            if (in_rate != want_rate && in_rate > 0) {
+                // Linear interpolation across the edges of the decoder's buffers.
+                const double step = static_cast<double>(in_rate) / want_rate;
+                if (last_frame.size() != static_cast<size_t>(oc)) {
+                    last_frame.assign(block.begin(), block.begin() + oc);
+                    resample_at = 1.0;
+                }
+                samples->clear();
+                auto at = [&](size_t f) { return f == 0 ? last_frame.data() : block.data() + (f - 1) * oc; };
+                while (resample_at < static_cast<double>(frames)) {
+                    const auto f = static_cast<size_t>(resample_at);
+                    const float t = static_cast<float>(resample_at - static_cast<double>(f));
+                    const float *p0 = at(f), *p1 = at(f + 1);
+                    for (int c = 0; c < oc; ++c) samples->push_back(p0[c] + (p1[c] - p0[c]) * t);
+                    resample_at += step;
+                }
+                resample_at -= static_cast<double>(frames);
+                last_frame.assign(block.end() - oc, block.end());
+            } else {
+                *samples = std::move(block);
+                block.clear();
+            }
+            if (samples->empty()) continue;
+            *pts_out = pts;
+            if (blocks_out++ == 0) MLR_LOGI(kTag, "asset reader: first sound (%.3f s)", pts / 1e6);
+            return 1;
+        }
+        MLR_LOGI(kTag, "asset reader: sound track read to its end (%u blocks)", blocks_out);
+        return 0;
+    }
+};
+
+TrackDecoder::TrackDecoder(MediaLocation where, MediaInfo info, bool video, int64_t start_us, int64_t end_us, int out_rate,
+                           int out_channels)
+    : d_(std::make_unique<Impl>()) {
+    d_->where = std::move(where);
+    d_->info = std::move(info);
+    d_->video = video;
+    d_->start_us = std::max<int64_t>(0, start_us);
+    d_->end_us = end_us;
+    d_->want_rate = out_rate;
+    d_->want_channels = out_channels;
+}
+TrackDecoder::~TrackDecoder() = default;
+bool TrackDecoder::open(std::string* err) {
+    const bool ok = d_->open();
+    if (!ok && err) *err = d_->error;
+    return ok;
+}
+int TrackDecoder::next_video(std::shared_ptr<VideoFrame>* out) { return d_->video && d_->codec ? d_->next_video(out) : -1; }
+int TrackDecoder::next_audio(std::vector<float>* samples, int64_t* pts_us) {
+    return !d_->video && d_->codec ? d_->next_audio(samples, pts_us) : -1;
+}
+int TrackDecoder::out_rate() const { return d_->want_rate; }
+int TrackDecoder::out_channels() const { return d_->want_channels; }
+int64_t TrackDecoder::frame_us() const { return d_->frame_us; }
+const std::string& TrackDecoder::error() const { return d_->error; }
+void TrackDecoder::cancel() { d_->stop->store(true, std::memory_order_release); }
+
 // --- CVPixelBuffer / CMFormatDescription ----------------------------------------------------------------------------
 namespace {
 objc::ObjcClass* g_pb_cls = nullptr;
@@ -1043,17 +1583,85 @@ struct PixelBufferObj : objc::ObjcObject {
 struct FormatDescObj : objc::ObjcObject {
     FormatDescription d;
 };
+objc::ObjcClass* g_sb_cls = nullptr;
+objc::ObjcClass* g_bb_cls = nullptr;
+struct BlockBufferObj : objc::ObjcObject {
+    std::vector<float> samples;
+};
+struct SampleBufferObj : objc::ObjcObject {
+    SampleView v;  // image_buffer / block_buffer: one reference each, released with the sample
+};
 }  // namespace
 
 void register_pixel_buffer_class(void* nsobject_class) {
     auto* base = static_cast<objc::ObjcClass*>(nsobject_class);
     g_pb_cls = objc::register_class("__CVPixelBuffer", base, sizeof(PixelBufferObj));
     g_fd_cls = objc::register_class("__CMFormatDescription", base, sizeof(FormatDescObj));
+    g_sb_cls = objc::register_class("__CMSampleBuffer", base, sizeof(SampleBufferObj));
+    g_bb_cls = objc::register_class("__CMBlockBuffer", base, sizeof(BlockBufferObj));
+    register_cf_type_id(g_pb_cls, kTypeIdPixelBuffer);
+    register_cf_type_id(g_sb_cls, kTypeIdSampleBuffer);
+    register_cf_type_id(g_bb_cls, kTypeIdBlockBuffer);
+}
+
+void* make_video_sample(void* pixel_buffer, int64_t pts_us, int64_t duration_us) {
+    if (!g_sb_cls || !pixel_buffer) return nullptr;
+    auto* o = objc::make_object<SampleBufferObj>(g_sb_cls);
+    objc::set_object_dtor(o, +[](objc::ObjcObject* x) {
+        auto* s = static_cast<SampleBufferObj*>(x);
+        if (s->v.image_buffer) objc::release_object(static_cast<objc::ObjcObject*>(s->v.image_buffer));
+        s->~SampleBufferObj();
+    });
+    o->v.video = true;
+    o->v.pts_us = pts_us;
+    o->v.duration_us = duration_us;
+    o->v.num_samples = 1;
+    o->v.image_buffer = pixel_buffer;
+    return o;
+}
+
+void* make_audio_sample(std::vector<float> samples, int channels, int rate, int64_t pts_us) {
+    if (!g_sb_cls || !g_bb_cls || channels <= 0 || rate <= 0) return nullptr;
+    auto* b = objc::make_object<BlockBufferObj>(g_bb_cls);
+    objc::set_object_dtor(b, +[](objc::ObjcObject* x) { static_cast<BlockBufferObj*>(x)->~BlockBufferObj(); });
+    const auto frames = static_cast<int64_t>(samples.size() / static_cast<size_t>(channels));
+    b->samples = std::move(samples);
+    auto* o = objc::make_object<SampleBufferObj>(g_sb_cls);
+    objc::set_object_dtor(o, +[](objc::ObjcObject* x) {
+        auto* s = static_cast<SampleBufferObj*>(x);
+        if (s->v.block_buffer) objc::release_object(static_cast<objc::ObjcObject*>(s->v.block_buffer));
+        s->~SampleBufferObj();
+    });
+    o->v.video = false;
+    o->v.pts_us = pts_us;
+    o->v.duration_us = frames * 1000000 / rate;
+    o->v.num_samples = frames;
+    o->v.block_buffer = b;
+    o->v.channels = channels;
+    o->v.rate = rate;
+    return o;
+}
+
+bool sample_view(const void* sb, SampleView* out) {
+    const auto* o = static_cast<const objc::ObjcObject*>(sb);
+    if (!o || !g_sb_cls || o->isa != g_sb_cls) return false;
+    *out = static_cast<const SampleBufferObj*>(o)->v;
+    return true;
+}
+
+bool block_view(const void* bb, uint8_t** data, size_t* size) {
+    const auto* o = static_cast<const objc::ObjcObject*>(bb);
+    if (!o || !g_bb_cls || o->isa != g_bb_cls) return false;
+    auto* b = const_cast<BlockBufferObj*>(static_cast<const BlockBufferObj*>(o));
+    *data = reinterpret_cast<uint8_t*>(b->samples.data());
+    *size = b->samples.size() * sizeof(float);
+    return true;
 }
 
 void* make_pixel_buffer(std::shared_ptr<VideoFrame> frame, uint32_t pixel_format) {
     if (!g_pb_cls || !frame) return nullptr;
     if (pixel_format == kPixelFormatBgra) make_bgra(*frame);
+    if (pixel_format == kPixelFormatI420) make_i420(*frame);
     auto* o = objc::make_object<PixelBufferObj>(g_pb_cls);
     o->frame = std::move(frame);
     o->format = pixel_format;
@@ -1076,6 +1684,21 @@ bool pixel_buffer_view(const void* pb, PixelBufferView* out) {
         out->plane_width[0] = f->width;
         out->plane_height[0] = f->height;
         out->bytes = f->bgra.size();
+        return true;
+    }
+    if (p->format == kPixelFormatI420) {
+        const int cw = f->width / 2, ch = f->height / 2;
+        out->planes = 3;
+        out->base[0] = f->i420.data();
+        out->base[1] = out->base[0] + static_cast<size_t>(f->width) * f->height;
+        out->base[2] = out->base[1] + static_cast<size_t>(cw) * ch;
+        out->stride[0] = static_cast<size_t>(f->width);
+        out->stride[1] = out->stride[2] = static_cast<size_t>(cw);
+        out->plane_width[0] = f->width;
+        out->plane_height[0] = f->height;
+        out->plane_width[1] = out->plane_width[2] = cw;
+        out->plane_height[1] = out->plane_height[2] = ch;
+        out->bytes = f->i420.size();
         return true;
     }
     out->planes = 2;

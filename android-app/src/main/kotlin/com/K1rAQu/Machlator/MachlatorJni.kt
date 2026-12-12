@@ -61,6 +61,26 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetUrlOpener(present: Boolean)
 
+    // --- Another app the game starts as it quits (posix_spawn / `open`: runtime spawn_prepare) ---
+
+    @Volatile private var relaunchContext: Context? = null
+
+    /** Before nativeRunGame: when the game ends after asking for another app, the launcher starts that app ([Relaunch]). */
+    fun attachRelauncher(context: Context) {
+        relaunchContext = context.applicationContext
+        nativeSetRelaunchSink(true)
+    }
+
+    /** Called by the runtime on the thread that ends the game process, right before it ends. */
+    @JvmStatic
+    fun relaunch(requestFile: String) {
+        val ctx = relaunchContext ?: return
+        Relaunch.handOver(ctx, java.io.File(requestFile))
+    }
+
+    @JvmStatic
+    external fun nativeSetRelaunchSink(present: Boolean)
+
     // Before nativeRunGame: the game's NSURLConnection requests and SecTrust checks go to HostNet (Android's network
     // and the phone's trusted authorities). false = the game has no network (every request fails "not connected").
     @JvmStatic

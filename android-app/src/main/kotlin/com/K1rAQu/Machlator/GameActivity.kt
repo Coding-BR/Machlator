@@ -91,6 +91,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_STEAM_APP_ID = "steam_app_id"
         const val EXTRA_DISCORD_STUB = "discord_stub"         // a bundled Discord SDK replaced by the runtime's stub
         const val EXTRA_MAC_ADDRESS = "mac_address"           // Mac App Store game: en0 address of the Mac it came from
+        const val EXTRA_GAME_ARGS = "game_args"               // arguments another app of the game gave it ([Relaunch])
 
         /**
          * Render width for `height` in an aspect mode (LiveSettings.ASPECT_*), a multiple of 8; `screen` is the screen's
@@ -1519,6 +1520,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // The game's controller rumble (CoreHaptics): the real controller's motors, else the phone's vibrator.
         Rumble.attach(this)
         if (!psoWarmupOnly) MachlatorJni.attachUrlOpener(this)
+        // A game that quits and starts another app of its own (The Long Dark's WINTERMUTE build): the launcher starts it.
+        if (!psoWarmupOnly) {
+            Relaunch.runningDataDir = dataDir
+            MachlatorJni.attachRelauncher(this)
+        }
         // The HUD's updater (it finds the temperature sensors on its first runs, on this thread) starts with the game's
         // start, after the screen's turn (settleScreen), not in the middle of it.
         if (screenSettled.count == 0L) perfHandler.postDelayed(perfUpdater, 250L)
@@ -1535,6 +1541,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             GameLibrary.current?.takeIf { it.launchArgs.isNotEmpty() || it.launchEnv.isNotEmpty() || it.launchCwd.isNotEmpty() }?.let {
                 if (!psoWarmupOnly) MachlatorJni.nativeSetLaunchScript(it.launchArgs.toTypedArray(), it.launchEnv.toTypedArray(), it.launchCwd)
             }
+            // Started by another app of the game as it quit: the arguments it gave (a store's sign-in may replace them).
+            intent.getStringArrayExtra(EXTRA_GAME_ARGS)?.takeIf { it.isNotEmpty() && !psoWarmupOnly }?.let { MachlatorJni.nativeSetStoreArgs(it) }
             // 1. The store's sign-in, on the start screen (user, 2026-12-10), before anything is compiled: a game
             // installed from Epic starts the way Epic's launcher starts it, signed in with a fresh one-time code; a game
             // started with Steam waits for the Steam host. The player may start without it, or close.
@@ -1609,6 +1617,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 } else {
                     hud.say(tr("Exited with code $code — the log is saved.", "Завершено с кодом: $code — лог сохранён.",
                         "Завершено з кодом: $code — лог збережено."))
+                    // The game's main() returned after it asked for another app: the launcher starts that one.
+                    if (logPath.isNotEmpty()) Relaunch.handOver(this, java.io.File(java.io.File(logPath).parentFile, Relaunch.FILE_NAME))
                     GameKeepAliveService.stop(this)
                     finish()
                     Process.killProcess(Process.myPid())

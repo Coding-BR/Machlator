@@ -10,6 +10,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "../loader/macho_mapper.hpp"
 #include "../loader/symbol_resolver.hpp"
@@ -102,6 +103,8 @@ void register_method(ObjcClass* cls, const char* sel_name, IMP imp);
 void register_class_method(ObjcClass* cls, const char* sel_name, IMP imp);
 
 ObjcClass* lookup_class(const char* name);
+// Classes of the game's images whose own instance methods include `sel` (not inherited), in name order.
+std::vector<ObjcClass*> game_classes_implementing(const char* sel);
 SEL register_selector(const char* name);
 
 // Allocates a host ObjC object backed by an arbitrary C++ subclass of ObjcObject.

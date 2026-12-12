@@ -578,10 +578,20 @@ object StoreJob {
                 }
                 if (outcome == StoreDownload.Outcome.DONE) {
                     // The game goes into the library here, so that it is there even if no screen is open.
-                    val found = runCatching { MacBundles.scan(plan.dest) }.getOrDefault(emptyList())
+                    val all = runCatching { MacBundles.scan(plan.dest) }.getOrDefault(emptyList())
+                    // A folder may hold several games: The Long Dark: WINTERMUTE from Steam holds its Episode 5 build
+                    // (tld_dlc/episode5/tld.app) and the older build of episodes 1-4 (tld_dlc/wintermute/tld.app), with
+                    // different versions (user, 2026-12-12). Every bundle stays; applyStoreTitles names each one by the
+                    // store's title and the bundle's folder, so that the tiles can be told apart.
+                    val found = all
+                    val launch = plan.launchApps
+                    fun rel(b: MacBundle) = b.appDir.absolutePath.removePrefix(plan.dest.absolutePath).trimStart('/')
+                    if (all.size > 1) {
+                        log("download: bundles in ${plan.dest}: ${all.joinToString { rel(it) + " " + it.version }}; launch options: " +
+                            launch.joinToString { "${it.first} '${it.second}'" }.ifEmpty { "none" })
+                    }
                     // Marked as installed by the store into a folder of its own: removing it offers to delete that folder.
-                    // Named as the store names it ("Doki Doki Literature Club Plus!", not the bundle's "DDLC"); a folder
-                    // that holds several games keeps their own names.
+                    // Named as the store names it ("Doki Doki Literature Club Plus!", not the bundle's "DDLC").
                     for (b in found) GameLibrary.add(app, b, job.store, plan.dest.absolutePath, if (found.size == 1) job.name else "",
                         storeAppId = job.id)
                     GameLibrary.applyStoreTitles(app)

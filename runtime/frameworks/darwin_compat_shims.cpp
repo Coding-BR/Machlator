@@ -47,6 +47,7 @@
 
 #include "../core/logger.hpp"
 #include "../darwin/darwin_abi.hpp"
+#include "../darwin/guest_pthread.hpp"
 #include "../darwin/darwin_commoncrypto.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "carbon_keylayout.hpp"
@@ -191,6 +192,8 @@ int ue4_raise(int sig) {
 int ue4_pthread_kill(pthread_t t, int sig) {
     const int hs = darwin_sig_to_host(sig);
     if (hs < 0) return darwin::kDarwinEINVAL;
+    t = darwin::guest_to_host(t);
+    if (!t) return darwin::kDarwinESRCH;
     if (sig != 0) {
         MLR_LOGW(kTag, "pthread_kill(Darwin signal %d -> %d) from %s", sig, hs,
                  caller_text(__builtin_return_address(0)).c_str());
@@ -342,12 +345,10 @@ int ue4_waitid(int, int, void*, int) {
     return -1;
 }
 
-// posix_spawn: no child processes here (crash reporter, shell helpers). The game gets an error, not a hang.
+// posix_spawn: the one path of libSystem's (darwin::spawn_program): another Mac program is started after this one ends,
+// anything else (crash reporter, shell helpers) gets macOS's error for a program that cannot run, not a hang.
 int ue4_posix_spawn(pid_t* pid, const char* path, const void*, const void*, char* const argv[], char* const[]) {
-    MLR_LOGW(kTag, "posix_spawn('%s', argv[1]='%s') from %s: not supported, returns ENOTSUP", path ? path : "(null)",
-             (argv && argv[0] && argv[1]) ? argv[1] : "", caller_text(__builtin_return_address(0)).c_str());
-    if (pid) *pid = -1;
-    return darwin::kDarwinENOTSUP;
+    return darwin::spawn_program(pid, path, argv, false, __builtin_return_address(0));
 }
 int ue4_spawn_obj_init(void** obj) {
     if (obj) *obj = nullptr;
@@ -2519,6 +2520,7 @@ void* io_entry_properties(uint32_t entry) {
                              {"IOBuiltin", yes ? *yes : nullptr},
                              {"IOMACAddress", io_data(mac, sizeof(mac))}});
     }
+    if (entry == kHidPadService) return hid_service_properties();  // the virtual pad's IOHIDDevice (iokit_hid.cpp)
     return nullptr;
 }
 void* ue4_io_service_matching(const char* name) {
@@ -2610,14 +2612,52 @@ void* ue4_io_registry_create_property(uint32_t entry, void* key, void*, uint32_t
     return v;
 }
 int32_t ue4_io_registry_entry_id(uint32_t entry, uint64_t* id) {
-    const bool known = entry == kIoGpuEntry || entry == kIoAccelEntry || entry == kIoEn0Entry;
+    const bool known = entry == kIoGpuEntry || entry == kIoAccelEntry || entry == kIoEn0Entry || entry == kHidPadService;
     if (id) {
-        *id = !known                   ? 0
-              : entry == kIoAccelEntry ? kIoAccelRegistryId
-              : entry == kIoEn0Entry   ? kIoAccelRegistryId + 0x100
-                                       : kIoAccelRegistryId - 1;
+        *id = !known                    ? 0
+              : entry == kIoAccelEntry  ? kIoAccelRegistryId
+              : entry == kIoEn0Entry    ? kIoAccelRegistryId + 0x100
+              : entry == kHidPadService ? kIoAccelRegistryId + 0x200
+                                        : kIoAccelRegistryId - 1;
     }
     return known ? 0 : kIOReturnError;
+}
+// The registry's entries are fixed (never freed): retaining one has nothing to count (kIOReturnSuccess, as IOKit for a
+// valid object). Rewired retains the virtual pad's service (IOHIDDeviceGetService) and drops the device without it.
+int32_t io_object_retain(uint32_t) { return 0; }
+const char* io_entry_class(uint32_t entry) {
+    switch (entry) {
+        case kIoGpuEntry: return "AppleARMIODevice";
+        case kIoAccelEntry: return "AGXAcceleratorG13G";
+        case kIoEn0Entry: return "IOEthernetInterface";
+        case kHidPadService: return "IOHIDDevice";
+        default: return nullptr;
+    }
+}
+int32_t io_object_get_class(uint32_t obj, char* name) {
+    const char* c = io_entry_class(obj);
+    if (!name) return kIOReturnError;
+    std::snprintf(name, 128, "%s", c ? c : "");
+    return c ? 0 : kIOReturnError;
+}
+bool io_object_conforms_to(uint32_t obj, const char* cls) {
+    const char* c = io_entry_class(obj);
+    if (!c || !cls) return false;
+    if (std::strcmp(c, cls) == 0) return true;
+    return obj == kHidPadService && (std::strcmp(cls, "IOService") == 0 || std::strcmp(cls, "IORegistryEntry") == 0);
+}
+bool io_object_is_equal_to(uint32_t a, uint32_t b) { return a == b; }
+int32_t io_registry_entry_get_name(uint32_t entry, char* name) {
+    const char* n = entry == kHidPadService ? "Controller" : io_entry_class(entry);
+    if (!name || !n) return kIOReturnError;
+    std::snprintf(name, 128, "%s", n);
+    return 0;
+}
+// No parents are modelled (the pad has no USB device entry above it): kIOReturnNoDevice, parent MACH_PORT_NULL.
+int32_t io_registry_entry_get_parent(uint32_t entry, const char*, uint32_t* parent) {
+    if (parent) *parent = 0;
+    if (entry == kHidPadService) UE4_ONCE("IORegistryEntryGetParentEntry", "the virtual pad has no parent entry (kIOReturnNoDevice)");
+    return static_cast<int32_t>(0xE00002C0);
 }
 int32_t ue4_io_service_open(uint32_t, uint32_t, uint32_t, uint32_t* connect) {
     if (connect) *connect = 0;
@@ -3080,6 +3120,30 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg_str("CoreVideo", "_kCVPixelBufferPixelFormatTypeKey", "PixelFormatType");
     reg_str("CoreVideo", "_kCVPixelBufferMetalCompatibilityKey", "MetalCompatibility");
     reg_str("CoreVideo", "_kCVPixelBufferBytesPerRowAlignmentKey", "BytesPerRowAlignment");
+    // Output settings of AVAssetReaderTrackOutput (Unity 6's movie reader builds them; Apple's values, which
+    // frameworks_core.cpp reads back by name).
+    reg_str("CoreVideo", "_kCVPixelBufferWidthKey", "Width");
+    reg_str("CoreVideo", "_kCVPixelBufferHeightKey", "Height");
+    for (const char* s : {"_AVFormatIDKey", "_AVSampleRateKey", "_AVNumberOfChannelsKey", "_AVLinearPCMBitDepthKey",
+                          "_AVLinearPCMIsBigEndianKey", "_AVLinearPCMIsFloatKey", "_AVLinearPCMIsNonInterleaved"}) {
+        reg_str_named("AVFAudio", s);
+        reg_str_named("AVFoundation", s);
+    }
+    // Clean aperture and colour primaries (format description extensions, which none of this runtime's tracks has).
+    reg_str("AVFoundation", "_AVVideoCleanApertureWidthKey", "CleanApertureWidth");
+    reg_str("AVFoundation", "_AVVideoCleanApertureHeightKey", "CleanApertureHeight");
+    reg_str("AVFoundation", "_AVVideoCleanApertureHorizontalOffsetKey", "CleanApertureHorizontalOffset");
+    reg_str("AVFoundation", "_AVVideoCleanApertureVerticalOffsetKey", "CleanApertureVerticalOffset");
+    reg_str("CoreVideo", "_kCVImageBufferCleanApertureKey", "CVCleanAperture");
+    reg_str("CoreVideo", "_kCVImageBufferCleanApertureWidthKey", "Width");
+    reg_str("CoreVideo", "_kCVImageBufferCleanApertureHeightKey", "Height");
+    reg_str("CoreVideo", "_kCVImageBufferCleanApertureHorizontalOffsetKey", "HorizontalOffset");
+    reg_str("CoreVideo", "_kCVImageBufferCleanApertureVerticalOffsetKey", "VerticalOffset");
+    reg_str("CoreVideo", "_kCVImageBufferColorPrimariesKey", "CVImageBufferColorPrimaries");
+    reg_str("CoreVideo", "_kCVImageBufferColorPrimaries_ITU_R_709_2", "ITU_R_709_2");
+    reg_str("CoreVideo", "_kCVImageBufferColorPrimaries_SMPTE_C", "SMPTE_C");
+    reg_str("CoreMedia", "_kCMFormatDescriptionColorPrimaries_ITU_R_2020", "ITU_R_2020");
+    reg_str("CoreVideo", "_kCVMetalTextureCacheMaximumTextureAgeKey", "MaximumTextureAge");
     reg_str("CoreMedia", "_kCMFormatDescriptionExtension_FullRangeVideo", "FullRangeVideo");
     reg_str("CoreGraphics", "_kCGColorSpaceITUR_709", "kCGColorSpaceITUR_709");
     reg_str("GameController", "_GCKeyboardDidConnectNotification", "GCKeyboardDidConnectNotification");
@@ -3554,12 +3618,107 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             return CMTime{t.value * m, t.timescale, 1, 0};
         });
         reg("CoreMedia", "_CMTimeRangeMake", +[](CMTime start, CMTime duration) -> CMTimeRange { return CMTimeRange{start, duration}; });
-        reg("CoreMedia", "_CMSampleBufferGetImageBuffer", +[](void*) -> void* {
-            UE4_ONCE("CMSampleBufferGetImageBuffer", "no video decoding here: NULL");
-            return nullptr;
+        reg("CoreMedia", "_CMTimeSubtract", +[](CMTime a, CMTime b) -> CMTime {
+            if (rank(a) != 2 || rank(b) != 2) return rank(a) != 2 ? a : CMTime{0, 0, 0, 0};
+            if (a.timescale == b.timescale) return CMTime{a.value - b.value, a.timescale, 1, 0};
+            const int32_t ts = std::max(a.timescale, b.timescale);
+            const double s = static_cast<double>(a.value) / a.timescale - static_cast<double>(b.value) / b.timescale;
+            return CMTime{static_cast<int64_t>(std::llround(s * ts)), ts, 1, 0};
         });
-        reg("CoreMedia", "_CMSampleBufferGetPresentationTimeStamp", +[](void*) -> CMTime { return CMTime{0, 0, 0, 0}; });  // invalid
+        // Sample buffers of AVAssetReaderTrackOutput (frameworks/av_media): a picture (a CVPixelBuffer) or a block of
+        // sound (interleaved float in a CMBlockBuffer). Times are in 1/90000 s, as the asset's tracks give them.
+        static auto cm_us = +[](int64_t us) -> CMTime { return CMTime{us * 9 / 100, 90000, 1, 0}; };
+        static auto sample = +[](const void* sb, av::SampleView* v) -> bool {
+            if (av::sample_view(sb, v)) return true;
+            if (sb) UE4_ONCE("CMSampleBuffer", "a sample buffer that is not one of the asset reader's: empty answers");
+            return false;
+        };
+        reg("CoreMedia", "_CMSampleBufferGetTypeID", +[]() -> uint64_t { return av::kTypeIdSampleBuffer; });
+        reg("CoreMedia", "_CMBlockBufferGetTypeID", +[]() -> uint64_t { return av::kTypeIdBlockBuffer; });
+        reg("CoreMedia", "_CMSampleBufferGetImageBuffer", +[](void* sb) -> void* {
+            av::SampleView v;
+            return sample(sb, &v) ? v.image_buffer : nullptr;
+        });
+        reg("CoreMedia", "_CMSampleBufferGetDataBuffer", +[](void* sb) -> void* {
+            av::SampleView v;
+            return sample(sb, &v) ? v.block_buffer : nullptr;
+        });
+        reg("CoreMedia", "_CMSampleBufferGetNumSamples", +[](void* sb) -> int64_t {
+            av::SampleView v;
+            return sample(sb, &v) ? v.num_samples : 0;
+        });
+        reg("CoreMedia", "_CMSampleBufferIsValid", +[](void* sb) -> bool { av::SampleView v; return sample(sb, &v); });
+        reg("CoreMedia", "_CMSampleBufferDataIsReady", +[](void* sb) -> bool { av::SampleView v; return sample(sb, &v); });
+        for (const char* s : {"_CMSampleBufferGetPresentationTimeStamp", "_CMSampleBufferGetOutputPresentationTimeStamp",
+                              "_CMSampleBufferGetDecodeTimeStamp"}) {
+            reg("CoreMedia", s, +[](void* sb) -> CMTime {
+                av::SampleView v;
+                return sample(sb, &v) ? cm_us(v.pts_us) : CMTime{0, 0, 0, 0};  // invalid
+            });
+        }
+        for (const char* s : {"_CMSampleBufferGetDuration", "_CMSampleBufferGetOutputDuration"}) {
+            reg("CoreMedia", s, +[](void* sb) -> CMTime {
+                av::SampleView v;
+                return sample(sb, &v) ? cm_us(v.duration_us) : CMTime{0, 0, 0, 0};
+            });
+        }
+        reg("CoreMedia", "_CMSampleBufferGetTotalSampleSize", +[](void* sb) -> size_t {
+            av::SampleView v;
+            uint8_t* d = nullptr;
+            size_t n = 0;
+            return sample(sb, &v) && v.block_buffer && av::block_view(v.block_buffer, &d, &n) ? n : 0;
+        });
+        // The sound as one interleaved buffer: the AudioBufferList points into the sample's own block buffer, which is
+        // handed out retained (Unity's player: one buffer, 16-byte alignment asked for, which a vector of floats has
+        // in practice and malloc guarantees).
+        reg("CoreMedia", "_CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer",
+            +[](void* sb, size_t* size_needed, void* abl, size_t abl_size, void*, void*, uint32_t, void** block_out) -> int32_t {
+                constexpr int32_t kArrayTooSmall = -12737, kInvalidSampleData = -12736;
+                constexpr size_t kOneBufferList = 24;  // mNumberBuffers (padded), then one AudioBuffer
+                if (size_needed) *size_needed = kOneBufferList;
+                if (block_out) *block_out = nullptr;
+                av::SampleView v;
+                uint8_t* data = nullptr;
+                size_t bytes = 0;
+                if (!sample(sb, &v) || v.video || !av::block_view(v.block_buffer, &data, &bytes)) return kInvalidSampleData;
+                if (!abl) return 0;
+                if (abl_size < kOneBufferList) return kArrayTooSmall;
+                auto* p = static_cast<uint8_t*>(abl);
+                const uint32_t one = 1, channels = static_cast<uint32_t>(v.channels), size = static_cast<uint32_t>(bytes);
+                std::memcpy(p, &one, 4);
+                std::memcpy(p + 8, &channels, 4);
+                std::memcpy(p + 12, &size, 4);
+                std::memcpy(p + 16, &data, 8);
+                if (block_out) {
+                    objc::retain_object(static_cast<objc::ObjcObject*>(v.block_buffer));
+                    *block_out = v.block_buffer;
+                }
+                return 0;
+            });
+        reg("CoreMedia", "_CMBlockBufferGetDataLength", +[](void* bb) -> size_t {
+            uint8_t* d = nullptr;
+            size_t n = 0;
+            return av::block_view(bb, &d, &n) ? n : 0;
+        });
+        reg("CoreMedia", "_CMBlockBufferCopyDataBytes", +[](void* bb, size_t offset, size_t len, void* dst) -> int32_t {
+            uint8_t* d = nullptr;
+            size_t n = 0;
+            if (!av::block_view(bb, &d, &n) || !dst) return -12702;  // kCMBlockBufferBadCustomBlockSourceErr
+            if (offset > n || len > n - offset) return -12706;       // kCMBlockBufferBadOffsetParameterErr
+            std::memcpy(dst, d + offset, len);
+            return 0;
+        });
+        reg("CoreMedia", "_CMBlockBufferGetDataPointer", +[](void* bb, size_t offset, size_t* len_at, size_t* total, char** ptr) -> int32_t {
+            uint8_t* d = nullptr;
+            size_t n = 0;
+            if (!av::block_view(bb, &d, &n) || offset > n) return -12706;
+            if (len_at) *len_at = n - offset;
+            if (total) *total = n;
+            if (ptr) *ptr = reinterpret_cast<char*>(d + offset);
+            return 0;
+        });
     }
+    reg("CoreVideo", "_CVPixelBufferGetTypeID", +[]() -> uint64_t { return av::kTypeIdPixelBuffer; });
     reg_str("CoreVideo", "_kCVPixelBufferIOSurfacePropertiesKey", "IOSurfaceProperties");
     reg("CoreVideo", "_CVImageBufferGetEncodedSize", +[](void*) -> CGSizeD { return CGSizeD{}; });
     for (const char* s : {"_NSURLErrorFailingURLPeerTrustErrorKey", "_NSURLErrorFailingURLStringErrorKey", "_NSURLErrorDomain",
@@ -4135,6 +4294,12 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(io, "_IOServiceGetMatchingServices", &ue4_io_service_get_matching_services);
     reg(io, "_IOIteratorNext", &ue4_io_iterator_next);
     reg(io, "_IOObjectRelease", &ue4_io_object_release);
+    reg(io, "_IOObjectRetain", &io_object_retain);
+    reg(io, "_IOObjectGetClass", &io_object_get_class);
+    reg(io, "_IOObjectConformsTo", &io_object_conforms_to);
+    reg(io, "_IOObjectIsEqualTo", &io_object_is_equal_to);
+    reg(io, "_IORegistryEntryGetName", &io_registry_entry_get_name);
+    reg(io, "_IORegistryEntryGetParentEntry", &io_registry_entry_get_parent);
     reg(io, "_IORegistryEntryGetChildIterator", &ue4_io_registry_child_iterator);
     reg(io, "_IORegistryEntryGetRegistryEntryID", &ue4_io_registry_entry_id);
     reg(io, "_IOServiceOpen", &ue4_io_service_open);

@@ -1234,9 +1234,21 @@ UnityLogCopy& unity_log_copy() {
     return *c;
 }
 
+std::atomic<void (*)(const char*)> g_relaunch_sink{nullptr};
+std::atomic<bool> g_relaunch_requested{false};  // spawn_prepare wrote <log folder>/machlator_relaunch
+
 void on_process_end() {
     unity_log_copy().finish();
     gfx::vk::restore_gpu_power_signal_safe();
+    if (g_relaunch_requested.load()) {
+        const std::string file = std::string(g_crash_dump_dir) + "/machlator_relaunch";
+        if (auto* sink = g_relaunch_sink.load()) {
+            MLR_LOGI(kTag, "Game ended: the launcher starts the app it asked for (%s)", file.c_str());
+            sink(file.c_str());
+        } else {
+            MLR_LOGW(kTag, "Game ended after asking for another app, but no launcher takes the request (%s)", file.c_str());
+        }
+    }
 }
 
 // --- exec: a program of the game starts another one in its place ------------------------------------------------------
@@ -1296,6 +1308,116 @@ void exec_commit() {
     longjmp(g_exec.back, 1);
 }
 
+// --- spawn: a program of the game starts another app beside it -------------------------------------------------------
+// The Long Dark 2.56 (tld_dlc/episode5/tld.app, 0.3.42 log 20261212_232301): choosing a WINTERMUTE episode 1-4 quits and
+// starts the other build, tld_dlc/wintermute/tld.app, with the episode in its arguments (Utils.QuitAndRunApplication ->
+// ExternalProcess.RunCommand). A second Mac program cannot run in this process beside the first, so the request is kept
+// in <log folder>/machlator_relaunch (the program's path, then one argument per line) and the launcher starts that
+// program once this one has ended (GameActivity). Only the main program of an .app bundle is taken: a helper tool the
+// game expects to run beside it still gets macOS's error for a program that cannot run.
+std::string bundle_main_program(const std::string& app) {
+    std::string name;
+    if (FILE* f = std::fopen((app + "/Contents/Info.plist").c_str(), "rb")) {
+        std::string text(64 * 1024, '\0');
+        text.resize(std::fread(text.data(), 1, text.size(), f));
+        std::fclose(f);
+        name = xml_plist_string(text, "CFBundleExecutable");
+    }
+    if (name.empty() || name.find('/') != std::string::npos) {
+        // A binary Info.plist, or none: the only program in Contents/MacOS, if there is just one.
+        if (DIR* d = ::opendir((app + "/Contents/MacOS").c_str())) {
+            int count = 0;
+            while (dirent* e = ::readdir(d)) {
+                if (e->d_name[0] == '.') continue;
+                name = e->d_name;
+                ++count;
+            }
+            ::closedir(d);
+            if (count != 1) name.clear();
+        }
+    }
+    return name.empty() ? std::string() : app + "/Contents/MacOS/" + name;
+}
+
+int spawn_prepare(const std::string& host, const std::vector<std::string>& argv) {
+    char cwd[4096];
+    const std::string here = getcwd(cwd, sizeof(cwd)) ? cwd : "";
+    std::string target;
+    std::vector<std::string> args;
+    if (host == "open") {
+        // open [-n] [-g] [-F] [-W] [-a <app>] [<file or app>] [--args <arguments>...]: the app named by -a, else the
+        // first path, gets the arguments after --args.
+        std::string app, file;
+        for (size_t i = 1; i < argv.size(); ++i) {
+            const std::string& a = argv[i];
+            if (a == "--args") {
+                args.assign(argv.begin() + static_cast<ptrdiff_t>(i) + 1, argv.end());
+                break;
+            }
+            if (a == "-a" || a == "-b") {
+                if (i + 1 < argv.size()) {
+                    if (a == "-b") {
+                        MLR_LOGW(kTag, "open -b %s: apps are not looked up by bundle id here (ENOENT)", argv[i + 1].c_str());
+                        return darwin::kDarwinENOENT;
+                    }
+                    app = argv[i + 1];
+                }
+                ++i;
+                continue;
+            }
+            if (!a.empty() && a[0] == '-') continue;
+            if (file.empty()) file = a;
+        }
+        const std::string& named = app.empty() ? file : app;
+        if (named.empty() || (named.find('/') == std::string::npos && !app.empty())) {
+            MLR_LOGW(kTag, "open: no app path among its arguments ('%s'), nothing to start (ENOENT)", named.c_str());
+            return darwin::kDarwinENOENT;
+        }
+        target = normalize_program_path(darwin::remap_darwin_path(named.c_str()), here);
+    } else {
+        target = normalize_program_path(host, here);
+        if (argv.size() > 1) args.assign(argv.begin() + 1, argv.end());
+    }
+    struct stat st {};
+    if (::stat(target.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) target = bundle_main_program(target);
+    if (target.empty() || bundle_of_executable(target).empty()) {
+        MLR_LOGW(kTag, "spawn: '%s' is not the program of an .app bundle: not started (ENOEXEC)", target.c_str());
+        return darwin::kDarwinENOEXEC;
+    }
+    vfs::ensure_file(target);
+    const ProgramKind kind = probe_program(target);
+    if (kind != ProgramKind::kArm64) {
+        MLR_LOGW(kTag, "spawn('%s'): %s, not started", target.c_str(), program_kind_text(kind));
+        return kind == ProgramKind::kMissing ? darwin::kDarwinENOENT
+               : kind == ProgramKind::kOtherCpu ? darwin::kDarwinEBADARCH
+                                                : darwin::kDarwinENOEXEC;
+    }
+    if (g_crash_dump_dir[0] == '\0') {
+        MLR_LOGW(kTag, "spawn('%s'): no log folder to hand the request to the launcher (ENOEXEC)", target.c_str());
+        return darwin::kDarwinENOEXEC;
+    }
+    std::string text = target + "\n";
+    for (std::string a : args) {
+        std::replace(a.begin(), a.end(), '\n', ' ');
+        text += a + "\n";
+    }
+    const std::string file = std::string(g_crash_dump_dir) + "/machlator_relaunch";
+    const std::string tmp = file + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    const bool ok = f && std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (f) std::fclose(f);
+    if (!ok || std::rename(tmp.c_str(), file.c_str()) != 0) {
+        MLR_LOGE(kTag, "spawn('%s'): %s could not be written (errno %d)", target.c_str(), file.c_str(), errno);
+        return darwin::kDarwinEIO;
+    }
+    std::string shown;
+    for (const std::string& a : args) shown += " '" + a + "'";
+    MLR_LOGI(kTag, "spawn: %s starts once this game has ended (the launcher reads %s); arguments:%s", target.c_str(),
+             file.c_str(), shown.empty() ? " none" : shown.c_str());
+    g_relaunch_requested = true;
+    return 0;
+}
+
 void run_game_on_stack(void* p) {
     auto* g = static_cast<GameStart*>(p);
     MLR_LOGI(kTag, "Running static initializers...");
@@ -1323,6 +1445,8 @@ std::string start_logging(const RunnerConfig& cfg) {
         const size_t n = std::min(slash, sizeof(g_crash_dump_dir) - 1);
         std::memcpy(g_crash_dump_dir, cfg.log_file_path.data(), n);
         g_crash_dump_dir[n] = '\0';
+        // A request of an earlier run that no launcher read: never acted on now (spawn_prepare).
+        std::remove((std::string(g_crash_dump_dir) + "/machlator_relaunch").c_str());
     }
     if (enable_file_logging(cfg.log_file_path.c_str(), true)) {
         if (cfg.redirect_stdio_to_log && get_log_file_fd() >= 0) {
@@ -2228,6 +2352,8 @@ void enter_exec_program(const ExecRequest& request, const RunnerConfig& cfg, Gam
 
 }  // namespace
 
+void set_relaunch_sink(void (*sink)(const char* request_file)) { g_relaunch_sink = sink; }
+
 void set_store_args(std::vector<std::string> args) {
     std::lock_guard lk(g_store_args_mtx);
     g_store_args = std::move(args);
@@ -2368,6 +2494,7 @@ int run_game(const RunnerConfig& cfg) {
     start_stall_sampler();
 
     darwin::set_exec_handler(&exec_prepare, &exec_commit);
+    darwin::set_spawn_handler(&spawn_prepare);
     darwin::set_process_end_hook(&on_process_end);
     int ret = -1;
     ExecRequest exec;

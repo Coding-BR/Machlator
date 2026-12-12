@@ -960,10 +960,17 @@ int32_t device_get_report(void* dp, uint32_t type, long, uint8_t* report, long* 
     *len = n;
     return kIOReturnSuccess;
 }
-uint32_t device_get_service(void*) { return 0; }
-void* device_create(void*, uint32_t) {
-    HID_ONCE("IOHIDDeviceCreate from an io_service: no IOKit services here (NULL)");
-    return nullptr;
+// The pad's io_service_t: Rewired (The Long Dark, 0.3.37 log 20:30:18) takes it right after the matching callback
+// and IOObjectRetain()s it; 0 there made it drop the device. Its IORegistry entry is the compat shims' kHidPadService.
+uint32_t device_get_service(void* dp) { return as_device(dp) ? kHidPadService : 0; }
+void* device_create(void*, uint32_t service) {
+    std::lock_guard lock(g_mtx);
+    if (service != kHidPadService || !g_attached || !g_device) {
+        HID_ONCE("IOHIDDeviceCreate from an io_service that is not the virtual pad's (NULL)");
+        return nullptr;
+    }
+    retain(g_device);  // Create rule
+    return g_device;
 }
 
 // --- IOHIDElement ------------------------------------------------------------------------------------------------
@@ -1194,6 +1201,23 @@ bool set_contains(const void* s, const void* v) {
 const void* set_get_value(const void* s, const void* v) { return set_contains(s, v) ? v : nullptr; }
 
 }  // namespace
+
+void* hid_service_properties() {
+    std::lock_guard lock(g_mtx);
+    if (!g_attached || !g_device) return nullptr;
+    std::vector<void*> keys, values;
+    for (auto& [k, v] : g_device->props) {
+        if (!v) continue;
+        keys.push_back(cf_make_string(k));
+        values.push_back(v);
+    }
+    keys.push_back(cf_make_string("IOClass"));
+    values.push_back(cf_make_string("IOHIDDevice"));
+    void* d = cf_dict(keys, values);
+    for (void* k : keys) release(k);
+    release(values.back());
+    return d;
+}
 
 void register_iokit_hid(loader::SymbolResolver& resolver) {
     g_resolver = &resolver;

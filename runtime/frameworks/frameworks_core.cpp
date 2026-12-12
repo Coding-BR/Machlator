@@ -1707,8 +1707,22 @@ int ns_application_main(int argc, const char** argv) {
         std::vector<objc::ObjcClass*> candidates;
         std::unordered_set<std::string> seen;
         std::string classes_found;
+        std::string sizes;  // bytes read from each nib file, for the log
+        std::string classes_other;  // names that are classes of the runtime, not of the game (not NS*)
         for (const auto& f : files) {
             const std::string bytes = read_file_bytes(f);
+            sizes += (sizes.empty() ? "" : ", ") + std::to_string(bytes.size());
+            if (bytes.empty()) {
+                MLR_LOGW(kTag, "NSApplicationMain: nib file %s read empty (errno %d)", f.c_str(), errno);
+            } else {
+                char head[3 * 8 + 1] = {};
+                for (size_t k = 0; k < 8 && k < bytes.size(); ++k) {
+                    std::snprintf(head + k * 3, 4, "%02x ", static_cast<unsigned char>(bytes[k]));
+                }
+                const size_t zeros = static_cast<size_t>(std::count(bytes.begin(), bytes.end(), '\0'));
+                MLR_LOGI(kTag, "NSApplicationMain: nib file %s: %zu bytes, starts %s(%zu zero bytes)", f.c_str(),
+                         bytes.size(), head, zeros);
+            }
             size_t i = 0;
             while (i < bytes.size()) {
                 const auto c = static_cast<unsigned char>(bytes[i]);
@@ -1722,6 +1736,9 @@ int ns_application_main(int argc, const char** argv) {
                     std::string name = bytes.substr(i, j - i);
                     if (seen.insert(name).second) {
                         objc::ObjcClass* cls = objc::lookup_class(name.c_str());
+                        if (cls && !cls->from_game && name.rfind("NS", 0) != 0) {
+                            classes_other += (classes_other.empty() ? "" : ", ") + name;
+                        }
                         if (cls && cls->from_game) {
                             classes_found += (classes_found.empty() ? "" : ", ") + name;
                             if (class_implements_itself(cls, "applicationDidFinishLaunching:") ||
@@ -1738,8 +1755,23 @@ int ns_application_main(int argc, const char** argv) {
             MLR_LOGW(kTag, "NSApplicationMain: main nib '%s' not found under %s/Resources: no delegate from it",
                      nib.c_str(), contents.c_str());
         } else {
-            MLR_LOGI(kTag, "NSApplicationMain: nib '%s' (%zu file(s)) names game classes: %s", nib.c_str(),
-                     files.size(), classes_found.empty() ? "none" : classes_found.c_str());
+            MLR_LOGI(kTag, "NSApplicationMain: nib '%s' (%zu file(s), %s bytes) names game classes: %s; other classes: %s",
+                     nib.c_str(), files.size(), sizes.c_str(), classes_found.empty() ? "none" : classes_found.c_str(),
+                     classes_other.empty() ? "none" : classes_other.c_str());
+        }
+        // Nothing usable from the nib (not found, not read, or no class of it is a delegate): the game's own classes
+        // that implement the launch callbacks. Without a delegate a Unity player never starts (Paralives 0.3.33: the
+        // run loop waited for ever with no frame).
+        if (candidates.empty()) {
+            std::vector<objc::ObjcClass*> all = objc::game_classes_implementing("applicationDidFinishLaunching:");
+            for (objc::ObjcClass* c : objc::game_classes_implementing("applicationWillFinishLaunching:")) {
+                if (std::find(all.begin(), all.end(), c) == all.end()) all.push_back(c);
+            }
+            std::string names;
+            for (const objc::ObjcClass* c : all) names += (names.empty() ? "" : ", ") + std::string(c->name ? c->name : "?");
+            MLR_LOGW(kTag, "NSApplicationMain: no delegate from the nib; game classes with a launch callback: %s",
+                     names.empty() ? "none" : names.c_str());
+            if (all.size() == 1) candidates = all;
         }
         if (candidates.size() == 1) {
             static const objc::SEL s_alloc = objc::register_selector("alloc");
@@ -4909,6 +4941,295 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(output_cls, "setSuppressesPlayerRendering:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, bool) {}));
         objc::register_method(output_cls, "requestNotificationOfMediaDataChangeWithAdvanceInterval:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, double) {
             MLR_LOGW(kTag, "AVPlayerItemVideoOutput requestNotificationOfMediaDataChangeWithAdvanceInterval: not delivered");
+        }));
+
+        // AVAssetReader + AVAssetReaderTrackOutput: the tracks decoded in order, sample buffer by sample buffer, as fast as
+        // the game reads them (av::TrackDecoder). Unity 6's movie player (AVFoundationVideoMedia; disassembly of Combat
+        // Master's UnityPlayer 0x130c4c8..0x130fff0, Paralives' log 20261212_175047) reads its clips this way instead of
+        // with AVPlayer: a reader per asset, -setTimeRange: from the seek position to +infinity, a video output asking for
+        // BGRA (or 'y420' planar) pictures that it copies on the CPU (CVPixelBufferLockBaseAddress, the planes row by
+        // row), and a sound output asking for 32-bit float interleaved PCM at the track's rate and channel count, read
+        // through CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer. -status 1 while reading, 2 once every output
+        // has given its last sample, 3 failed (-error says why), 4 cancelled.
+        struct ReaderObj;
+        struct ReaderOutputObj : objc::ObjcObject {
+            objc::ObjcObject* track = nullptr;     // AVAssetTrack, retained
+            objc::ObjcObject* settings = nullptr;  // retained
+            bool video = true;
+            uint32_t pixel_format = av::kPixelFormatBgra;
+            int rate = 0, channels = 0;            // sound asked for (0: the track's)
+            bool always_copies = true;
+            ReaderObj* reader = nullptr;           // not retained: the reader retains its outputs
+            std::shared_ptr<av::TrackDecoder> dec;
+            std::atomic<bool> ended{false};
+            std::atomic<uint32_t> served{0};
+            ~ReaderOutputObj() {
+                for (objc::ObjcObject* o : {track, settings}) {
+                    if (o) objc::release_object(o);
+                }
+            }
+        };
+        struct ReaderObj : objc::ObjcObject {
+            objc::ObjcObject* asset = nullptr;  // retained
+            std::mutex mu;                      // outputs, error, the range
+            std::vector<ReaderOutputObj*> outputs;
+            std::atomic<int64_t> status{0};     // AVAssetReaderStatus
+            int64_t start_us = 0, end_us = INT64_MAX;
+            objc::ObjcObject* error = nullptr;
+            ~ReaderObj() {
+                for (ReaderOutputObj* o : outputs) {
+                    if (o->dec) o->dec->cancel();
+                    o->reader = nullptr;
+                    objc::release_object(o);
+                }
+                if (asset) objc::release_object(asset);
+                if (error) objc::release_object(error);
+            }
+        };
+        objc::ObjcClass* reader_cls = objc::register_class("AVAssetReader", nsobj, sizeof(ReaderObj));
+        objc::ObjcClass* reader_output_cls = objc::register_class("AVAssetReaderOutput", nsobj);
+        objc::ObjcClass* track_output_cls = objc::register_class("AVAssetReaderTrackOutput", reader_output_cls, sizeof(ReaderOutputObj));
+        static auto sel = +[](const char* s) { return objc::register_selector(s); };
+        static auto retained = +[](objc::ObjcObject* x) -> objc::ObjcObject* {
+            if (x) objc::retain_object(x);
+            return x;
+        };
+        // A number in an output settings dictionary (an array of numbers: the first); false if the key is not there.
+        static auto setting = +[](void* dict, const char* key, double* out) -> bool {
+            if (!dict) return false;
+            void* k = cf_make_string(key);
+            void* v = objc::mlr_objc_msgSend(dict, sel("objectForKey:"), k);
+            if (k) objc::release_object(static_cast<objc::ObjcObject*>(k));
+            if (v && cf_kind_of(v) == CfKind::kArray) v = objc::mlr_objc_msgSend(v, sel("firstObject"));
+            if (!v) return false;
+            *out = reinterpret_cast<double (*)(void*, objc::SEL)>(&objc::mlr_objc_msgSend)(v, sel("doubleValue"));
+            return true;
+        };
+        static auto reader_fail = +[](ReaderObj* r, const std::string& why) {
+            void* desc = cf_make_string(why);
+            void* key = cf_make_string("NSLocalizedDescription");
+            void* info = objc::mlr_objc_msgSend(objc::lookup_class("NSDictionary"), sel("dictionaryWithObject:forKey:"), desc, key);
+            void* domain = cf_make_string("AVFoundationErrorDomain");
+            void* err = reinterpret_cast<void* (*)(void*, objc::SEL, void*, int64_t, void*)>(&objc::mlr_objc_msgSend)(
+                objc::lookup_class("NSError"), sel("errorWithDomain:code:userInfo:"), domain, -11800 /* AVErrorUnknown */, info);
+            for (void* o : {desc, key, domain}) {
+                if (o) objc::release_object(static_cast<objc::ObjcObject*>(o));
+            }
+            std::lock_guard<std::mutex> lk(r->mu);
+            if (err && !r->error) r->error = retained(static_cast<objc::ObjcObject*>(err));
+            r->status.store(3, std::memory_order_release);
+        };
+        static auto reader_init = +[](objc::ObjcObject* self, objc::ObjcObject* asset, void** err) -> void* {
+            if (err) *err = nullptr;
+            if (!self) return nullptr;
+            objc::ObjcClass* isa = self->isa;
+            auto* r = new (self) ReaderObj();
+            r->isa = isa;
+            objc::set_object_dtor(r, +[](objc::ObjcObject* o) { static_cast<ReaderObj*>(o)->~ReaderObj(); });
+            MediaObj* m = media_of(asset);
+            if (!m) {
+                MLR_LOGE(kTag, "AVAssetReader initWithAsset:%s: not an asset of this runtime: nil", asset ? asset->isa->name : "nil");
+                objc::release_object(r);
+                return nullptr;
+            }
+            ensure_loaded(m);
+            r->asset = retained(asset);
+            MLR_LOGI(kTag, "AVAssetReader for '%s' (%s)", m->where.path.c_str(), m->info.ok ? "readable" : m->info.error.c_str());
+            return r;
+        };
+        objc::register_method(reader_cls, "initWithAsset:error:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* asset, void** err) -> void* {
+            return reader_init(self, asset, err);
+        }));
+        objc::register_class_method(reader_cls, "assetReaderWithAsset:error:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, objc::ObjcObject* asset, void** err) -> void* {
+            return objc::autorelease_object(static_cast<objc::ObjcObject*>(reader_init(objc::alloc_object(c, sizeof(ReaderObj)), asset, err)));
+        }));
+        objc::register_method(reader_cls, "asset", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) -> void* { return r->asset; }));
+        objc::register_method(reader_cls, "status", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) -> int64_t {
+            return r->status.load(std::memory_order_acquire);
+        }));
+        objc::register_method(reader_cls, "error", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) -> void* {
+            std::lock_guard<std::mutex> lk(r->mu);
+            return r->error;
+        }));
+        objc::register_method(reader_cls, "outputs", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) -> void* {
+            void* arr = objc::mlr_objc_msgSend(objc::lookup_class("NSMutableArray"), sel("array"));
+            std::lock_guard<std::mutex> lk(r->mu);
+            for (ReaderOutputObj* o : r->outputs) objc::mlr_objc_msgSend(arr, sel("addObject:"), o);
+            return arr;
+        }));
+        objc::register_method(reader_cls, "canAddOutput:", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL, objc::ObjcObject* o) -> bool {
+            if (!o || o->isa != objc::lookup_class("AVAssetReaderTrackOutput") || r->status.load() != 0) return false;
+            auto* out = static_cast<ReaderOutputObj*>(o);
+            return out->reader == nullptr && out->track != nullptr;
+        }));
+        objc::register_method(reader_cls, "addOutput:", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL, objc::ObjcObject* o) {
+            if (!o || o->isa != objc::lookup_class("AVAssetReaderTrackOutput") || r->status.load() != 0) {
+                MLR_LOGE(kTag, "AVAssetReader addOutput:%s refused (status %lld)", o ? o->isa->name : "nil", static_cast<long long>(r->status.load()));
+                return;
+            }
+            auto* out = static_cast<ReaderOutputObj*>(o);
+            std::lock_guard<std::mutex> lk(r->mu);
+            if (out->reader) return;
+            out->reader = r;
+            r->outputs.push_back(static_cast<ReaderOutputObj*>(retained(out)));
+        }));
+        objc::register_method(reader_cls, "setTimeRange:", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL, const CMTimeRangeV* range) {
+            if (!range) return;
+            std::lock_guard<std::mutex> lk(r->mu);
+            r->start_us = std::max<int64_t>(0, us_from_cm(&range->start));
+            const CMTimeV& d = range->duration;
+            const bool to_end = !(d.flags & 1) || (d.flags & 0x4) || d.timescale <= 0;  // invalid or +infinity
+            r->end_us = to_end ? INT64_MAX : r->start_us + us_from_cm(&d);
+            MLR_LOGI(kTag, "AVAssetReader setTimeRange: %.3f s to %s", r->start_us / 1e6,
+                     to_end ? "the end" : std::to_string(r->end_us / 1e6).c_str());
+        }));
+        objc::register_method(reader_cls, "timeRange", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) -> CMTimeRangeV {
+            std::lock_guard<std::mutex> lk(r->mu);
+            MediaObj* m = media_of(r->asset);
+            const int64_t end = r->end_us == INT64_MAX ? (m ? m->info.duration_us : 0) : r->end_us;
+            return CMTimeRangeV{cm_from_us(r->start_us), cm_from_us(std::max<int64_t>(0, end - r->start_us))};
+        }));
+        objc::register_method(reader_cls, "startReading", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) -> bool {
+            if (r->status.load() != 0) return false;
+            MediaObj* m = media_of(r->asset);
+            std::vector<ReaderOutputObj*> outs;
+            int64_t start = 0, end = INT64_MAX;
+            {
+                std::lock_guard<std::mutex> lk(r->mu);
+                outs = r->outputs;
+                start = r->start_us;
+                end = r->end_us;
+            }
+            if (!m || !m->info.ok) {
+                reader_fail(r, std::string("the movie cannot be decoded here: ") + (m ? m->info.error : "no asset"));
+                return false;
+            }
+            for (ReaderOutputObj* o : outs) {
+                auto* t = static_cast<TrackObj*>(o->track);
+                auto dec = std::make_shared<av::TrackDecoder>(m->where, m->info, t->video, start, end, o->rate, o->channels);
+                std::string err;
+                if (!dec->open(&err)) {
+                    reader_fail(r, (t->video ? "video track: " : "sound track: ") + err);
+                    return false;
+                }
+                o->dec = std::move(dec);
+            }
+            r->status.store(1, std::memory_order_release);
+            MLR_LOGI(kTag, "AVAssetReader startReading: %zu output(s) from %.3f s", outs.size(), start / 1e6);
+            return true;
+        }));
+        objc::register_method(reader_cls, "cancelReading", reinterpret_cast<objc::IMP>(+[](ReaderObj* r, objc::SEL) {
+            std::lock_guard<std::mutex> lk(r->mu);
+            for (ReaderOutputObj* o : r->outputs) {
+                if (o->dec) o->dec->cancel();
+            }
+            const int64_t st = r->status.load();
+            if (st == 0 || st == 1) r->status.store(4, std::memory_order_release);
+        }));
+
+        static auto output_init = +[](objc::ObjcObject* self, objc::ObjcObject* track, objc::ObjcObject* settings) -> void* {
+            if (!self) return nullptr;
+            objc::ObjcClass* isa = self->isa;
+            auto* o = new (self) ReaderOutputObj();
+            o->isa = isa;
+            objc::set_object_dtor(o, +[](objc::ObjcObject* x) { static_cast<ReaderOutputObj*>(x)->~ReaderOutputObj(); });
+            if (!track || track->isa != objc::lookup_class("AVAssetTrack")) {
+                MLR_LOGE(kTag, "AVAssetReaderTrackOutput initWithTrack:%s: not a track of this runtime: nil", track ? track->isa->name : "nil");
+                objc::release_object(o);
+                return nullptr;
+            }
+            o->track = retained(track);
+            if (settings) o->settings = retained(settings);
+            auto* t = static_cast<TrackObj*>(track);
+            o->video = t->video;
+            double v = 0.0;
+            if (o->video) {
+                const uint32_t fmt = setting(settings, "PixelFormatType", &v) ? static_cast<uint32_t>(v) : 0u;
+                if (fmt == av::kPixelFormatI420 || fmt == av::kPixelFormatBgra || fmt == av::kPixelFormatNv12 || fmt == av::kPixelFormatNv12Full) {
+                    o->pixel_format = fmt == av::kPixelFormatNv12Full ? av::kPixelFormatNv12 : fmt;
+                } else {
+                    MLR_LOGE(kTag, "AVAssetReaderTrackOutput: pixel format 0x%08x is not made here (%s): BGRA", fmt,
+                             settings ? "asked for" : "no output settings, i.e. compressed samples");
+                    o->pixel_format = av::kPixelFormatBgra;
+                }
+                double w = 0.0, h = 0.0;
+                setting(settings, "Width", &w);
+                setting(settings, "Height", &h);
+                if ((w > 0.0 && static_cast<int>(w) != t->info.width) || (h > 0.0 && static_cast<int>(h) != t->info.height)) {
+                    MLR_LOGW(kTag, "AVAssetReaderTrackOutput: %dx%d asked for, pictures come at the movie's %dx%d", static_cast<int>(w),
+                             static_cast<int>(h), t->info.width, t->info.height);
+                }
+                MLR_LOGI(kTag, "AVAssetReaderTrackOutput (video): pixel format 0x%08x", o->pixel_format);
+            } else {
+                double id = 0.0, bits = 32.0, is_float = 1.0, non_interleaved = 0.0, big = 0.0;
+                setting(settings, "AVFormatIDKey", &id);
+                setting(settings, "AVLinearPCMBitDepthKey", &bits);
+                setting(settings, "AVLinearPCMIsFloatKey", &is_float);
+                setting(settings, "AVLinearPCMIsNonInterleaved", &non_interleaved);
+                setting(settings, "AVLinearPCMIsBigEndianKey", &big);
+                if (setting(settings, "AVSampleRateKey", &v)) o->rate = static_cast<int>(std::lround(v));
+                if (setting(settings, "AVNumberOfChannelsKey", &v)) o->channels = static_cast<int>(v);
+                if (static_cast<uint32_t>(id) != 0x6c70636du /* 'lpcm' */ || bits != 32.0 || is_float == 0.0 || non_interleaved != 0.0 || big != 0.0) {
+                    MLR_LOGE(kTag, "AVAssetReaderTrackOutput (sound): format 0x%08x, %g bits, float %g, non-interleaved %g, big-endian %g "
+                             "asked for; only 32-bit float interleaved little-endian PCM is made here",
+                             static_cast<uint32_t>(id), bits, is_float, non_interleaved, big);
+                }
+                MLR_LOGI(kTag, "AVAssetReaderTrackOutput (sound): float PCM, %d Hz, %d channel(s) asked for", o->rate, o->channels);
+            }
+            return o;
+        };
+        objc::register_method(track_output_cls, "initWithTrack:outputSettings:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* t, objc::ObjcObject* s) -> void* {
+            return output_init(self, t, s);
+        }));
+        objc::register_class_method(track_output_cls, "assetReaderTrackOutputWithTrack:outputSettings:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, objc::ObjcObject* t, objc::ObjcObject* s) -> void* {
+            return objc::autorelease_object(static_cast<objc::ObjcObject*>(output_init(objc::alloc_object(c, sizeof(ReaderOutputObj)), t, s)));
+        }));
+        objc::register_method(track_output_cls, "track", reinterpret_cast<objc::IMP>(+[](ReaderOutputObj* o, objc::SEL) -> void* { return o->track; }));
+        objc::register_method(track_output_cls, "outputSettings", reinterpret_cast<objc::IMP>(+[](ReaderOutputObj* o, objc::SEL) -> void* { return o->settings; }));
+        objc::register_method(track_output_cls, "mediaType", reinterpret_cast<objc::IMP>(+[](ReaderOutputObj* o, objc::SEL) -> void* {
+            return objc::autorelease_object(static_cast<objc::ObjcObject*>(cf_make_string(o->video ? "vide" : "soun")));
+        }));
+        objc::register_method(track_output_cls, "setAlwaysCopiesSampleData:", reinterpret_cast<objc::IMP>(+[](ReaderOutputObj* o, objc::SEL, bool b) { o->always_copies = b; }));
+        objc::register_method(track_output_cls, "alwaysCopiesSampleData", reinterpret_cast<objc::IMP>(+[](ReaderOutputObj* o, objc::SEL) -> bool { return o->always_copies; }));
+        objc::register_method(track_output_cls, "supportsRandomAccess", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return false; }));
+        objc::register_method(track_output_cls, "setSupportsRandomAccess:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, bool b) {
+            if (b) MLR_LOGW(kTag, "AVAssetReaderTrackOutput setSupportsRandomAccess:YES: not supported (resetForReadingTimeRanges: is not)");
+        }));
+        objc::register_method(track_output_cls, "copyNextSampleBuffer", reinterpret_cast<objc::IMP>(+[](ReaderOutputObj* o, objc::SEL) -> void* {
+            ReaderObj* r = o->reader;
+            if (!r || r->status.load(std::memory_order_acquire) != 1 || !o->dec || o->ended.load()) return nullptr;
+            void* sample = nullptr;
+            int got = 0;
+            if (o->video) {
+                std::shared_ptr<av::VideoFrame> f;
+                got = o->dec->next_video(&f);
+                if (got == 1) {
+                    const int64_t pts = f->pts_us;
+                    sample = av::make_video_sample(av::make_pixel_buffer(std::move(f), o->pixel_format), pts, o->dec->frame_us());
+                }
+            } else {
+                std::vector<float> pcm;
+                int64_t pts = 0;
+                got = o->dec->next_audio(&pcm, &pts);
+                if (got == 1) sample = av::make_audio_sample(std::move(pcm), o->dec->out_channels(), o->dec->out_rate(), pts);
+            }
+            if (got == 1 && sample) {
+                if (o->served.fetch_add(1, std::memory_order_relaxed) == 0) {
+                    MLR_LOGI(kTag, "AVAssetReaderTrackOutput (%s): first sample buffer", o->video ? "video" : "sound");
+                }
+                return sample;
+            }
+            if (got < 0 && r->status.load() == 1) {
+                reader_fail(r, std::string(o->video ? "video" : "sound") + " decoding failed: " + o->dec->error());
+                return nullptr;
+            }
+            o->ended.store(true);
+            std::lock_guard<std::mutex> lk(r->mu);
+            bool all = true;
+            for (ReaderOutputObj* x : r->outputs) all = all && x->ended.load();
+            int64_t reading = 1;
+            if (all) r->status.compare_exchange_strong(reading, 2);
+            return nullptr;
         }));
     }
     // +[NSMenu setMenuBarVisible:] (fullscreen setup): there is no menu bar on Android.

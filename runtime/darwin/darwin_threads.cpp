@@ -1,5 +1,6 @@
 #include "darwin_abi.hpp"
 #include "darwin_sync.hpp"
+#include "guest_pthread.hpp"
 #include "thread_policy.hpp"
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
@@ -9,6 +10,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -407,6 +409,8 @@ extern "C" int darwin_pthread_attr_getdetachstate(const DarwinPthreadAttr* attr,
 // pthread_getname_np(thread, buf, len): Darwin truncates to len; Bionic refuses a buffer under 16 bytes (ERANGE).
 extern "C" int darwin_pthread_getname_np(pthread_t thr, char* buf, size_t len) {
     if (!buf || len == 0) return kDarwinEINVAL;
+    thr = guest_to_host(thr);
+    if (!thr) return kDarwinESRCH;
     char name[16] = {};
     const int r = pthread_getname_np(thr, name, sizeof(name));
     if (r != 0) return linux_errno_to_darwin(r);
@@ -1023,6 +1027,7 @@ extern "C" void darwin_qos_forget_attr(const DarwinPthreadAttr* attr) {
 // pthread_get_qos_class_np(thread, *qos, *relpri): the class the thread last set, QOS_CLASS_DEFAULT for one that never
 // did, QOS_CLASS_USER_INTERACTIVE for the game's main thread (as macOS starts it).
 extern "C" int darwin_pthread_get_qos_class_np(pthread_t thr, int* qos, int* rel) {
+    thr = guest_to_host(thr);  // a gone thread (0) answers as the calling one: a class, never a crash
     const pid_t tid = (thr == 0 || pthread_equal(thr, pthread_self())) ? gettid() : pthread_gettid_np(thr);
     int q = tid == g_qos_main_tid ? 0x21 : 0x15, r = 0;
     {
@@ -1044,12 +1049,288 @@ extern "C" int darwin_qos_class_self() {
     return q;
 }
 
+// --- The game's pthread_t ---------------------------------------------------------------------------------------------
+// The game's pthread_t is not Bionic's. Darwin's struct _opaque_pthread_t begins with __sig and __cleanup_stack, and
+// pthread_cleanup_push / _pop are macros: the game's own code reads and writes pthread_self()->__cleanup_stack (offset
+// 8). In Bionic's pthread_internal_t that word is `prev`, the link of the process's thread list. 0.3.36 (Paralives,
+// log 20261212_175047): Boehm's GC_inner_start_routine keeps a handler pushed for the whole life of every Mono thread,
+// a thread that ended with pthread_exit left its handler in `prev`, the join that removed it from the list did not move
+// the list head (a non-NULL `prev` reads "not the head"), and the next pthread_create wrote into the unmapped thread:
+// SIGSEGV in Bionic's pthread_create while a world was loading.
+//
+// Every thread the game sees gets a handle of its own instead: a small block laid out like the start of Darwin's
+// pthread_t, holding the host pthread_t. Handles live in one reserved range (a handle is recognised by its address,
+// without a lock) and are recycled only after 1024 others have been released, so a stale handle the game still holds
+// is refused (ESRCH) instead of reaching Bionic, which aborts on a pthread_t of a thread that is gone.
+namespace {
+struct GuestThread {
+    int64_t sig;                     // Darwin's _PTHREAD_SIG
+    void* cleanup_stack;             // struct __darwin_pthread_handler_rec* (the game's own code reads / writes it)
+    std::atomic<pthread_t> host;     // 0 once the thread is gone
+    int state;                       // kRunning / kEnded / kGone (g_handle_mtx)
+    bool created_here;               // by darwin_pthread_create (joinable unless detached)
+    bool detached;
+};
+struct DarwinHandlerRec {  // struct __darwin_pthread_handler_rec
+    void (*routine)(void*);
+    void* arg;
+    DarwinHandlerRec* next;
+};
+constexpr int64_t kGuestThreadSig = 0x54485244;  // _PTHREAD_SIG ("THRD")
+constexpr int kRunning = 0, kEnded = 1, kGone = 2;
+constexpr size_t kHandleBytes = 256;              // the start of Darwin's 8 KiB struct; the rest reads as zeros
+constexpr size_t kMaxHandles = size_t{1} << 16;
+constexpr size_t kQuarantine = 1024;
+
+std::atomic<uint8_t*> g_handle_base{nullptr};
+std::atomic<size_t> g_handle_used{0};  // handles carved out so far
+std::mutex g_handle_mtx;               // states, the map, the free list
+std::unordered_map<pthread_t, GuestThread*>* g_handle_by_host = new std::unordered_map<pthread_t, GuestThread*>;
+std::vector<GuestThread*>* g_released = new std::vector<GuestThread*>;  // FIFO (oldest first)
+size_t g_released_head = 0;
+thread_local GuestThread* t_self = nullptr;
+
+GuestThread* as_handle(pthread_t t) {
+    uint8_t* base = g_handle_base.load(std::memory_order_acquire);
+    const auto p = reinterpret_cast<uint8_t*>(t);
+    if (!base || p < base) return nullptr;
+    const size_t off = static_cast<size_t>(p - base);
+    if (off >= g_handle_used.load(std::memory_order_acquire) * kHandleBytes || off % kHandleBytes != 0) return nullptr;
+    return reinterpret_cast<GuestThread*>(p);
+}
+
+// A zeroed handle (g_handle_mtx held); nullptr when all are in use (the game then gets the host's pthread_t).
+GuestThread* new_handle_locked() {
+    GuestThread* h = nullptr;
+    if (g_released->size() - g_released_head > kQuarantine) {
+        h = (*g_released)[g_released_head++];
+        if (g_released_head > 4096 && g_released_head * 2 > g_released->size()) {
+            g_released->erase(g_released->begin(), g_released->begin() + static_cast<std::ptrdiff_t>(g_released_head));
+            g_released_head = 0;
+        }
+    } else {
+        uint8_t* base = g_handle_base.load(std::memory_order_relaxed);
+        if (!base) {
+            void* p = mmap(nullptr, kMaxHandles * kHandleBytes, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (p == MAP_FAILED) {
+                MLR_LOGE("MLR_THR", "pthread handles: no memory for the table (errno %d): the game gets Bionic's pthread_t", errno);
+                return nullptr;
+            }
+            base = static_cast<uint8_t*>(p);
+            g_handle_base.store(base, std::memory_order_release);
+        }
+        const size_t n = g_handle_used.load(std::memory_order_relaxed);
+        if (n >= kMaxHandles) {
+            static bool s_logged = false;
+            if (!s_logged) MLR_LOGE("MLR_THR", "pthread handles: all %zu in use: new threads get Bionic's pthread_t", kMaxHandles);
+            s_logged = true;
+            return nullptr;
+        }
+        h = reinterpret_cast<GuestThread*>(base + n * kHandleBytes);
+        g_handle_used.store(n + 1, std::memory_order_release);
+    }
+    std::memset(static_cast<void*>(h), 0, kHandleBytes);
+    h->sig = kGuestThreadSig;
+    return h;
+}
+
+void release_locked(GuestThread* h) {
+    if (h->state == kGone) return;
+    h->state = kGone;
+    const pthread_t host = h->host.exchange(0, std::memory_order_acq_rel);
+    if (host) {
+        auto it = g_handle_by_host->find(host);
+        if (it != g_handle_by_host->end() && it->second == h) g_handle_by_host->erase(it);
+    }
+    g_released->push_back(h);
+}
+
+// The thread's end (its thread_local destructors): a joinable thread made here waits for its join. t_self stays: the
+// game's key destructors run after this (Bionic: thread_local destructors first) and their pthread_self must still
+// answer the same handle (Mono and Boehm compare it with what they stored); a released handle is reused only after
+// 1024 others.
+struct ThreadEndGuard {
+    ~ThreadEndGuard() {
+        GuestThread* h = t_self;
+        if (!h) return;
+        std::lock_guard lock(g_handle_mtx);
+        if (h->state != kRunning) return;
+        if (h->created_here && !h->detached) {
+            h->state = kEnded;
+        } else {
+            release_locked(h);
+        }
+    }
+};
+thread_local ThreadEndGuard t_end_guard;
+
+void adopt_self(GuestThread* h) {
+    t_self = h;
+    ThreadEndGuard* volatile guard = &t_end_guard;  // odr-use: constructed now, destroyed at this thread's end
+    (void)guard;
+}
+
+struct GuestStart {
+    GuestThread* handle;
+    void* (*fn)(void*);
+    void* arg;
+};
+void* guest_start(void* p) {
+    const GuestStart s = *static_cast<GuestStart*>(p);
+    delete static_cast<GuestStart*>(p);
+    const pthread_t me = pthread_self();
+    {
+        std::lock_guard lock(g_handle_mtx);
+        s.handle->host.store(me, std::memory_order_release);  // the creator stores it too, after pthread_create returns
+        (*g_handle_by_host)[me] = s.handle;
+    }
+    adopt_self(s.handle);
+    return s.fn(s.arg);
+}
+}  // namespace
+
+pthread_t guest_pthread_self() {
+    if (GuestThread* h = t_self) return reinterpret_cast<pthread_t>(h);
+    const pthread_t me = pthread_self();
+    GuestThread* h = nullptr;
+    {
+        std::lock_guard lock(g_handle_mtx);
+        auto it = g_handle_by_host->find(me);
+        if (it != g_handle_by_host->end()) {
+            h = it->second;
+        } else {
+            h = new_handle_locked();
+            if (!h) return me;
+            h->host.store(me, std::memory_order_release);
+            (*g_handle_by_host)[me] = h;
+        }
+    }
+    adopt_self(h);
+    return reinterpret_cast<pthread_t>(h);
+}
+
+pthread_t guest_to_host(pthread_t t) {
+    GuestThread* h = as_handle(t);
+    return h ? h->host.load(std::memory_order_acquire) : t;
+}
+
+pthread_t guest_of_host(pthread_t host) {
+    if (!host) return 0;
+    if (pthread_equal(host, pthread_self())) return guest_pthread_self();
+    std::lock_guard lock(g_handle_mtx);
+    auto it = g_handle_by_host->find(host);
+    if (it != g_handle_by_host->end()) return reinterpret_cast<pthread_t>(it->second);
+    GuestThread* h = new_handle_locked();  // the thread takes it over on its first pthread_self
+    if (!h) return host;
+    h->host.store(host, std::memory_order_release);
+    (*g_handle_by_host)[host] = h;
+    return reinterpret_cast<pthread_t>(h);
+}
+
+extern "C" pthread_t darwin_pthread_self() { return guest_pthread_self(); }
+
+extern "C" int darwin_pthread_equal(pthread_t a, pthread_t b) {
+    if (a == b) return 1;
+    const pthread_t ha = guest_to_host(a);
+    return ha != 0 && pthread_equal(ha, guest_to_host(b)) ? 1 : 0;
+}
+
+// pthread_exit runs the cleanup handlers the game pushed (Darwin's list, last pushed first), as macOS does; Bionic's
+// own pthread_exit knows only its own list.
+extern "C" void darwin_pthread_exit(void* value) {
+    if (GuestThread* h = t_self) {
+        while (auto* rec = static_cast<DarwinHandlerRec*>(h->cleanup_stack)) {
+            h->cleanup_stack = rec->next;
+            if (rec->routine) rec->routine(rec->arg);
+        }
+    }
+    pthread_exit(value);
+}
+
+extern "C" int darwin_pthread_join_handle(pthread_t th, void** ret) {
+    GuestThread* h = as_handle(th);
+    const pthread_t host = h ? h->host.load(std::memory_order_acquire) : th;
+    if (!host) return kDarwinESRCH;
+    if (pthread_equal(host, pthread_self())) return kDarwinEDEADLK;
+    const int r = pthread_join(host, ret);
+    if (r == 0 && h) {
+        std::lock_guard lock(g_handle_mtx);
+        release_locked(h);
+    }
+    return linux_errno_to_darwin(r);
+}
+
+extern "C" int darwin_pthread_detach_handle(pthread_t th) {
+    GuestThread* h = as_handle(th);
+    const pthread_t host = h ? h->host.load(std::memory_order_acquire) : th;
+    if (!host) return kDarwinESRCH;
+    if (!h) return linux_errno_to_darwin(pthread_detach(host));
+    std::lock_guard lock(g_handle_mtx);  // against the thread's end deciding at the same moment
+    const int r = pthread_detach(host);
+    if (r == 0) {
+        h->detached = true;
+        if (h->state == kEnded) release_locked(h);
+    }
+    return linux_errno_to_darwin(r);
+}
+
+int pthread_create_host(pthread_t*, const DarwinPthreadAttr*, void* (*)(void*), void*, void* shown_start);
+
 extern "C" int darwin_pthread_create(
     pthread_t* thread,
     const DarwinPthreadAttr* attr,
-    void* (*start_routine)(void*),
-    void* arg) {
+    void* (*start_routine_in)(void*),
+    void* arg_in) {
     log_thread_policy_once();
+    // The game's handle for the new thread (see "The game's pthread_t" above): the thread adopts it before the game's
+    // start routine runs, so its pthread_self equals what the creator gets.
+    GuestThread* handle = nullptr;
+    {
+        std::lock_guard lock(g_handle_mtx);
+        handle = new_handle_locked();
+    }
+    void* (*start_routine)(void*) = start_routine_in;
+    void* arg = arg_in;
+    if (handle) {
+        handle->created_here = true;
+        if (attr && attr->sig == kReadySig) {
+            int ds = PTHREAD_CREATE_JOINABLE;
+            pthread_attr_getdetachstate(reinterpret_cast<const pthread_attr_t*>(attr->opaque), &ds);
+            handle->detached = ds == PTHREAD_CREATE_DETACHED;
+        }
+        start_routine = &guest_start;
+        arg = new GuestStart{handle, start_routine_in, arg_in};
+    }
+    pthread_t host_thread = 0;
+    const int rc_out = pthread_create_host(&host_thread, attr, start_routine, arg,
+                                                 reinterpret_cast<void*>(start_routine_in));
+    if (rc_out != 0) {
+        if (handle) {
+            delete static_cast<GuestStart*>(arg);
+            std::lock_guard lock(g_handle_mtx);
+            release_locked(handle);
+        }
+        return rc_out;
+    }
+    if (handle) {
+        std::lock_guard lock(g_handle_mtx);
+        if (handle->state == kRunning) {
+            handle->host.store(host_thread, std::memory_order_release);
+            (*g_handle_by_host)[host_thread] = handle;
+        }
+    }
+    if (thread) *thread = handle ? reinterpret_cast<pthread_t>(handle) : host_thread;
+    return 0;
+}
+
+// Bionic's pthread_create with Darwin's attributes; `shown_start` is the game's start routine, for the log.
+int pthread_create_host(
+    pthread_t* thread,
+    const DarwinPthreadAttr* attr,
+    void* (*start_routine)(void*),
+    void* arg,
+    void* shown_start) {
     const pthread_attr_t* nattr =
         (attr && attr->sig == kReadySig) ? reinterpret_cast<const pthread_attr_t*>(attr->opaque) : nullptr;
     // D4b: a new thread inherits its creator's CPU mask. GameThread asks for QoS user-interactive before it starts
@@ -1101,7 +1382,7 @@ extern "C" int darwin_pthread_create(
 #if defined(__aarch64__)
     __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
 #endif
-    MLR_LOGI("MLR_THR", "pthread_create(start=%p) -> rc=%d (creator fpcr=0x%llx)", reinterpret_cast<void*>(start_routine),
+    MLR_LOGI("MLR_THR", "pthread_create(start=%p) -> rc=%d (creator fpcr=0x%llx)", shown_start,
              rc, static_cast<unsigned long long>(fpcr));
     return linux_errno_to_darwin(rc);
 }
@@ -1170,6 +1451,7 @@ extern "C" int darwin_pthread_set_qos_class_self_np(int qos_class, int relative_
 }
 
 extern "C" uint32_t darwin_pthread_mach_thread_np(pthread_t thr) {
+    thr = guest_to_host(thr);
     return static_cast<uint32_t>(static_cast<uintptr_t>(thr) & 0xFFFFFFFFu);
 }
 

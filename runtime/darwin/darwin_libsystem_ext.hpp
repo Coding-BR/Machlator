@@ -60,6 +60,18 @@ using ExecPrepareFn = int (*)(const std::string& path, std::vector<std::string> 
                               bool has_env);
 void set_exec_handler(ExecPrepareFn prepare, void (*commit)());
 
+// posix_spawn and the like, and `open <app>`: another macOS program started beside the calling one. Android cannot run
+// a second Mac program in this process while the first one runs, so the runner takes it as "start this program when the
+// calling one has ended" (a game that quits and starts another build of itself: The Long Dark's WINTERMUTE episodes,
+// 2026-12-12). `spawn` gets the program's Android path and its arguments (argv[0] first) and answers a Darwin errno or 0.
+using SpawnFn = int (*)(const std::string& path, const std::vector<std::string>& argv);
+void set_spawn_handler(SpawnFn spawn);
+
+// The one place every way of starting a program beside this one ends in (posix_spawn, posix_spawnp, system("open ...")):
+// `path` as the game gave it (a Mac path, or a bare name to look up in PATH when `search` is set). Answers a Darwin errno
+// or 0, with *pid set to a number of its own then.
+int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller);
+
 }  // namespace machlator::darwin
 
 // Darwin ucontext functions (arm64 assembly and their C parts), exported for tests. The game's makecontext is
