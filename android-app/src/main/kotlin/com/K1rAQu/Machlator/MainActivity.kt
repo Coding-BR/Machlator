@@ -94,17 +94,23 @@ class MainActivity : Activity() {
     private lateinit var game: GameEntry
     private fun gameExe(): File = File(game.exePath)
 
-    /** True if the game bundles a Steam API library (steam_api.bundle, libsteam_api.dylib) or steam_appid.txt. */
+    /** True if the game bundles the Steam API: detected by [MacBundles.inspect], known from the store, or found on disk. */
     private fun hasSteamApi(): Boolean {
         if (!::game.isInitialized) return false
+        if (game.store == "Steam" || game.installedBy == "steam") return true
         val contents = File(game.appDir, "Contents")
         if (File(contents, "MacOS/steam_appid.txt").exists()) return true
         if (File(contents, "Game/steam_appid.txt").exists()) return true
-        for (dir in listOf(File(contents, "PlugIns"), File(contents, "Frameworks"), File(contents, "MacOS"))) {
-            dir.listFiles()?.any { f ->
-                val n = f.name.lowercase(Locale.ROOT)
-                n == "steam_api.bundle" || (n.contains("steam_api") && n.endsWith(".dylib"))
-            }?.let { if (it) return true }
+        fun hasSteamLib(dir: File) = dir.listFiles()?.any {
+            val n = it.name.lowercase(Locale.ROOT)
+            n == "steam_api.bundle" || n == "libsteam_api.dylib"
+        } == true
+        for (d in listOf("PlugIns", "Frameworks", "MacOS")) if (hasSteamLib(File(contents, d))) return true
+        val game = File(contents, "Game")
+        if (game.isDirectory) for (inner in game.listFiles().orEmpty()) {
+            if (!inner.name.endsWith(".app")) continue
+            val ic = File(inner, "Contents")
+            for (d in listOf("PlugIns", "Frameworks", "MacOS")) if (hasSteamLib(File(ic, d))) return true
         }
         return false
     }
