@@ -4625,6 +4625,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ISteamApps_GetCurrentGameLanguage", &ue4_steam_drm_lang);
     reg(st, "_SteamAPI_ISteamApps_BIsSubscribed", &ue4_steam_drm_true_v);
     reg(st, "_SteamAPI_ISteamApps_BIsSubscribedApp", &ue4_steam_drm_true_v);
+    reg(st, "_SteamAPI_ISteamApps_GetDLCCount", &ue4_steam_drm_zero_v);
     reg(st, "_SteamAPI_ISteamUtils_GetAppID", &ue4_steam_drm_zero_v);
     reg(st, "_SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck", &ue4_steam_drm_false_v);
     reg(st, "_SteamAPI_ISteamUserStats_GetStat", &ue4_steam_drm_false_v);
@@ -4635,6 +4636,12 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ISteamRemoteStorage_FileWrite", &ue4_steam_drm_false_v);
     reg(st, "_SteamAPI_ISteamRemoteStorage_FileRead", &ue4_steam_drm_zero_vi);
     reg(st, "_SteamAPI_ISteamRemoteStorage_FileExists", &ue4_steam_drm_false_v);
+    // Cloud off (local saves): SteamCloud.IsEnabled -> FileHelpers.CloudStorageSupportedAndEnabled decides the save path
+    // in PlatformInitializer.InitializeSaveDataStorage(); an unresolved accessor there aborted platform init (black screen).
+    reg(st, "_SteamAPI_ISteamRemoteStorage_IsCloudEnabledForAccount", &ue4_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_IsCloudEnabledForApp", &ue4_steam_drm_false_v);
+    // SteamManager.Awake() calls this right after init; offline -> availability "unknown" (0), no auth attempted.
+    reg(st, "_SteamAPI_ISteamNetworkingSockets_InitAuthentication", &ue4_steam_drm_zero_v);
     }
 
     // --- Run loops and threads --------------------------------------------------------------------------------------
