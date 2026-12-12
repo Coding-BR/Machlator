@@ -213,6 +213,7 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
      * under the running bar; more = a choice to make, the first one the main choice (the bar goes).
      */
     fun signIn(stage: String, detail: String, hint: String = "", choices: List<Pair<String, () -> Unit>> = emptyList()) {
+        if (closing) return
         stageText.text = stage
         detailText.text = detail
         hintText.text = hint
@@ -223,11 +224,13 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
 
     /** The line under the sign-in's title while it waits (the host's stage and the seconds); the buttons stay. */
     fun signInDetail(detail: String) {
+        if (closing) return
         detailText.text = detail
     }
 
     /** The store's step is done: the buttons go, the runtime's stages follow on the same lines. */
     fun signedIn() {
+        if (closing) return
         showChoices(emptyList())
         bar.visibility = VISIBLE
     }
@@ -264,6 +267,7 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
      * the game, 4 the game starts, else starting); [done] of [total] for the stages that count; [secs] since start.
      */
     fun set(stage: Int, done: Int, total: Int, secs: Long, heat: Int = 0) {
+        if (closing) return
         val counted = (stage == 1 || stage == 2) && total > 0
         stageText.text = when (stage) {
             1 -> tr("Preparing shaders", "Подготовка шейдеров", "Підготовка шейдерів")
@@ -298,8 +302,35 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
 
     /** The game has presented its first frame: fade out and stay gone. */
     fun finish() {
-        if (visibility != VISIBLE) return
+        if (visibility != VISIBLE || closing) return
         isClickable = false
-        animate().alpha(0f).setDuration(350L).withEndAction { visibility = GONE }.start()
+        animate().alpha(0f).setDuration(350L).withEndAction { if (!closing) visibility = GONE }.start()
+    }
+
+    /** [closing] was called: the picture stays until the process ends, whatever else asks to change it. */
+    var closing = false
+        private set
+
+    /**
+     * The player quits the game: the same picture comes back over the game and takes every touch until the process
+     * ends (user, 2026-12-13: the way out showed one quiet line, the panel stayed open under the finger and "Exit"
+     * could be pressed again and again). [detail]: what is being done meanwhile; [hint]: the quiet line under it.
+     */
+    fun closing(detail: String, hint: String = "") {
+        closing = true
+        animate().cancel()
+        stageText.text = tr("Closing the game", "Закрытие игры", "Закриття гри")
+        detailText.text = detail
+        hintText.text = hint
+        showChoices(emptyList())
+        bar.visibility = VISIBLE
+        bar.still = false
+        bar.fraction = -1f
+        isClickable = true
+        if (visibility != VISIBLE) {
+            alpha = 0f
+            visibility = VISIBLE
+        }
+        animate().alpha(1f).setDuration(160L).start()
     }
 }

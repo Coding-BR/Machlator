@@ -357,6 +357,14 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
     /** True when a stop means "throw the download away": [run] then ends at once instead of finishing the chunks under way. */
     @Volatile var hurry: () -> Boolean = { false }
 
+    /**
+     * Whether the destination is written as a removable drive, which is slower than the network (see downloadMissing):
+     * null = told by its path ([StoragePaths.removable]). The PC test sets it, having no such path.
+     */
+    @Volatile var removableDrive: Boolean? = null
+    /** On a removable drive: how many bytes may be written and not yet forced to it before the workers wait. */
+    @Volatile var unsyncedMax: Long = UNSYNCED_MAX
+
     fun run(plan: Plan, threads: Int, progress: (Long, Long, Int) -> Unit, stop: () -> Boolean): Outcome {
         if (source.servers < 1) throw IllegalStateException("no content server")
         // An unplugged drive looks like a folder whose files are all gone: what the journal knows of them must stay.
@@ -532,6 +540,18 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         val room = Room(memory)
         val outOfMemory = AtomicInteger(0)   // in a row
         val unreachable = java.util.concurrent.atomic.AtomicBoolean(false)
+        // A drive that can be taken out (a USB drive, a memory card) is as a rule slower than the network, and what
+        // is written to it first lands in the phone's memory: with nothing holding the workers back, gigabytes waited
+        // there to be written. The bar then ran ahead of the drive, and the force to disk in [commit] took minutes, in
+        // which the numbers stood still and a pause or a cancel was not heard, since both wait for that force (user,
+        // 2026-12-10 and 2026-12-13). On such a drive the workers wait while more than [UNSYNCED_MAX] bytes are
+        // written and not yet forced, and the force comes more often: each one is then short, the bar shows what the
+        // drive really holds, and a pause takes a moment. The phone's own storage is written as before.
+        val slowDrive = removableDrive ?: StoragePaths.removable(plan.dest.path)
+        val aheadMax = unsyncedMax
+        val commitMs = if (slowDrive) COMMIT_SLOW_MS else COMMIT_MS
+        val unsynced = AtomicLong(0L)
+        if (slowDrive) log("download: ${plan.dest} is on a removable drive: at most ${aheadMax shr 20} MiB written ahead of the force to disk")
 
         fun channel(fi: Int): FileChannel = channels.computeIfAbsent(fi) { RandomAccessFile(File(plan.dest, plan.files[fi].path), "rw").channel }
         // Data first, then the journal: a chunk is recorded only after the file that holds it was forced to disk.
@@ -543,6 +563,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 closing = ArrayList(toClose); toClose.clear()
             }
             if (batch.isEmpty() && closing.isEmpty()) return
+            val began = System.nanoTime()
             for (fi in batch.map { (it ushr 32).toInt() }.toSet()) channels[fi]?.force(false)
             if (batch.isNotEmpty()) {
                 java.io.FileOutputStream(jf, true).use { out ->
@@ -550,6 +571,12 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                     out.fd.sync()
                 }
                 journal.chunks += batch
+                val bytes = batch.sumOf { plan.files[(it ushr 32).toInt()].chunks[(it and 0xFFFFFFFFL).toInt()].size.toLong() }
+                unsynced.addAndGet(-bytes)
+                // A force that takes long is the drive (or its file system) being slow: said in the log, so that a
+                // report of a download that crawls shows where the time went.
+                val ms = (System.nanoTime() - began) / 1_000_000
+                if (ms >= SLOW_FORCE_MS) log("download: forcing ${bytes shr 10} KiB of ${batch.size} chunks to disk took $ms ms")
             }
             for (fi in closing) channels.remove(fi)?.close()
         }
@@ -668,6 +695,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 return
             }
             onDisk.addAndGet(buf.size.toLong())
+            unsynced.addAndGet(buf.size.toLong())
             written.incrementAndGet()
             lastSuccess.set(System.nanoTime())
             failStreak.set(0)
@@ -692,6 +720,15 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                         continue
                     }
                     val size = plan.files[t.fi].chunks[t.ci].size.toLong()
+                    // A removable drive that is behind: no more is fetched until what is written has reached it.
+                    var held = false
+                    while (slowDrive && unsynced.get() > aheadMax && failure.get() == null && !stop() && !unreachable.get()) {
+                        held = true
+                        Thread.sleep(50)
+                    }
+                    if (held) lastSuccess.set(System.nanoTime())  // the wait was for the drive, not for a server
+                    // The run is ending (a stop, a failure): the chunk stays out of the journal and is asked for next time.
+                    if (failure.get() != null || stop() || unreachable.get()) continue
                     if (!room.take(size) { failure.get() != null || stop() || unreachable.get() }) continue
                     try { one(t, sha) } finally { room.give(size) }
                 }
@@ -699,7 +736,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         }
         pool.shutdown()
         try {
-            while (!pool.awaitTermination(if (hurried) 200L else COMMIT_MS, TimeUnit.MILLISECONDS)) {
+            while (!pool.awaitTermination(if (hurried) 200L else commitMs, TimeUnit.MILLISECONDS)) {
                 // A download that is being thrown away does not wait for the chunks on their way (each may take up to
                 // two minutes on a stalled connection): their threads are interrupted.
                 if (!hurried && hurry()) {
@@ -805,6 +842,11 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         const val PHASE_ADOPT = 2
         const val MARGIN = 256L shl 20
         const val COMMIT_MS = 2000L
+        /** On a removable drive: how often what was written is forced to it, and how much may wait for that. */
+        const val COMMIT_SLOW_MS = 250L
+        const val UNSYNCED_MAX = 64L shl 20
+        /** A force to disk that took this long is written to the log. */
+        const val SLOW_FORCE_MS = 3000L
         /** Workers asking one server at the same time: 8 workers over Steam's ~20 servers rarely meet this. */
         const val PER_SERVER = 2
         const val BACKOFF_FIRST_MS = 5_000L

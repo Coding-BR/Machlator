@@ -344,9 +344,12 @@ object MacBundles {
      * nested in it (Contents/MacOS, Helpers, Resources, Frameworks, SharedSupport). The one Info.plist names comes
      * first, tools last. One entry (or none) means there is nothing to choose.
      */
-    fun launchTargets(app: File): List<LaunchTarget> {
+    fun launchTargets(app: File, knownMain: File? = null): List<LaunchTarget> {
         val contents = child(app, "Contents") ?: return emptyList()
-        val mainExe = inspect(app)?.executable?.absoluteFile
+        // [knownMain]: the bundle's main executable when the caller already has it (the library's entry). Without it
+        // the bundle is inspected again, which for an Unreal game reads the whole executable for its engine version
+        // (about a second for 200 MiB): the game's page did that on the UI thread each time it opened, up to 0.3.49.
+        val mainExe = (knownMain?.takeIf { it.isFile } ?: inspect(app)?.executable)?.absoluteFile
         // A launcher that only starts the game's executable (exec) is not offered: the executable is, directly.
         val guideLauncher = (gameGuideLauncher(app) ?: stubLauncher(app))?.absoluteFile
         val out = LinkedHashMap<String, LaunchTarget>()

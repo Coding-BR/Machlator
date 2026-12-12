@@ -118,6 +118,10 @@ the same key; if Android refuses to update (a build from somewhere else), back u
 Each start writes a log named `machlator_<date>.log` into the `logs` folder next to the game. The game's screen in the
 launcher (the **Logs** tab) shows the latest log and can share it.
 
+The launcher keeps a log of its own, `store_<date>.log`: the stores, downloads and installations, the drives it found.
+**Settings → Logs** shares it, saves it as a file or copies its end. Attach that one for a problem with a download, a
+store or a USB drive.
+
 To report a bug, open an [issue](../../issues/new/choose) and attach:
 
 - the game, its version and where it came from (store, `.dmg`, folder);

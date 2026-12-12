@@ -55,6 +55,9 @@ class LibraryActivity : Activity() {
         private const val REQ_PICK_LSFG = 2004
         private const val REQ_PICK_DMG = 2005
         private const val REQ_PICK_INSTALL_DIR = 2006
+        private const val REQ_EXPORT_LAUNCHER_LOG = 2007
+        /** How often the removable drives that hold games are looked at while the library is on screen (driveWatch). */
+        private const val DRIVE_WATCH_MS = 2500L
         private const val KEY_LIBRARY_LIST = "library_list"
         private const val KEY_WELCOME_DONE = "welcome_done"
         /** The project's home: source code, releases, bug reports (the About card links to it). */
@@ -63,6 +66,8 @@ class LibraryActivity : Activity() {
 
     private lateinit var ui: UiKit
     private lateinit var dmgUi: DmgInstallUi
+    /** The launcher's own log in the Settings page: shared, saved or copied from there. */
+    private lateinit var launcherLog: LauncherLogUi
     /** Folders of the games roots holding a game the library does not list; looked for on each return. */
     private var leftovers: List<GameRemoval.Leftover> = emptyList()
     /** Who asked for a folder through the system picker (an installation, or the default-folder setting). */
@@ -98,6 +103,13 @@ class LibraryActivity : Activity() {
         // Steam signs in with the app (unless switched off in the Steam settings): only on a fresh start of the screen.
         if (savedInstanceState == null) SteamHost.startWithApp(this)
         ui = UiKit(this, oncePerPress = true)
+        launcherLog = LauncherLogUi(this, ui) { name ->
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TITLE, name)
+            }, REQ_EXPORT_LAUNCHER_LOG)
+        }
         dmgUi = DmgInstallUi(this, ui, pickFolder = { onPicked -> pickInstallFolder(onPicked) }) {
             games = GameLibrary.load(this)
             showGames()
@@ -229,8 +241,38 @@ class LibraryActivity : Activity() {
         hideLaunchSplash()
     }
 
+    /** Which of the removable drives that hold games are there, as last seen by [driveWatch]; null = not looked yet. */
+    private var drivesSeen: String? = null
+
+    /**
+     * A USB drive or a memory card with games on it, plugged in or taken out while the library is on screen: the tiles
+     * follow within a few seconds (up to 0.3.49 only on the next return to this screen, so a drive plugged in with the
+     * library open went on showing "folder not found"). The system's own word about it does not reach an app for a
+     * USB drive it does not show to apps, so the drives' folders are looked at, off the UI thread, and only when some
+     * game is on such a drive.
+     */
+    private val driveWatch = object : Runnable {
+        override fun run() {
+            val roots = games.filter { !it.isNet && StoragePaths.removable(it.appDir) }.mapNotNull { StoragePaths.volumeRoot(it.appDir) }.distinct()
+            if (roots.isNotEmpty()) Thread({
+                val now = roots.joinToString("|") { "$it:${File(it).list() != null}" }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    val before = drivesSeen
+                    drivesSeen = now
+                    if (before != null && before != now) {
+                        showGames()
+                        lookForLeftovers()
+                    }
+                }
+            }, "mlr-drive-watch").start()
+            rootFrame.postDelayed(this, DRIVE_WATCH_MS)
+        }
+    }
+
     override fun onPause() {
         super.onPause()
+        rootFrame.removeCallbacks(driveWatch)
         DmgInstallJob.listener = null
         GameRemoval.listener = null
         storeTab.detach()
@@ -451,6 +493,7 @@ class LibraryActivity : Activity() {
                 topMargin = if (ui.landscape) dp(6) else dp(10)
                 leftMargin = dp(4); rightMargin = dp(4)
             })
+            ui.tappable(this, 24f, if (p.remove) Ui.DANGER else Ui.TEXT)
             setOnClickListener { pendingTapped(p) }
             if (p.job != null) setOnLongClickListener { downloads.open(); true }
         }
@@ -483,6 +526,7 @@ class LibraryActivity : Activity() {
                 addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(5)).apply { topMargin = dp(8) })
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             pendingCancel(p)?.let { addView(it, LinearLayout.LayoutParams(dp(44), dp(44)).apply { leftMargin = dp(8) }) }
+            ui.tappable(this, 20f, if (p.remove) Ui.DANGER else Ui.TEXT)
             setOnClickListener { pendingTapped(p) }
             if (p.job != null) setOnLongClickListener { downloads.open(); true }
         }
@@ -520,9 +564,16 @@ class LibraryActivity : Activity() {
         GameRemoval.listener = { runOnUiThread { if (!isFinishing && !isDestroyed) refreshRemoveCard() } }
         welcome.visibility = if (!hasAccess() && !prefs().getBoolean(KEY_WELCOME_DONE, false)) View.VISIBLE else View.GONE
         games = GameLibrary.load(this)
+        drivesSeen = null
+        rootFrame.removeCallbacks(driveWatch)
+        rootFrame.postDelayed(driveWatch, DRIVE_WATCH_MS)
         showGames()
-        showComponents()
-        showSettings()
+        // The other pages are filled again when they are next looked at, not on every return to this screen: up to
+        // 0.3.49 all three were rebuilt here (drivers listed, free room asked, dozens of views made) in the very
+        // frames of the way back from a game's page, which stuttered (user, 2026-12-13).
+        componentsStale = true
+        settingsStale = true
+        freshen(tab)
         AppUpdate.onChange = { runOnUiThread { if (!isFinishing && !isDestroyed) showUpdate() } }
         downloads.attach()
         storeTab.attach()
@@ -562,9 +613,26 @@ class LibraryActivity : Activity() {
         }.start()
     }
 
+    /** A page has been shown: from then on a change of tab brings its page in with a short animation (UiKit.showPage). */
+    private var tabShown = false
+
+    /** The Components / Settings page shows what was true when it was last filled: it is filled again when next shown. */
+    private var componentsStale = true
+    private var settingsStale = true
+
+    /** Fills the page of tab [index] again when what it shows may be out of date ([onResume] marks both so). */
+    private fun freshen(index: Int) {
+        if (index == TAB_COMPONENTS && componentsStale) showComponents()
+        if (index == TAB_SETTINGS && settingsStale) showSettings()
+    }
+
     private fun selectTab(index: Int) {
-        tab = index.coerceIn(0, pages.size - 1)
-        pages.forEachIndexed { i, v -> v.visibility = if (i == tab) View.VISIBLE else View.GONE }
+        val to = index.coerceIn(0, pages.size - 1)
+        val changed = to != tab
+        tab = to
+        freshen(tab)
+        ui.showPage(pages, pages[tab], animate = tabShown && changed)
+        tabShown = true
         markTab(tab)
         if (tab == TAB_SETTINGS) AppUpdate.checkIfStale(this)
     }
@@ -703,8 +771,13 @@ class LibraryActivity : Activity() {
         GameEntry.Verdict.SUPPORTED -> tr("Supported", "Поддерживается", "Підтримується") to Ui.OK
         GameEntry.Verdict.TRY -> tr("Experimental", "Экспериментально", "Експериментально") to Ui.WARN
         GameEntry.Verdict.BROKEN -> tr("Will not run", "Не запустится", "Не запуститься") to Ui.DANGER
-        GameEntry.Verdict.MISSING -> tr("Folder not found", "Папка не найдена", "Папку не знайдено") to Ui.DANGER
+        // A game on a USB drive or a memory card that is not plugged in is not lost: it is back with the drive.
+        GameEntry.Verdict.MISSING -> if (driveAway(e)) tr("Drive not connected", "Накопитель не подключён", "Накопичувач не підключено") to Ui.WARN
+            else tr("Folder not found", "Папка не найдена", "Папку не знайдено") to Ui.DANGER
     }
+
+    /** The game lies on a drive that can be taken out and is not there now (a USB drive, a memory card). */
+    private fun driveAway(e: GameEntry): Boolean = !e.isNet && StoragePaths.missingVolume(e.appDir) != null
 
     private fun verdictLong(e: GameEntry): String = when (e.verdict()) {
         GameEntry.Verdict.SUPPORTED -> tr("Supported: the game was checked and plays on a phone",
@@ -714,7 +787,10 @@ class LibraryActivity : Activity() {
             "Экспериментально: игра ещё не проверена, она может не запуститься или работать с ошибками",
             "Експериментально: гру ще не перевірено, вона може не запуститися або працювати з помилками")
         GameEntry.Verdict.BROKEN -> tr("Will not run", "Не запустится", "Не запуститься")
-        GameEntry.Verdict.MISSING -> tr("The game's folder is not there", "Папки игры нет на месте", "Папки гри немає на місці")
+        GameEntry.Verdict.MISSING -> if (driveAway(e)) tr("The drive with this game is not connected: plug it in and the game is back",
+            "Накопитель с этой игрой не подключён: подключите его, и игра вернётся",
+            "Накопичувач із цією грою не підключено: підключіть його, і гра повернеться")
+            else tr("The game's folder is not there", "Папки игры нет на месте", "Папки гри немає на місці")
     }
 
     private fun showGames() {
@@ -944,6 +1020,7 @@ class LibraryActivity : Activity() {
                     setPadding(dp(7), 0, 0, 0)
                 })
             })
+            ui.tappable(this, 24f)
             ui.once(this) { openGame(e) }
             setOnLongClickListener { cardMenu(e); true }
         }
@@ -995,6 +1072,7 @@ class LibraryActivity : Activity() {
                 })
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(playButton(e), LinearLayout.LayoutParams(dp(44), dp(44)).apply { leftMargin = dp(8) })
+            ui.tappable(this, 20f)
             ui.once(this) { openGame(e) }
             setOnLongClickListener { cardMenu(e); true }
         }
@@ -1149,6 +1227,7 @@ class LibraryActivity : Activity() {
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) return
         when (requestCode) {
+            REQ_EXPORT_LAUNCHER_LOG -> launcherLog.exportTo(uri)
             REQ_PICK_DRIVER -> Components.installDriver(this, uri) { showComponents() }
             REQ_PICK_LSFG -> Components.installLsfgDll(this, uri) { showComponents() }
             REQ_PICK_INSTALL_DIR -> {
@@ -1306,6 +1385,7 @@ class LibraryActivity : Activity() {
     // ---------------------------------------------------------------- components
 
     private fun showComponents() {
+        componentsStale = false
         val col = componentsBody
         col.removeAllViews()
         col.addView(ui.screenTitle(tr("Components", "Компоненты", "Компоненти"), tr("Shared by all games", "Общие для всех игр", "Спільні для всіх ігор"), compact = ui.landscape))
@@ -1415,6 +1495,8 @@ class LibraryActivity : Activity() {
      * and the download's progress; the channel (releases only, or test builds too); "Check" and "All versions".
      */
     private fun showUpdate() {
+        // The Settings page is filled when it is first looked at: until then there is no panel to draw into.
+        if (!::updateBox.isInitialized) return
         val box = updateBox
         box.removeAllViews()
         val u = AppUpdate
@@ -1604,6 +1686,7 @@ class LibraryActivity : Activity() {
     }
 
     private fun showSettings() {
+        settingsStale = false
         val col = settingsBody
         col.removeAllViews()
         col.addView(ui.screenTitle(tr("Settings", "Настройки", "Налаштування"),
@@ -1700,7 +1783,12 @@ class LibraryActivity : Activity() {
         // Machlator's logs and shader dumps of every game (LogCleanup: only our own files inside the logs folders).
         val logs = ui.panel()
         logs.addView(ui.header("", tr("Logs", "Логи", "Логи")))
-        val logsSize = ui.body(tr("Counting…", "Считаю…", "Рахую…"), Ui.MUTED, 12.5f)
+        // The launcher's own log first: shared, saved or copied here, as a game's log is on that game's Logs page
+        // (user, 2026-12-13). Its folder is closed to the phone's file managers, so without this it could not be sent.
+        launcherLog.build(logs)
+        logs.addView(ui.divider())
+        logs.addView(ui.label(tr("Clean-up", "Очистка", "Очищення"), top = 4))
+        val logsSize = ui.body(tr("Counting…", "Считаю…", "Рахую…"), Ui.MUTED, 12.5f).apply { setPadding(0, 0, 0, 0) }
         logs.addView(logsSize)
         fun countLogs() {
             val running = gameRunning()
@@ -1708,13 +1796,15 @@ class LibraryActivity : Activity() {
                 val s = runCatching { LogCleanup.scan(applicationContext, null, running) }.getOrNull()
                 runOnUiThread {
                     logsSize.text = if (s == null) tr("Could not count", "Не удалось посчитать", "Не вдалося порахувати")
-                        else tr("Logs of all games: ", "Логи всех игр: ", "Логи всіх ігор: ") + filesText(s.files) + ", " + sizeText(s.bytes)
+                        else tr("Logs of all games and of the launcher: ", "Логи всех игр и лаунчера: ", "Логи всіх ігор і лаунчера: ") +
+                            filesText(s.files) + ", " + sizeText(s.bytes)
                 }
             }.start()
         }
         countLogs()
         logs.addView(ui.ghost(tr("Delete all logs", "Удалить все логи", "Видалити всі логи")) {
-            LogCleanup.confirmAndDelete(this, null, gameRunning()) { countLogs() }
+            // The launcher's own log goes with them: the line above says so again once they are gone.
+            LogCleanup.confirmAndDelete(this, null, gameRunning()) { countLogs(); launcherLog.refresh() }
         }, ui.full(View(this), 12))
         logs.addView(ui.body(tr("Machlator's run logs and shader dumps in each game's logs folder, and the app's own logs. " +
             "Games, saves, settings and shader caches are not touched.",

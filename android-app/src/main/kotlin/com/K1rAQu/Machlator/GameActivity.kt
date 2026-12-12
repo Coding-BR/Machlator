@@ -627,6 +627,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private fun endTurn(how: String) {
         if (!turning) return
         turning = false
+        if (quitting) return  // the closing picture stays, the controls stay away
         if (!gameReturned) MachlatorJni.nativeLogLine("Start screen: stood upright while loading, turned on its side at the game's first frame ($how)")
         showGameUi()
         loadingView.finish()
@@ -635,6 +636,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     /** The on-screen controls and the HUD, held back while the screen stood upright (onCreate). */
     private fun showGameUi() {
+        if (quitting) return
         if (controlsView.visibility != View.VISIBLE) {
             controlsView.visibility = View.VISIBLE
             controlsView.wake()
@@ -702,7 +704,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     /** The loading screen of the start-up phase; gone for good once the game has presented a frame. */
     private fun updateStartupNote(frames: Long) {
-        if (loadingView.visibility != View.VISIBLE || loadingView.alpha < 1f) return
+        if (quitting || loadingView.visibility != View.VISIBLE || loadingView.alpha < 1f) return
         // The store's sign-in has the screen (and its own clock) until it is done.
         if (storeSigningIn) return
         if (frames > 0) {
@@ -1351,7 +1353,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     private fun openSettings() {
         // Not over a start that still stands upright (a controller's button): the panel is made for a screen on its side.
-        if (turnWhenReady || turning) return
+        // Nor once the game is on its way out.
+        if (turnWhenReady || turning || quitting) return
         if (::editor.isInitialized && editor.isShown) finishLayoutEditor()
         // Whatever was held on the controls is released: the panel takes the touches from here on.
         controlsView.reset()
@@ -1425,11 +1428,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // The game is on its way out (showClosing): no key or controller button reaches it or the panel any more. The
+        // system's own keys (volume; Back, which handleBack ignores by then) go their usual way.
+        if (quitting) return if (event.isSystem) super.dispatchKeyEvent(event) else true
         if (physicalPad.onKey(event)) return true
         return super.dispatchKeyEvent(event)
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (quitting) return true
         if (physicalPad.onMotion(ev)) return true
         return super.dispatchGenericMotionEvent(ev)
     }
@@ -1733,7 +1740,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         storeSigningIn = false
         val a = front ?: return@runOnUiThread
         a.storeSigningIn = false
-        if (a.isDestroyed) return@runOnUiThread
+        if (a.isDestroyed || a.quitting) return@runOnUiThread
         a.loadingView.translationZ = 0f
         a.loadingView.signedIn()
     }
@@ -1898,7 +1905,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private fun quitGame() {
         if (quitting) return
         quitting = true
-        hud.say(tr("Quitting: saving the shader cache and the log…", "Выход: сохраняю кэш шейдеров и лог…", "Вихід: зберігаю кеш шейдерів і лог…"))
+        // For the launcher: a start asked for in the next seconds waits for this process instead of being refused.
+        GameClosing.mark(this)
+        showClosing()
         perfHandler.postDelayed({ Process.killProcess(Process.myPid()) }, QUIT_GAME_MS + 6000L)
         Thread({
             try {
@@ -1922,10 +1931,42 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /**
+     * The way out has begun: the closing picture over everything (LoadingView.closing), and nothing under it left to
+     * touch. Up to 0.3.49 the game went on being shown for up to twelve seconds with the panel open: "Exit" could be
+     * pressed again, settings changed and the controls used while the runtime was already shutting down (user,
+     * 2026-12-13). The panel and the editor close (the editor saves its layout), whatever the controls held is released,
+     * the keyboard goes; keys and controller buttons are swallowed from here on (dispatchKeyEvent).
+     */
+    private fun showClosing() {
+        if (::editor.isInitialized && editor.isShown) finishLayoutEditor()
+        if (::settingsPanel.isInitialized && settingsPanel.isShown) settingsPanel.hide()
+        if (::textInput.isInitialized) runCatching { textInput.hide() }
+        // Releasing what was held tells the game so: only while its runtime is still there.
+        val alive = launched && !gameReturned
+        if (::controlsView.isInitialized) {
+            if (alive) controlsView.reset()
+            controlsView.visibility = View.INVISIBLE
+        }
+        if (alive) physicalPad.reset()
+        if (::gyroAim.isInitialized) gyroAim.stop()
+        hud.held = true
+        if (!::loadingView.isInitialized) return
+        loadingView.translationZ = 2000f
+        loadingView.bringToFront()
+        loadingView.closing(
+            if (psoWarmupOnly) tr("Saving what was compiled…", "Сохраняю скомпилированное…", "Зберігаю скомпільоване…")
+            else tr("Saving the shader cache and the log…", "Сохраняю кэш шейдеров и лог…", "Зберігаю кеш шейдерів і лог…"),
+            if (psoWarmupOnly) "" else tr("The game gets a few seconds to save and end by itself.",
+                "Игре даётся несколько секунд, чтобы сохраниться и завершиться самой.",
+                "Грі дається кілька секунд, щоб зберегтися й завершитися самій."))
+    }
+
+    /**
      * Back closes the settings panel when it is open; otherwise it exits the game, and only when pressed twice within
      * 2 s (a stray edge swipe must not kill it).
      */
     private fun handleBack() {
+        if (quitting) return
         if (::editor.isInitialized && editor.isShown) {
             finishLayoutEditor()
             return

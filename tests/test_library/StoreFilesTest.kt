@@ -110,6 +110,36 @@ fun main(args: Array<String>) {
     for (f in q.files) File(q.dest, f.path).let { it.parentFile.mkdirs(); RandomAccessFile(it, "rw").use { r -> r.setLength(f.size) } }
     check("files left at full length and empty are filled", StoreDownload(Shop()).run(q, 8, quiet, { false }) == StoreDownload.Outcome.DONE && complete(q))
 
+    // A removable drive (a USB drive, a memory card), slower than the network: what is fetched never runs far ahead of
+    // what is forced to the drive and recorded, so a pause or a cancel has little to wait for. Without that hold the
+    // made-up store, which answers at once, would have the whole game fetched before the first force.
+    run {
+        val u = plan(File(root, "u")); val shopU = Shop()
+        val all = u.files.sumOf { it.chunks.size }
+        val journalU = File(File(root, "u"), "journal/journal.txt")
+        val ahead = AtomicLong()
+        shopU.onFetch = {
+            val recorded = if (journalU.isFile) journalU.readLines().count { it.startsWith("c\t") } else 0
+            ahead.accumulateAndGet((shopU.fetched.get() - recorded).toLong()) { a, b -> maxOf(a, b) }
+        }
+        val downU = StoreDownload(shopU).apply { removableDrive = true; unsyncedMax = 8L * CHUNK }
+        check("a download to a removable drive ends well", downU.run(u, 8, quiet, { false }) == StoreDownload.Outcome.DONE && complete(u))
+        // 8 chunks may wait for the force, one more crosses the line, 8 workers each hold one, and a force is under way.
+        check("... and never fetches far ahead of what the drive holds", ahead.get() <= 8 + 1 + 8 + 8 && all > 100, "${ahead.get()} of $all chunks ahead at most")
+
+        // Paused in the middle: little is left to force, so the pause comes at once, and it goes on from there.
+        val v = plan(File(root, "v")); val shopV = Shop()
+        var stopV = false
+        shopV.onFetch = { if (shopV.fetched.get() >= 30) stopV = true }
+        val downV = StoreDownload(shopV).apply { removableDrive = true; unsyncedMax = 8L * CHUNK }
+        val t0 = System.nanoTime()
+        val outV = downV.run(v, 8, quiet, { stopV })
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        check("a download to a removable drive pauses in the middle", outV == StoreDownload.Outcome.PAUSED && shopV.fetched.get() < all, "${shopV.fetched.get()} of $all fetched, $ms ms")
+        val shopW = Shop()
+        check("... and goes on to the end", StoreDownload(shopW).apply { removableDrive = true }.run(v, 8, quiet, { false }) == StoreDownload.Outcome.DONE && complete(v))
+    }
+
     // Another version of the game in the folder, no journal (an installed game repaired): what is the same stays, also in
     // a file that is longer there; the room asked for is not that of data written over old data.
     File(work, "journal").deleteRecursively()

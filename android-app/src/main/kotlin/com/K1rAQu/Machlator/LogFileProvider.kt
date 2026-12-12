@@ -33,10 +33,17 @@ class LogFileProvider : ContentProvider() {
         val name = uri.lastPathSegment?.takeIf { !it.contains('/') && !it.contains("..") }
             ?: throw FileNotFoundException("Invalid log URI: $uri")
 
+        val fallback = File(File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "logs"), name)
+        // The launcher's own log (StoreLog) is only ever in the app's folder: no game's folder is looked at for it
+        // (looking makes that game's logs folder when it is not there).
+        if (StoreLog.isLogName(name)) {
+            if (fallback.exists() && fallback.isFile) return fallback
+            throw FileNotFoundException("Log not found: $name")
+        }
+
         val primary = File(LogStorage.getLogsDir(ctx), name)
         if (primary.exists() && primary.isFile) return primary
 
-        val fallback = File(File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "logs"), name)
         if (fallback.exists() && fallback.isFile) return fallback
 
         throw FileNotFoundException("Log not found: $name")
