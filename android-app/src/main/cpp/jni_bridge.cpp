@@ -42,6 +42,10 @@ std::string jstring_to_std(JNIEnv* env, jstring s) {
 
 // Game setting "Disable Discord SDK" (MachlatorJni.nativeSetDiscordStub, before nativeRunGame).
 bool g_discord_stub = true;
+// Game setting "HDR output" (MachlatorJni.nativeSetHdrOutput, before nativeRunGame): RunnerConfig::hdr_output.
+bool g_hdr_output = false;
+// Game setting "Mac's network address" (MachlatorJni.nativeSetMacAddress, before nativeRunGame): RunnerConfig::mac_address.
+std::string g_mac_address;
 // Debug switch "Split large indexed draws" (MachlatorJni.nativeSetIndexedDrawSplit, before nativeRunGame):
 // RunnerConfig::split_indexed_draws, 0 = Auto, 1 = Off, 2 = On.
 uint32_t g_split_indexed_draws = 0;
@@ -364,6 +368,17 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetDiscordStub(JNIEnv* /*env*/, jcl
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetHdrOutput(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
+    g_hdr_output = (on == JNI_TRUE);
+    machlator::game::set_hdr_output_setting(g_hdr_output);  // the overlay's switch while the game runs
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetMacAddress(JNIEnv* env, jclass /*clazz*/, jstring address) {
+    g_mac_address = jstring_to_std(env, address);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetIndexedDrawSplit(JNIEnv* /*env*/, jclass /*clazz*/, jint mode) {
     g_split_indexed_draws = (mode == 1 || mode == 2) ? static_cast<uint32_t>(mode) : 0;
 }
@@ -463,6 +478,8 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
     cfg.perf_diagnostics = (perf_diagnostics == JNI_TRUE);
     cfg.gpu_breadcrumbs = (gpu_breadcrumbs == JNI_TRUE);
     cfg.discord_stub = g_discord_stub;
+    cfg.hdr_output = g_hdr_output;
+    cfg.mac_address = g_mac_address;
     cfg.split_indexed_draws = g_split_indexed_draws;
     cfg.lsfg_dll = jstring_to_std(env, lsfg_dll);
     cfg.frame_gen = (frame_gen == 2 || frame_gen == 3) ? static_cast<uint32_t>(frame_gen) : 0;

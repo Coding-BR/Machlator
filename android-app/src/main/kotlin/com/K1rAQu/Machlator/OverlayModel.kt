@@ -103,6 +103,8 @@ object OverlayModel {
         OverlayItem("fps_limit", P),
         // The screen's shape (16:9, the screen's own, 21:9, 16:10, 4:3; the id stays from the widescreen switch).
         OverlayItem("widescreen", P, OverlayApply.MAYBE_NEXT_START),
+        // HDR output (off by default, user 2026-12-12): live; the game may need its own HDR menu or a restart to use it.
+        OverlayItem("hdr", P),
         // Performance.
         OverlayItem("gpu_turbo", F),
         OverlayItem("adpf", F),

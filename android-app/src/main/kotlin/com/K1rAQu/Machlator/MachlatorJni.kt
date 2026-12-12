@@ -313,6 +313,16 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetDiscordStub(on: Boolean)
 
+    // Game setting "HDR output" (off by default): true = an HDR10 window when the game asks for HDR and the phone can
+    // show it; false = the game is told the screen is SDR, its PQ frames are tone-mapped to SDR. Before nativeRunGame.
+    @JvmStatic
+    external fun nativeSetHdrOutput(on: Boolean)
+
+    // Game setting "Mac's network address" (games from the Mac App Store): the en0 address of the Mac the game was
+    // downloaded on ("aa:bb:cc:dd:ee:ff"), which the game's receipt check needs; "" = none. Before nativeRunGame.
+    @JvmStatic
+    external fun nativeSetMacAddress(address: String)
+
     // Debug switch "Split large indexed draws" (runtime/graphics/metal/indexed_draw_split.hpp): SPLIT_DRAWS_AUTO /
     // _OFF / _ON. Before nativeRunGame.
     @JvmStatic

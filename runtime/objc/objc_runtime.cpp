@@ -695,7 +695,8 @@ ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
     if (cls) count_object_created(cls);
     auto* obj = reinterpret_cast<ObjcObject*>(raw + sizeof(HostObjHeader));
     obj->isa = cls;
-    if (cls && cls->lifecycle_in_chain && g_lifecycle.load(std::memory_order_relaxed)) run_cxx_constructors(obj, cls);
+    // objc4 runs the constructors at every allocation; only the destruction side follows the life cycle switch.
+    if (cls && cls->cxx_construct_in_chain) run_cxx_constructors(obj, cls);
     return obj;
 }
 
@@ -2306,14 +2307,17 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
     }
     // Whether an instance needs the object life cycle (constructors at +alloc, -dealloc and destructors at the last
     // release): any class from it up to the root has one of them. Superclasses of other images are linked already.
-    size_t with_lifecycle = 0, with_custom_alloc = 0;
+    size_t with_lifecycle = 0, with_custom_alloc = 0, with_ctor = 0;
     for (const auto& pc : pending) {
-        bool any = false;
+        bool any = false, ctor = false;
         for (const ObjcClass* c = pc.host; c; c = c->superclass) {
-            if (c->own_cxx_construct || c->own_cxx_destruct || c->own_dealloc) { any = true; break; }
+            if (c->own_cxx_construct || c->own_cxx_destruct || c->own_dealloc) any = true;
+            if (c->own_cxx_construct) ctor = true;
         }
         pc.host->lifecycle_in_chain = any;
+        pc.host->cxx_construct_in_chain = ctor;
         with_lifecycle += any ? 1 : 0;
+        with_ctor += ctor ? 1 : 0;
         // Class methods of the game's classes in the chain (host classes below never count: their +alloc is ours).
         bool alloc = false, awz = false;
         {
@@ -2328,9 +2332,9 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
         pc.host->custom_alloc_with_zone = awz;
         with_custom_alloc += (alloc || awz) ? 1 : 0;
     }
-    MLR_LOGI(kTag, "Guest classes with .cxx_construct / .cxx_destruct / -dealloc in their chain: %zu of %zu, with their "
-             "own +alloc / +allocWithZone: %zu (object life cycle %s)", with_lifecycle, pending.size(),
-             with_custom_alloc, object_lifecycle() ? "on" : "off");
+    MLR_LOGI(kTag, "Guest classes with .cxx_construct / .cxx_destruct / -dealloc in their chain: %zu of %zu (constructors "
+             "run at +alloc: %zu), with their own +alloc / +allocWithZone: %zu (object life cycle %s)", with_lifecycle,
+             pending.size(), with_ctor, with_custom_alloc, object_lifecycle() ? "on" : "off");
     // Pass 2b: categories (__objc_catlist), after every class of the image is known. Lies of P (UE4) adds methods to
     // host classes this way (NSThread +gameThread / -isGameThread, NSWindow, NSApplication, NSString helpers), and to
     // its own classes. category_t: name, cls, instanceMethods, classMethods, protocols, instanceProperties. cls is a

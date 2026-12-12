@@ -167,6 +167,7 @@ uint64_t cf_get_type_id(const void* obj) {
         case CfKind::kBoolean: return kTypeIdBoolean;
         case CfKind::kOther: break;
     }
+    if (const uint64_t id = registered_cf_type_id(obj)) return id;
     cf_log_once_per_class("CFGetTypeID of an object of no CF type known here (returns 1)", obj,
                           __builtin_return_address(0));
     return kTypeIdOther;
@@ -582,6 +583,23 @@ void* curl_slist_append_shim(void* l, const char*) { return l ? l : reinterpret_
 void curl_slist_free_all_shim(void*) {}
 
 }  // namespace
+
+// Classes whose instances have a CF type id of their own (iokit_hid.cpp). Written at registration, before the game runs.
+namespace {
+std::mutex g_cf_type_mtx;
+std::unordered_map<const void*, uint64_t> g_cf_type_ids;
+}  // namespace
+void register_cf_type_id(const void* cls, uint64_t type_id) {
+    std::lock_guard lock(g_cf_type_mtx);
+    g_cf_type_ids[cls] = type_id;
+}
+uint64_t registered_cf_type_id(const void* obj) {
+    if (!obj) return 0;
+    const void* cls = objc::object_class(obj);
+    std::lock_guard lock(g_cf_type_mtx);
+    auto it = g_cf_type_ids.find(cls);
+    return it != g_cf_type_ids.end() ? it->second : 0;
+}
 
 CgTransfer cg_colorspace_transfer(const void* cs) {
     if (!cs) return CgTransfer::Unknown;

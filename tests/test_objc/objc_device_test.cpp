@@ -30,6 +30,52 @@ static bool literal_dictionary_retains() {
     return got == arr && fw::cf_kind_of(got) == fw::CfKind::kArray;
 }
 
+static bool receipt_foundation_helpers_work() {
+    namespace objc = machlator::objc;
+    namespace fw = machlator::frameworks;
+    auto send = [](void* obj, const char* sel, auto... args) {
+        using Fn = void* (*)(void*, objc::SEL, decltype(args)...);
+        return reinterpret_cast<Fn>(&objc::mlr_objc_msgSend)(obj, objc::register_selector(sel), args...);
+    };
+    auto send_b = [](void* obj, const char* sel, auto... args) {
+        using Fn = bool (*)(void*, objc::SEL, decltype(args)...);
+        return reinterpret_cast<Fn>(&objc::mlr_objc_msgSend)(obj, objc::register_selector(sel), args...);
+    };
+    void* md = send(objc::lookup_class("NSMutableData"), "data");
+    if (!md || fw::cf_kind_of(md) != fw::CfKind::kData) return false;
+    const uint8_t part1[3] = {0x61, 0x62, 0x63};
+    send(md, "appendBytes:length:", static_cast<const void*>(part1), size_t{3});
+    const uint8_t part2[2] = {0x64, 0x65};
+    void* d2 = send(objc::lookup_class("NSData"), "dataWithBytes:length:", static_cast<const void*>(part2), size_t{2});
+    send(md, "appendData:", d2);
+    if (reinterpret_cast<size_t (*)(void*, objc::SEL)>(objc::mlr_objc_msgSend)(md, objc::register_selector("length")) != 5) {
+        return false;
+    }
+
+    void* digest = send(objc::lookup_class("NSMutableData"), "dataWithLength:", size_t{5});
+    void* mbytes = send(digest, "mutableBytes");
+    if (!digest || !mbytes) return false;
+    std::memcpy(mbytes, "abcde", 5);
+    if (!send_b(md, "isEqualToData:", digest)) return false;
+
+    void* b64 = send(md, "base64EncodedStringWithOptions:", uint64_t{0});
+    if (!b64 || fw::cf_string_utf8(b64) != "YWJjZGU=") return false;
+
+    void* num = send(send(objc::lookup_class("NSNumber"), "alloc"), "initWithUnsignedInteger:", uint64_t{42});
+    if (!num || reinterpret_cast<uint64_t (*)(void*, objc::SEL)>(objc::mlr_objc_msgSend)(
+                   num, objc::register_selector("unsignedIntegerValue")) != 42) {
+        return false;
+    }
+
+    void* a1 = send(objc::lookup_class("NSArray"), "arrayWithObject:", num);
+    void* a2 = send(a1, "arrayByAddingObjectsFromArray:", a1);
+    if (!a2 || reinterpret_cast<size_t (*)(void*, objc::SEL)>(objc::mlr_objc_msgSend)(
+                   a2, objc::register_selector("count")) != 2) {
+        return false;
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
     machlator::set_min_log_level(machlator::LogLevel::Info);
     if (argc < 2) {
@@ -50,6 +96,10 @@ int main(int argc, char** argv) {
 
     if (!literal_dictionary_retains()) {
         std::fprintf(stderr, "FAIL: a literal NSDictionary does not retain its values\n");
+        return 1;
+    }
+    if (!receipt_foundation_helpers_work()) {
+        std::fprintf(stderr, "FAIL: NSData/NSMutableData/NSNumber/NSArray receipt helpers failed\n");
         return 1;
     }
 

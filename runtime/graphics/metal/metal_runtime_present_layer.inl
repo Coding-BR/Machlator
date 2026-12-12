@@ -15,6 +15,9 @@ std::atomic<bool> g_hdr_allowed{false};
 std::atomic<float> g_hdr_sdr_white_nits{203.0f};
 std::atomic<float> g_hdr_max_nits{1000.0f};
 std::atomic<bool> g_hdr_dirty{false};  // the wanted swapchain kind changed: apply_surface_changes rebuilds it
+// set_hdr_output changed g_hdr_allowed while the game runs (overlay "HDR output"): the next nextDrawable runs
+// update_layer_hdr on its layer, so the swapchain follows without waiting for the game to touch the layer.
+std::atomic<bool> g_hdr_reeval{false};
 constexpr uint64_t kMtlPixelFormatRGBA16Float = 115;
 // The layer's frame is already PQ-encoded (colorspace kCGColorSpaceITUR_2100_PQ: Cyberpunk 2077's HDR10). The present
 // pass then copies it as it is into an HDR10 swapchain, or decodes and tone-maps it to SDR (present_copy.frag srgb = 3)

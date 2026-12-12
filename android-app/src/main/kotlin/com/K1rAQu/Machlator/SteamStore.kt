@@ -89,14 +89,14 @@ object SteamStore {
 
     private fun clean(s: String) = s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
 
-    /** Version 4 keeps each depot's branch (SteamSession.TESTED_BRANCHES); an older list is read from Steam again. */
-    private const val LIBRARY_MAGIC = "machlator-steam-library 4"
+    /** Version 5: every depot of the public branch again (4, of 0.3.26, held Cyberpunk 2077 at patch 2.5); an older list is read from Steam again. */
+    private const val LIBRARY_MAGIC = "machlator-steam-library 5"
 
     private fun writeLibrary(ctx: Context) {
         val sb = StringBuilder("$LIBRARY_MAGIC\t${clean(account ?: "")}\t$updatedAt\t$gamesOnAccount\n")
         for (g in games + addOns) {
             sb.append(g.appId).append('\t').append(clean(g.name)).append('\t').append(clean(g.osExtended)).append('\t').append(clean(g.osList)).append('\t')
-            sb.append(g.depots.joinToString(";") { d -> listOf(d.id, d.os, d.arch, d.bytes, d.language, d.manifestId, d.dlcAppId, d.fromAppId, d.branch).joinToString("|") })
+            sb.append(g.depots.joinToString(";") { d -> listOf(d.id, d.os, d.arch, d.bytes, d.language, d.manifestId, d.dlcAppId, d.fromAppId).joinToString("|") })
             sb.append('\t').append(clean(g.picture)).append('\t').append(clean(g.type)).append('\t').append(g.parent).append('\n')
         }
         val tmp = File(libraryFile(ctx).path + ".tmp")
@@ -117,7 +117,7 @@ object SteamStore {
                 if (p.size < 5) continue
                 val depots = p[4].split(';').filter { it.isNotEmpty() }.mapNotNull { d ->
                     val q = d.split('|')
-                    if (q.size < 9) null else SteamSession.Depot(q[0].toInt(), q[1], q[2], q[3].toLong(), q[4], q[5].toLong(), q[6].toInt(), q[7].toInt(), q[8])
+                    if (q.size < 8) null else SteamSession.Depot(q[0].toInt(), q[1], q[2], q[3].toLong(), q[4], q[5].toLong(), q[6].toInt(), q[7].toInt())
                 }
                 list += SteamSession.Game(p[0].toInt(), p[1], p.getOrNull(6) ?: "Game", p[3], depots, p[2], p.getOrNull(5) ?: "", p.getOrNull(7)?.toIntOrNull() ?: 0)
             }

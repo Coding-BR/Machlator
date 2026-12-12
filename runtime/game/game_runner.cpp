@@ -1719,41 +1719,60 @@ void configure_frame_generation(const RunnerConfig& cfg) {
     gfx::framegen::configure(fgc);
 }
 
-// HDR output: possible when the phone panel reports HDR10 with a peak above SDR white, the Vulkan surface offers
-// A2B10G10R10 + HDR10_ST2084 (known after the first swapchain) and the marker machlator_no_hdr is absent. Then the game
-// is told an EDR headroom of peak / SDR white (NSScreen), and a layer it sets to EDR + RGBA16Float gets an HDR10
-// swapchain. Otherwise EDR stays 1.0 and nothing changes for any game. SDR white: 203 nits (ITU-R BT.2408 reference
-// white; Android gives no SDR white level to an app without a SurfaceControl).
-void configure_hdr_output(const MarkerSettings& m, gfx::vk::VkContext& vk_ctx) {
-    constexpr float kSdrWhiteNits = 203.0f;
+// HDR output: possible when the game setting "HDR output" is on (RunnerConfig::hdr_output at start, the overlay's switch
+// while the game runs: set_hdr_output_setting), the phone panel reports HDR10 with a peak above SDR white, the Vulkan
+// surface offers A2B10G10R10 + HDR10_ST2084 (known after the first swapchain) and the marker machlator_no_hdr is absent.
+// Then the game is told an EDR headroom of peak / SDR white (NSScreen), and a layer it sets to EDR + RGBA16Float gets an
+// HDR10 swapchain. Otherwise EDR stays 1.0 and a PQ frame the game still makes is tone-mapped to SDR. SDR white: 203 nits
+// (ITU-R BT.2408 reference white; Android gives no SDR white level to an app without a SurfaceControl).
+// What the phone can do is found once at start; the setting can change later (g_hdr_mtx guards both).
+constexpr float kSdrWhiteNits = 203.0f;
+std::mutex g_hdr_mtx;
+bool g_hdr_probed = false;            // configure_hdr_output ran (the Vulkan surface is known)
+const char* g_hdr_cannot = nullptr;   // why the phone cannot show HDR10 (nullptr = it can)
+float g_hdr_peak_nits = 0, g_hdr_avg_nits = 0, g_hdr_min_nits = 0;
+bool g_hdr_setting = false;           // the game setting, as last set
+
+void apply_hdr_output_locked() {
+    const char* why = !g_hdr_setting ? "the game setting \"HDR output\" is off (PQ frames are tone-mapped to SDR)"
+                                     : g_hdr_cannot;
+    const bool allowed = why == nullptr;
+    const float edr = allowed ? g_hdr_peak_nits / kSdrWhiteNits : 1.0f;
+    gfx::metal::set_hdr_output(allowed, kSdrWhiteNits, allowed ? g_hdr_peak_nits : kSdrWhiteNits);
+    frameworks::set_screen_edr(edr);
+    if (allowed) {
+        MLR_LOGI(kTag, "HDR output: available (NSScreen EDR %.2f = peak %.0f nits / SDR white %.0f nits; max average "
+                 "%.0f, min %.3f nits); used when the game's layer asks for EDR with RGBA16Float: swapchain VkFormat 64 "
+                 "(A2B10G10R10), color space 1000104008 (HDR10 ST2084)", static_cast<double>(edr),
+                 static_cast<double>(g_hdr_peak_nits), static_cast<double>(kSdrWhiteNits),
+                 static_cast<double>(g_hdr_avg_nits), static_cast<double>(g_hdr_min_nits));
+    } else {
+        MLR_LOGI(kTag, "HDR output: off (%s); NSScreen EDR 1.0, SDR swapchain", why);
+    }
+}
+
+void configure_hdr_output(const MarkerSettings& m, bool setting_on, gfx::vk::VkContext& vk_ctx) {
     uint32_t types = 0;
     float max_nits = 0, max_avg = 0, min_nits = 0;
     const bool known = frameworks::get_display_hdr(types, max_nits, max_avg, min_nits);
     const bool panel_hdr10 = known && (types & 2u) != 0;
     const bool panel_bright = max_nits > kSdrWhiteNits * 1.05f;
     const bool surface_hdr10 = vk_ctx.hdr10_surface();
-    const char* why = !m.hdr               ? "HDR off"
-                      : !known             ? "the launcher sent no display HDR capabilities"
-                      : !panel_hdr10       ? "the panel does not report HDR10"
-                      : !panel_bright      ? "the panel's peak luminance is not above SDR white"
-                      : !surface_hdr10     ? "the Vulkan surface offers no A2B10G10R10 + HDR10_ST2084"
-                                           : nullptr;
-    const bool allowed = why == nullptr;
-    const float edr = allowed ? max_nits / kSdrWhiteNits : 1.0f;
     vk_ctx.set_hdr_luminance(max_nits, max_avg, min_nits);
-    gfx::metal::set_hdr_output(allowed, kSdrWhiteNits, allowed ? max_nits : kSdrWhiteNits);
-    frameworks::set_screen_edr(edr);
-    if (allowed) {
-        MLR_LOGI(kTag, "HDR output: available (NSScreen EDR %.2f = peak %.0f nits / SDR white %.0f nits; max average "
-                 "%.0f, min %.3f nits); used when the game's layer asks for EDR with RGBA16Float: swapchain VkFormat 64 "
-                 "(A2B10G10R10), color space 1000104008 (HDR10 ST2084)", static_cast<double>(edr),
-                 static_cast<double>(max_nits), static_cast<double>(kSdrWhiteNits), static_cast<double>(max_avg),
-                 static_cast<double>(min_nits));
-    } else {
-        MLR_LOGI(kTag, "HDR output: off (%s); NSScreen EDR 1.0, SDR swapchain", why);
-    }
+    std::lock_guard lock(g_hdr_mtx);
+    g_hdr_cannot = !m.hdr               ? "HDR off"
+                   : !known             ? "the launcher sent no display HDR capabilities"
+                   : !panel_hdr10       ? "the panel does not report HDR10"
+                   : !panel_bright      ? "the panel's peak luminance is not above SDR white"
+                   : !surface_hdr10     ? "the Vulkan surface offers no A2B10G10R10 + HDR10_ST2084"
+                                        : nullptr;
+    g_hdr_peak_nits = max_nits;
+    g_hdr_avg_nits = max_avg;
+    g_hdr_min_nits = min_nits;
+    g_hdr_setting = setting_on;
+    g_hdr_probed = true;
+    apply_hdr_output_locked();
 }
-
 // Creates the Vulkan device and the swapchain on the window.
 bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk::VkDriverConfig& vk_driver,
                  gfx::vk::VkContext& vk_ctx) {
@@ -1790,7 +1809,7 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
         MLR_LOGE(kTag, "VkContext init failed (window=%p)", static_cast<void*>(cfg.window));
         return false;
     }
-    configure_hdr_output(m, vk_ctx);
+    configure_hdr_output(m, cfg.hdr_output, vk_ctx);
     return true;
 }
 
@@ -2222,6 +2241,15 @@ void set_launch_script(std::vector<std::string> args, std::vector<std::pair<std:
     g_launch_script.cwd = std::move(cwd);
 }
 
+void set_hdr_output_setting(bool on) {
+    std::lock_guard lock(g_hdr_mtx);
+    if (on == g_hdr_setting) return;
+    g_hdr_setting = on;
+    if (!g_hdr_probed) return;  // before the swapchain: configure_hdr_output reads RunnerConfig::hdr_output
+    MLR_LOGI(kTag, "HDR output: the game setting was turned %s while the game runs", on ? "on" : "off");
+    apply_hdr_output_locked();
+}
+
 int run_game(const RunnerConfig& cfg) {
     const std::string log_dir = start_logging(cfg);
     g_run_log_path = cfg.log_file_path;
@@ -2292,6 +2320,8 @@ int run_game(const RunnerConfig& cfg) {
         objc::register_macho_objc_metadata(img);
         MLR_LOGI(kTag, "ObjC metadata of %s registered", img.parsed.path.c_str());
     });
+    // The Mac's en0 address for a Mac App Store game's receipt check (game setting; empty = no en0).
+    frameworks::set_mac_address(cfg.mac_address);
     register_host_symbols(resolver, dyld, paths.exe_path, vk_ctx, cfg.discord_stub);
     // The engine module of this game, if its bundle is recognised: after the core's shims, it fills only the names
     // nobody else provides.

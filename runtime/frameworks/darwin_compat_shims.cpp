@@ -2414,24 +2414,11 @@ int32_t ue4_cv_display_link_set_display(void* link, uint32_t d) {
 void ue4_cv_release(void* obj) { objc::release_object(static_cast<objc::ObjcObject*>(obj)); }
 
 // =====================================================================================================================
-// IOKit: HID manager without devices, power management, registry (errors)
+// IOKit: power management, registry (errors); HID is iokit_hid.cpp
 // =====================================================================================================================
 constexpr int32_t kIOReturnError = static_cast<int32_t>(0xE00002BC);
-void* ue4_iohid_manager_create(void*, uint32_t) {
-    MLR_LOGI(kTag, "IOHIDManagerCreate: HID manager without devices (controllers come through GameController)");
-    return make_opaque();
-}
-int32_t ue4_io_ok2(void*, uint32_t) { return 0; }
-void ue4_io_void3(void*, void*, void*) {}
-void ue4_io_void2(void*, void*) {}
 void* ue4_io_null1(void*) { return nullptr; }
 void* ue4_io_null2(void*, void*) { return nullptr; }
-void* ue4_io_null3(void*, void*, uint32_t) { return nullptr; }
-int32_t ue4_io_value_get(void*, void*, void** out) {
-    if (out) *out = nullptr;
-    return kIOReturnError;
-}
-long ue4_io_zero1(void*) { return 0; }
 int32_t ue4_iohid_accel(void*, void*, double* out) {
     if (out) *out = 0.0;
     return kIOReturnError;
@@ -2461,7 +2448,18 @@ void* ue4_iops_get_description(void*, void*) { return nullptr; }
 // GPU family the Mac build supports); the Vulkan device behind Metal is the phone's.
 constexpr uint32_t kIoGpuEntry = 0x5001;   // AppleARMIODevice "sgx"
 constexpr uint32_t kIoAccelEntry = 0x5002; // its IOAccelerator child (AGXAcceleratorG13G)
+constexpr uint32_t kIoEn0Entry = 0x5003;   // the built-in network interface en0, when its address is set
 constexpr uint64_t kIoAccelRegistryId = 0x100000a1cULL;
+// --- en0: the Mac's network interface, for Mac App Store receipt validation ------------------------------------------
+// Apple's receipt validation sample, which Resident Evil Village (App Store, jp.co.capcom.VillageUS) carries (disassembly
+// at 0x10815fce8 / 0x10815fdf8): IOMainPort, IOBSDNameMatching(port, 0, "en0"), IOServiceGetMatchingServices, for each
+// service IORegistryEntryCreateCFProperty(service, "IOBuiltin") must be a CFBoolean equal to the wanted value ("en0"
+// built-in, then "en1" built-in, then "en0" any), then IORegistryEntrySearchCFProperty(service, "IOService",
+// "IOMACAddress", NULL, recursive | parents) is the 6-byte GUID. SHA-1(GUID + opaque value + bundle id) must equal the
+// receipt's hash, so only the address of the Mac the receipt was issued for passes: the player gives it in the launcher.
+std::mutex g_mac_mtx;
+uint8_t g_mac_address[6] = {};
+bool g_mac_set = false;  // guarded by g_mac_mtx
 void* (*g_cf_data_create)(void*, const uint8_t*, long) = nullptr;
 const void* (*g_cf_dict_get_value)(const void*, const void*) = nullptr;
 std::mutex g_io_mtx;
@@ -2509,18 +2507,53 @@ void* io_entry_properties(uint32_t entry) {
                              {"MetalPluginName", cf_make_string("AGXMetalG13G")},
                              {"model", cf_make_string("Apple M1")}});
     }
+    if (entry == kIoEn0Entry) {
+        uint8_t mac[6];
+        {
+            std::lock_guard<std::mutex> lock(g_mac_mtx);
+            if (!g_mac_set) return nullptr;
+            std::memcpy(mac, g_mac_address, sizeof(mac));
+        }
+        auto** yes = g_resolver ? static_cast<void**>(g_resolver->resolve("CoreFoundation", "_kCFBooleanTrue", true)) : nullptr;
+        return io_make_dict({{"IOBSDName", cf_make_string("en0")},
+                             {"IOBuiltin", yes ? *yes : nullptr},
+                             {"IOMACAddress", io_data(mac, sizeof(mac))}});
+    }
     return nullptr;
 }
 void* ue4_io_service_matching(const char* name) {
     return io_make_dict({{"IOProviderClass", cf_make_string(name ? name : "")}});
 }
+// IOBSDNameMatching(mainPort, options, bsdName): the matching dictionary { IOBSDName = name }, as IOKit's.
+void* ue4_io_bsd_name_matching(uint32_t, uint32_t, const char* name) {
+    return io_make_dict({{"IOBSDName", cf_make_string(name ? name : "")}});
+}
 int32_t ue4_io_service_get_matching_services(uint32_t, void* matching, uint32_t* it) {
-    const void* cls = (matching && g_cf_dict_get_value) ? g_cf_dict_get_value(matching, cf_make_string("IOProviderClass")) : nullptr;
-    const std::string name = cls ? cf_string_utf8(cls) : std::string();
+    auto value_of = [&](const char* key) -> std::string {
+        const void* v = (matching && g_cf_dict_get_value) ? g_cf_dict_get_value(matching, cf_make_string(key)) : nullptr;
+        return v ? cf_string_utf8(v) : std::string();
+    };
+    const std::string name = value_of("IOProviderClass");
+    const std::string bsd = value_of("IOBSDName");
     std::vector<uint32_t> items;
     if (name == "AppleARMIODevice") items.push_back(kIoGpuEntry);
-    MLR_LOGI(kTag, "IOServiceGetMatchingServices(%s): %zu entr%s", name.c_str(), items.size(),
-             items.size() == 1 ? "y" : "ies");
+    bool mac_set = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mac_mtx);
+        mac_set = g_mac_set;
+    }
+    if (bsd == "en0" && mac_set) items.push_back(kIoEn0Entry);
+    if (!bsd.empty()) {
+        MLR_LOGI(kTag, "IOServiceGetMatchingServices(IOBSDName '%s'): %zu entr%s%s", bsd.c_str(), items.size(),
+                 items.size() == 1 ? "y" : "ies",
+                 bsd != "en0" ? " (only en0 is known here)"
+                 : mac_set    ? " (en0 with the Mac's address from the launcher)"
+                              : " - no Mac network address is set in the launcher, so there is no en0: a Mac App Store "
+                                "game cannot match its receipt and quits (exit 173)");
+    } else {
+        MLR_LOGI(kTag, "IOServiceGetMatchingServices(%s): %zu entr%s", name.c_str(), items.size(),
+                 items.size() == 1 ? "y" : "ies");
+    }
     if (it) *it = io_make_iterator(std::move(items));
     return 0;
 }
@@ -2548,15 +2581,42 @@ int32_t ue4_io_registry_child_iterator(uint32_t entry, const char*, uint32_t* it
 }
 void* ue4_io_registry_search_property(uint32_t entry, const char*, void* key, void*, uint32_t) {
     void* d = io_entry_properties(entry);
-    if (!d || !key) return nullptr;
+    if (!d) return nullptr;
+    if (!key) {
+        objc::release_object(static_cast<objc::ObjcObject*>(d));
+        return nullptr;
+    }
     void* v = g_cf_dict_get_value ? const_cast<void*>(g_cf_dict_get_value(d, key)) : nullptr;
     if (v) objc::retain_object(static_cast<objc::ObjcObject*>(v));  // a Copy-rule result
+    objc::release_object(static_cast<objc::ObjcObject*>(d));
+    if (entry == kIoEn0Entry) {
+        MLR_LOGI(kTag, "IORegistryEntrySearchCFProperty(en0, '%s'): %s", cf_string_utf8(key).c_str(),
+                 v ? "found (the Mac's address from the launcher)" : "not found (NULL)");
+    }
+    return v;
+}
+// IORegistryEntryCreateCFProperty(entry, key, allocator, options): the entry's own property (no parent search), a
+// Copy-rule result; NULL for a property the entry does not have, as IOKit.
+void* ue4_io_registry_create_property(uint32_t entry, void* key, void*, uint32_t) {
+    void* d = io_entry_properties(entry);
+    if (!d) return nullptr;
+    if (!key) {
+        objc::release_object(static_cast<objc::ObjcObject*>(d));
+        return nullptr;
+    }
+    void* v = g_cf_dict_get_value ? const_cast<void*>(g_cf_dict_get_value(d, key)) : nullptr;
+    if (v) objc::retain_object(static_cast<objc::ObjcObject*>(v));
     objc::release_object(static_cast<objc::ObjcObject*>(d));
     return v;
 }
 int32_t ue4_io_registry_entry_id(uint32_t entry, uint64_t* id) {
-    const bool known = entry == kIoGpuEntry || entry == kIoAccelEntry;
-    if (id) *id = !known ? 0 : (entry == kIoAccelEntry ? kIoAccelRegistryId : kIoAccelRegistryId - 1);
+    const bool known = entry == kIoGpuEntry || entry == kIoAccelEntry || entry == kIoEn0Entry;
+    if (id) {
+        *id = !known                   ? 0
+              : entry == kIoAccelEntry ? kIoAccelRegistryId
+              : entry == kIoEn0Entry   ? kIoAccelRegistryId + 0x100
+                                       : kIoAccelRegistryId - 1;
+    }
     return known ? 0 : kIOReturnError;
 }
 int32_t ue4_io_service_open(uint32_t, uint32_t, uint32_t, uint32_t* connect) {
@@ -2890,6 +2950,21 @@ void register_ue4_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcClas
 }
 
 }  // namespace
+
+void* rl_source_create_host(void* info, void (*perform)(void*)) {
+    uintptr_t ctx[10] = {};
+    ctx[1] = reinterpret_cast<uintptr_t>(info);
+    ctx[9] = reinterpret_cast<uintptr_t>(perform);
+    return ue4_cf_runloop_source_create(nullptr, 0, ctx);
+}
+void rl_source_schedule_host(void* run_loop, void* source, void* mode, bool add) {
+    if (add) {
+        ue4_cf_runloop_add_source(run_loop, source, mode);
+    } else {
+        ue4_cf_runloop_remove_source(run_loop, source, mode);
+    }
+}
+void rl_source_signal_host(void* source) { ue4_cf_runloop_source_signal(source); }
 
 // =====================================================================================================================
 void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) {
@@ -4032,18 +4107,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
 
     // --- IOKit ------------------------------------------------------------------------------------------------------
     const char* io = "IOKit";
-    reg(io, "_IOHIDManagerCreate", &ue4_iohid_manager_create);
-    reg(io, "_IOHIDManagerOpen", &ue4_io_ok2);
-    reg(io, "_IOHIDManagerRegisterDeviceMatchingCallback", &ue4_io_void3);
-    reg(io, "_IOHIDManagerRegisterDeviceRemovalCallback", &ue4_io_void3);
-    reg(io, "_IOHIDManagerScheduleWithRunLoop", &ue4_io_void3);
-    reg(io, "_IOHIDManagerSetDeviceMatchingMultiple", &ue4_io_void2);
-    // Unity's player (+0xce3130, +0xd426d0): no HID device is ever matched here (controllers come through
-    // GameController), and IOHIDManagerCopyDevices answers NULL for "none", as IOKit does.
-    reg(io, "_IOHIDManagerCopyDevices", &ue4_io_null1);
-    reg(io, "_IOHIDManagerClose", &ue4_io_ok2);
-    reg(io, "_IOHIDManagerUnscheduleFromRunLoop", &ue4_io_void3);
-    reg(io, "_IOHIDDeviceUnscheduleFromRunLoop", &ue4_io_void3);
+    // IOHIDManager / Device / Element / Value / Queue: iokit_hid.cpp, the virtual gamepad as a HID game pad. Until
+    // 0.3.28 the managers here never had a device ("controllers come through GameController"): The Long Dark (Unity's
+    // player and Rewired look for pads only with IOHIDManager) never saw the pad.
+    register_iokit_hid(resolver);
     // IORegisterForSystemPower: no sleep / wake notifications on Android; MACH_PORT_NULL is IOKit's "failed" answer.
     reg(io, "_IORegisterForSystemPower", +[](void*, void** port_ref, void*, uint32_t* notifier) -> uint32_t {
         UE4_ONCE("IORegisterForSystemPower", "no sleep / wake notifications here: MACH_PORT_NULL (failure)");
@@ -4052,18 +4119,6 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return 0;
     });
     reg(io, "_IONotificationPortGetRunLoopSource", &ue4_io_null1);
-    reg(io, "_IOHIDDeviceOpen", &ue4_io_ok2);
-    reg(io, "_IOHIDDeviceClose", &ue4_io_ok2);
-    reg(io, "_IOHIDDeviceCopyMatchingElements", &ue4_io_null3);
-    reg(io, "_IOHIDDeviceGetProperty", &ue4_io_null2);
-    reg(io, "_IOHIDDeviceGetValue", &ue4_io_value_get);
-    reg(io, "_IOHIDElementGetLogicalMax", &ue4_io_zero1);
-    reg(io, "_IOHIDElementGetLogicalMin", &ue4_io_zero1);
-    reg(io, "_IOHIDElementGetType", &ue4_io_zero1);
-    reg(io, "_IOHIDElementGetUsage", &ue4_io_zero1);
-    reg(io, "_IOHIDElementGetUsagePage", &ue4_io_zero1);
-    reg(io, "_IOHIDValueGetIntegerValue", &ue4_io_zero1);
-    reg(io, "_IOHIDValueGetLength", &ue4_io_zero1);
     reg(io, "_IOHIDGetAccelerationWithKey", &ue4_iohid_accel);
     reg(io, "_IOHIDSetAccelerationWithKey", &ue4_iohid_set_accel);
     reg(io, "_IOMasterPort", &ue4_io_master_port);
@@ -4075,6 +4130,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(io, "_IORegistryEntryCreateCFProperties", &ue4_io_registry_create_properties);
     reg(io, "_IORegistryEntrySearchCFProperty", &ue4_io_registry_search_property);
     reg(io, "_IOServiceMatching", &ue4_io_service_matching);
+    reg(io, "_IOBSDNameMatching", &ue4_io_bsd_name_matching);
+    reg(io, "_IORegistryEntryCreateCFProperty", &ue4_io_registry_create_property);
     reg(io, "_IOServiceGetMatchingServices", &ue4_io_service_get_matching_services);
     reg(io, "_IOIteratorNext", &ue4_io_iterator_next);
     reg(io, "_IOObjectRelease", &ue4_io_object_release);
@@ -4376,6 +4433,29 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
 
 std::string format_os_log_message(const char* fmt, const uint8_t* buf, uint32_t size) {
     return os_log_format(fmt, buf, size);
+}
+
+bool set_mac_address(const std::string& text) {
+    // Hex digits only; ':', '-', '.' and spaces between them are separators. Exactly twelve digits make an address.
+    std::string hex;
+    for (char c : text) {
+        if (std::isxdigit(static_cast<unsigned char>(c))) hex.push_back(c);
+        else if (c != ':' && c != '-' && c != '.' && c != ' ') hex = "!";
+        if (hex == "!") break;
+    }
+    std::lock_guard<std::mutex> lock(g_mac_mtx);
+    g_mac_set = false;
+    if (text.empty()) return true;
+    if (hex.size() != 12) {
+        MLR_LOGW(kTag, "Mac network address from the launcher (%zu characters) is not six bytes (aa:bb:cc:dd:ee:ff): no en0",
+                 text.size());
+        return false;
+    }
+    for (int i = 0; i < 6; ++i) g_mac_address[i] = static_cast<uint8_t>(std::stoul(hex.substr(i * 2, 2), nullptr, 16));
+    g_mac_set = true;
+    MLR_LOGI(kTag, "Mac network address from the launcher: en0 %02x:%02x:**:**:**:%02x (for Mac App Store receipt checks)",
+             g_mac_address[0], g_mac_address[1], g_mac_address[5]);
+    return true;
 }
 
 }  // namespace machlator::frameworks

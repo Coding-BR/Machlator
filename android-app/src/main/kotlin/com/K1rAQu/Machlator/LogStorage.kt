@@ -28,6 +28,9 @@ object LogStorage {
     const val KEY_WIDESCREEN = "widescreen"           // 0.1.102-0.1.103 only; now in LiveSettings (read once from here)
     const val KEY_GAME_RAM_MB = "game_ram_mb"         // memory the game is told the machine has, MiB; 0 = real
     const val KEY_DISCORD_STUB = "discord_stub"       // a bundled Discord SDK replaced by the runtime's stub (default on)
+    const val KEY_MAC_ADDRESS = "mac_address"         // Mac App Store game: en0 address of the Mac it came from ("" = none)
+    const val KEY_LAST_MAC_ADDRESS = "last_mac_address" // global prefs: last valid Mac en0 address entered, reused for new games
+    const val KEY_APP_STORE_CHECK = "app_store_check" // true if Mac App Store receipt check (exit 173) was observed
     const val KEY_PSO_WARMUP = "pso_warmup"           // build missing PSOs before a normal launch
     const val KEY_TU_DEBUG = "tu_debug_flags"         // checked TU_DEBUG flags, comma separated
     const val KEY_TU_DEBUG_EXTRA = "tu_debug_extra"   // free-form extra TU_DEBUG flags

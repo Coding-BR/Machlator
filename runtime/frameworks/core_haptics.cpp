@@ -406,6 +406,7 @@ bool player_start(PlayerObj* p, double t, void** error) {
 }  // namespace
 
 void set_haptics_sink(HapticsSink sink) { g_sink.store(sink, std::memory_order_release); }
+HapticsSink haptics_sink() { return g_sink.load(std::memory_order_acquire); }
 
 void register_core_haptics(loader::SymbolResolver& resolver) {
     using objc::IMP;

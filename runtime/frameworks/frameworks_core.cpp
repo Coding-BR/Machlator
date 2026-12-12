@@ -1202,15 +1202,15 @@ void* nsstr_stringByDeletingPathExtension(objc::ObjcObject* self, objc::SEL) {
     return make_nsstring(a.substr(0, dot));
 }
 
-void* nsdata_dataWithBytes(objc::ObjcClass*, objc::SEL, const void* bytes, size_t len) {
-    auto* d = static_cast<CFDataObj*>(objc::alloc_object(g_cls_nsdata, sizeof(CFDataObj)));
+void* nsdata_dataWithBytes(objc::ObjcClass* cls, objc::SEL, const void* bytes, size_t len) {
+    auto* d = static_cast<CFDataObj*>(objc::alloc_object(cls ? cls : g_cls_nsdata, sizeof(CFDataObj)));
     new (&d->bytes) std::vector<uint8_t>();
     objc::set_object_dtor(d, &cf_data_obj_dtor);
     if (bytes && len > 0) {
         const auto* p = static_cast<const uint8_t*>(bytes);
         d->bytes.assign(p, p + len);
     }
-    return d;
+    return objc::autorelease_object(d);
 }
 const void* nsdata_bytes(CFDataObj* self, objc::SEL) {
     return self && !self->bytes.empty() ? self->bytes.data() : nullptr;
@@ -2023,6 +2023,7 @@ uint32_t g_gp_seen_seq = 0;
 std::atomic<float> g_gp_values[kSlotCount];  // state last delivered to the game (what -value reports)
 GCControllerObj* g_vctrl = nullptr;
 std::atomic<bool> g_gc_handlers_set{false};  // the game installed a value / pressed-changed handler
+std::atomic<bool> g_gc_pad_read{false};       // the game asked the controller for its profile (gc_gamepad_read_by_game)
 
 constexpr float kAnalogPressedThreshold = 0.25f;
 
@@ -2725,8 +2726,16 @@ void register_virtual_game_controller() {
         if (auto fn = reinterpret_cast<DoneFn>(gc_block_invoke(blk))) fn(blk);
         if (blk) darwin_Block_release(blk);
     }));
-    objc::register_method(cls_ctrl, "extendedGamepad", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* { return c ? c->gamepad : nullptr; }));
-    objc::register_method(cls_ctrl, "physicalInputProfile", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* { return c ? c->gamepad : nullptr; }));
+    // Asking for the profile is how a game reads the pad through GameController: the HID pad (iokit_hid.cpp) then
+    // stays hidden, or the game would get every press twice.
+    objc::register_method(cls_ctrl, "extendedGamepad", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* {
+        g_gc_pad_read.store(true, std::memory_order_release);
+        return c ? c->gamepad : nullptr;
+    }));
+    objc::register_method(cls_ctrl, "physicalInputProfile", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* {
+        g_gc_pad_read.store(true, std::memory_order_release);
+        return c ? c->gamepad : nullptr;
+    }));
     objc::register_method(cls_ctrl, "microGamepad", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
     objc::register_method(cls_ctrl, "productCategory", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* {
         static void* s_cat = make_nsstring("Xbox One");  // == GCProductCategoryXboxOne
@@ -2752,6 +2761,7 @@ void register_virtual_game_controller() {
     // between two snapshots. Unimplemented up to 0.1.35 (nil: no input); 0.1.36 returned the live controller, so the
     // previous and the current capture were one object and never differed. Now: a frozen copy from a ring.
     objc::register_method(cls_ctrl, "capture", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* {
+        g_gc_pad_read.store(true, std::memory_order_release);
         if (!c || !c->gamepad) return nullptr;
         if (c->gamepad->is_snap) return c;  // a snapshot's capture is itself (frozen anyway)
         GCControllerObj* s = g_gc_snapshots[g_gc_snapshot_next.fetch_add(1, std::memory_order_relaxed) % kGcSnapshots];
@@ -3016,7 +3026,10 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st) {
     }
     g_gp_seq.fetch_add(1, std::memory_order_release);
     wake_main_run_loop();
+    hid_gamepad_feed(st);  // the same pad as a HID game pad (iokit_hid.cpp), for games that look for it there
 }
+
+bool gc_gamepad_read_by_game() { return g_gc_pad_read.load(std::memory_order_acquire); }
 
 VirtualGamepadState current_virtual_gamepad_state() {
     std::lock_guard lock(g_gp_mtx);
@@ -3228,6 +3241,36 @@ void request_app_quit() {
     wake_main_run_loop();
 }
 int app_quit_state() { return g_quit_state.load(std::memory_order_acquire); }
+
+namespace {
+// NSCharacterSet: the ASCII members as a bitmap and whether every character above ASCII belongs (the sets games ask
+// for are the URL component sets of RFC 3986, which hold ASCII only, and whitespace). A set made elsewhere (not one of
+// these) is not read: char_set_of gives nullptr and the caller keeps its own default.
+struct CharSetObj : objc::ObjcObject {
+    static constexpr uint32_t kMagic = 0x43534554;  // 'CSET'
+    uint32_t magic = 0;
+    bool non_ascii = false;
+    uint64_t bits[2] = {0, 0};
+    bool has(uint32_t c) const { return c < 128 ? ((bits[c >> 6] >> (c & 63)) & 1u) != 0 : non_ascii; }
+};
+const CharSetObj* char_set_of(const void* p) {
+    const auto* s = static_cast<const CharSetObj*>(p);
+    return s && s->magic == CharSetObj::kMagic ? s : nullptr;
+}
+// A set that lives for the whole run: letters and digits when `alnum`, plus the characters of `extra`.
+objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* extra) {
+    auto* s = static_cast<CharSetObj*>(objc::alloc_object(cls, sizeof(CharSetObj)));
+    s->magic = CharSetObj::kMagic;
+    auto add = [s](unsigned c) { s->bits[c >> 6] |= uint64_t{1} << (c & 63); };
+    if (alnum) {
+        for (unsigned c = '0'; c <= '9'; ++c) add(c);
+        for (unsigned c = 'A'; c <= 'Z'; ++c) add(c);
+        for (unsigned c = 'a'; c <= 'z'; ++c) add(c);
+    }
+    for (const char* p = extra; *p; ++p) add(static_cast<unsigned char>(*p));
+    return s;
+}
+}  // namespace
 
 #include "frameworks_core_extra.inl"
 #include "frameworks_net.inl"
@@ -5241,8 +5284,46 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }
     if (auto* cls_cs = objc::lookup_class("NSCharacterSet")) {
         objc::register_class_method(cls_cs, "whitespaceAndNewlineCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
-            static objc::ObjcObject* ws = objc::alloc_object(c, sizeof(objc::ObjcObject));
+            static objc::ObjcObject* ws = make_char_set(c, false, " \t\n\r\v\f");
             return ws;
+        }));
+        objc::register_class_method(cls_cs, "whitespaceCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+            static objc::ObjcObject* ws = make_char_set(c, false, " \t");
+            return ws;
+        }));
+        // The URL component sets (RFC 3986, as Foundation defines them). Unity makes the URL of a movie it reads
+        // through its own resource loader with the path set; nil from here left the game without a URL to open.
+        objc::register_class_method(cls_cs, "URLPathAllowedCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+            static objc::ObjcObject* s = make_char_set(c, true, "-._~!$&'()*+,=:@/");
+            return s;
+        }));
+        objc::register_class_method(cls_cs, "URLQueryAllowedCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+            static objc::ObjcObject* s = make_char_set(c, true, "-._~!$&'()*+,;=:@/?");
+            return s;
+        }));
+        objc::register_class_method(cls_cs, "URLFragmentAllowedCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+            static objc::ObjcObject* s = make_char_set(c, true, "-._~!$&'()*+,;=:@/?");
+            return s;
+        }));
+        objc::register_class_method(cls_cs, "URLHostAllowedCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+            static objc::ObjcObject* s = make_char_set(c, true, "-._~!$&'()*+,;=:[]");
+            return s;
+        }));
+        objc::register_class_method(cls_cs, "URLUserAllowedCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+            static objc::ObjcObject* s = make_char_set(c, true, "-._~!$&'()*+,;=");
+            return s;
+        }));
+        objc::register_class_method(cls_cs, "URLPasswordAllowedCharacterSet", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+            static objc::ObjcObject* s = make_char_set(c, true, "-._~!$&'()*+,;=");
+            return s;
+        }));
+        objc::register_method(cls_cs, "characterIsMember:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, uint16_t ch) -> bool {
+            const CharSetObj* s = char_set_of(self);
+            return s && s->has(ch);
+        }));
+        objc::register_method(cls_cs, "longCharacterIsMember:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, uint32_t ch) -> bool {
+            const CharSetObj* s = char_set_of(self);
+            return s && s->has(ch);
         }));
     }
     if (auto* cls_img = objc::lookup_class("NSImage")) {

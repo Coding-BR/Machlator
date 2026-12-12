@@ -496,6 +496,9 @@ bool objects_equal(const void* a, const void* b) {
     if (ka == CfKind::kString && kb == CfKind::kString) return cf_string_utf8(a) == cf_string_utf8(b);
     const bool na = ka == CfKind::kNumber || ka == CfKind::kBoolean, nb = kb == CfKind::kNumber || kb == CfKind::kBoolean;
     if (na && nb) return cf_dictionary_key(a) == cf_dictionary_key(b);
+    if (ka == CfKind::kData && kb == CfKind::kData) {
+        return static_cast<const CFDataObj*>(a)->bytes == static_cast<const CFDataObj*>(b)->bytes;
+    }
     return false;
 }
 
@@ -1516,12 +1519,14 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         }
         return make_nsstring(out);
     });
-    M(s, "stringByAddingPercentEncodingWithAllowedCharacters:", +[](void* self, SEL, void*) -> void* {
-        // URL path / query characters stay; everything else is escaped (the game builds http URLs with it).
+    M(s, "stringByAddingPercentEncodingWithAllowedCharacters:", +[](void* self, SEL, void* allowed) -> void* {
+        // The bytes of the UTF-8 form outside the set are escaped. A set of ours (NSCharacterSet +URL...AllowedCharacterSet)
+        // is read; another keeps URL path / query characters (the game builds http URLs with it).
         const std::string t = cf_string_utf8(self);
+        const CharSetObj* set = char_set_of(allowed);
         std::string out;
         for (unsigned char c : t) {
-            if (std::isalnum(c) || std::strchr("-._~/:?=&+@!$'()*,;", c)) {
+            if (set ? (c < 0x80 && set->has(c)) : (std::isalnum(c) || std::strchr("-._~/:?=&+@!$'()*,;", c))) {
                 out += static_cast<char>(c);
             } else {
                 char b[4];
@@ -1570,6 +1575,30 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     CM(n, "numberWithChar:", +[](ObjcClass*, SEL, int8_t v) -> void* { return new_number(v, double(v), false); });
     CM(n, "numberWithFloat:", +[](ObjcClass*, SEL, float v) -> void* { return new_number(int64_t(v), double(v), true); });
     CM(n, "numberWithDouble:", +[](ObjcClass*, SEL, double v) -> void* { return new_number(int64_t(v), v, true); });
+    static void* (*const init_num)(CFNumberObj*, int64_t, double, bool) =
+        +[](CFNumberObj* x, int64_t i, double f, bool is_float) -> void* {
+            if (!x) return nullptr;
+            x->i64 = i;
+            x->f64 = f;
+            x->is_float = is_float;
+            return x;
+        };
+    M(n, "initWithInt:", +[](CFNumberObj* x, SEL, int v) -> void* { return init_num(x, v, double(v), false); });
+    M(n, "initWithUnsignedInt:", +[](CFNumberObj* x, SEL, uint32_t v) -> void* { return init_num(x, int64_t(v), double(v), false); });
+    M(n, "initWithInteger:", +[](CFNumberObj* x, SEL, int64_t v) -> void* { return init_num(x, v, double(v), false); });
+    M(n, "initWithUnsignedInteger:", +[](CFNumberObj* x, SEL, uint64_t v) -> void* { return init_num(x, int64_t(v), double(v), false); });
+    M(n, "initWithLong:", +[](CFNumberObj* x, SEL, int64_t v) -> void* { return init_num(x, v, double(v), false); });
+    M(n, "initWithLongLong:", +[](CFNumberObj* x, SEL, int64_t v) -> void* { return init_num(x, v, double(v), false); });
+    M(n, "initWithUnsignedLong:", +[](CFNumberObj* x, SEL, uint64_t v) -> void* { return init_num(x, int64_t(v), double(v), false); });
+    M(n, "initWithUnsignedLongLong:", +[](CFNumberObj* x, SEL, uint64_t v) -> void* { return init_num(x, int64_t(v), double(v), false); });
+    M(n, "initWithShort:", +[](CFNumberObj* x, SEL, int16_t v) -> void* { return init_num(x, v, double(v), false); });
+    M(n, "initWithChar:", +[](CFNumberObj* x, SEL, int8_t v) -> void* { return init_num(x, v, double(v), false); });
+    M(n, "initWithFloat:", +[](CFNumberObj* x, SEL, float v) -> void* { return init_num(x, int64_t(v), double(v), true); });
+    M(n, "initWithDouble:", +[](CFNumberObj* x, SEL, double v) -> void* { return init_num(x, int64_t(v), v, true); });
+    M(n, "initWithBool:", +[](CFNumberObj* x, SEL, bool v) -> void* {
+        if (x) objc::release_object(x);
+        return v ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr;
+    });
     M(n, "longValue", +[](CFNumberObj* x, SEL) -> int64_t { return x ? (x->is_float ? int64_t(x->f64) : x->i64) : 0; });
     M(n, "longLongValue", +[](CFNumberObj* x, SEL) -> int64_t { return x ? (x->is_float ? int64_t(x->f64) : x->i64) : 0; });
     M(n, "unsignedLongValue", +[](CFNumberObj* x, SEL) -> uint64_t { return x ? (x->is_float ? uint64_t(x->f64) : uint64_t(x->i64)) : 0; });
@@ -1631,6 +1660,20 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         auto* r = new_array(g_cls_nsmutable_array);
         if (self) r->items = self->items;
         return make_owning_array(r);
+    });
+    M(a, "arrayByAddingObject:", +[](CFArrayObj* self, SEL, void* o) -> void* {
+        auto* r = new_array();
+        if (self) r->items = self->items;
+        if (o) r->items.push_back(o);
+        return objc::autorelease_object(own_if_mutable(r));
+    });
+    M(a, "arrayByAddingObjectsFromArray:", +[](CFArrayObj* self, SEL, CFArrayObj* o) -> void* {
+        auto* r = new_array();
+        if (self) r->items = self->items;
+        if (o && cf_kind_of(o) == CfKind::kArray) {
+            r->items.insert(r->items.end(), o->items.begin(), o->items.end());
+        }
+        return objc::autorelease_object(own_if_mutable(r));
     });
     M(a, "componentsJoinedByString:", +[](CFArrayObj* self, SEL, void* sep) -> void* {
         std::string out;
@@ -2122,6 +2165,28 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     if (ObjcClass* b = objc::lookup_class("NSBundle")) {
         M(b, "bundleURL", +[](void* self, SEL) -> void* { return nsurl_fileURLWithPath(g_cls_nsurl, nullptr, fw_msg(self, "bundlePath")); });
         M(b, "executableURL", +[](void* self, SEL) -> void* { return nsurl_fileURLWithPath(g_cls_nsurl, nullptr, fw_msg(self, "executablePath")); });
+        // -appStoreReceiptURL: <bundle>/Contents/_MASReceipt/receipt, the place macOS gives whether or not the file is
+        // there. A Mac App Store game reads and checks the receipt itself; Resident Evil Village (App Store) got nil
+        // here (an unimplemented selector) and quit with exit(173), "no valid receipt" (0.3.21 log from a Galaxy S26).
+        M(b, "appStoreReceiptURL", +[](void* self, SEL) -> void* {
+            void* bundle_path = fw_msg(self, "bundlePath");
+            if (!bundle_path) return nullptr;
+            const std::string path = cf_string_utf8(bundle_path) + "/Contents/_MASReceipt/receipt";
+            static std::once_flag s_once;
+            std::call_once(s_once, [&] {
+                darwin::DarwinStat st{};
+                const bool there = darwin_stat(path.c_str(), &st) == 0;
+                if (there) {
+                    MLR_LOGI(kTag, "-[NSBundle appStoreReceiptURL]: %s (%lld bytes)", path.c_str(),
+                             static_cast<long long>(st.st_size));
+                } else {
+                    MLR_LOGW(kTag, "-[NSBundle appStoreReceiptURL]: %s is not there: the game was copied without its "
+                             "App Store receipt (the folder Contents/_MASReceipt of the .app), so an App Store game "
+                             "quits (exit 173)", path.c_str());
+                }
+            });
+            return nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(path));
+        });
         M(b, "localizedStringForKey:value:table:", +[](void*, SEL, void* key, void* value, void*) -> void* {
             return (value && !cf_string_utf8(value).empty()) ? value : key;
         });
@@ -3259,7 +3324,65 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     // --- RE Village (RE Engine, 0.2.16 log 000404): selectors met at start ---------------------------------------------
     // -[NSData initWithBytes:length:] (0x10831c914): the receiver is an +alloc'ed NSData / NSMutableData; it gets a
     // copy of the bytes, as +dataWithBytes:length: makes.
+    static CFDataObj* (*const init_data_buf)(CFDataObj*, size_t, size_t) =
+        +[](CFDataObj* d, size_t len, size_t reserve_cap) -> CFDataObj* {
+            if (!d) return nullptr;
+            new (&d->bytes) std::vector<uint8_t>();
+            objc::set_object_dtor(d, &cf_data_obj_dtor);
+            if (len > 0) d->bytes.assign(len, 0);
+            else if (reserve_cap > 0) d->bytes.reserve(reserve_cap);
+            return d;
+        };
     if (g_cls_nsdata) {
+        CM(g_cls_nsdata, "data", +[](ObjcClass* c, SEL) -> void* {
+            auto* d = static_cast<CFDataObj*>(objc::alloc_object(c ? c : g_cls_nsdata, sizeof(CFDataObj)));
+            return objc::autorelease_object(init_data_buf(d, 0, 0));
+        });
+        M(g_cls_nsdata, "init", +[](CFDataObj* self, SEL) -> void* {
+            return init_data_buf(self, 0, 0);
+        });
+        M(g_cls_nsdata, "isEqual:", +[](void* self, SEL, void* other) -> bool {
+            return objects_equal(self, other);
+        });
+        M(g_cls_nsdata, "isEqualToData:", +[](void* self, SEL, void* other) -> bool {
+            return self && other && cf_kind_of(self) == CfKind::kData && cf_kind_of(other) == CfKind::kData &&
+                   objects_equal(self, other);
+        });
+        M(g_cls_nsdata, "base64EncodedStringWithOptions:", +[](CFDataObj* self, SEL, uint64_t opts) -> void* {
+            static constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            if (!self || self->bytes.empty()) return objc::autorelease_object(static_cast<ObjcObject*>(make_nsstring("")));
+            const size_t line_len = (opts & 1u) ? 64u : ((opts & 2u) ? 76u : 0u);
+            const char* eol = (opts & (1u << 4)) && (opts & (1u << 5)) ? "\r\n"
+                            : (opts & (1u << 4)) ? "\r"
+                            : (opts & (1u << 5)) ? "\n"
+                            : "\r\n";
+            const size_t n = self->bytes.size();
+            const uint8_t* p = self->bytes.data();
+            std::string out;
+            out.reserve(((n + 2) / 3) * 4 + (line_len ? (n / 48) * 2 : 0));
+            size_t col = 0;
+            auto emit_ch = [&](char ch) {
+                if (line_len && col == line_len) {
+                    out += eol;
+                    col = 0;
+                }
+                out.push_back(ch);
+                ++col;
+            };
+            for (size_t i = 0; i < n; i += 3) {
+                const uint32_t b0 = p[i];
+                const bool has1 = (i + 1) < n;
+                const bool has2 = (i + 2) < n;
+                const uint32_t b1 = has1 ? p[i + 1] : 0;
+                const uint32_t b2 = has2 ? p[i + 2] : 0;
+                const uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+                emit_ch(kAlphabet[(v >> 18) & 0x3F]);
+                emit_ch(kAlphabet[(v >> 12) & 0x3F]);
+                emit_ch(has1 ? kAlphabet[(v >> 6) & 0x3F] : '=');
+                emit_ch(has2 ? kAlphabet[v & 0x3F] : '=');
+            }
+            return objc::autorelease_object(static_cast<ObjcObject*>(make_nsstring(out)));
+        });
         M(g_cls_nsdata, "initWithBytes:length:", +[](CFDataObj* self, SEL, const void* bytes, size_t len) -> void* {
             if (!self) return nullptr;
             new (&self->bytes) std::vector<uint8_t>();
@@ -3311,6 +3434,42 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 darwin_Block_release(n.block);
             });
             return self;
+        });
+    }
+    if (g_cls_nsmutable_data) {
+        CM(g_cls_nsmutable_data, "dataWithLength:", +[](ObjcClass* c, SEL, size_t len) -> void* {
+            auto* d = static_cast<CFDataObj*>(objc::alloc_object(c ? c : g_cls_nsmutable_data, sizeof(CFDataObj)));
+            return objc::autorelease_object(init_data_buf(d, len, 0));
+        });
+        CM(g_cls_nsmutable_data, "dataWithCapacity:", +[](ObjcClass* c, SEL, size_t cap) -> void* {
+            auto* d = static_cast<CFDataObj*>(objc::alloc_object(c ? c : g_cls_nsmutable_data, sizeof(CFDataObj)));
+            return objc::autorelease_object(init_data_buf(d, 0, cap));
+        });
+        M(g_cls_nsmutable_data, "initWithLength:", +[](CFDataObj* self, SEL, size_t len) -> void* {
+            return init_data_buf(self, len, 0);
+        });
+        M(g_cls_nsmutable_data, "initWithCapacity:", +[](CFDataObj* self, SEL, size_t cap) -> void* {
+            return init_data_buf(self, 0, cap);
+        });
+        M(g_cls_nsmutable_data, "mutableBytes", +[](CFDataObj* self, SEL) -> void* {
+            return (self && !self->bytes.empty()) ? self->bytes.data() : nullptr;
+        });
+        M(g_cls_nsmutable_data, "setLength:", +[](CFDataObj* self, SEL, size_t len) {
+            if (self) self->bytes.resize(len, 0);
+        });
+        M(g_cls_nsmutable_data, "appendBytes:length:", +[](CFDataObj* self, SEL, const void* bytes, size_t len) {
+            if (!self || !bytes || len == 0) return;
+            const auto* p = static_cast<const uint8_t*>(bytes);
+            self->bytes.insert(self->bytes.end(), p, p + len);
+        });
+        M(g_cls_nsmutable_data, "appendData:", +[](CFDataObj* self, SEL, CFDataObj* other) {
+            if (!self || !other || cf_kind_of(other) != CfKind::kData || other->bytes.empty()) return;
+            if (other == self) {
+                std::vector<uint8_t> copy = self->bytes;
+                self->bytes.insert(self->bytes.end(), copy.begin(), copy.end());
+            } else {
+                self->bytes.insert(self->bytes.end(), other->bytes.begin(), other->bytes.end());
+            }
         });
     }
     // -[NSUserDefaults initWithSuiteName:] (0x1081e1f38): the suite's defaults are the standard ones (one domain here,

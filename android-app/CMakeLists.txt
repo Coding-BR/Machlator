@@ -51,6 +51,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/frameworks/host_net_util.cpp"
     "${RUNTIME_DIR}/frameworks/carbon_keylayout.cpp"
     "${RUNTIME_DIR}/frameworks/core_haptics.cpp"
+    "${RUNTIME_DIR}/frameworks/iokit_hid.cpp"
     "${RUNTIME_DIR}/frameworks/av_media.cpp"
     "${RUNTIME_DIR}/frameworks/av_objects.cpp"
     "${RUNTIME_DIR}/darwin/darwin_libarchive.cpp"

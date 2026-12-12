@@ -109,6 +109,21 @@ void set_open_url_sink(OpenUrlSink sink);
 // GCDeviceHaptics, CHHapticEngine, CHHapticPattern, CHHapticEvent, the parameters and pattern players, played on the
 // sink. Registered with the compat shims (games without a profile), after register_framework_shims.
 void register_core_haptics(loader::SymbolResolver& resolver);
+// The sink set_haptics_sink stored (nullptr: nothing can vibrate). Any thread.
+HapticsSink haptics_sink();
+
+// IOKit HID (iokit_hid.cpp): the virtual gamepad as a USB HID game pad (Xbox 360 wired controller layout) for games
+// that look for controllers with IOHIDManager (Unity's player, Rewired). Also registers the CFSet functions
+// IOHIDManagerCopyDevices' answer needs. Registered with the compat shims.
+void register_iokit_hid(loader::SymbolResolver& resolver);
+// Every virtual gamepad state (set_virtual_gamepad_state passes it on): element values, queues, callbacks.
+void hid_gamepad_feed(const VirtualGamepadState& st);
+// Whether the game has read the virtual controller through GameController (-extendedGamepad, -physicalInputProfile,
+// -capture): the HID pad is then not shown, or every press would reach the game twice.
+bool gc_gamepad_read_by_game();
+// CFGetTypeID of the instances of a host class registered here (IOHID objects, CFSet); 0 = none registered.
+void register_cf_type_id(const void* cls, uint64_t type_id);
+uint64_t registered_cf_type_id(const void* obj);
 
 // --- CoreFoundation object helpers (also used by frameworks_ext.cpp) ---------------------------------------------
 // String objects are host NSStrings (UTF-8 inside) and constant CFStrings in Apple's layout (8-bit or UTF-16, the

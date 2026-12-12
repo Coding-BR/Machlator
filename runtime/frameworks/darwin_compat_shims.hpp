@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 #include "../loader/dyld_compat.hpp"
 #include "../loader/symbol_resolver.hpp"
 
@@ -17,6 +19,22 @@ namespace machlator::frameworks {
 // 0.1.67 log 174258), after every other core shim. Cyberpunk 2077 (a profile, no module) keeps the set it was tested
 // with: these registrations replace some of the core's own per library.
 void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld);
+
+// The hardware address of the Mac's built-in network interface en0 (RunnerConfig::mac_address, the launcher's game
+// setting "Mac's network address"): six bytes as "aa:bb:cc:dd:ee:ff" ('-' or no separators also read). A Mac App Store
+// game checks its receipt (Contents/_MASReceipt/receipt) against SHA-1(en0's address + the receipt's opaque value +
+// the bundle id), Apple's receipt validation scheme, and quits with exit(173) when it does not match. IOKit then shows
+// one interface en0 (IOBSDNameMatching, IOBuiltin, IOMACAddress) with this address; with none set (or text that is not
+// an address, which is logged) there is no en0, as before. Returns false for text that is not an address. Before the
+// game starts.
+bool set_mac_address(const std::string& text);
+
+// Version-0 run loop sources of this runtime's CFRunLoop, for host code (iokit_hid.cpp): `perform(info)` runs on the
+// thread of every run loop the source is scheduled on (`mode`: a CFString, nullptr = default mode) after a signal.
+// The source is returned +1 and holds `info` unretained.
+void* rl_source_create_host(void* info, void (*perform)(void*));
+void rl_source_schedule_host(void* run_loop, void* source, void* mode, bool add);
+void rl_source_signal_host(void* source);
 
 // The text of an os_log message (_os_log_impl's format string and its packed argument buffer, libtrace's layout), as
 // the shims write it to the run's log. For tests.

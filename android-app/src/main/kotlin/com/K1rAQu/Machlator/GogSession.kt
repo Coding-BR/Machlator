@@ -41,7 +41,7 @@ class GogSession(private val log: (String) -> Unit = {}) {
     class Build(val id: String, val version: String, val link: String, val branch: String?, val generation: Int)
 
     /** A plan with what GOG needs to fetch its chunks: where each product's files are served from. */
-    class Prepared(val plan: StoreDownload.Plan, val build: Build, val newest: Build, val product: String, private val session: GogSession, private val tokens: () -> Tokens)
+    class Prepared(val plan: StoreDownload.Plan, val build: Build, val product: String, private val session: GogSession, private val tokens: () -> Tokens)
         : StoreDownload.Source {
         override val hashAlgorithm = "MD5"
         override val storeName: String get() = "GOG"
@@ -246,13 +246,6 @@ class GogSession(private val log: (String) -> Unit = {}) {
     /** The build the store gives by default: the newest public one of generation 2 (a build on a branch is a beta). */
     fun publicBuild(all: List<Build>): Build? = all.firstOrNull { it.branch == null && it.generation == 2 }
 
-    /** The build to install: the one known to run here ([TESTED]) where there is one, else the newest public one. */
-    fun chosenBuild(product: String, all: List<Build>): Build? {
-        val newest = publicBuild(all) ?: return null
-        val tested = TESTED[product] ?: return newest
-        return all.firstOrNull { it.id == tested.id } ?: tested
-    }
-
     /** The product whose files are installed for a game of the list, and its Mac build; [build] is null when there is none. */
     class Installable(val product: String, val build: Build?)
 
@@ -262,9 +255,9 @@ class GogSession(private val log: (String) -> Unit = {}) {
      * or whose game is in the account's list itself ([listed]), is left without one.
      */
     fun installable(g: Game, listed: Set<String>): Installable {
-        chosenBuild(g.id, builds(g.id))?.let { return Installable(g.id, it) }
+        publicBuild(builds(g.id))?.let { return Installable(g.id, it) }
         if (!g.mac) return Installable(g.id, null)
-        val found = includedGames(g.id).mapNotNull { id -> chosenBuild(id, builds(id))?.let { Installable(id, it) } }
+        val found = includedGames(g.id).mapNotNull { id -> publicBuild(builds(id))?.let { Installable(id, it) } }
         val one = found.singleOrNull()?.takeIf { it.product !in listed } ?: return Installable(g.id, null)
         log("gog: ${g.id} ${g.title} is a pack: its game ${one.product} has the Mac build ${one.build?.version}")
         return one
@@ -282,7 +275,7 @@ class GogSession(private val log: (String) -> Unit = {}) {
     }
 
     /**
-     * Lays out the Mac build of [product] to install ([chosenBuild]): its English and all-language parts, and those of add-ons the
+     * Lays out the newest public Mac build of [product] ([publicBuild]): its English and all-language parts, and those of add-ons the
      * account owns ([owned]). Needs no account itself. Throws with the reason when the game cannot be installed so.
      */
     fun plan(product: String, title: String, dest: File, journalDir: File, owned: Set<String>, prep: StorePrep? = null,
@@ -292,14 +285,10 @@ class GogSession(private val log: (String) -> Unit = {}) {
         val newest = publicBuild(all)
             ?: throw IllegalStateException(if (all.isEmpty()) "GOG has no Mac build of this game in the form its client installs (only an installer package, or none)"
             else "GOG has no public Mac build of generation 2 of this game (${all.size} other builds)")
-        var build = chosenBuild(product, all) ?: newest
-        val m = try { meta(build.link) } catch (e: HttpError) {
-            // The tested build is old by now and may be gone from GOG one day: then the newest is all there is.
-            if (build.id == newest.id || e.code !in setOf(403, 404, 410)) throw e
-            log("gog: the tested build ${build.version} of $product is gone ($e): the newest, ${newest.version}, is taken")
-            build = newest
-            meta(newest.link)
-        }
+        // Always the newest (user, 2026-12-11: the launcher is general, what a store gives now must run; up to 0.3.26
+        // Cyberpunk 2077 was held at 2.5_macOS_v2 for a file list that no longer exists).
+        val build = newest
+        val m = meta(build.link)
         val base = build.link.substringBefore("/meta/")
         if (m.long("version") != 2L || base == build.link) throw IllegalStateException("a build description this code does not know: version ${m["version"]}, ${build.link}")
         val byPath = LinkedHashMap<String, StoreDownload.Item>()
@@ -369,7 +358,7 @@ class GogSession(private val log: (String) -> Unit = {}) {
         val plan = StoreDownload.layOut(title, dest, journalDir, byPath.values, folders, linkItems, notes.distinct(), content)
         log("gog: plan for $title (${build.version}): ${plan.files.size} files, ${plan.bytes} bytes; left out: ${notes.distinct()}; " +
             "${plan.links.size} links as copies, ${plan.skippedLinks.size} links left out")
-        return Prepared(plan, build, newest, product, this, tokens)
+        return Prepared(plan, build, product, this, tokens)
     }
 
     companion object {
@@ -381,17 +370,6 @@ class GogSession(private val log: (String) -> Unit = {}) {
         const val TOKEN_URL = "https://auth.gog.com/token"
         /** GOG's sign-in page; when the player has signed in it goes to [REDIRECT] with "code=..." added. */
         val AUTH_URL = "https://auth.gog.com/auth?client_id=$CLIENT_ID&redirect_uri=${enc(REDIRECT)}&response_type=code&layout=client2"
-
-        /**
-         * Builds Machlator is known to run, for games whose newest build it does not: product -> build. Cyberpunk 2077:
-         * the runtime's patches and the launcher's file list (assets/game_files.tsv) are of 2.5_macOS_v2, every size of
-         * which matches; GOG's newest is 2.51_macOS since 2026-12-01 (user, 2026-12-11: downloaded in full, then refused
-         * by the file check). The link is kept here because GOG's list names only its last few builds.
-         */
-        val TESTED: Map<String, Build> = mapOf(
-            "1423049311" to Build("60152051833789151", "2.5_macOS_v2",
-                "https://gog-cdn-fastly-cp77.gog.com/content-system/v2/meta/a8/2c/a82c6b1b5743caa0830adf4a2c5ee763", null, 2),
-        )
 
         private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 

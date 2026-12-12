@@ -116,16 +116,11 @@ fun main(args: Array<String>) {
     check("a pack leads to its game's Mac build", gog.installable(pack, setOf(pack.id)).let { it.product == game.id && it.build != null })
     check("... but not when the game is listed itself", gog.installable(pack, setOf(pack.id, game.id)).build == null)
     check("a Windows-only game has no Mac build", gog.installable(GogSession.Game("1597316373", "REDmod", false, ""), emptySet()).build == null)
+    // Every game gets GOG's newest public build (since 0.3.27; Cyberpunk 2077 was held at 2.5 before).
     val all = gog.builds(game.id)
-    val tested = GogSession.TESTED.getValue(game.id)
-    check("Cyberpunk 2077: the build that runs here is chosen, not the newest", gog.chosenBuild(game.id, all)?.id == tested.id, "${tested.version}; newest ${gog.publicBuild(all)?.version}")
-    check("... also when GOG's list no longer names it", gog.chosenBuild(game.id, all.filter { it.id != tested.id })?.link == tested.link)
-    check("... and the kept link is the one GOG lists", all.none { it.id == tested.id } || all.any { it.id == tested.id && it.link == tested.link })
-    val sizes = gog.plan(game.id, "CP", File(work, "cp"), File(work, "cp.journal"), setOf("1256837418")) { throw IllegalStateException("no account") }
-        .plan.files.associate { it.path.lowercase() to it.size }
-    val listed = File("android-app/src/main/assets/game_files.tsv").readLines().filter { it.isNotBlank() && !it.startsWith("#") }.map { it.split('\t') }
-    val wrong = listed.filter { it[0] != "voice" && (sizes[it[3].lowercase()] == null || it[1] == "size" && sizes[it[3].lowercase()] != it[2].toLong()) }
-    check("... and its files are what the launcher's file check wants", wrong.isEmpty(), "${listed.size} listed, wrong ${wrong.map { it[3] }.take(5)}")
+    val cp = gog.plan(game.id, "CP", File(work, "cp"), File(work, "cp.journal"), setOf("1256837418")) { throw IllegalStateException("no account") }
+    check("Cyberpunk 2077: the newest public build is planned", cp.build.id == gog.publicBuild(all)?.id, "${cp.build.version}")
+    check("... with its executable", cp.plan.files.any { it.path == "Cyberpunk2077.app/Contents/MacOS/Cyberpunk2077" })
     largeChunks(work, held = false) { a, b, c -> check(a, b, c) }
     largeChunks(work, held = true) { a, b, c -> check(a, b, c) }
     File(work, "served").deleteRecursively()

@@ -90,7 +90,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // "Steam" mode: the app id to sign the Steam host in for on the start screen (steamSignIn); 0 = offline.
         const val EXTRA_STEAM_APP_ID = "steam_app_id"
         const val EXTRA_DISCORD_STUB = "discord_stub"         // a bundled Discord SDK replaced by the runtime's stub
-        const val EXTRA_FILES_CHECK = "files_check"           // the launcher's game file check of this start, for the log
+        const val EXTRA_MAC_ADDRESS = "mac_address"           // Mac App Store game: en0 address of the Mac it came from
 
         /**
          * Render width for `height` in an aspect mode (LiveSettings.ASPECT_*), a multiple of 8; `screen` is the screen's
@@ -350,9 +350,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      * the system keeps the reason (ApplicationExitInfo), so the next run's log says which it was.
      */
     private fun logStartFacts() {
-        intent.getStringExtra(EXTRA_FILES_CHECK)?.takeIf { it.isNotEmpty() }?.let {
-            MachlatorJni.nativeLogLine("Launcher file check before this start: $it")
-        }
         try {
             val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
             val me = android.os.Process.myPid()
@@ -1505,6 +1502,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         MachlatorJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))
         MachlatorJni.nativeSetDiscordStub(intent.getBooleanExtra(EXTRA_DISCORD_STUB, true))
+        MachlatorJni.nativeSetHdrOutput(!psoWarmupOnly && live.hdrOutput)
+        MachlatorJni.nativeSetMacAddress(intent.getStringExtra(EXTRA_MAC_ADDRESS) ?: "")
         MachlatorJni.nativeSetIndexedDrawSplit(intent.getIntExtra(EXTRA_SPLIT_DRAWS, MachlatorJni.SPLIT_DRAWS_AUTO))
         // Not in the PSO warm-up: it compiles everything itself, on its own threads.
         MachlatorJni.nativeSetPipelinesNoWait(!psoWarmupOnly && intent.getBooleanExtra(EXTRA_PIPELINES_NO_WAIT, false))

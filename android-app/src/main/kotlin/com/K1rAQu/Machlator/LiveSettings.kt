@@ -130,6 +130,11 @@ class LiveSettings {
     /** Thermal guard: 30 fps while the phone is about to overheat (gfx::metal::set_thermal_guard); on by default. */
     var thermalGuard = true
     /**
+     * HDR output (game::set_hdr_output_setting): an HDR10 window when the game asks for HDR and the phone can show it.
+     * Off by default (user, 2026-12-12): on a Motorola edge 70 max the HDR10 window showed Cyberpunk 2077 dark grey.
+     */
+    var hdrOutput = false
+    /**
      * Shader compiling (gfx::metal::compile_gov): how hard the background shader / pipeline compiles (the PSO warm-up
      * at start) may heat the phone. COMPILE_FAST / COMPILE_BALANCED (default) / COMPILE_QUIET.
      */
@@ -253,6 +258,7 @@ class LiveSettings {
         p.setProperty(K_CPU_MASK, cpuMask.toString())
         p.setProperty(K_FPS_LIMIT, fpsLimit.toString())
         p.setProperty(K_THERMAL_GUARD, thermalGuard.toString())
+        p.setProperty(K_HDR_OUTPUT, hdrOutput.toString())
         p.setProperty(K_COMPILE_MODE, compileMode.toString())
         p.setProperty(K_WIDESCREEN, widescreen.toString())
         p.setProperty(K_ASPECT, aspectMode.toString())
@@ -405,6 +411,7 @@ class LiveSettings {
         private const val K_WIDESCREEN = "widescreen"
         private const val K_ASPECT = "aspect_mode"
         private const val K_THERMAL_GUARD = "thermal_guard"
+        private const val K_HDR_OUTPUT = "hdr_output"
         private const val K_COMPILE_MODE = "compile_mode"
         const val COMPILE_FAST = 0
         const val COMPILE_BALANCED = 1
@@ -535,6 +542,7 @@ class LiveSettings {
             if (s.cpuMask == allCoresMask()) s.cpuMask = 0L
             s.fpsLimit = int(K_FPS_LIMIT, 0).let { if (it == 0) 0 else it.coerceIn(FPS_LIMIT_MIN, FPS_LIMIT_MAX) }
             s.thermalGuard = bool(K_THERMAL_GUARD, true)
+            s.hdrOutput = bool(K_HDR_OUTPUT, false)
             s.compileMode = int(K_COMPILE_MODE, COMPILE_BALANCED).coerceIn(COMPILE_FAST, COMPILE_QUIET)
             // (0.1.102 / 0.1.103 kept this switch in the launcher's preferences.)
             s.widescreen = bool(K_WIDESCREEN, old.getBoolean(LogStorage.KEY_WIDESCREEN, false))

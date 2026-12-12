@@ -738,36 +738,6 @@ class StoreTab(
             .show()
     }
 
-    /** The same, asked for from the game's own page (the GOG tab is shown under it). Says why when it cannot be done. */
-    fun openGogRepair(id: String) {
-        store = 1
-        render()
-        val game = GogStore.games.firstOrNull { it.id == id }
-        val why = when {
-            GogStore.auth != GogStore.Auth.SIGNED_IN -> tr("Sign in to GOG first.", "Сначала войдите в GOG.", "Спочатку увійдіть у GOG.")
-            StoreJob.find("gog", id) != null -> tr("This game is already in the downloads.", "Эта игра уже в загрузках.", "Ця гра вже в завантаженнях.")
-            game == null -> tr("GOG's list does not have this game: read the list again.", "В списке GOG этой игры нет: обновите список.",
-                "У списку GOG цієї гри немає: оновіть список.")
-            else -> null
-        }
-        if (why != null) android.widget.Toast.makeText(activity, why, android.widget.Toast.LENGTH_LONG).show()
-        else if (game != null) repairGog(game)
-    }
-
-    /** What the install window says of the version, when the one that is installed is not simply the newest. */
-    private fun gogVersionNote(p: GogStore.Prepared): String {
-        val tested = GogSession.TESTED[p.gog.product] ?: return ""
-        return when {
-            p.gog.build.id != tested.id -> tr("GOG no longer gives version ${tested.version}, the one Machlator runs. Version ${p.gog.build.version} will probably not start.",
-                "GOG больше не отдаёт версию ${tested.version}, которую запускает Machlator. Версия ${p.gog.build.version}, скорее всего, не запустится.",
-                "GOG більше не віддає версію ${tested.version}, яку запускає Machlator. Версія ${p.gog.build.version}, найімовірніше, не запуститься.")
-            p.gog.newest.id != tested.id -> tr("Version ${tested.version}: the one Machlator runs. GOG's newest, ${p.gog.newest.version}, does not start here yet.",
-                "Версия ${tested.version}: её запускает Machlator. Самая новая в GOG, ${p.gog.newest.version}, здесь пока не запускается.",
-                "Версія ${tested.version}: її запускає Machlator. Найновіша в GOG, ${p.gog.newest.version}, тут поки не запускається.")
-            else -> ""
-        }
-    }
-
     private fun askInstallGog(game: GogSession.Game, into: File?) {
         val parent = into ?: StoreJob.installedParent(activity, "gog", game.id) ?: DmgInstallUi.defaultInstallDir(activity)
         if (preparing.isNotEmpty() || !folderUsable(parent)) return
@@ -775,7 +745,7 @@ class StoreTab(
             withPrepWindow("gog_${game.id}", game.title, "MLR_GOG") { prep, done ->
                 GogStore.prepare(activity, game, parent, prep) { p, why ->
                     done(p != null, why) {
-                        confirmInstall(game.title, p!!.plan, p.exe, p.wrapper, p.room, p.free, p.remaining, gogVersionNote(p),
+                        confirmInstall(game.title, p!!.plan, p.exe, p.wrapper, p.room, p.free, p.remaining, "",
                             start = { GogStore.start(activity, p) }, another = { askInstallGog(game, it) })
                     }
                 }

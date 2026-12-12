@@ -55,6 +55,16 @@ struct RunnerConfig {
     // Game setting "Disable Discord SDK" (on by default): a bundled libdiscord_partner_sdk.dylib is replaced by the
     // runtime's offline stub (frameworks/discord_stub.hpp); off = the game's own library is mapped.
     bool discord_stub = true;
+    // Game setting "HDR output" (off by default, 2026-12-12): with it on, a phone whose panel and surface take HDR10
+    // tells the game an EDR headroom and gives an HDR layer an HDR10 swapchain (configure_hdr_output). Off = the game
+    // is told EDR 1.0 and a PQ frame it still makes is decoded and tone-mapped to SDR by the present pass. The HDR10
+    // window was never seen to work: no visible change on the owner's phone (Control, 0.1.110), a dark grey picture
+    // without colours on a Motorola edge 70 max (Cyberpunk 2077, 0.3.26, both drivers).
+    bool hdr_output = false;
+    // Game setting "Mac's network address" (games from the Mac App Store, empty by default): the en0 address of the Mac
+    // the game was downloaded on, "aa:bb:cc:dd:ee:ff". The game checks its App Store receipt against it
+    // (frameworks::set_mac_address); empty = no en0.
+    std::string mac_address;
 
     // Custom Vulkan driver (launcher "Drivers" section). Empty driver_lib = system driver.
     std::string vk_driver_dir;
@@ -136,6 +146,12 @@ struct RunnerConfig {
 // one. Installs crash signal handlers that dump registers and a Mach-O backtrace to the log file. Returns the game's
 // main() result, or 1 when it could not be started.
 int run_game(const RunnerConfig& cfg);
+
+// The overlay's "HDR output" switch while the game runs (RunnerConfig::hdr_output is the value at start). On: an HDR10
+// swapchain when the phone can show it and the game asks for HDR (the game may only ask after it is told the screen's
+// EDR headroom again, e.g. in its own HDR menu); off: NSScreen EDR 1.0, the swapchain goes back to SDR and a PQ frame
+// is tone-mapped. Logged.
+void set_hdr_output_setting(bool on);
 
 // Arguments the launcher adds after machlator_game_args.txt for the next run_game: what the game's store gives a game
 // it starts (Epic: -AUTH_PASSWORD=<one-time code> -AUTH_TYPE=exchangecode -epicapp=...). Taken once; logged with the

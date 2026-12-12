@@ -68,6 +68,8 @@ struct ObjcClass {
     std::atomic<bool> needs_initialize{false};
     bool initializing = false;
     bool lifecycle_in_chain = false;
+    // This class or one above it has its own .cxx_construct: run at every +alloc, life cycle switch or not.
+    bool cxx_construct_in_chain = false;
     // A class of the game's images from this one up overrides +alloc / +allocWithZone: (Unreal's FApplePlatformObject
     // classes take their memory from the engine's allocator and free it in their own -dealloc). With the object life
     // cycle on, objc_alloc / +alloc / +new send them as objc4 does.
@@ -154,6 +156,9 @@ private:
 // at +alloc, and at the last release -dealloc (the game's own; NSObject's is empty here) followed by .cxx_destruct
 // (leaf first), which releases ARC ivars and destroys C++ ivars. Before 0.1.74 none of it ran: every ivar such an
 // object held (UE's CommandBufferFenceImpl -> NSCondition, ~15 per frame in Stray) lived for ever.
+// The switch (off by default since 0.1.77) covers -dealloc and .cxx_destruct. The constructors run whatever it says
+// (0.3.30): a C++ ivar left all zero breaks the object at its first use (Unity's movie resource loader signals a
+// semaphore its constructor makes: Paralives crashed on a null one). What they make is not destroyed with the switch off.
 void set_object_lifecycle(bool on);
 bool object_lifecycle();
 

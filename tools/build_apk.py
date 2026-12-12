@@ -620,11 +620,10 @@ def main() -> int:
                     "kotlin-compiler zip from JetBrains)") if src.parent.name == "license" else ""
             raise SystemExit(f"licence file missing: {src}{hint}")
         shutil.copyfile(src, WORK / "assets" / "licenses" / name)
-    # The launcher's own assets (android-app/src/main/assets/): game_files.tsv, the list of game files the launcher
-    # checks before a start (tools/game_manifest.py writes it; names and sizes only, no game data).
+    # The launcher's own assets (android-app/src/main/assets/: the start picture). The list of Cyberpunk 2077 files the
+    # launcher checked up to 0.3.26 (game_files.tsv) is gone: a copy left in the work folder by an older build is not packed.
     app_assets = APP_DIR / "src" / "main" / "assets"
-    if not (app_assets / "game_files.tsv").is_file():
-        raise SystemExit(f"missing {app_assets / 'game_files.tsv'}: run tools/game_manifest.py on a complete game folder")
+    (WORK / "assets" / "game_files.tsv").unlink(missing_ok=True)
     shutil.copytree(app_assets, WORK / "assets", dirs_exist_ok=True)
 
     # 5. Link APK resources/manifest via aapt2, bundle dex & .so, zipalign & sign. One compiled set of classes and

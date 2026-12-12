@@ -618,6 +618,7 @@ void set_hdr_output(bool allowed, float sdr_white_nits, float max_nits) {
     g_hdr_sdr_white_nits.store(sdr_white_nits, std::memory_order_relaxed);
     g_hdr_max_nits.store(max_nits, std::memory_order_relaxed);
     g_hdr_allowed.store(allowed, std::memory_order_release);
+    g_hdr_reeval.store(true, std::memory_order_release);  // a change while the game runs: the layer is looked at again
     MLR_LOGI(kTag, "HDR output: %s (a layer with wantsExtendedDynamicRangeContent + RGBA16Float gets an HDR10 "
              "swapchain; scRGB 1.0 = %.0f nits, clipped at %.0f nits)", allowed ? "allowed" : "not allowed",
              static_cast<double>(sdr_white_nits), static_cast<double>(max_nits));

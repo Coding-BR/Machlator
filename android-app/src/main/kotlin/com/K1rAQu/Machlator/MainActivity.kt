@@ -92,8 +92,6 @@ class MainActivity : Activity() {
     private lateinit var ui: UiKit
     /** The game this screen is for (set first thing in onCreate; the activity finishes when there is none). */
     private lateinit var game: GameEntry
-    /** Cyberpunk 2077's file list check (GameFiles) applies only to the GOG copy, whose files are listed. */
-    private val checksFiles: Boolean get() = game.profileId == MachlatorJni.PROFILE_CP2077 && game.id == GameLibrary.CP2077_ID
     private fun gameExe(): File = File(game.exePath)
 
     /** The Discord SDK library the game bundles next to its executable or in its Frameworks, null when none. */
@@ -127,6 +125,14 @@ class MainActivity : Activity() {
     /** Memory the game is told the machine has, MiB; 0 = the device's real RAM. */
     private var gameRamMb = 0
     private var discordStub = true
+    /** Mac App Store game: the en0 address of the Mac it was downloaded on (RunnerConfig::mac_address); "" = none. */
+    private var macAddress = ""
+    /** True if the bundle is known to check a Mac App Store receipt (observed exit(173) even without _MASReceipt). */
+    private var appStoreCheck = false
+    private var pendingLaunchLog: File? = null
+    private var pendingLaunchAtMs = 0L
+    private var appStoreBox: LinearLayout? = null
+    private var appStorePanelField: EditText? = null
     /** "Steam" (Valve's client through the Steam host) or "Offline" (the runtime's offline libsteam_api), per game. */
     private var steamMode = false
 
@@ -226,11 +232,6 @@ class MainActivity : Activity() {
     private lateinit var startButton: Button
     // Above the start button: why the game cannot start (red), tap = details.
     private lateinit var startBlockBox: LinearLayout
-    // The game file check (GameFiles): the last result, the folder it was for, a counter that drops stale results.
-    private var filesCheck: GameFiles.Result? = null
-    private var filesCheckRoot: String? = null
-    private var filesCheckGen = 0
-    private var filesCheckRunning = false
     private lateinit var logMetaText: TextView
     private lateinit var logPreviewText: TextView
     // Setters of the controls that mirror LiveSettings (the game may have changed the values meanwhile).
@@ -321,7 +322,7 @@ class MainActivity : Activity() {
             launchSplash.visibility = View.VISIBLE
             root.post {
                 launchGame()
-                if (!startingGame && !filesCheckRunning) launchSplash.visibility = View.GONE
+                if (!startingGame) launchSplash.visibility = View.GONE
             }
             root.postDelayed({ if (!isFinishing && !isDestroyed && !startingGame) launchSplash.visibility = View.GONE }, 1500L)
         }
@@ -338,6 +339,7 @@ class MainActivity : Activity() {
         super.onResume()
         if (!::game.isInitialized) return
         // Back on this screen: "Start" works again, and the picture of the start that led away goes.
+        val returnedFromGame = startingGame
         if (startingGame) {
             startingGame = false
             finishWhenCovered = false  // the game screen never covered this page: it stays
@@ -355,12 +357,11 @@ class MainActivity : Activity() {
             !SteamHost.alive(this)) {
             runCatching { SteamHost.start(this, steamAppId(), null) }
         }
-        // Files may have been copied or removed meanwhile: check the game folder again (the old result shows until then).
-        checkGameFiles(force = true)
         refreshStatus()
         refreshDrivers()
         refreshLsfg()
         loadLatestOrSelectedLog(forceLatest = true)
+        if (returnedFromGame) checkReceiptFailureAfterReturn()
     }
 
     override fun onPause() {
@@ -402,6 +403,13 @@ class MainActivity : Activity() {
         }
         gameRamMb = p.getInt(LogStorage.KEY_GAME_RAM_MB, 0).let { if (it in GAME_RAM_OPTIONS_MB) it else 0 }
         discordStub = p.getBoolean(LogStorage.KEY_DISCORD_STUB, true)
+        macAddress = p.getString(LogStorage.KEY_MAC_ADDRESS, "") ?: ""
+        if (macAddress.isEmpty()) {
+            val savedGlobal = getSharedPreferences(LogStorage.PREFS_NAME, MODE_PRIVATE)
+                .getString(LogStorage.KEY_LAST_MAC_ADDRESS, "") ?: ""
+            if (isMacAddress(savedGlobal)) macAddress = savedGlobal
+        }
+        appStoreCheck = p.getBoolean(LogStorage.KEY_APP_STORE_CHECK, false)
         steamMode = p.getBoolean(KEY_STEAM_MODE, false)
         // First start of a build with the debug switch: an installation that already has saved settings keeps
         // behaving exactly as before (its diagnostics, flags and run limit stay applied); a fresh one starts clean.
@@ -447,12 +455,20 @@ class MainActivity : Activity() {
             .putInt(LogStorage.KEY_AB_FLAGS, abFlags)
             .putInt(LogStorage.KEY_GAME_RAM_MB, gameRamMb)
             .putBoolean(LogStorage.KEY_DISCORD_STUB, discordStub)
+            .putString(LogStorage.KEY_MAC_ADDRESS, macAddress)
+            .putBoolean(LogStorage.KEY_APP_STORE_CHECK, appStoreCheck)
             .putBoolean(KEY_STEAM_MODE, steamMode)
             .putString(LogStorage.KEY_TU_DEBUG, TuDebugFlags.ALL.map { it.name }.filter { it in tuFlags }.joinToString(","))
             .putString(LogStorage.KEY_TU_DEBUG_EXTRA, tuDebugExtraText().trim())
             .putString(LogStorage.KEY_TU_AUTOTUNE, tuAutotune)
             .putString(LogStorage.KEY_IR3_DEBUG, ir3Debug)
             .apply()
+        val trimmedMac = macAddress.trim()
+        if (isMacAddress(trimmedMac)) {
+            getSharedPreferences(LogStorage.PREFS_NAME, MODE_PRIVATE).edit()
+                .putString(LogStorage.KEY_LAST_MAC_ADDRESS, trimmedMac)
+                .apply()
+        }
         live.save(this)
     }
 
@@ -1488,6 +1504,28 @@ class MainActivity : Activity() {
         liveSync += { cpuText(); repaintCores() }
         col.addView(cpu, ui.panelLp())
 
+        // HDR10 output (off by default): with it on the game may switch the window to HDR10. On a Motorola edge 70 max
+        // that window showed Cyberpunk 2077 dark grey without colours; off, the game's HDR frame is tone-mapped to SDR.
+        val hdr = ui.panel(Ui.ACCENT)
+        hdr.addView(ui.header("", "HDR", "HDR10"))
+        val (hdrRow, hdrSw) = ui.toggle(tr("HDR output (test)", "Вывод HDR (проверка)", "Виведення HDR (перевірка)"),
+            tr("The game may turn the screen to HDR10 if the phone supports it. On some phones the picture turns dark " +
+                "grey without colours; then turn this off. Off: the game's HDR picture is converted to normal (SDR).",
+                "Игра может включить на экране HDR10, если телефон его поддерживает. На некоторых телефонах картинка " +
+                    "становится тёмно-серой без цветов — тогда выключите. Выключено: HDR-картинка игры переводится в обычную (SDR).",
+                "Гра може ввімкнути на екрані HDR10, якщо телефон його підтримує. На деяких телефонах картинка стає " +
+                    "темно-сірою без кольорів — тоді вимкніть. Вимкнено: HDR-картинка гри переводиться у звичайну (SDR)."),
+            live.hdrOutput) { live.hdrOutput = it; live.save(this) }
+        hdr.addView(hdrRow)
+        liveSync += { if (hdrSw.isChecked != live.hdrOutput) hdrSw.isChecked = live.hdrOutput }
+        col.addView(hdr, ui.panelLp())
+
+        // A game from the Mac App Store checks its receipt at start (Apple's scheme: the receipt is signed for the
+        // network address of the Mac it was downloaded on) and quits at once when it does not match (exit 173).
+        appStoreBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(appStoreBox, ui.panelLp())
+        refreshAppStoreBox()
+
         // Only for a game that ships the Discord SDK next to its executable (Palworld: libdiscord_partner_sdk.dylib).
         val discordLib = discordSdkLibrary()
         if (discordLib != null) {
@@ -1997,13 +2035,8 @@ class MainActivity : Activity() {
         }
 
         val rootPath = gameRootPath()
-        val exe = gameExe()
-        val exeOk = exe.isFile && exe.canRead()
-        // The file check of this folder: started here when there is none yet (onResume and Check redo it).
-        val files = filesCheck?.takeIf { filesCheckRoot == rootPath }
-        if (checksFiles && hasAllFiles && exeOk && files == null && !filesCheckRunning) checkGameFiles()
         // Above the start button: why the game cannot start; the button stays tappable and says the same.
-        val blocker = startBlocker(rootPath, files)
+        val blocker = startBlocker(rootPath)
         startBlockBox.removeAllViews()
         startBlockBox.visibility = if (blocker != null) View.VISIBLE else View.GONE
         startButton.alpha = if (blocker != null) 0.4f else 1f
@@ -2023,16 +2056,6 @@ class MainActivity : Activity() {
         playStatusBox.addView(
             if (game.profileId.isNotEmpty()) ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("Yes", "Есть", "Є"), Ui.OK)
             else ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("None: experimental", "Нет: экспериментально", "Немає: експериментально"), Ui.WARN))
-        if (blocker == null && exeOk && checksFiles) {
-            val filesStat = when {
-                files == null -> ui.stat(tr("Game files", "Файлы игры", "Файли гри"), tr("checking…", "проверка…", "перевірка…"), Ui.MUTED)
-                !files.ep1Installed -> ui.stat(tr("Game files", "Файлы игры", "Файли гри"), tr("OK · no Phantom Liberty", "OK · без Phantom Liberty",
-                    "OK · без Phantom Liberty"), Ui.WARN)
-                else -> ui.stat(tr("Game files", "Файлы игры", "Файли гри"), "OK", Ui.OK)
-            }
-            if (files != null) filesStat.setOnClickListener { showFilesReport(files) }
-            playStatusBox.addView(filesStat)
-        }
         playStatusBox.addView(ui.stat(tr("Render", "Рендер", "Рендер"), resolutionLabel(), Ui.TEXT))
         playStatusBox.addView(ui.stat(tr("Driver", "Драйвер", "Драйвер"), driver?.name ?: tr("System", "Системный", "Системний"), if (driver != null) Ui.ACCENT2 else Ui.TEXT))
         if (live.frameGen != 0) {
@@ -2077,8 +2100,8 @@ class MainActivity : Activity() {
         )
     }
 
-    /** The first reason a normal start cannot work, or null. [files] = the file check of [rootPath], if done. */
-    private fun startBlocker(rootPath: String, files: GameFiles.Result?): Blocker? {
+    /** The first reason a normal start cannot work, or null. */
+    private fun startBlocker(rootPath: String): Blocker? {
         val root = File(rootPath)
         val exe = gameExe()
         val appName = File(game.appDir).name
@@ -2105,82 +2128,24 @@ class MainActivity : Activity() {
             !exe.canRead() -> Blocker(tr("the game cannot be read", "игру нельзя прочитать", "гру не можна прочитати"),
                 tr("No read permission: ${exe.absolutePath}", "Нет прав чтения: ${exe.absolutePath}", "Немає прав читання: ${exe.absolutePath}"),
                 "", onStart = false) {}
-            files != null && !files.ok -> Blocker(
-                if (GameFiles.anotherVersion(files)) tr("another game version", "другая версия игры", "інша версія гри")
-                else tr("game files missing or damaged", "не хватает файлов игры или они повреждены", "бракує файлів гри або вони пошкоджені"),
-                filesSummary(files) + tr(". The game would stop right after the start.",
-                    ". Игра остановится сразу после запуска.",
-                    ". Гра зупиниться одразу після запуску."),
-                tr("Tap: the list of files", "Нажмите — список файлов", "Натисніть — список файлів")) { showFilesReport(files) }
+            isAppStoreGame() && !hasAppStoreReceipt() -> Blocker(
+                tr("no App Store receipt", "нет чека App Store", "немає чека App Store"),
+                tr("Missing Contents/_MASReceipt/receipt. Without it a Mac App Store game closes at start.",
+                    "Отсутствует файл Contents/_MASReceipt/receipt. Без него игра из Mac App Store закрывается при запуске.",
+                    "Відсутній файл Contents/_MASReceipt/receipt. Без нього гра з Mac App Store закривається під час запуску."),
+                tr("Tap: instructions", "Нажмите — инструкция", "Натисніть — інструкція"),
+                onStart = true,
+            ) { showAppStoreDialog(afterExit173 = false, startAfterSave = false) }
+            isAppStoreGame() && !isMacAddress(macAddress.trim()) -> Blocker(
+                tr("Mac network address needed", "нужен сетевой адрес Mac", "потрібна мережева адреса Mac"),
+                tr("A Mac App Store game checks the network address (en0) of the Mac it was downloaded on.",
+                    "Игра из Mac App Store проверяет сетевой адрес (en0) того Mac, на который её скачали.",
+                    "Гра з Mac App Store перевіряє мережеву адресу (en0) того Mac, на який її завантажили."),
+                tr("Tap: enter the address", "Нажмите — ввести адрес", "Натисніть — ввести адресу"),
+                onStart = true,
+            ) { showAppStoreDialog(afterExit173 = false, startAfterSave = true) }
             else -> null
         }
-    }
-
-    private fun filesSummary(r: GameFiles.Result): String = listOfNotNull(
-        r.missingCount.takeIf { it > 0 }?.let { tr("$it missing", "не хватает: $it", "бракує: $it") },
-        r.wrongSizeCount.takeIf { it > 0 }?.let { tr("$it with a wrong size", "неверный размер: $it", "неправильний розмір: $it") },
-    ).joinToString(", ")
-
-    /**
-     * Checks the game folder off the UI thread (about 90 stat calls) and refreshes the status; [then] gets the result
-     * on the UI thread. Without [force], a result for the same folder is reused. A newer check drops an older one.
-     */
-    private fun checkGameFiles(force: Boolean = false, then: ((GameFiles.Result) -> Unit)? = null) {
-        if (!checksFiles) return
-        val rootPath = gameRootPath()
-        val cached = filesCheck
-        if (!force && cached != null && filesCheckRoot == rootPath) { then?.invoke(cached); return }
-        val gen = ++filesCheckGen
-        filesCheckRunning = true
-        Thread {
-            val r = GameFiles.check(applicationContext, File(rootPath))
-            runOnUiThread {
-                if (isFinishing || isDestroyed || gen != filesCheckGen) return@runOnUiThread
-                filesCheckRunning = false
-                filesCheck = r
-                filesCheckRoot = rootPath
-                refreshStatus()
-                then?.invoke(r)
-            }
-        }.start()
-    }
-
-    /** The check's details: what is missing, what has a wrong size, what to do; the list can be copied. */
-    private fun showFilesReport(r: GameFiles.Result) {
-        if (isFinishing) return
-        // A game this launcher downloaded from GOG is repaired by it; any other is the player's copy.
-        val gogId = if (game.installedBy == "gog") game.storeAppId else ""
-        val text = GameFiles.report(r, repairable = gogId.isNotEmpty())
-        val body = TextView(this).apply {
-            this.text = text
-            textSize = 11.5f  // the dialog theme's text colour (the other launcher dialogs use it too)
-            typeface = Ui.REGULAR
-            setTextIsSelectable(true)
-            setPadding(dp(20), dp(10), dp(20), dp(10))
-        }
-        val title = when {
-            r.ok -> tr("Game files: OK", "Файлы игры: OK", "Файли гри: OK")
-            else -> tr("The game cannot start: ${filesSummary(r)}", "Игра не запустится: ${filesSummary(r)}", "Гра не запуститься: ${filesSummary(r)}")
-        }
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(ScrollView(this).apply { addView(body) })
-            .setPositiveButton("OK", null)
-            .setNeutralButton(tr("Copy", "Скопировать", "Скопіювати")) { _, _ ->
-                val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("Machlator game files", text))
-                Toast.makeText(this, tr("Copied", "Скопировано", "Скопійовано"), Toast.LENGTH_SHORT).show()
-            }
-            .apply {
-                if (!r.ok && gogId.isNotEmpty()) setNegativeButton(tr("Repair", "Починить", "Полагодити")) { _, _ ->
-                    startActivity(Intent(this@MainActivity, LibraryActivity::class.java)
-                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        .putExtra(LibraryActivity.EXTRA_TAB, LibraryActivity.TAB_STORE)
-                        .putExtra(LibraryActivity.EXTRA_GOG_REPAIR, gogId))
-                    finish()
-                }
-            }
-            .show()
     }
 
     // ---------------------------------------------------------------- launch
@@ -2239,47 +2204,27 @@ class MainActivity : Activity() {
         return true
     }
 
-    private fun launchGame(psoWarmupOnly: Boolean = false, freshCheck: Boolean = false) {
+    private fun launchGame(psoWarmupOnly: Boolean = false) {
         if (startingGame || anotherGameRuns()) return
         savePrefs()
         // A game from a PC: Wi-Fi and the PC answering first (NetHosts); the game process connects again by itself.
         if (game.isNet && !NetHosts.recentlyReady(game.id)) {
             NetHosts.prepareStart(this, game) {
                 NetHosts.markReady(game.id)
-                launchGame(psoWarmupOnly, freshCheck)
+                launchGame(psoWarmupOnly)
             }
             return
         }
-        if (!launchTargetChosen { launchGame(psoWarmupOnly, freshCheck) }) return
+        if (!launchTargetChosen { launchGame(psoWarmupOnly) }) return
         val gameRoot = gameRootPath()
         val exe = launchOverride?.let { File(it) } ?: gameExe()
-        if (!psoWarmupOnly && !checksFiles) {
-            // A game without a file list: only what the library found out about the bundle.
-            val blocker = startBlocker(gameRoot, null)
+        if (!psoWarmupOnly) {
+            // What the library found out about the bundle and its folder (no list of game files: every version a store
+            // gives is started; user, 2026-12-11).
+            val blocker = startBlocker(gameRoot)
             if (blocker != null) {
                 Toast.makeText(this, tr("Cannot start: ", "Запуск невозможен: ", "Запуск неможливий: ") + blocker.title, Toast.LENGTH_LONG).show()
                 if (blocker.onStart) blocker.action()
-                return
-            }
-        }
-        if (!psoWarmupOnly && checksFiles) {
-            // A game with missing or cut-short files stops itself within a second; say what is wrong instead. The
-            // files are checked again right before every start (about 90 stat calls): a result from before files were
-            // moved in a file manager must not let a start through (the re-check on return runs in the background
-            // and the old result stood until it ended).
-            val files = if (freshCheck) filesCheck?.takeIf { filesCheckRoot == gameRoot } else null
-            if (freshCheck && files == null) return  // the folder field changed meanwhile: the user starts again
-            val blocker = startBlocker(gameRoot, files)
-            if (blocker != null) {
-                if (files == null || files.ok) {
-                    Toast.makeText(this, tr("Cannot start: ", "Запуск невозможен: ", "Запуск неможливий: ") + blocker.title, Toast.LENGTH_LONG).show()
-                }
-                if (blocker.onStart) blocker.action()
-                return
-            }
-            if (files == null) {
-                // Check now (a fraction of a second), then start or show the list.
-                checkGameFiles(force = true) { launchGame(freshCheck = true) }
                 return
             }
         }
@@ -2311,6 +2256,261 @@ class MainActivity : Activity() {
         // offline. Only a Steam install shows the switch, so only one starts with Steam (a stored "on" of another game is kept).
         val steamApp = if (steamMode && !psoWarmupOnly && isSteamInstall()) steamAppId() else 0
         startGameNow(psoWarmupOnly, gameRoot, exe, driver, mesa, dbg, logFile, dataDir, steamApp)
+    }
+
+    /** The game came from the Mac App Store (has Contents/_MASReceipt or exited with 173): it checks a receipt at start. */
+    private fun isAppStoreGame(): Boolean = ::game.isInitialized && (game.store == "App Store" || appStoreCheck)
+
+    private fun hasAppStoreReceipt(): Boolean =
+        ::game.isInitialized && (game.isNet || File(game.appDir, "Contents/_MASReceipt/receipt").isFile)
+
+    /** Twelve hex digits ("aa:bb:cc:dd:ee:ff", '-' or no separators): what the runtime takes as the Mac's address. */
+    private fun isMacAddress(text: String): Boolean {
+        val digits = text.filter { it !in ":-. " }
+        return digits.length == 12 && digits.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }
+    }
+
+    private fun macAddressHelpText(): String = tr(
+        "On the Mac the game was downloaded on:\n" +
+            "• System Settings → Network → Wi-Fi (on MacBook) or Ethernet (on iMac / Mac mini / Mac Studio) → Details… → Hardware → MAC address (not Private Wi-Fi Address; on older macOS: Advanced → Hardware)\n" +
+            "• Or in Terminal:  networksetup -getmacaddress en0\n" +
+            "Stored only on this phone and remembered for other App Store games from the same Mac.",
+        "На том Mac, на который скачали игру:\n" +
+            "• Системные настройки → Сеть → Wi-Fi (на MacBook) или Ethernet (на iMac / Mac mini / Mac Studio) → Подробнее… → Оборудование → MAC-адрес (не «Частный адрес Wi-Fi»; в старых macOS: Дополнительно → Аппаратура)\n" +
+            "• Или в «Терминале»:  networksetup -getmacaddress en0\n" +
+            "Хранится только на этом телефоне и подставляется для других игр с этого Mac.",
+        "На тому Mac, на який завантажили гру:\n" +
+            "• Системні параметри → Мережа → Wi-Fi (на MacBook) або Ethernet (на iMac / Mac mini / Mac Studio) → Докладніше… → Обладнання → MAC-адреса (не «Приватна адреса Wi-Fi»; у старіших macOS: Додатково → Апаратура)\n" +
+            "• Або в «Терміналі»:  networksetup -getmacaddress en0\n" +
+            "Зберігається лише на цьому телефоні та підставляється для інших ігор із цього Mac.",
+    )
+
+    private fun copyMacCommand() {
+        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("macOS command", "networksetup -getmacaddress en0"))
+        Toast.makeText(this, tr("Command copied", "Команда скопирована", "Команду скопійовано"), Toast.LENGTH_SHORT).show()
+    }
+
+    private fun refreshAppStoreBox() {
+        val box = appStoreBox ?: return
+        box.removeAllViews()
+        appStorePanelField = null
+        if (!isAppStoreGame()) {
+            box.visibility = View.GONE
+            return
+        }
+        box.visibility = View.VISIBLE
+        box.addView(appStorePanel())
+    }
+
+    private fun checkReceiptFailureAfterReturn() {
+        val logFile = pendingLaunchLog
+        val launchedAt = pendingLaunchAtMs
+        pendingLaunchLog = null
+        if (launchedAt == 0L) return
+        Thread {
+            var exited173 = runCatching {
+                val am = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
+                am.getHistoricalProcessExitReasons(packageName, 0, 16).any {
+                    it.processName.endsWith(":game") && it.timestamp >= launchedAt - 2000L &&
+                        it.reason == android.app.ApplicationExitInfo.REASON_EXIT_SELF && it.status == 173
+                }
+            }.getOrDefault(false)
+            if (!exited173 && logFile != null && logFile.exists() && logFile.length() < 512L * 1024L) {
+                exited173 = runCatching {
+                    logFile.bufferedReader().useLines { lines ->
+                        lines.any { it.contains("Guest called exit(173)") }
+                    }
+                }.getOrDefault(false)
+            }
+            if (!exited173) return@Thread
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (!appStoreCheck) {
+                    appStoreCheck = true
+                    savePrefs()
+                }
+                refreshAppStoreBox()
+                refreshStatus()
+                showAppStoreDialog(afterExit173 = true, startAfterSave = true)
+            }
+        }.start()
+    }
+
+    private fun showAppStoreDialog(afterExit173: Boolean, startAfterSave: Boolean) {
+        if (isFinishing || isDestroyed) return
+        val hasReceipt = hasAppStoreReceipt()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(10), dp(20), dp(4))
+        }
+        val msg = TextView(this).apply {
+            setTextColor(Ui.TEXT)
+            textSize = 13f
+            typeface = Ui.REGULAR
+            text = when {
+                !hasReceipt -> tr(
+                    "The game closed (exit 173) because its Mac App Store receipt is missing:\n" +
+                        "${game.appDir}/Contents/_MASReceipt/receipt\n\n" +
+                        "Copy the whole .app from the Mac again, including Contents/_MASReceipt.",
+                    "Игра закрылась (код 173), потому что нет чека Mac App Store:\n" +
+                        "${game.appDir}/Contents/_MASReceipt/receipt\n\n" +
+                        "Скопируйте .app с Mac заново целиком, вместе с папкой Contents/_MASReceipt.",
+                    "Гра закрилася (код 173), тому що немає чека Mac App Store:\n" +
+                        "${game.appDir}/Contents/_MASReceipt/receipt\n\n" +
+                        "Скопіюйте .app з Mac заново повністю, разом із текою Contents/_MASReceipt.",
+                )
+                afterExit173 && isMacAddress(macAddress.trim()) -> tr(
+                    "The game did not accept the Mac App Store receipt with address \"$macAddress\" (exit 173). " +
+                        "Make sure it is the en0 address of the exact Mac the game was downloaded on:\n\n",
+                    "Игра не приняла чек Mac App Store с адресом «$macAddress» (код 173). " +
+                        "Проверьте, что указан адрес en0 именно того Mac, на который скачали игру:\n\n",
+                    "Гра не прийняла чек Mac App Store з адресою «$macAddress» (код 173). " +
+                        "Перевірте, що вказано адресу en0 саме того Mac, на який завантажили гру:\n\n",
+                ) + macAddressHelpText()
+                else -> tr(
+                    "Mac App Store games check at start that they run on the Mac they were downloaded on. " +
+                        "Enter that Mac's network address (en0):\n\n",
+                    "Игры из Mac App Store при запуске проверяют, что работают на том Mac, на который их скачали. " +
+                        "Введите сетевой адрес (en0) этого Mac:\n\n",
+                ) + macAddressHelpText()
+            }
+        }
+        box.addView(msg)
+
+        if (!hasReceipt) {
+            AlertDialog.Builder(this)
+                .setTitle("App Store")
+                .setView(box)
+                .setNegativeButton(tr("Close", "Закрыть", "Закрити"), null)
+                .setPositiveButton(tr("Check again", "Проверить снова", "Перевірити знову")) { _, _ ->
+                    refreshAppStoreBox()
+                    refreshStatus()
+                    if (hasAppStoreReceipt()) showAppStoreDialog(afterExit173 = false, startAfterSave = true)
+                    else Toast.makeText(this, tr("Receipt still missing", "Чек по-прежнему не найден", "Чек досі не знайдено"), Toast.LENGTH_SHORT).show()
+                }
+                .show()
+            return
+        }
+
+        val field = ui.input(macAddress).apply {
+            hint = "a4:83:e7:12:34:56"
+        }
+        val status = ui.body("", Ui.DIM, 11.5f)
+        fun updateStatus() {
+            val t = field.text?.toString()?.trim() ?: ""
+            status.text = when {
+                t.isEmpty() -> tr("Enter six hex pairs, e.g. a4:83:e7:12:34:56",
+                    "Введите шесть пар 0-9 / a-f, например a4:83:e7:12:34:56",
+                    "Введіть шість пар 0-9 / a-f, наприклад a4:83:e7:12:34:56")
+                isMacAddress(t) -> tr("Address format looks valid.", "Формат адреса верный.", "Формат адреси правильний.")
+                else -> tr("Not a MAC address: six pairs of 0-9 / a-f.",
+                    "Это не MAC-адрес: нужны шесть пар 0-9 / a-f.",
+                    "Це не MAC-адреса: потрібні шість пар 0-9 / a-f.")
+            }
+            status.setTextColor(if (t.isEmpty() || isMacAddress(t)) Ui.DIM else Ui.WARN)
+        }
+        field.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) { updateStatus() }
+        })
+        box.addView(field, ui.full(field, 10))
+        updateStatus()
+        box.addView(status)
+        val copyBtn = ui.ghost(tr("Copy Terminal command", "Скопировать команду для Терминала", "Скопіювати команду для Термінала")) {
+            copyMacCommand()
+        }
+        box.addView(copyBtn, ui.full(copyBtn, 6))
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("App Store")
+            .setView(box)
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .setPositiveButton(
+                if (startAfterSave) tr("Save and start", "Сохранить и запустить", "Зберегти й запустити")
+                else tr("Save", "Сохранить", "Зберегти"),
+                null,
+            )
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val entered = field.text?.toString()?.trim() ?: ""
+                if (!isMacAddress(entered)) {
+                    status.text = tr("Enter a valid MAC address (six pairs of 0-9 / a-f).",
+                        "Введите корректный MAC-адрес (шесть пар 0-9 / a-f).",
+                        "Введіть коректну MAC-адресу (шість пар 0-9 / a-f).")
+                    status.setTextColor(Ui.DANGER)
+                    return@setOnClickListener
+                }
+                macAddress = entered
+                savePrefs()
+                appStorePanelField?.let { panelField ->
+                    if (panelField.text?.toString()?.trim() != entered) panelField.setText(entered)
+                }
+                refreshStatus()
+                dlg.dismiss()
+                if (startAfterSave) launchGame(psoWarmupOnly = false)
+            }
+        }
+        dlg.show()
+    }
+
+    /**
+     * Settings panel of a Mac App Store game: the receipt's presence and the network address of the Mac it was
+     * downloaded on. The game hashes that address (en0) with its receipt; another Mac's address, or none, fails the check.
+     */
+    private fun appStorePanel(): View {
+        val panel = ui.panel(Ui.ACCENT)
+        panel.addView(ui.header("", "App Store", tr("RECEIPT", "ЧЕК", "ЧЕК")))
+        val receipt = File(game.appDir, "Contents/_MASReceipt/receipt")
+        // A game run from a PC: its folder is not readable from here, so there is nothing to say about the receipt.
+        if (!game.isNet) panel.addView(if (receipt.isFile) {
+            ui.body(tr("App Store receipt found.", "Чек App Store найден.", "Чек App Store знайдено."), Ui.OK, 12f)
+        } else {
+            ui.body(tr("No App Store receipt (Contents/_MASReceipt/receipt): copy the whole .app from the Mac again, " +
+                "including the hidden _MASReceipt folder. Without it the game closes at start.",
+                "Нет чека App Store (Contents/_MASReceipt/receipt): скопируйте .app с Mac заново целиком, вместе со " +
+                    "скрытой папкой _MASReceipt. Без неё игра закрывается при запуске.",
+                "Немає чека App Store (Contents/_MASReceipt/receipt): скопіюйте .app з Mac заново повністю, разом із " +
+                    "прихованою текою _MASReceipt. Без неї гра закривається під час запуску."), Ui.WARN, 12f)
+        })
+        panel.addView(ui.label(tr("Mac's network address", "Сетевой адрес Mac", "Мережева адреса Mac"), top = 14))
+        val status = ui.body("", Ui.DIM, 11f)
+        fun showStatus() {
+            val t = macAddress.trim()
+            status.text = when {
+                t.isEmpty() -> tr("Not set: the game will close at start.", "Не задан: игра закроется при запуске.",
+                    "Не задано: гра закриється під час запуску.")
+                isMacAddress(t) -> tr("Will be given to the game.", "Будет передан игре.", "Буде передано грі.")
+                else -> tr("Not an address: six pairs of 0-9 / a-f, e.g. a4:83:e7:12:34:56.",
+                    "Это не адрес: шесть пар 0-9 / a-f, например a4:83:e7:12:34:56.",
+                    "Це не адреса: шість пар 0-9 / a-f, наприклад a4:83:e7:12:34:56.")
+            }
+            status.setTextColor(if (t.isEmpty() || isMacAddress(t)) Ui.DIM else Ui.WARN)
+        }
+        val field = ui.input(macAddress)
+        appStorePanelField = field
+        field.hint = "a4:83:e7:12:34:56"
+        field.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                macAddress = s?.toString()?.trim() ?: ""
+                showStatus()
+                savePrefs()
+                refreshStatus()
+            }
+        })
+        panel.addView(field)
+        showStatus()
+        panel.addView(status)
+        panel.addView(ui.body(macAddressHelpText(), Ui.DIM, 11f))
+        val copyBtn = ui.ghost(tr("Copy Terminal command", "Скопировать команду для Терминала", "Скопіювати команду для Термінала")) {
+            copyMacCommand()
+        }
+        panel.addView(copyBtn, ui.full(copyBtn, 6))
+        return panel
     }
 
     /** The game's Steam app id when it came from the Steam store (or ships steam_appid.txt); 0 otherwise. */
@@ -2357,10 +2557,11 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_LSFG_DLL, lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, gameRamMb)
             putExtra(GameActivity.EXTRA_DISCORD_STUB, discordStub)
-            putExtra(GameActivity.EXTRA_FILES_CHECK,
-                filesCheck?.takeIf { filesCheckRoot == gameRoot }?.let { GameFiles.logLine(it) } ?: "")
+            putExtra(GameActivity.EXTRA_MAC_ADDRESS, if (isAppStoreGame()) macAddress else "")
         }
         launchOverride = null  // the next start asks again unless a choice is kept
+        pendingLaunchLog = logFile
+        pendingLaunchAtMs = System.currentTimeMillis()
         startingGame = true
         launchSplash.visibility = View.VISIBLE
         startActivity(intent)

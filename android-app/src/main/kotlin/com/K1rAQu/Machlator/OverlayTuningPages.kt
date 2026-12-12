@@ -43,7 +43,29 @@ internal object FsrFgHint {
 internal object PicturePage {
     val builders: Map<String, OverlayBuilder> = mapOf(
         "upscaler" to ::upscaler, "frame_gen" to ::frameGen, "game_fg" to ::gameFg, "fps_limit" to ::fpsLimit,
-        "widescreen" to ::widescreen)
+        "widescreen" to ::widescreen, "hdr" to ::hdr)
+
+    /**
+     * HDR output (user, 2026-12-12): off by default, switched here while the game runs. Off sends the swapchain back to
+     * SDR at once; on gives HDR10 when the game asks for it, which a game may do only after it looks at the screen's
+     * HDR again (its own HDR menu, or the next start).
+     */
+    @Suppress("UNUSED_PARAMETER")
+    private fun hdr(h: OverlayHost, item: OverlayItem) {
+        val live = h.live
+        h.switchRow(tr("HDR output", "Вывод HDR", "Виведення HDR"),
+            tr("HDR10 on the screen when the game asks for it. If the picture turns grey or washed out, turn it off. " +
+                "After turning it on, pick HDR in the game's settings again or restart the game.",
+                "HDR10 на экране, когда игра его просит. Если картинка стала серой или блёклой — выключите. " +
+                    "После включения заново выберите HDR в настройках игры или перезапустите её.",
+                "HDR10 на екрані, коли гра його просить. Якщо картинка стала сірою або блідою — вимкніть. " +
+                    "Після ввімкнення знову виберіть HDR у налаштуваннях гри або перезапустіть її."),
+            live.hdrOutput) { on ->
+            live.hdrOutput = on
+            MachlatorJni.nativeSetHdrOutput(on && !h.facts.warmupRun)
+            h.save()
+        }
+    }
 
     /** The upscaler select (user, 2026-12-10): MetalFX's implementation where the game has it, else FSR 1 / SGSR 1. */
     private fun upscaler(h: OverlayHost, item: OverlayItem) {
