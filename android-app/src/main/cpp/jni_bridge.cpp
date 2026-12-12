@@ -42,6 +42,8 @@ std::string jstring_to_std(JNIEnv* env, jstring s) {
 
 // Game setting "Disable Discord SDK" (MachlatorJni.nativeSetDiscordStub, before nativeRunGame).
 bool g_discord_stub = true;
+// Game setting "Steam DRM-free" (MachlatorJni.nativeSetSteamDrmFree, before nativeRunGame): RunnerConfig::steam_drm_free.
+bool g_steam_drm_free = false;
 // Game setting "HDR output" (MachlatorJni.nativeSetHdrOutput, before nativeRunGame): RunnerConfig::hdr_output.
 bool g_hdr_output = false;
 // Game setting "Mac's network address" (MachlatorJni.nativeSetMacAddress, before nativeRunGame): RunnerConfig::mac_address.
@@ -389,6 +391,11 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetDiscordStub(JNIEnv* /*env*/, jcl
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetSteamDrmFree(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
+    g_steam_drm_free = (on == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetHdrOutput(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
     g_hdr_output = (on == JNI_TRUE);
     machlator::game::set_hdr_output_setting(g_hdr_output);  // the overlay's switch while the game runs
@@ -512,6 +519,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
     cfg.perf_diagnostics = (perf_diagnostics == JNI_TRUE);
     cfg.gpu_breadcrumbs = (gpu_breadcrumbs == JNI_TRUE);
     cfg.discord_stub = g_discord_stub;
+    cfg.steam_drm_free = g_steam_drm_free;
     cfg.hdr_output = g_hdr_output;
     cfg.mac_address = g_mac_address;
     cfg.split_indexed_draws = g_split_indexed_draws;

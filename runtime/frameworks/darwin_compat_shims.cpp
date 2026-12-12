@@ -2803,11 +2803,17 @@ int32_t ue4_audio_object_listener(uint32_t, const void*, void*, void*) { return 
 // =====================================================================================================================
 // Steam API (libsteam_api.dylib is never mapped): no Steam client, the game runs offline
 // =====================================================================================================================
+bool g_steam_drm_free = false;
+
 bool ue4_steam_restart_app(uint32_t appid) {
     MLR_LOGI(kTag, "SteamAPI_RestartAppIfNecessary(%u) -> false (no Steam client here)", appid);
     return false;
 }
 bool ue4_steam_init() {
+    if (g_steam_drm_free) {
+        MLR_LOGI(kTag, "SteamAPI_Init -> true (Steam DRM-free: the game believes Steam is here)");
+        return true;
+    }
     MLR_LOGI(kTag, "SteamAPI_Init -> false: Steam is not available, the game runs without it");
     return false;
 }
@@ -2816,6 +2822,11 @@ bool ue4_steam_init() {
 // The same answer as SteamAPI_Init above: k_ESteamAPIInitResult_NoSteamClient (2) with its message -- a failure, nothing
 // is faked; without the export the game got EntryPointNotFoundException and its start stopped there.
 int32_t ue4_steam_internal_init(const char*, char* out_err) {
+    if (g_steam_drm_free) {
+        MLR_LOGI(kTag, "SteamInternal_SteamAPI_Init -> OK (Steam DRM-free: the game believes Steam is here)");
+        if (out_err) out_err[0] = '\0';
+        return 0;
+    }
     MLR_LOGI(kTag, "SteamInternal_SteamAPI_Init -> NoSteamClient: Steam is not available, the game runs without it");
     if (out_err) std::snprintf(out_err, 1024, "%s", "Steam client is not running");
     return 2;
@@ -2826,11 +2837,20 @@ int32_t ue4_steam_internal_init(const char*, char* out_err) {
 // and NullReferenceExceptions after it.
 bool ue4_steam_is_running() {
     static std::atomic<bool> s_logged{false};
+    if (g_steam_drm_free) {
+        if (!s_logged.exchange(true)) MLR_LOGI(kTag, "SteamAPI_IsSteamRunning -> true (Steam DRM-free)");
+        return true;
+    }
     if (!s_logged.exchange(true)) MLR_LOGI(kTag, "SteamAPI_IsSteamRunning -> false (offline: no Steam client here)");
     return false;
 }
 // ESteamAPIInitResult SteamAPI_InitFlat(SteamErrMsg* out_err): the same failure as SteamInternal_SteamAPI_Init.
 int32_t ue4_steam_init_flat(char* out_err) {
+    if (g_steam_drm_free) {
+        MLR_LOGI(kTag, "SteamAPI_InitFlat -> OK (Steam DRM-free: the game believes Steam is here)");
+        if (out_err) out_err[0] = '\0';
+        return 0;
+    }
     MLR_LOGI(kTag, "SteamAPI_InitFlat -> NoSteamClient: Steam is not available, the game runs without it");
     if (out_err) std::snprintf(out_err, 1024, "%s", "Steam client is not running");
     return 2;
@@ -4592,8 +4612,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     register_core_haptics(resolver);
 
     MLR_LOGI(kTag, "Lies of P shims registered: libSystem / Mach / malloc zones, CFRunLoop + NSThread (main thread tid "
-             "%d), CoreVideo display link, IOKit, Carbon, CoreMedia, Security, Steam API (offline)",
-             static_cast<int>(gettid()));
+             "%d), CoreVideo display link, IOKit, Carbon, CoreMedia, Security, Steam API (%s)",
+             static_cast<int>(gettid()), g_steam_drm_free ? "offline, DRM-free" : "offline");
 }
 
 std::string format_os_log_message(const char* fmt, const uint8_t* buf, uint32_t size) {
@@ -4621,6 +4641,11 @@ bool set_mac_address(const std::string& text) {
     MLR_LOGI(kTag, "Mac network address from the launcher: en0 %02x:%02x:**:**:**:%02x (for Mac App Store receipt checks)",
              g_mac_address[0], g_mac_address[1], g_mac_address[5]);
     return true;
+}
+
+void set_steam_drm_free(bool on) {
+    g_steam_drm_free = on;
+    if (on) MLR_LOGI(kTag, "Steam DRM-free: the offline Steam API shim will pretend init succeeded");
 }
 
 }  // namespace machlator::frameworks

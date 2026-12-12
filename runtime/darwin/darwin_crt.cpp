@@ -1777,11 +1777,11 @@ void register_darwin_symbols(
         }
         if (code == 173) {
             // 173 is macOS's "this App Store app has no valid receipt" (on a Mac the system then fetches a new receipt
-            // from the App Store and starts the app again). The lines above say which part failed: the receipt file
-            // (appStoreReceiptURL) or the Mac's address (IOServiceGetMatchingServices 'en0').
-            MLR_LOGE("MLR_CRT", "exit(173): the game's Mac App Store receipt check failed. The receipt "
-                     "(Contents/_MASReceipt/receipt) must be copied with the .app, and the game setting \"Mac's network "
-                     "address\" must be the address (en0) of the Mac it was downloaded on");
+            // from the App Store and starts the app again). DRM-free: the receipt and the Mac's address cannot be
+            // transferred when the game is run from a PC, so the check is bypassed — exit(173) returns and the game
+            // goes on as though the receipt were valid.
+            MLR_LOGI("MLR_CRT", "exit(173): Mac App Store receipt check bypassed (DRM-free). The game continues");
+            return;
         }
         write_file_io_report(&log_io_report_line, false);  // one line: read errors of this run
         // The logger writes from its own thread; without this the line (and the ones before it) can be lost when the
@@ -1792,6 +1792,10 @@ void register_darwin_symbols(
     // _exit(code): ends the process at once, without atexit handlers or stdio flushing (Control imports it).
     reg("__exit", +[](int code) {
         MLR_LOGW("MLR_CRT", "Guest called _exit(%d) from %p", code, __builtin_return_address(0));
+        if (code == 173) {
+            MLR_LOGI("MLR_CRT", "_exit(173): Mac App Store receipt check bypassed (DRM-free). The game continues");
+            return;
+        }
         write_file_io_report(&log_io_report_line, false);
         machlator::flush_log();
         ::_exit(code);

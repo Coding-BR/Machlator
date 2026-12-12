@@ -29,6 +29,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
 // game starts.
 bool set_mac_address(const std::string& text);
 
+// Game setting "Steam DRM-free": the offline Steam API shim pretends SteamAPI_Init succeeded (returns true / OK),
+// so a game that refuses to start without Steam can run offline. Before the game starts.
+void set_steam_drm_free(bool on);
+
 // Version-0 run loop sources of this runtime's CFRunLoop, for host code (iokit_hid.cpp): `perform(info)` runs on the
 // thread of every run loop the source is scheduled on (`mode`: a CFString, nullptr = default mode) after a signal.
 // The source is returned +1 and holds `info` unretained.
