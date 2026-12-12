@@ -679,19 +679,23 @@ class LibraryActivity : Activity() {
 
     // ---------------------------------------------------------------- welcome (first start)
 
+    /**
+     * The page scrolls and, in landscape, stands in two columns: what Machlator is on the left, the file access request
+     * and its buttons on the right. As one column that does not scroll, a landscape handheld (AYN Odin 3, 1080 px tall)
+     * showed the art, the name and the three lines and left "Grant file access" and "Not now" below the screen: the
+     * player had to turn the device to portrait to go on.
+     */
     private fun buildWelcome(): View {
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Ui.BG)
-            isClickable = true  // nothing under the page reacts to touches
-        }
-        col.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+        val wide = ui.landscape
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val ask = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val welcomeArt = LaunchSplash.art(this)
         if (welcomeArt != null) {
+            val side = dp(if (wide) 84 else 120)
             col.addView(ImageView(this).apply {
                 setImageBitmap(welcomeArt)
                 scaleType = ImageView.ScaleType.FIT_CENTER
-            }, LinearLayout.LayoutParams(dp(120), dp(120)))
+            }, LinearLayout.LayoutParams(side, side))
         } else {
             col.addView(TextView(this).apply {
                 text = "M"
@@ -742,15 +746,14 @@ class LibraryActivity : Activity() {
                 }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             })
         }
-        col.addView(View(this), LinearLayout.LayoutParams(1, 0, 1.4f))
-        col.addView(ui.body(tr("Machlator needs access to all files to read the games you add and to write logs next " +
+        ask.addView(ui.body(tr("Machlator needs access to all files to read the games you add and to write logs next " +
             "to them. Game files are only read.",
             "Machlator нужен доступ ко всем файлам, чтобы читать добавленные игры и писать логи рядом с ними. " +
                 "Файлы игр только читаются.",
             "Machlator потрібен доступ до всіх файлів, щоб читати додані ігри й писати логи поруч із ними. Файли ігор лише " +
             "читаються."), Ui.MUTED, 13f))
-        col.addView(ui.primary(tr("Grant file access", "Выдать доступ к файлам", "Надати доступ до файлів")) { requestAccess() }, ui.full(View(this), 16))
-        col.addView(TextView(this).apply {
+        ask.addView(ui.primary(tr("Grant file access", "Выдать доступ к файлам", "Надати доступ до файлів")) { requestAccess() }, ui.full(View(this), 16))
+        ask.addView(TextView(this).apply {
             text = tr("Not now", "Позже", "Пізніше")
             setTextColor(Ui.MUTED)
             textSize = 14.5f
@@ -762,7 +765,29 @@ class LibraryActivity : Activity() {
                 welcome.visibility = View.GONE
             }
         })
-        return col
+        val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
+        val page = LinearLayout(this)
+        if (wide) {
+            page.orientation = LinearLayout.HORIZONTAL
+            page.gravity = Gravity.CENTER_VERTICAL
+            page.addView(col, LinearLayout.LayoutParams(0, wrap, 1f))
+            page.addView(View(this), LinearLayout.LayoutParams(dp(40), 1))
+            page.addView(ask, LinearLayout.LayoutParams(0, wrap, 1f))
+        } else {
+            page.orientation = LinearLayout.VERTICAL
+            page.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+            page.addView(col, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, wrap))
+            page.addView(View(this), LinearLayout.LayoutParams(1, 0, 1.4f))
+            page.addView(ask, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, wrap))
+        }
+        // fillViewport: a page shorter than the screen still fills it (the spacers above share what is left), a taller
+        // one scrolls. The insets listener pads this view.
+        return ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(Ui.BG)
+            isClickable = true  // nothing under the page reacts to touches
+            addView(page, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, wrap))
+        }
     }
 
     // ---------------------------------------------------------------- games
