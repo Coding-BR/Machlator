@@ -90,6 +90,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // "Steam" mode: the app id to sign the Steam host in for on the start screen (steamSignIn); 0 = offline.
         const val EXTRA_STEAM_APP_ID = "steam_app_id"
         const val EXTRA_DISCORD_STUB = "discord_stub"         // a bundled Discord SDK replaced by the runtime's stub
+        const val EXTRA_STEAM_DRM_FREE = "steam_drm_free"    // offline Steam API pretends init succeeded
         const val EXTRA_MAC_ADDRESS = "mac_address"           // Mac App Store game: en0 address of the Mac it came from
 
         /**
@@ -1502,6 +1503,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         MachlatorJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))
         MachlatorJni.nativeSetDiscordStub(intent.getBooleanExtra(EXTRA_DISCORD_STUB, true))
+        MachlatorJni.nativeSetSteamDrmFree(intent.getBooleanExtra(EXTRA_STEAM_DRM_FREE, false))
         MachlatorJni.nativeSetHdrOutput(!psoWarmupOnly && live.hdrOutput)
         MachlatorJni.nativeSetMacAddress(intent.getStringExtra(EXTRA_MAC_ADDRESS) ?: "")
         MachlatorJni.nativeSetIndexedDrawSplit(intent.getIntExtra(EXTRA_SPLIT_DRAWS, MachlatorJni.SPLIT_DRAWS_AUTO))

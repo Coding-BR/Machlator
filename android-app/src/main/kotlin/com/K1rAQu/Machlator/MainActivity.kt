@@ -125,6 +125,7 @@ class MainActivity : Activity() {
     /** Memory the game is told the machine has, MiB; 0 = the device's real RAM. */
     private var gameRamMb = 0
     private var discordStub = true
+    private var steamDrmFree = false
     /** Mac App Store game: the en0 address of the Mac it was downloaded on (RunnerConfig::mac_address); "" = none. */
     private var macAddress = ""
     /** True if the bundle is known to check a Mac App Store receipt (observed exit(173) even without _MASReceipt). */
@@ -399,6 +400,7 @@ class MainActivity : Activity() {
         }
         gameRamMb = p.getInt(LogStorage.KEY_GAME_RAM_MB, 0).let { if (it in GAME_RAM_OPTIONS_MB) it else 0 }
         discordStub = p.getBoolean(LogStorage.KEY_DISCORD_STUB, true)
+        steamDrmFree = p.getBoolean(LogStorage.KEY_STEAM_DRM_FREE, false)
         macAddress = p.getString(LogStorage.KEY_MAC_ADDRESS, "") ?: ""
         if (macAddress.isEmpty()) {
             val savedGlobal = getSharedPreferences(LogStorage.PREFS_NAME, MODE_PRIVATE)
@@ -451,6 +453,7 @@ class MainActivity : Activity() {
             .putInt(LogStorage.KEY_AB_FLAGS, abFlags)
             .putInt(LogStorage.KEY_GAME_RAM_MB, gameRamMb)
             .putBoolean(LogStorage.KEY_DISCORD_STUB, discordStub)
+            .putBoolean(LogStorage.KEY_STEAM_DRM_FREE, steamDrmFree)
             .putString(LogStorage.KEY_MAC_ADDRESS, macAddress)
             .putBoolean(LogStorage.KEY_APP_STORE_CHECK, appStoreCheck)
             .putBoolean(KEY_STEAM_MODE, steamMode)
@@ -1522,6 +1525,23 @@ class MainActivity : Activity() {
         col.addView(appStoreBox, ui.panelLp())
         refreshAppStoreBox()
 
+        // A game installed from Steam: "Steam DRM-free" bypasses the ownership check by pretending SteamAPI_Init succeeded.
+        // Only when Steam mode is off (the game starts offline), and only for a Steam install.
+        if (isSteamInstall()) {
+            val steam = ui.panel(Ui.ACCENT)
+            steam.addView(ui.header("", "Steam", "DRM-FREE"))
+            val (row, _) = ui.toggle(tr("Steam DRM-free", "Steam без DRM", "Steam без DRM"),
+                tr("On: the game believes Steam is running and starts offline without the Steam client. " +
+                    "Achievements and multiplayer are not available. Off: the game's own check decides (some games refuse to start).",
+                    "Вкл.: игра считает, что Steam запущен, и стартует офлайн без клиента Steam. " +
+                    "Достижения и мультиплеер недоступны. Выкл.: решает проверка самой игры (некоторые отказываются запускаться).",
+                    "Увімк.: гра вважає, що Steam запущено, і стартує офлайн без клієнта Steam. " +
+                    "Досягнення і мультиплеєр недоступні. Вимк.: вирішує перевірка самої гри (деякі відмовляються запускатися)."),
+                steamDrmFree) { steamDrmFree = it; savePrefs() }
+            steam.addView(row)
+            col.addView(steam, ui.panelLp())
+        }
+
         // Only for a game that ships the Discord SDK next to its executable (Palworld: libdiscord_partner_sdk.dylib).
         val discordLib = discordSdkLibrary()
         if (discordLib != null) {
@@ -2317,6 +2337,7 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_LSFG_DLL, lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, gameRamMb)
             putExtra(GameActivity.EXTRA_DISCORD_STUB, discordStub)
+            putExtra(GameActivity.EXTRA_STEAM_DRM_FREE, steamDrmFree && !steamMode && isSteamInstall())
             putExtra(GameActivity.EXTRA_MAC_ADDRESS, if (isAppStoreGame()) macAddress else "")
         }
         launchOverride = null  // the next start asks again unless a choice is kept
