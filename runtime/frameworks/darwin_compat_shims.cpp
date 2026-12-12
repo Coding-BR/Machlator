@@ -2882,6 +2882,13 @@ int32_t ue4_steam_drm_handle() { return g_steam_drm_free ? 1 : 0; }
 void* ue4_steam_drm_iface() { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
 void* ue4_steam_drm_iface1(const char*) { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
 void* ue4_steam_drm_iface2(int32_t, const char*) { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
+// Steamworks.NET's CSteamAPIContext.Init() asks the ISteamClient for every interface through the flat accessor
+// SteamAPI_ISteamClient_GetISteam<Iface>(ISteamClient*, HSteamUser, HSteamPipe, version) (a few take only the pipe --
+// the unread integer is harmless on arm64). Hand each the sentinel so Init() stores non-null interface pointers and
+// returns true; without them the managed P/Invoke threw EntryPointNotFoundException and SteamManager.Awake() failed.
+void* ue4_steam_drm_client_iface(void*, int32_t, int32_t, const char*) {
+    return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr;
+}
 // Flat-API stubs for the functions Steamworks.NET P/Invokes after a successful init.
 bool ue4_steam_drm_true_v(void*) { return g_steam_drm_free; }
 uint64_t ue4_steam_drm_steamid(void*) { return g_steam_drm_free ? 76561198000000001ULL : 0; }
@@ -4582,6 +4589,32 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamUGC", &ue4_steam_drm_iface);
     reg(st, "_SteamMusic", &ue4_steam_drm_iface);
     reg(st, "_SteamInput", &ue4_steam_drm_iface);
+    // DRM-free: the flat ISteamClient accessors CSteamAPIContext.Init() resolves, one per interface. Init() stops at
+    // the first one it cannot find, so the whole set is registered (the game only uses the ones it actually calls).
+    reg(st, "_SteamAPI_ISteamClient_GetISteamUser", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamFriends", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamUtils", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamMatchmaking", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamMatchmakingServers", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamUserStats", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamApps", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamNetworking", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamRemoteStorage", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamScreenshots", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamHTTP", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamController", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamUGC", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamAppList", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamMusic", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamMusicRemote", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamHTMLSurface", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamInventory", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamVideo", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamParentalSettings", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamInput", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamParties", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamRemotePlay", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamGameSearch", &ue4_steam_drm_client_iface);
     // DRM-free: Steamworks.NET flat API stubs (the first functions called after successful init).
     reg(st, "_SteamAPI_ISteamUserStats_RequestCurrentStats", &ue4_steam_drm_true_v);
     reg(st, "_SteamAPI_ISteamUser_GetSteamID", &ue4_steam_drm_steamid);
@@ -4593,6 +4626,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ISteamApps_BIsSubscribed", &ue4_steam_drm_true_v);
     reg(st, "_SteamAPI_ISteamApps_BIsSubscribedApp", &ue4_steam_drm_true_v);
     reg(st, "_SteamAPI_ISteamUtils_GetAppID", &ue4_steam_drm_zero_v);
+    reg(st, "_SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck", &ue4_steam_drm_false_v);
     reg(st, "_SteamAPI_ISteamUserStats_GetStat", &ue4_steam_drm_false_v);
     reg(st, "_SteamAPI_ISteamUserStats_SetStat", &ue4_steam_drm_false_v);
     reg(st, "_SteamAPI_ISteamUserStats_StoreStats", &ue4_steam_drm_false_v);
