@@ -28,6 +28,11 @@ third-party code under its own licence, and that licence applies there:
   runtime/third_party/lsfg/   GNU General Public License v3.0 (see its LICENSE.bannerlator)
   runtime/third_party/dxbc/   zlib licence (see its LICENSE.md)
 
+An APK that contains the library built from runtime/third_party/lsfg/
+(libmlr_lsfg.so) is, as a whole, distributed under the terms of the GNU General
+Public License v3.0. The code this licence covers stays available under this
+licence on its own.
+
 A few shaders are ports of AMD FidelityFX FSR 1 (MIT) and Qualcomm Snapdragon
 Game Super Resolution 1 (BSD-3-Clause). THIRD_PARTY_NOTICES.md lists every
 third-party component, its licence and where it is used.

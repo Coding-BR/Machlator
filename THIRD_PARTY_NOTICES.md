@@ -4,6 +4,11 @@ Machlator's own code is under the MIT licence (`LICENSE`). This file lists third
 repository or the APK, its licence, and where it is used. It also lists projects that were only studied as
 references and contributed no code.
 
+The APK contains the LSFG frame-generation engine, which is under the GPL-3.0. The APK as a whole is therefore
+distributed under the terms of the GPL-3.0 (`GPL-3.0.txt` below); the licences of the other components allow that.
+Its source is the Machlator repository at the tag of the release, <https://github.com/K1rAQu/Machlator>, built with
+`tools/build_apk.py`. Machlator's own code stays available under the MIT licence on its own.
+
 The APK carries these texts under `assets/licenses/`:
 
 | File in the APK | Source in the repository / build |

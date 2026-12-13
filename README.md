@@ -146,8 +146,15 @@ AI coding assistant (Claude by Anthropic) under the author's direction; every bu
 
 Machlator's own code is released under the [MIT licence](LICENSE). The APK also contains third-party code under other
 licences, among them the LSFG frame-generation engine (**GPL-3.0**), built as a separate library that is loaded only
-when LSFG is on. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists every component with its licence; the APK
-carries the same texts.
+when LSFG is on.
+
+Because that library is inside it, **the APK as a whole is distributed under the terms of the GPL-3.0**. Its source is
+this repository at the tag of the release, built with `tools/build_apk.py`; the libraries the build downloads are
+named, with their versions and origins, in the notices. Machlator's own code stays available under the MIT licence on
+its own.
+
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists every component with its licence; the APK carries the same
+texts.
 
 ## Disclaimer
 
