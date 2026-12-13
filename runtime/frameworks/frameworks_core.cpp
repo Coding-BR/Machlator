@@ -5679,6 +5679,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(cls_ev, "phase", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> uint64_t { return 0; }));
         objc::register_method(cls_ev, "momentumPhase", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> uint64_t { return 0; }));
         objc::register_method(cls_ev, "modifierFlags", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> uint64_t { return e ? e->flags : 0; }));
+        // +[NSEvent modifierFlags]: the modifier keys held now, whatever event is being handled. Unity 6's player asks
+        // it on every mouse event (Valheim, log 2026-12-13 022054: unimplemented, so Shift / Control / Option read as up
+        // there while the events themselves carried them).
+        objc::register_class_method(cls_ev, "modifierFlags", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) -> uint64_t {
+            return cg_event_source_flags_state(0);
+        }));
         objc::register_method(cls_ev, "keyCode", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> uint16_t { return e ? e->key_code : 0; }));
         objc::register_method(cls_ev, "isARepeat", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> bool { return false; }));
         objc::register_method(cls_ev, "buttonNumber", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> int64_t { return e ? e->button : 0; }));

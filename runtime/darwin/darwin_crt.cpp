@@ -478,11 +478,46 @@ static va_list make_stack_va(void* darwin_sp) {
 // `long double` is 8 bytes on macOS arm64 and 16 here: %Lf and its kin read (printf) or wrote (scanf) twice the argument
 // and shifted every one after it. The format with L turned into l for those conversions (%lf: a double in both families);
 // a format without them is used as it is.
+// Whether a format pointer the game handed over is mapped memory. Hollow Knight: Silksong (log 2026-12-13 014530):
+// UnityPlayer called sprintf with the format 0x7900000000 a moment after its own HID joystick code took the virtual pad
+// (a pointer read past the end of a table, by the look of it: two 32-bit numbers, 0 and 0x79), and the walk over the
+// format faulted in here. Such a call is logged with its caller and treated as an empty format: the game goes on, and
+// the log names the place. The pages seen last are remembered per thread, so a format literal costs no system call.
+static bool format_readable(const void* p) {
+    static const uintptr_t page_size = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+    static thread_local uintptr_t seen[4] = {};
+    static thread_local unsigned next = 0;
+    const uintptr_t page = reinterpret_cast<uintptr_t>(p) & ~(page_size - 1);
+    if (page == 0) return false;
+    for (const uintptr_t s : seen) {
+        if (s == page) return true;
+    }
+    const int saved = errno;
+    unsigned char in_core = 0;
+    const bool unmapped = ::mincore(reinterpret_cast<void*>(page), 1, &in_core) != 0 && errno == ENOMEM;
+    errno = saved;
+    if (unmapped) return false;
+    seen[next++ & 3u] = page;
+    return true;
+}
+
 template <class Char>
 class DarwinFormat {
 public:
-    explicit DarwinFormat(const Char* fmt) : fmt_(fmt) {
+    // [caller]: where the game called from (the default is taken in the function that makes this object, whose own
+    // return address is the game's: the variadic entries jump into those functions).
+    explicit DarwinFormat(const Char* fmt, void* caller = __builtin_return_address(0)) : fmt_(fmt) {
         if (!fmt) return;
+        if (!format_readable(fmt)) {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+                MLR_LOGW("MLR_STDIO", "printf / scanf family: the format pointer %p is not mapped memory (called from %p): "
+                         "treated as an empty format (first 16 logged)", static_cast<const void*>(fmt), caller);
+            }
+            static const Char empty = Char(0);
+            fmt_ = &empty;
+            return;
+        }
         for (const Char* p = fmt; *p; ++p) {
             if (*p != Char('%')) continue;
             ++p;

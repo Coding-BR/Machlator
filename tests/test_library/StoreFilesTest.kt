@@ -155,11 +155,58 @@ fun main(args: Array<String>) {
         // The chunks the 8 workers held when the file would not open were fetched for nothing and are fetched again.
         val own = x.files[3].chunks.size
         check("... only that file", shopX.fetched.get() in own..own + 8, "${shopX.fetched.get()} for $own chunks")
-        check("... and the log says what was found and done", lines.any { it.contains("cannot be opened for writing") } && lines.any { it.contains("made anew") })
+        check("... and the log says what was found and done", lines.any { it.contains("cannot be written") } && lines.any { it.contains("made anew") })
 
+        // One that cannot be removed (the folder holds something) is moved aside, and the file downloaded again.
         broken.delete(); broken.mkdirs(); File(broken, "in the way").writeText("x")
-        val outY = runCatching { StoreDownload(Shop()).run(x, 8, quiet, { false }) }
-        check("one that cannot be removed ends the run with its name", outY.exceptionOrNull()?.message?.contains("d3/f3.bin could not be written") == true, outY.exceptionOrNull() ?: outY.getOrNull())
+        val downY = StoreDownload(Shop())
+        val outY = runCatching { downY.run(x, 8, quiet, { false }) }
+        val asideY = File(x.dest, StoreDownload.ASIDE_DIR).list().orEmpty()
+        check("one that cannot be removed is moved aside and downloaded again", outY.getOrNull() == StoreDownload.Outcome.DONE && complete(x) &&
+            downY.setAside == 1 && asideY.size == 1, outY.exceptionOrNull() ?: asideY.toList())
+    }
+
+    // The entry of the user's drive: it can be neither opened, removed, moved nor made anew under its name, while the
+    // rest of its folder is fine. The folder is set aside with it; the other files keep their paths and their data.
+    run {
+        fun sameFolder(work: File): StoreDownload.Plan {
+            val p0 = plan(work)
+            val files = p0.files.mapIndexed { fi, f -> StoreDownload.Item("d/f$fi.bin", f.size, f.hash, f.group, f.chunks, false) }
+            return StoreDownload.layOut("Test", File(work, "game"), File(work, "journal"), files, listOf("empty"), emptyList(), emptyList(), "v1")
+        }
+        val z = sameFolder(File(root, "z"))
+        check("a download into one folder ends well", StoreDownload(Shop()).run(z, 8, quiet, { false }) == StoreDownload.Outcome.DONE && complete(z))
+        val stuck = File(z.dest, "d/f3.bin")
+        val folder = stuck.parentFile
+        // Unfinished, as on the drive: there is something left to write into it.
+        RandomAccessFile(stuck, "rw").use { it.setLength(10L * CHUNK) }
+        // The entry is refused until its folder has been moved away (the new folder of the same name is sound).
+        var damaged = true
+        val refuse: (String, File) -> java.io.IOException? = { op, f ->
+            if (op == "rename" && f == folder) damaged = false
+            if (damaged && f == stuck) java.io.IOException("$op failed: EIO (I/O error)") else null
+        }
+        val shopZ = Shop()
+        val linesZ = ArrayList<String>()
+        val downZ = StoreDownload(shopZ) { synchronized(linesZ) { linesZ += it } }.apply { fault = refuse }
+        val outZ = runCatching { downZ.run(z, 8, quiet, { false }) }
+        val ownZ = z.files[3].chunks.size
+        check("a file the drive refuses in every way is downloaded again in a folder made anew", outZ.getOrNull() == StoreDownload.Outcome.DONE && complete(z),
+            outZ.exceptionOrNull() ?: linesZ.lastOrNull())
+        check("... only that file, the others kept where they were", shopZ.fetched.get() in ownZ..ownZ + 8 && downZ.setAside == 1, "${shopZ.fetched.get()} fetched for $ownZ chunks")
+        check("... and the refused entry lies aside, out of the game's folder", File(z.dest, StoreDownload.ASIDE_DIR).list().orEmpty().size == 1 &&
+            !File(z.dest, "d" + StoreDownload.NEW_SUFFIX).exists())
+
+        // A drive that refuses the folder's move as well: the folder is put back as it was, and the run says which file.
+        val w = sameFolder(File(root, "w"))
+        check("a second download into one folder ends well", StoreDownload(Shop()).run(w, 8, quiet, { false }) == StoreDownload.Outcome.DONE && complete(w))
+        val stuckW = File(w.dest, "d/f3.bin")
+        RandomAccessFile(stuckW, "rw").use { it.setLength(10L * CHUNK) }
+        val downW = StoreDownload(Shop()).apply { fault = { op, f -> if (f == stuckW || (op == "rename" && f == stuckW.parentFile)) java.io.IOException("$op failed: EIO (I/O error)") else null } }
+        val outW = runCatching { downW.run(w, 8, quiet, { false }) }
+        check("when nothing can be done the run ends with the file's name", outW.exceptionOrNull()?.message?.contains("d/f3.bin could not be written") == true, outW.exceptionOrNull() ?: outW.getOrNull())
+        val othersW = w.files.filterIndexed { i, _ -> i != 3 }.all { f -> File(w.dest, f.path).let { it.isFile && it.length() == f.size } }
+        check("... and its folder is as it was", othersW && stuckW.length() == 10L * CHUNK && !File(w.dest, "d" + StoreDownload.NEW_SUFFIX).exists())
     }
 
     // Another version of the game in the folder, no journal (an installed game repaired): what is the same stays, also in

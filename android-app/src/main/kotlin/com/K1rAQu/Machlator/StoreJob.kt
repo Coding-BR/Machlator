@@ -625,6 +625,15 @@ object StoreJob {
                         "${plan.name}: завантажено, але в ${plan.dest} не знайшлося .app; до «Ігор» нічого не додано.")
                     else tr("${plan.name} is installed and added to Games.", "${plan.name} установлена и добавлена в «Игры».",
                         "${plan.name} встановлено й додано до «Ігор».")
+                    // The download went round entries the drive refused (StoreDownload.remake): the game is whole, but
+                    // the drive is not, and the player should know before more is lost on it.
+                    if (down.setAside > 0) notice += tr(
+                        " The drive refused to open ${filesText(down.setAside)}: the damaged entries were moved to the folder " +
+                            "${StoreDownload.ASIDE_DIR} in the game's folder and the files downloaded again. Check the drive on a computer when you can.",
+                        " Накопитель отказался открыть ${filesText(down.setAside)}: повреждённые записи перенесены в папку " +
+                            "${StoreDownload.ASIDE_DIR} в папке игры, а файлы скачаны заново. При случае проверьте накопитель на компьютере.",
+                        " Накопичувач відмовився відкрити ${filesText(down.setAside)}: пошкоджені записи перенесено до папки " +
+                            "${StoreDownload.ASIDE_DIR} у папці гри, а файли завантажено заново. За нагоди перевірте накопичувач на комп'ютері.")
                     // Its own record goes, and any other record of the same folder with it.
                     synchronized(this) { jobs = jobs.filter { it !== job && it.dest != job.dest } }
                     journalDir(app, job.store, job.id).deleteRecursively()

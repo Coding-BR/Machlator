@@ -369,6 +369,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         if (source.servers < 1) throw IllegalStateException("no content server")
         // An unplugged drive looks like a folder whose files are all gone: what the journal knows of them must stay.
         StoragePaths.missingVolume(plan.dest.path)?.let { throw IllegalStateException(StoragePaths.NOT_CONNECTED + it) }
+        restoreAside(plan)  // files of a folder an earlier run was cut off setting aside go back first
         val journal = readJournal(plan)
         val jf = openJournal(plan, journal)
         dropVanished(plan, journal, jf)
@@ -394,15 +395,17 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 try {
                     outcome = downloadMissing(plan, threads, journal, jf, total, progress, stop)
                     break
-                } catch (e: FileRemade) {
-                    // A file the drive would not open was removed and made anew ([cannotOpen]): what the journal knew
-                    // of it is taken back, and the run goes on with its chunks among the missing ones. Not twice for
-                    // one file, and not for file after file: then the drive itself is at fault.
-                    if (!remade.add(e.path) || remade.size > REMADE_LIMIT) {
-                        throw IllegalStateException("${e.path} could not be written: ${e.cause} (also after it was removed and made anew)", e.cause)
+                } catch (e: Unwritable) {
+                    // A file the drive would not open: made anew by going round the damaged entry ([remake]). What
+                    // the journal knew of the file is taken back, and the run goes on with its chunks among the
+                    // missing ones. Not twice for one file, and not for file after file: then the drive itself is at
+                    // fault. A drive that is gone is said to be that.
+                    val cause = e.cause ?: e
+                    StoragePaths.missingVolume(plan.dest.path)?.let { throw IllegalStateException(StoragePaths.NOT_CONNECTED + it, cause) }
+                    if (!remade.add(e.path) || remade.size > REMADE_LIMIT || !remake(plan, plan.files[e.fi], cause)) {
+                        throw IllegalStateException("${e.path} could not be written: $cause", cause)
                     }
                     dropVanished(plan, journal, jf)
-                    log("download: ${e.path} is downloaded again from its start")
                 }
             }
             when (outcome) {
@@ -570,7 +573,11 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         val unsynced = AtomicLong(0L)
         if (slowDrive) log("download: ${plan.dest} is on a removable drive: at most ${aheadMax shr 20} MiB written ahead of the force to disk")
 
-        fun channel(fi: Int): FileChannel = channels.computeIfAbsent(fi) { RandomAccessFile(File(plan.dest, plan.files[fi].path), "rw").channel }
+        fun channel(fi: Int): FileChannel = channels.computeIfAbsent(fi) {
+            val file = File(plan.dest, plan.files[fi].path)
+            fault?.invoke("open", file)?.let { throw it }
+            RandomAccessFile(file, "rw").channel
+        }
         // Data first, then the journal: a chunk is recorded only after the file that holds it was forced to disk.
         fun commit() {
             val batch: List<Long>
@@ -701,8 +708,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 memoryOut(t, e)
                 return
             } catch (e: Throwable) {
-                // The file cannot even be opened: removed and made anew when the drive lets that be done ([cannotOpen]).
-                if (failure.get() == null) failure.compareAndSet(null, cannotOpen(plan, f, e))
+                // The file cannot even be opened: the run ends, and [run] makes the file anew where the drive lets it ([remake]).
+                failure.compareAndSet(null, Unwritable(t.fi, f.path, e))
                 return
             }
             try {
@@ -717,9 +724,10 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 memoryOut(t, e)
                 return
             } catch (e: Throwable) {
-                // A drive pulled out in the middle of a write says so in its own words, not as a file that failed.
+                // A drive pulled out in the middle of a write says so in its own words, not as a file that failed. An
+                // input/output error of the drive for this file is treated like a file that does not open ([remake]).
                 failure.compareAndSet(null, StoragePaths.missingVolume(plan.dest.path)?.let { IllegalStateException(StoragePaths.NOT_CONNECTED + it, e) }
-                    ?: IllegalStateException("${f.path} could not be written: $e", e))
+                    ?: if (e.toString().contains("EIO")) Unwritable(t.fi, f.path, e) else IllegalStateException("${f.path} could not be written: $e", e))
                 return
             }
             onDisk.addAndGet(buf.size.toLong())
@@ -807,53 +815,147 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
     /** Data that does not match its checksum (a source may throw it for a chunk it checks itself). */
     class DamagedChunk(why: String) : java.io.IOException(why)
 
-    /** [path] (inside the destination) could not be opened, was removed and made anew empty: [run] downloads it again. */
-    private class FileRemade(val path: String, cause: Throwable) : RuntimeException("$path was removed to be downloaded again", cause)
-
-    private val remaking = Any()
+    /** The drive would not open file [fi] of the plan for writing (or failed a write with an input/output error): [run] tries to [remake] it. */
+    private class Unwritable(val fi: Int, val path: String, cause: Throwable) : RuntimeException("$path could not be written: $cause", cause)
 
     /**
-     * A file of the plan that cannot be opened for writing; returns what the run ends with.
-     *
-     * User's log, 2026-12-13 (0.3.50, Disco Elysium from Epic onto an NTFS SSD, 113 chunks of 9949 left): "open
-     * failed: EIO (I/O error)" for one .bundle file, 0.8 s into the run, and so again at every "continue": the
-     * download could never end. An input/output error at open is the drive's file system refusing one entry (a record
-     * left damaged when the drive was pulled out or a write was cut off), not the network and not the store.
-     *
-     * So the file is removed and made anew, empty: when the drive lets both be done, only that entry was at fault, and
-     * [FileRemade] has [run] download the file again from its start. When it does not (the folder itself is damaged,
-     * the drive is read-only or failing), the error stands, and the log holds what was found about the file, so that a
-     * report shows which it was. A drive that is not there any more is said to be that.
+     * For the PC test only: asked before a file is opened for writing ("open"), removed ("delete"), moved ("rename":
+     * the file or folder that moves) or made anew ("create"); what it returns is thrown or counts as a refusal, as a
+     * drive with a damaged entry would give it. A real drive's damage cannot be made on a PC.
      */
-    private fun cannotOpen(plan: Plan, f: Item, e: Throwable): Throwable {
-        StoragePaths.missingVolume(plan.dest.path)?.let { return IllegalStateException(StoragePaths.NOT_CONNECTED + it, e) }
+    @Volatile var fault: ((String, File) -> java.io.IOException?)? = null
+
+    /** Files and folders this run set aside under [ASIDE_DIR] because the drive would neither open nor remove them. */
+    @Volatile var setAside = 0; private set
+
+    private fun refused(op: String, f: File): Boolean = fault?.invoke(op, f) != null
+    private fun delete(f: File): Boolean = !refused("delete", f) && f.delete()
+    private fun move(from: File, to: File): Boolean = !refused("rename", from) && from.renameTo(to)
+    private fun makeEmpty(f: File): Throwable? = fault?.invoke("create", f)
+        ?: runCatching { f.parentFile?.mkdirs(); RandomAccessFile(f, "rw").use { } }.exceptionOrNull()
+
+    private fun asideRoot(plan: Plan) = File(plan.dest, ASIDE_DIR)
+    private fun asidePending(plan: Plan) = File(plan.journalDir, "aside_pending.txt")
+
+    /**
+     * Makes a file the drive refuses writable again; true when it is there anew, empty, to be downloaded from its start.
+     * Called between runs of [downloadMissing]: no worker is at work and no file of the plan is open.
+     *
+     * User's logs, 2026-12-13 (Disco Elysium from Epic onto an NTFS SSD, 113 chunks of 9949 left): "open failed: EIO
+     * (I/O error)" for one .bundle file at every "continue", and with 0.3.51, which removed such a file and made it
+     * anew, still the error: the drive let the file be neither removed nor made. An input/output error at open is the
+     * drive's file system refusing one entry (a record left damaged by a drive pulled out or a write cut off), not the
+     * network and not the store; only a check of the drive on a computer mends the entry itself. The download does not
+     * have to wait for that (user, 2026-12-13: download such a file again instead of stopping), so it goes round the
+     * entry, each step tried only when the one before it was refused:
+     *  1. the file is removed and made anew;
+     *  2. the file is moved aside (into [ASIDE_DIR] at the top of the download's folder) and made anew;
+     *  3. its folder is set aside: the folder's other files move into a new folder, the old folder (now holding only
+     *     the refused entry) moves to [ASIDE_DIR], the new one takes its name, and the file is made there. Every other
+     *     file keeps its path, so the journal stays true for them.
+     * What each step met goes to the log. When none works the folder is put back as it was and the error stands.
+     */
+    private fun remake(plan: Plan, f: Item, e: Throwable): Boolean {
         val file = File(plan.dest, f.path)
-        synchronized(remaking) {
-            // Several workers may meet the same file at once: it is looked at and remade once.
-            remadeOutcome[f.path]?.let { return it }
-            val dir = file.parentFile
-            fun ask(what: () -> Any?): String = runCatching { what().toString() }.getOrElse { it.toString() }
-            log("download: ${f.path} cannot be opened for writing: $e; exists ${ask { file.exists() }}, a file ${ask { file.isFile }}, " +
-                "a folder ${ask { file.isDirectory }}, ${ask { file.length() }} bytes of ${f.size}, readable ${ask { file.canRead() }}, " +
-                "writable ${ask { file.canWrite() }}; its folder: listed ${ask { dir?.list()?.size }}, names it ${ask { dir?.list()?.contains(file.name) }}, " +
-                "writable ${ask { dir?.canWrite() }}; free on the drive ${ask { plan.dest.usableSpace }}")
-            val deleted = ask { file.delete() }
-            val gone = !file.exists()
-            val made = if (gone) runCatching { dir?.mkdirs(); RandomAccessFile(file, "rw").use { } }.exceptionOrNull() else null
-            val ok = gone && made == null
-            log("download: ${f.path}: removed $deleted, " + when {
-                ok -> "made anew: it is downloaded again"
-                !gone -> "and still there: the drive does not let it go"
-                else -> "not made anew ($made): the drive does not take a new file there"
-            })
-            val outcome: Throwable = if (ok) FileRemade(f.path, e) else IllegalStateException("${f.path} could not be written: $e", e)
-            remadeOutcome[f.path] = outcome
-            return outcome
+        val dir = file.parentFile
+        fun ask(what: () -> Any?): String = runCatching { what().toString() }.getOrElse { it.toString() }
+        log("download: ${f.path} cannot be written: $e; exists ${ask { file.exists() }}, a file ${ask { file.isFile }}, " +
+            "a folder ${ask { file.isDirectory }}, ${ask { file.length() }} bytes of ${f.size}, readable ${ask { file.canRead() }}, " +
+            "writable ${ask { file.canWrite() }}; its folder: listed ${ask { dir?.list()?.size }}, names it ${ask { dir?.list()?.contains(file.name) }}, " +
+            "writable ${ask { dir?.canWrite() }}; free on the drive ${ask { plan.dest.usableSpace }}")
+
+        // 1. Removed and made anew.
+        val deleted = delete(file)
+        if (!file.exists() || deleted) {
+            val made = makeEmpty(file)
+            if (made == null) { log("download: ${f.path}: removed and made anew: it is downloaded again"); return true }
+            log("download: ${f.path}: removed $deleted, but not made anew ($made)")
+        } else {
+            log("download: ${f.path}: the drive does not let it be removed")
         }
+
+        // 2. Moved aside and made anew.
+        val root = asideRoot(plan)
+        val stamp = System.currentTimeMillis().toString(36)
+        if (file.exists() && (root.isDirectory || root.mkdirs())) {
+            val aside = File(root, "$stamp-${file.name}")
+            if (move(file, aside)) {
+                val made = makeEmpty(file)
+                if (made == null) {
+                    setAside++
+                    log("download: ${f.path}: moved aside to $aside and made anew: it is downloaded again")
+                    return true
+                }
+                log("download: ${f.path}: moved aside to $aside, but not made anew ($made)")
+            } else {
+                log("download: ${f.path}: the drive does not let it be moved either")
+            }
+        }
+
+        // 3. Its folder set aside.
+        if (dir == null || dir.absolutePath == plan.dest.absolutePath || !dir.absolutePath.startsWith(plan.dest.absolutePath + File.separator)) {
+            log("download: ${f.path}: it lies at the top of the download's folder, which cannot be set aside")
+            return false
+        }
+        val names = dir.list()
+        if (names == null) { log("download: ${f.path}: its folder cannot be listed"); return false }
+        val fresh = File(dir.parentFile, dir.name + NEW_SUFFIX)
+        if (fresh.exists() && fresh.list()?.isNotEmpty() != false) { log("download: ${f.path}: $fresh is in the way"); return false }
+        if (!fresh.isDirectory && !fresh.mkdirs()) { log("download: ${f.path}: $fresh could not be made"); return false }
+        // Kept until the folder has its name again: a run that is cut off in between puts the files back ([restoreAside]).
+        runCatching { plan.journalDir.mkdirs(); asidePending(plan).writeText(dir.absolutePath + "\n" + fresh.absolutePath + "\n") }
+        val moved = ArrayList<String>()
+        fun back(why: String): Boolean {
+            log("download: ${f.path}: $why: its folder is put back as it was")
+            for (n in moved.asReversed()) if (!move(File(fresh, n), File(dir, n))) log("download: $n could not be put back into $dir")
+            if (fresh.list()?.isEmpty() == true) fresh.delete()
+            asidePending(plan).delete()
+            return false
+        }
+        for (n in names) {
+            if (n.equals(file.name, ignoreCase = true)) continue
+            if (!move(File(dir, n), File(fresh, n))) return back("$n could not be moved out of its folder")
+            moved += n
+        }
+        val aside = File(root, "$stamp-${dir.name}")
+        val away = (root.isDirectory || root.mkdirs()) && move(dir, aside) || move(dir, File(dir.parentFile, "${dir.name}$DAMAGED_SUFFIX$stamp"))
+        if (!away) return back("the folder itself could not be moved aside")
+        if (!move(fresh, dir)) {
+            // The name is free and the new folder does not take it: the old folder comes back under it.
+            if (!move(aside, dir)) move(File(dir.parentFile, "${dir.name}$DAMAGED_SUFFIX$stamp"), dir)
+            return back("the new folder could not take the folder's name")
+        }
+        asidePending(plan).delete()
+        val made = makeEmpty(file)
+        if (made != null) { log("download: ${f.path}: its folder was set aside, but the file is not made in the new one ($made)"); return false }
+        setAside++
+        log("download: ${f.path}: its folder was set aside with the entry the drive refuses (${moved.size} other entries kept their paths) and the file made anew: it is downloaded again")
+        return true
     }
 
-    /** What [cannotOpen] ended with for each file of this run. */
-    private val remadeOutcome = HashMap<String, Throwable>()
+    /**
+     * A run that was cut off while a folder was being set aside ([remake], step 3) left that folder's files in the new
+     * folder beside it: they go back, so that the journal is true again.
+     */
+    private fun restoreAside(plan: Plan) {
+        val pending = asidePending(plan)
+        if (!pending.isFile) return
+        val lines = runCatching { pending.readLines() }.getOrDefault(emptyList())
+        val dir = lines.getOrNull(0)?.takeIf { it.isNotEmpty() }?.let { File(it) }
+        val fresh = lines.getOrNull(1)?.takeIf { it.isNotEmpty() }?.let { File(it) }
+        if (dir != null && fresh != null && fresh.isDirectory) {
+            // The old folder went aside and the new one did not get its name yet: it takes it now.
+            if (!dir.exists() && fresh.renameTo(dir)) {
+                log("download: a folder left half set aside took its name: $dir")
+            } else {
+                var n = 0
+                for (name in fresh.list().orEmpty()) if (!File(dir, name).exists() && File(fresh, name).renameTo(File(dir, name))) n++
+                if (fresh.list()?.isEmpty() == true) fresh.delete()
+                log("download: a folder left half set aside: $n entries put back into $dir")
+            }
+        }
+        pending.delete()
+    }
 
     /** Checks every file not yet checked against its checksum. Returns the number of files that failed, null when stopped. */
     private fun verifyFiles(plan: Plan, journal: Journal, jf: File, total: Long, progress: (Long, Long, Int) -> Unit, stop: () -> Boolean): Int? {
@@ -923,8 +1025,14 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         const val UNSYNCED_MAX = 64L shl 20
         /** A force to disk that took this long is written to the log. */
         const val SLOW_FORCE_MS = 3000L
-        /** Files of one run that may be removed and made anew because the drive would not open them ([cannotOpen]). */
+        /** Files of one run that may be made anew because the drive would not open them ([remake]). */
         const val REMADE_LIMIT = 8
+        /** At the top of a download's folder: what the drive would neither open nor remove, moved out of the game's way. */
+        const val ASIDE_DIR = ".machlator-damaged"
+        /** Beside a folder that is being set aside: the new folder its other files move into, until it takes the name. */
+        const val NEW_SUFFIX = ".machlator-new"
+        /** A folder set aside where it stands, when it could not be moved to [ASIDE_DIR]: its name, this and a stamp. */
+        const val DAMAGED_SUFFIX = ".machlator-damaged-"
         /** Workers asking one server at the same time: 8 workers over Steam's ~20 servers rarely meet this. */
         const val PER_SERVER = 2
         const val BACKOFF_FIRST_MS = 5_000L

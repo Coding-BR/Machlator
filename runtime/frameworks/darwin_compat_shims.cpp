@@ -4636,6 +4636,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ISteamApps_GetDLCCount", &ue4_steam_drm_zero_v);
     reg(st, "_SteamAPI_ISteamUtils_GetAppID", &ue4_steam_drm_zero_v);
     reg(st, "_SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck", &ue4_steam_drm_false_v);
+    // Not in Big Picture mode. Valheim asks on every click into a text field and when it is submitted
+    // (GuiInputField.VirtualKeyboardAvailable): without the export Mono threw EntryPointNotFoundException out of the
+    // click handler, so the field did not take the click (log 2026-12-13 022054).
+    reg(st, "_SteamAPI_ISteamUtils_IsSteamInBigPictureMode", &ue4_steam_drm_false_v);
     reg(st, "_SteamAPI_ISteamUserStats_GetStat", &ue4_steam_drm_false_v);
     reg(st, "_SteamAPI_ISteamUserStats_SetStat", &ue4_steam_drm_false_v);
     reg(st, "_SteamAPI_ISteamUserStats_StoreStats", &ue4_steam_drm_false_v);

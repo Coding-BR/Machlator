@@ -868,6 +868,24 @@ void* device_copy_matching_elements(void* dp, void* dict, uint32_t) {
     }
     return out.empty() ? nullptr : cf_array(out);
 }
+// A device a scheduled manager handed out is on that manager's run loops too: IOKit schedules every device of a manager
+// with the manager's run loop and mode, so a callback the game sets on the device itself (input reports, values) is
+// performed there without the game scheduling the device. Up to 0.3.53 only a device scheduled by its own call got its
+// callbacks: Unity's player sets IOHIDDeviceRegisterInputReportCallback in the manager's matching callback and never
+// schedules the device, so the pad was found and then stayed silent (Valheim, log 2026-12-13 022054: "it did not see
+// the game pad at all"). Called with g_mtx held, on a game thread.
+void adopt_manager_loops_locked(DeviceObj* d) {
+    size_t before = d->sched.loops.size();
+    for (ManagerObj* m : g_managers) {
+        if (!m->announced) continue;
+        for (const auto& [rl, mode] : m->sched.loops) schedule(d->sched, d, &device_perform, rl, mode, true);
+    }
+    if (d->sched.loops.size() != before) {
+        MLR_LOGI(kTag, "IOHIDDevice %p: on the run loop(s) of its manager now (%zu), its own callbacks are performed there",
+                 d, d->sched.loops.size());
+    }
+}
+
 void device_schedule(void* dp, void* rl, void* mode) {
     if (DeviceObj* d = as_device(dp)) {
         std::lock_guard lock(g_mtx);
@@ -886,6 +904,7 @@ void device_register_value(void* dp, ValueCallback cb, void* ctx) {
         std::lock_guard lock(g_mtx);
         d->value_cb = cb;
         d->value_ctx = ctx;
+        if (cb) adopt_manager_loops_locked(d);
         MLR_LOGI(kTag, "IOHIDDeviceRegisterInputValueCallback(%p): %s", d, cb ? "set" : "cleared");
     }
 }
@@ -896,6 +915,7 @@ void device_register_report(void* dp, uint8_t* report, long len, ReportCallback 
         d->report_user_len = len;
         d->report_cb = cb;
         d->report_ctx = ctx;
+        if (cb) adopt_manager_loops_locked(d);
         MLR_LOGI(kTag, "IOHIDDeviceRegisterInputReportCallback(%p): buffer of %ld bytes, %s", d, len, cb ? "set" : "cleared");
     }
 }
@@ -906,6 +926,7 @@ void device_register_report_ts(void* dp, uint8_t* report, long len, ReportTsCall
         d->report_user_len = len;
         d->report_ts_cb = cb;
         d->report_ctx = ctx;
+        if (cb) adopt_manager_loops_locked(d);
     }
 }
 int32_t device_get_value(void* dp, void* ep, void** out) {
