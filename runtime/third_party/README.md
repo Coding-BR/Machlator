@@ -12,13 +12,9 @@ the exception contained, the LSFG code:
 - contains no Lossless Scaling shaders. They are read from the user's own `Lossless.dll` (Steam, app 993090), which
   is in neither the repository nor the APK.
 
-The WFG and Win-FG engines (`wfg/`, `winfg/` and the bridge `flowfg/`, built into `libmlr_flowfg.so`) were here from
-0.1.209 to 0.1.234. They were removed in 0.1.235 at the project owner's request, together with the `fg_engine`
-setting; LSFG is again the only engine in this folder.
-
 | Folder | What it is | Where it comes from | Licence |
 |---|---|---|---|
-| `lsfg/` | The frame-generation engine: the LSFG 3.1 shader chain (alpha / beta / gamma / delta / generate), the pacer, the `Lossless.dll` parser, the shader cache | A port of Bannerlator (`The412Banner/bannerlator`, `app/src/main/cpp/winlator/lsfg`), taken from the project owner's nx2android port (`dm/third_party/lsfg`). It goes back to lsfg-vk / WinNative / Eden | **GPL-3.0** (`lsfg/LICENSE.bannerlator`) |
+| `lsfg/` | The frame-generation engine: the LSFG 3.1 shader chain (alpha / beta / gamma / delta / generate), the pacer, the `Lossless.dll` parser, the shader cache | An Android port of lsfg-vk by way of Eden and WinNative (the exact origin: `THIRD_PARTY_NOTICES.md`, "LSFG frame-generation engine"), taken from the project owner's nx2android port (`dm/third_party/lsfg`) | **GPL-3.0** (`lsfg/LICENSE`) |
 | `dxbc/` | DXVK's DXBC → SPIR-V translator (v2.6.2, split out into a standalone library) | The same port (`dm/third_party/dxbc`) | zlib (`dxbc/LICENSE.md`) |
 | `fsr3/` | AMD FSR 3.1 shaders (GLSL): the upscaler (the "FSR 3.1" choice of the game's MetalFX upscaler), frame interpolation and optical flow (the "FSR 3.1" frame generation). Shaders only: `tools/build_fsr3_shaders.py` compiles them to SPIR-V (`runtime/graphics/metal/shaders/fsr3_*.spv.inc`, `fsr3fi_*.spv.inc`, `fsr3of_*.spv.inc`), which is compiled into `libmachlator.so`; the host code is our own (`metal_runtime_mtlfx.inl`, `mtlfx::fsr3`; `metal_runtime_mtlfx_fsrfg.inl`, `mtlfx::fsrfg`) | AMD FidelityFX SDK 1.1.4 (FSR 3.1.4), `sdk/include/FidelityFX/gpu` and `sdk/src/backends/vk/shaders/{fsr3upscaler,frameinterpolation,opticalflow}` | MIT (`fsr3/LICENSE.txt`) |
 

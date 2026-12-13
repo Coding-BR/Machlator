@@ -42,6 +42,7 @@ private fun testCatalogue() {
     check("resume" !in ids0 && "quit" !in ids0, "back to the game and quit are rail buttons, not page items")
     check(ids0.none { it.startsWith("quick_") }, "no quick copies of other pages' settings")
     eq(ids0.count { it == "fps_limit" }, 1, "the frame limit once")
+    eq(ids0.indexOf("screen_rate"), ids0.indexOf("fps_limit") + 1, "the screen rate for the game stands under the frame limit")
     val game = OverlayModel.items(OverlaySection.GAME, OTHER).map { it.id }
     eq(game.first(), "hud_mode", "the HUD's mode opens the game page")
     // Service things are on the debug page and nowhere else.
@@ -89,6 +90,7 @@ private fun testApply() {
     fun apply(id: String, f: OverlayFacts) = OverlayModel.ITEMS.first { it.id == id }.apply(f)
     eq(apply("upscaler", OTHER), OverlayApply.LIVE, "the upscaler switches while the game runs")
     eq(apply("widescreen", OTHER), OverlayApply.MAYBE_NEXT_START, "widescreen may need a restart")
+    eq(apply("screen_rate", OTHER), OverlayApply.NEXT_START, "the game reads its screen's rate at its start")
     eq(apply("frame_gen", CP2077), OverlayApply.LIVE, "frame generation is live when the run got a Lossless.dll")
     eq(apply("frame_gen", OTHER), OverlayApply.LIVE, "and without one too: the built-in FSR 3.1 engine needs no file")
     eq(apply("frame_gen", OverlayFacts(warmupRun = true)), OverlayApply.NEXT_START, "the warm-up run shows no game")

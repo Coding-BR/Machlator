@@ -24,8 +24,6 @@ import java.net.URL
  */
 object AppUpdate {
     private const val TAG = "MLR_Update"
-    /** Releases are built under this name; a copy built under another one (build_apk.py --ludashi) cannot take them. */
-    private const val RELEASE_PACKAGE = "com.K1rAQu.Machlator"
     private const val LATEST = "https://api.github.com/repos/${AppRelease.REPO}/releases/latest"
     /** The newest releases of every kind (GitHub's /releases/latest never names a pre-release). */
     private const val ALL = "https://api.github.com/repos/${AppRelease.REPO}/releases?per_page=30"
@@ -78,8 +76,11 @@ object AppUpdate {
     fun installed(ctx: Context): String =
         runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "?"
 
+    /** Which APK of a release is this copy's, by its package name ([AppRelease.VARIANTS]); null when none is. */
+    private fun variant(ctx: Context): String? = AppRelease.VARIANTS[ctx.packageName]
+
     /** Whether the releases are for this copy of the app at all. */
-    fun supported(ctx: Context): Boolean = ctx.packageName == RELEASE_PACKAGE
+    fun supported(ctx: Context): Boolean = variant(ctx) != null
 
     fun available(ctx: Context): Boolean = latest?.let { AppRelease.newer(it.version, installed(ctx)) } ?: false
 
@@ -158,7 +159,7 @@ object AppUpdate {
                 AppRelease.Listed(o.optString("tag_name"), assets, o.optBoolean("prerelease"), o.optBoolean("draft"),
                     o.optString("published_at"), o.optString("body"))
             }
-            val r = AppRelease.pick(listed, tests) ?: throw IllegalStateException(
+            val r = AppRelease.pick(listed, tests, variant(app) ?: "") ?: throw IllegalStateException(
                 tr("the latest release has no APK this app can check", "в последнем релизе нет APK, который можно проверить",
                     "в останньому релізі немає APK, який можна перевірити"))
             if (testBuilds(app) != tests) return@work  // the channel was changed while GitHub answered: its own check follows

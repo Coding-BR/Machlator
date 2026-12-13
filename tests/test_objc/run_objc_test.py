@@ -58,6 +58,7 @@ def main() -> int:
         ROOT / "runtime" / "darwin" / "darwin_errno_fs.cpp",
         ROOT / "runtime" / "darwin" / "darwin_memory.cpp",
         ROOT / "runtime" / "darwin" / "darwin_threads.cpp",
+        ROOT / "runtime" / "darwin" / "thread_placement.cpp",
         ROOT / "runtime" / "darwin" / "darwin_dispatch.cpp",
         ROOT / "runtime" / "darwin" / "darwin_sysctl_env.cpp",
         ROOT / "runtime" / "darwin" / "darwin_crt.cpp",
@@ -88,6 +89,10 @@ def main() -> int:
         "-o",
         test_exe,
     ])
+
+    if "--build-only" in sys.argv[1:]:  # no phone: the test only has to compile and link
+        print("built:", test_exe)
+        return 0
 
     remote = "/data/local/tmp/mlr_objc_test"
     run([ADB, "shell", f"rm -rf {remote} && mkdir -p {remote}"])

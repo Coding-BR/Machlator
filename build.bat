@@ -15,7 +15,9 @@ rem   build.bat deps            only check / download the toolchain
 rem   build.bat clean           rebuild every native object
 rem   build.bat ludashi         also build work\Machlator-ludashi.apk (same app under the package name of the
 rem                             Ludashi benchmark, label "Machlator LD": some vendor firmwares lift performance limits
-rem                             for known benchmark packages), install both and start that one
+rem                             for packages they know), install both and start that one
+rem   build.bat pubg            the same with work\Machlator-pubg.apk (package name of PUBG Mobile, label "Machlator PG")
+rem   build.bat release         build all three APKs, install nothing
 rem Further arguments go to tools\build_apk.py (e.g. --accept-licenses, --no-download); "nopause" skips the pause.
 setlocal EnableExtensions
 cd /d "%~dp0"
@@ -48,8 +50,10 @@ if /i "%MODE%"=="install" set "ARGS=--install --launch main"
 if /i "%MODE%"=="deps"    set "ARGS=--deps-only"
 if /i "%MODE%"=="clean"   set "ARGS=--clean"
 if /i "%MODE%"=="ludashi" set "ARGS=--ludashi --install --launch ludashi"
+if /i "%MODE%"=="pubg"    set "ARGS=--pubg --install --launch pubg"
+if /i "%MODE%"=="release" set "ARGS=--ludashi --pubg"
 if not defined ARGS if /i not "%MODE%"=="build" (
-    echo Unknown mode "%MODE%". Use: build, install, deps, clean or ludashi.
+    echo Unknown mode "%MODE%". Use: build, install, deps, clean, ludashi, pubg or release.
     set "RC=2"
     goto finished
 )

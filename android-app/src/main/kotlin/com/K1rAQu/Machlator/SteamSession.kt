@@ -20,6 +20,7 @@ import `in`.dragonbra.javasteam.steam.handlers.steamapps.SteamApps
 import `in`.dragonbra.javasteam.steam.handlers.steamapps.callback.LicenseListCallback
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.LogOnDetails
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.SteamUser
+import `in`.dragonbra.javasteam.steam.handlers.steamuser.callback.LoggedOffCallback
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.callback.LoggedOnCallback
 import `in`.dragonbra.javasteam.steam.steamclient.SteamClient
 import `in`.dragonbra.javasteam.steam.steamclient.callbackmgr.CallbackManager
@@ -130,6 +131,9 @@ class SteamSession(private val log: (String) -> Unit = {}) {
             loggedOn.complete(it.result)
         }
         manager.subscribe(LicenseListCallback::class.java) { licenses.complete(it.licenseList) }
+        // Why Steam ended the session (LogonSessionReplaced: another logon of the account took its place); the
+        // disconnect that follows says nothing.
+        manager.subscribe(LoggedOffCallback::class.java) { log("steam: logged off by Steam: ${it.result}") }
     }
 
     /** Connects to a Steam server. False when none answered in time. */
@@ -211,11 +215,23 @@ class SteamSession(private val log: (String) -> Unit = {}) {
         }
     }
 
+    /**
+     * What tells this session apart from other sessions of the account that come from the same address (Steam's
+     * "login id"). Steam keeps one session per account, public address and login id: a new logon with the same id ends
+     * the older session (LogonSessionReplaced). Left to the library, the id is made of the device's local address, the
+     * way Valve's own client makes its id, so this session and the Steam host's (Valve's client in the ":steam"
+     * process, [SteamHost]) ended each other: reading the Steam tab or starting a download took the host's sign-in
+     * away, and a game started with Steam afterwards waited a minute for a host that was no longer signed in
+     * (2026-12-13, The Long Dark: "Try again" on the start screen got through; the host's fresh logon then ended this
+     * session). A number of its own for each session object.
+     */
+    private val loginId: Int = java.security.SecureRandom().nextInt()
+
     /** Logs on with a refresh token from [signInWithQr]. Returns Steam's result name, "OK" on success. */
     fun logOn(account: String, refreshToken: String, timeoutSec: Long = 30): String {
         loggedOn = CompletableFuture()
         licenses = CompletableFuture()
-        user.logOn(LogOnDetails().apply { username = account; accessToken = refreshToken; shouldRememberPassword = true })
+        user.logOn(LogOnDetails().apply { username = account; accessToken = refreshToken; shouldRememberPassword = true; loginID = loginId })
         return try { loggedOn.get(timeoutSec, TimeUnit.SECONDS).name } catch (e: Exception) { "Timeout" }
     }
 

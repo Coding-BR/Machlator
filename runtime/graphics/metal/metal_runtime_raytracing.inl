@@ -1036,7 +1036,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     MLR_RT_PROP(g_cls_tri_geo, TriangleGeometryDesc, "setTransformationMatrixBufferOffset:", "transformationMatrixBufferOffset", uint64_t, transform_offset)
     MLR_RT_PROP(g_cls_tri_geo, TriangleGeometryDesc, "setTransformationMatrixLayout:", "transformationMatrixLayout", uint64_t, transform_layout)
     MLR_RT_PROP(g_cls_tri_geo, TriangleGeometryDesc, "setIntersectionFunctionTableOffset:", "intersectionFunctionTableOffset", uint64_t, table_offset)
-    objc::register_method(g_cls_tri_geo, "setLabel:", reinterpret_cast<objc::IMP>(+[](TriangleGeometryDesc*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_tri_geo, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
 
     g_cls_bbox_geo = objc::register_class("MTLAccelerationStructureBoundingBoxGeometryDescriptor", nsobj, sizeof(BoundingBoxGeometryDesc));
     objc::register_method(g_cls_bbox_geo, "init", default_init_imp<BoundingBoxGeometryDesc>());
@@ -1047,7 +1047,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     MLR_RT_PROP(g_cls_bbox_geo, BoundingBoxGeometryDesc, "setBoundingBoxCount:", "boundingBoxCount", uint64_t, box_count)
     MLR_RT_PROP(g_cls_bbox_geo, BoundingBoxGeometryDesc, "setOpaque:", "opaque", bool, opaque)
     MLR_RT_PROP(g_cls_bbox_geo, BoundingBoxGeometryDesc, "setIntersectionFunctionTableOffset:", "intersectionFunctionTableOffset", uint64_t, table_offset)
-    objc::register_method(g_cls_bbox_geo, "setLabel:", reinterpret_cast<objc::IMP>(+[](BoundingBoxGeometryDesc*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_bbox_geo, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
     // MTLAccelerationStructureGeometryDescriptor.allowDuplicateIntersectionFunctionInvocation (Control, 0.1.86 log:
     // unimplemented selector). Only intersection functions could see a duplicate; ray queries, which this runtime
     // lowers every intersection to, do not: the value is accepted and Metal's default (YES) reported.
@@ -1095,7 +1095,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     objc::register_method(g_cls_accel, "size", reinterpret_cast<objc::IMP>(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->size : 0; }));
     objc::register_method(g_cls_accel, "allocatedSize", reinterpret_cast<objc::IMP>(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->size : 0; }));
     objc::register_method(g_cls_accel, "gpuResourceID", reinterpret_cast<objc::IMP>(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->gpu_id : 0; }));
-    objc::register_method(g_cls_accel, "setLabel:", reinterpret_cast<objc::IMP>(+[](AccelStruct*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_accel, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
     objc::register_method(g_cls_accel, "label", reinterpret_cast<objc::IMP>(+[](AccelStruct*, objc::SEL) -> void* { return nullptr; }));
     objc::register_method(g_cls_accel, "setPurgeableState:", reinterpret_cast<objc::IMP>(+[](AccelStruct*, objc::SEL, uint64_t) -> uint64_t { return 2; }));
 
@@ -1111,7 +1111,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     objc::register_method(g_cls_accel_enc, "copyAndCompactAccelerationStructure:toAccelerationStructure:", reinterpret_cast<objc::IMP>(+[](AccelEncoder* e, objc::SEL, AccelStruct* s, AccelStruct* d) { enc_copy(e, s, d, true); }));
     objc::register_method(g_cls_accel_enc, "copyAccelerationStructure:toAccelerationStructure:", reinterpret_cast<objc::IMP>(+[](AccelEncoder* e, objc::SEL, AccelStruct* s, AccelStruct* d) { enc_copy(e, s, d, false); }));
     objc::register_method(g_cls_accel_enc, "endEncoding", reinterpret_cast<objc::IMP>(+[](AccelEncoder*, objc::SEL) {}));
-    objc::register_method(g_cls_accel_enc, "setLabel:", reinterpret_cast<objc::IMP>(+[](AccelEncoder*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_accel_enc, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
     objc::register_method(g_cls_accel_enc, "useResource:usage:", reinterpret_cast<objc::IMP>(+[](AccelEncoder*, objc::SEL, void*, uint64_t) {}));
     objc::register_method(g_cls_accel_enc, "useResources:count:usage:", reinterpret_cast<objc::IMP>(+[](AccelEncoder*, objc::SEL, void*, uint64_t, uint64_t) {}));
     objc::register_method(g_cls_accel_enc, "useHeap:", reinterpret_cast<objc::IMP>(+[](AccelEncoder*, objc::SEL, void*) {}));
@@ -1255,7 +1255,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
         if (b) refuse("a buffer bound to an intersection function table (ignored), index", i);
     }));
     objc::register_method(g_cls_fn_table, "gpuResourceID", reinterpret_cast<objc::IMP>(+[](FunctionTable* t, objc::SEL) -> uint64_t { return t ? t->buf.device_address : 0; }));
-    objc::register_method(g_cls_fn_table, "setLabel:", reinterpret_cast<objc::IMP>(+[](FunctionTable*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_fn_table, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
 
     objc::register_method(g_cls_compute_pso, "functionHandleWithFunction:", reinterpret_cast<objc::IMP>(&pso_function_handle));
     objc::register_method(g_cls_compute_pso, "newVisibleFunctionTableWithDescriptor:", reinterpret_cast<objc::IMP>(&pso_new_table));

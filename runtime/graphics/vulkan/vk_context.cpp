@@ -1845,7 +1845,8 @@ bool VkContext::create_buffer(
     VkBufferUsageFlags usage,
     VkMemoryPropertyFlags mem_props,
     VkAllocatedBuffer& out_buf,
-    const MemoryPlacer* placer) {
+    const MemoryPlacer* placer,
+    MemoryReuse reuse) {
     if (size == 0) size = 16;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = size;
@@ -1877,6 +1878,7 @@ bool VkContext::create_buffer(
     }
 
     out_buf.suballoc = 0;
+    out_buf.memory_bytes = 0;
     out_buf.lazily_mapped = false;
     out_buf.host_mappable = (memory_type_flags(mem_type) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
     if (placer && placer->place) {
@@ -1946,7 +1948,13 @@ bool VkContext::create_buffer(
     mai.memoryTypeIndex = mem_type;
     if (has_bda_) mai.pNext = &flags_info;
 
-    if (alloc_memory(mai, out_buf.memory, kAllocBuffer) != VK_SUCCESS) {
+    out_buf.memory_bytes = req.size;
+    const bool reused = reuse != kFreshMemory && allocator_ &&
+                        allocator_->reuse_buffer_memory(mem_type, req.size,
+                                                        req.size + req.size / (reuse == kReuseShortLived ? 2 : 4),
+                                                        out_buf.memory, out_buf.memory_bytes);
+    if (!reused && alloc_memory(mai, out_buf.memory, kAllocBuffer) != VK_SUCCESS) {
+        out_buf.memory = VK_NULL_HANDLE;
         vkDestroyBuffer(device_, out_buf.buffer, nullptr);
         out_buf.buffer = VK_NULL_HANDLE;
         return false;
@@ -1962,7 +1970,7 @@ bool VkContext::create_buffer(
                  bind_res != VK_SUCCESS ? "vkBindBufferMemory" : "vkMapMemory", result_name(bad), static_cast<int>(bad),
                  static_cast<unsigned long long>(req.size), mem_type, static_cast<unsigned>(bci.usage));
         vkDestroyBuffer(device_, out_buf.buffer, nullptr);
-        free_memory(out_buf.memory, req.size, kAllocBuffer);
+        free_memory(out_buf.memory, out_buf.memory_bytes, kAllocBuffer);
         out_buf.buffer = VK_NULL_HANDLE;
         out_buf.memory = VK_NULL_HANDLE;
         return false;
@@ -2007,11 +2015,13 @@ void VkContext::destroy_buffer(VkAllocatedBuffer& buf) {
         buf.suballoc = 0;
     }
     if (own_memory) {
-        // On the allocator's thread when it runs: vkFreeMemory of a large allocation takes milliseconds.
+        // Kept for the next large buffer, then freed on the allocator's thread: vkFreeMemory of a large allocation takes
+        // milliseconds.
+        const VkDeviceSize whole = std::max(buf.memory_bytes, bytes);
         if (allocator_) {
-            allocator_->queue_free(buf.memory, bytes, kAllocBuffer);
+            allocator_->release_buffer_memory(buf.memory, whole, buf.mem_type, kAllocBuffer);
         } else {
-            free_memory(buf.memory, bytes, kAllocBuffer);
+            free_memory(buf.memory, whole, kAllocBuffer);
         }
         buf.memory = VK_NULL_HANDLE;
     }

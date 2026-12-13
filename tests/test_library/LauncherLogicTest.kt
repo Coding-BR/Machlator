@@ -1,11 +1,13 @@
 // PC test of two Android-free pieces of the launcher (0.2.17):
 //  - LaunchScript: a bundle's launch shell script read as data (executable, arguments, folder, variables);
-//  - StoreInstalls: which store tab shows a game as installed, and the migration of entries from before store ids.
+//  - StoreInstalls: which store tab shows a game as installed, and the migration of entries from before store ids;
+//  - LibraryIds (0.3.59): the library's key of a bundle, where two bundles of one installation have one bundle id.
 // Run by tests/test_library/run_launcher_logic_test.py. The script samples are written for this test in the shapes such
 // bootstraps take (a .NET / FNA one like ScourgeBringer's, a Unity-style one, a Godot-style one); no game file is used.
 
 import com.K1rAQu.Machlator.AppRelease
 import com.K1rAQu.Machlator.LaunchScript
+import com.K1rAQu.Machlator.LibraryIds
 import com.K1rAQu.Machlator.StoreInstalls
 import com.K1rAQu.Machlator.RunningGameNotice
 
@@ -130,6 +132,80 @@ fun storeInstallsTests() {
     eq("migration leaves other stores alone", StoreInstalls.migrate(recs, "steam", listOf("9" to "$dir/Other Game")), emptyMap<Int, String>())
 }
 
+/** The list as GameLibrary.add changes it: the entry with the bundle's key goes, the bundle's entry comes. */
+private fun added(list: List<LibraryIds.Rec>, bundleId: String, appDir: String, beside: List<String> = emptyList()): List<LibraryIds.Rec> {
+    val id = LibraryIds.keyFor(list, bundleId, appDir, beside)
+    return list.filter { it.id != id } + LibraryIds.Rec(id, appDir)
+}
+
+private fun shown(list: List<LibraryIds.Rec>) = list.map { it.id to it.appDir }
+
+fun libraryIdsTests() {
+    // The Long Dark from Steam with WINTERMUTE (issue 13): three bundles in one folder, two with one bundle id.
+    val tld = "com.Hinterland.The-Long-Dark"
+    val old = "com.Hinterland.TheLongDark"
+    val dir = "/storage/emulated/0/Games/The Long Dark"
+    val root = "$dir/tld.app"
+    val ep5 = "$dir/tld_dlc/episode5/tld.app"
+    val wm = "$dir/tld_dlc/wintermute/tld.app"
+    val all = listOf(root, ep5, wm)
+    var lib = emptyList<LibraryIds.Rec>()
+    lib = added(lib, tld, root, all)
+    lib = added(lib, tld, ep5, all)
+    lib = added(lib, old, wm, all)
+    eq("one installation, two bundles of one id: both stay", shown(lib), listOf(tld to root, "$tld~episode5" to ep5, old to wm))
+    eq("the bundle id of a tagged key", LibraryIds.bundleIdOf("$tld~episode5"), tld)
+    eq("the bundle id of a plain key", LibraryIds.bundleIdOf(tld), tld)
+    // The same installation read again (files checked, an add-on added): nothing moves.
+    var again = lib
+    for ((id, path) in listOf(tld to root, tld to ep5, old to wm)) again = added(again, id, path, all)
+    eq("added again: the same keys", shown(again).toSet(), shown(lib).toSet())
+    // What 0.3.58 left behind: Episode 5 under the plain key, the survival game not listed. It comes back beside it.
+    val broken = listOf(LibraryIds.Rec(tld, ep5), LibraryIds.Rec(old, wm))
+    eq("the bundle an earlier version left out: its own key", shown(added(broken, tld, root, all)),
+        listOf(tld to ep5, old to wm, "$tld~The_Long_Dark" to root))
+    // A game that starts another app of its own with its bundle id keeps its tile.
+    eq("the app a game asked for: both stay", shown(added(listOf(LibraryIds.Rec(tld, root)), tld, ep5, listOf(root))),
+        listOf(tld to root, "$tld~episode5" to ep5))
+    // As before: the same game somewhere else (moved, a second copy) takes the entry's place and its key.
+    eq("another place, nothing said to belong together: replaced", shown(added(listOf(LibraryIds.Rec(tld, root)), tld, "/sdcard/x/tld.app")),
+        listOf(tld to "/sdcard/x/tld.app"))
+    // An installation of two such bundles moved: each new bundle takes the key of the one it was.
+    val to = "/storage/ABCD-1234/Games/TLD"
+    val moved = listOf("$to/tld.app", "$to/tld_dlc/episode5/tld.app")
+    var m = lib
+    m = added(m, tld, moved[0], moved)
+    m = added(m, tld, moved[1], moved)
+    eq("a moved installation keeps its keys", shown(m).toSet(), setOf(old to wm, tld to moved[0], "$tld~episode5" to moved[1]))
+    // Two folders of one name: the second key gets a number.
+    val three = listOf("/g/G.app", "/g/a/x/G.app", "/g/b/x/G.app")
+    var t = emptyList<LibraryIds.Rec>()
+    for (p in three) t = added(t, "com.x.g", p, three)
+    eq("two holders of one name", t.map { it.id }, listOf("com.x.g", "com.x.g~x", "com.x.g~x-2"))
+    eq("a tag keeps to the characters of a key", LibraryIds.tagOf("/s/Игры (new)/A B.app/"), "Игры__new_")
+    eq("a bundle at the top of the storage", LibraryIds.tagOf("/tld.app"), "2")
+    // Other games are not looked at.
+    eq("another bundle id: untouched", shown(added(lib, "com.other.game", "$dir/Other.app", all)).take(3), shown(lib))
+
+    // Tiles: the bundles under the one bundle at the top of an installation are that game's further programs.
+    fun tiles(vararg e: Triple<String, String, String>) = e.map { LibraryIds.Tile(it.first, it.second, it.third) }
+    eq("three bundles of one installation: the two under the top one are its parts",
+        LibraryIds.partsOf(tiles(Triple(tld, root, dir), Triple("$tld~episode5", ep5, dir), Triple(old, wm, "$dir/"))),
+        mapOf("$tld~episode5" to tld, old to tld))
+    eq("only the add-on was downloaded (nothing at the top): every tile stays",
+        LibraryIds.partsOf(tiles(Triple(tld, ep5, dir), Triple(old, wm, dir))), emptyMap<String, String>())
+    eq("two bundles at the top: every tile stays",
+        LibraryIds.partsOf(tiles(Triple("a", "$dir/A.app", dir), Triple("b", "$dir/B.app", dir), Triple("c", "$dir/x/C.app", dir))),
+        emptyMap<String, String>())
+    eq("games the player added (no installation folder) are never parts",
+        LibraryIds.partsOf(tiles(Triple(tld, root, ""), Triple("$tld~episode5", ep5, ""))), emptyMap<String, String>())
+    eq("one bundle in an installation: no parts", LibraryIds.partsOf(tiles(Triple(tld, root, dir))), emptyMap<String, String>())
+    eq("two installations are judged apart",
+        LibraryIds.partsOf(tiles(Triple(tld, root, dir), Triple(old, wm, dir), Triple("g", "/g/G.app", "/g"), Triple("h", "/g/sub/H.app", "/g"),
+            Triple("solo", "/s/S.app", "/s"))),
+        mapOf(old to tld, "h" to "g"))
+}
+
 fun runningGameNoticeTests() {
     // 0.2.26: the ongoing notification named Cyberpunk 2077 for every game (Frostpunk 2 was the report).
     val en = { e: String, _: String, _: String -> e }
@@ -181,6 +257,14 @@ fun appReleaseTests() {
     check("update: absurd size", AppRelease.of("v0.3.10", listOf(asset(size = 1L shl 40))) == null)
     check("update: tag without a version", AppRelease.of("latest", listOf(asset())) == null)
 
+    // A release with the APKs of the renamed builds: each copy takes its own, the app itself never one of theirs.
+    val three = listOf(asset(name = "Machlator-0.3.10-ludashi.apk"), asset(name = "Machlator-0.3.10-pubg.apk"), asset())
+    for ((pkg, variant) in AppRelease.VARIANTS)
+        eq("variant: the APK of $pkg", AppRelease.of("v0.3.10", three, variant = variant)?.url, base + "Machlator-0.3.10$variant.apk")
+    eq("variant: the app itself", AppRelease.of("v0.3.10", three)?.url, base + "Machlator-0.3.10.apk")
+    check("variant: a release without its APK", AppRelease.of("v0.3.10", listOf(asset()), variant = "-pubg") == null)
+    check("variant: a release with the renamed ones only", AppRelease.of("v0.3.10", three.take(2)) == null)
+
     // Channels: releases only, or test builds (pre-releases) too.
     fun listed(v: String, pre: Boolean = false, draft: Boolean = false, apk: Boolean = true) = AppRelease.Listed("v$v",
         if (apk) listOf(asset(name = "Machlator-$v.apk", url = "https://github.com/K1rAQu/Machlator/releases/download/v$v/Machlator-$v.apk")) else emptyList(),
@@ -212,6 +296,7 @@ fun appReleaseTests() {
 fun main() {
     launchScriptTests()
     storeInstallsTests()
+    libraryIdsTests()
     runningGameNoticeTests()
     appReleaseTests()
     println("\n$checks checks, $failures failed")

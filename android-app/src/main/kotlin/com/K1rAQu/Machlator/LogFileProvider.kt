@@ -15,7 +15,7 @@ class LogFileProvider : ContentProvider() {
     companion object {
         /**
          * "<package>.logs": the manifest declares the same string. It follows the package because the APK is also
-         * built under a second package name (tools/build_apk.py --ludashi), and two installed apps cannot share a
+         * built under a second package name (tools/build_apk.py, VARIANTS), and two installed apps cannot share a
          * provider authority.
          */
         fun authority(ctx: Context): String = ctx.packageName + ".logs"

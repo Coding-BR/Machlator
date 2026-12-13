@@ -1570,13 +1570,18 @@ void Compiler::collect_globals() {
 LV Compiler::pointer_value(const Expr& x, int want_elem, uint32_t want_as, SrcLoc l) {
     LV r;
     r.k = LV::BufPtr;
-    if (x.kind == Expr::Cast && x.cast_type.is_ptr && x.name.empty()) {
+    if (x.kind == Expr::Cast && x.cast_type.is_ptr && (x.name.empty() || x.name == "reinterpret_cast")) {
         const int pt = resolve_type(x.cast_type);
         r = pointer_value(*x.kids[0], -1, ty(pt).as, l);
         const int to = ty(pt).elem;
         const int from = r.view_t >= 0 ? r.view_t : r.t;
+        const auto word = [&](int t) { return is_num(t) && width(t) == 1 && (sk(t) == SK::Int || sk(t) == SK::UInt); };
         if (to == r.t) {
             r.view_t = -1;
+        } else if (r.view_t < 0 && word(to) && word(r.t)) {
+            // int <-> uint: the same 32 bits under the other name. HLSLcc keeps every structured buffer as uint
+            // words and writes `reinterpret_cast<device atomic_int *>(&buf[i].value[k])` for InterlockedAdd on an int.
+            r.t = to;
         } else if (to != from) {
             if (!(is_num(to) && is_num(r.t) && width(r.t) == 1 && width(to) > 1 && sk(to) == sk(r.t))) {
                 fail(l, "pointer cast from " + type_str(from) + "* to " + type_str(to) + "* is not supported");
@@ -3124,6 +3129,20 @@ LV Compiler::eval(const Expr& e) {
                 write(x, nv, e.loc);
                 return lv_of(nv);
             }
+            if (op == "&") {
+                // The address of a variable in device or threadgroup memory, as a pointer value: the argument of an
+                // atomic_*_explicit call (`&buf[i].value[k]`, by itself or under a pointer cast).
+                const LV m = eval(*e.kids[0]);
+                if (m.k != LV::Mem || !m.swz.empty() || (m.as != 1 && m.as != 3)) {
+                    fail(e.loc, "& of something that is not a variable in device or threadgroup memory");
+                }
+                LV r;
+                r.k = LV::BufPtr;
+                r.t = m.t;
+                r.v = m.v;
+                r.as = m.as;
+                return r;
+            }
             RVal a = rv(*e.kids[0]);
             if (!is_num(a.t)) fail(e.loc, "operator " + op + " on " + type_str(a.t));
             if (is_short_sk(sk(a.t)) && (op == "-" || op == "~" || op == "+")) {
@@ -3293,6 +3312,13 @@ LV Compiler::eval(const Expr& e) {
                 tmp.v = alloca_of(t);
                 init_memory(tmp.v, t, *e.kids[0]);
                 return tmp;
+            }
+            if (e.cast_type.is_ptr && (e.name.empty() || e.name == "reinterpret_cast")) {
+                // A pointer cast used as a value (the pointer argument of atomic_*_explicit): pointer_value.
+                return pointer_value(e, -1, ty(t).as, e.loc);
+            }
+            if (e.name == "reinterpret_cast") {
+                fail(e.loc, "reinterpret_cast to " + type_str(t) + " is not supported (pointer types only)");
             }
             const RVal v = rv(*e.kids[0]);
             if (!is_num(t)) fail(e.loc, "cast to " + type_str(t) + " is not supported");

@@ -22,7 +22,9 @@
 // - nothing here zeroes memory: the Metal runtime zeroes a new MTLBuffer (memset or a GPU fill) and a pooled texture
 //   (GPU fill of range() in the init batch) itself.
 // Larger resources, images the driver wants alone (prefers/requiresDedicatedAllocation) and lazily allocated memory
-// keep a dedicated allocation (VkContext).
+// keep a dedicated allocation (VkContext). What a released large buffer leaves is kept for a moment and given to the next
+// buffer of about its size (kept_memory.hpp), so a game that makes such buffers every frame does not go to the kernel for
+// each.
 
 #include <atomic>
 #include <condition_variable>
@@ -33,6 +35,7 @@
 #include <thread>
 #include <vector>
 
+#include "kept_memory.hpp"
 #include "vk_context.hpp"
 
 namespace machlator::gfx::vk {
@@ -64,6 +67,8 @@ public:
         uint64_t unpooled = 0;   // a memory type without a whole-block buffer: dedicated
         uint64_t queued_frees = 0, queued_free_bytes = 0, queued_free_ns = 0;  // dedicated memory freed by the thread
         uint64_t waited_grow = 0;  // found a pool dry, then took from the block another thread was making
+        uint64_t kept = 0, kept_bytes = 0;      // released buffers' memory held for the next ones now
+        uint64_t reused = 0, reused_bytes = 0;  // large buffers that took such memory (window)
         // Per pool: "buf t1 map: 3 x 16 MiB, used 40.1, free 7.9 (largest 4.0)" joined by "; ".
         std::string per_pool;
     };
@@ -88,6 +93,12 @@ public:
     void* map(uint64_t handle);
     // Dedicated memory the runtime released: freed on the reserve thread (kind: VkContext::AllocKind for the log).
     void queue_free(VkDeviceMemory mem, VkDeviceSize bytes, uint8_t kind);
+    // The same for a buffer's memory (allocated with the device-address flag): kept for the next large buffer of memory
+    // type `mem_type` for a second or so, then freed.
+    void release_buffer_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint32_t mem_type, uint8_t kind);
+    // Such memory of `need` to `most` bytes for a new buffer. Its contents are what the last buffer left.
+    bool reuse_buffer_memory(uint32_t mem_type, VkDeviceSize need, VkDeviceSize most, VkDeviceMemory& mem,
+                             VkDeviceSize& bytes);
     // Frees every empty block now and wakes the reserve thread for queued frees (onTrimMemory).
     void trim();
 
@@ -126,6 +137,10 @@ private:
     };
     std::mutex free_mtx_;
     std::vector<QueuedFree> queued_;
+    void free_kept(const std::vector<KeptMemory::Piece>& gone);  // onto the queue of the reserve thread
+    std::mutex kept_mtx_;
+    KeptMemory kept_;
+    uint64_t w_reused_ = 0, w_reused_bytes_ = 0;
 
     // Window counters that are not per pool.
     std::atomic<uint64_t> w_oversize_{0}, w_unpooled_{0}, w_queued_frees_{0}, w_queued_free_bytes_{0},

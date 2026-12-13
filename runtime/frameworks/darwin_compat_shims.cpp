@@ -22,6 +22,10 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <android/choreographer.h>
+#include <android/looper.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -54,6 +58,8 @@
 #include "../objc/objc_runtime.hpp"
 #include "frameworks_core.hpp"
 #include "steam_bridge.hpp"
+#include "vsync_pacer.hpp"
+#include "../darwin/thread_placement.hpp"
 #include "av_media.hpp"
 #include "av_objects.hpp"
 #include "../vfs/net_vfs.hpp"
@@ -2271,16 +2277,14 @@ bool is_cg_color(const void* c) {
 }
 void* ue4_cg_color_create(void*, const double* comps) { return make_cg_color("kCGColorSpaceDeviceRGB", comps, 4); }
 void* ue4_cg_color_space_rgb() { return make_opaque(); }
-// Hiding the cursor nests on macOS: each CGDisplayHideCursor needs a CGDisplayShowCursor.
-std::atomic<int> g_cursor_hide_count{0};
-bool ue4_cg_cursor_is_visible() { return cursor_mode() != kCursorLocked && g_cursor_hide_count.load() <= 0; }
+// Hiding the cursor nests on macOS: each CGDisplayHideCursor needs a CGDisplayShowCursor (the count: cursor_hide).
+bool ue4_cg_cursor_is_visible() { return cursor_mode() != kCursorLocked && !cursor_hidden(); }
 int ue4_cg_hide_cursor(uint32_t) {
-    g_cursor_hide_count.fetch_add(1);
+    cursor_hide();
     return 0;
 }
 int ue4_cg_show_cursor(uint32_t) {
-    int n = g_cursor_hide_count.load();
-    while (n > 0 && !g_cursor_hide_count.compare_exchange_weak(n, n - 1)) {}
+    cursor_unhide();
     return 0;
 }
 void* ue4_cg_display_mode_retain(void* mode) {
@@ -2328,6 +2332,70 @@ double refresh_hz() {
     const float hz = get_display_config().refresh_hz;
     return hz >= 20.0f ? hz : 60.0;
 }
+// --- The panel's refreshes, for the link's ticks (vsync_pacer.hpp) ---
+// The system's frame callbacks (the Choreographer of a thread with a looper of its own) carry the time of each
+// refresh. They are asked for only while a display link runs: about 120 wake-ups a second on a thread that does
+// nothing else. The times are CLOCK_MONOTONIC, the clock the link's thread sleeps by.
+std::atomic<int64_t> g_panel_refresh_ns{0}, g_panel_period_ns{0};
+std::atomic<int> g_links_running{0};
+std::atomic<bool> g_free_display_link{false};  // set_free_display_link
+int64_t monotonic_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL + ts.tv_nsec;
+}
+}  // namespace
+thread_local bool t_display_link_thread = false;
+bool on_display_link_thread() { return t_display_link_thread; }
+int64_t panel_refresh_period_ns() {
+    const int64_t seen = g_panel_refresh_ns.load(std::memory_order_relaxed);
+    if (seen <= 0 || monotonic_ns() - seen > vsync::kStaleNs) return 0;
+    return g_panel_period_ns.load(std::memory_order_relaxed);
+}
+namespace {
+#ifdef __ANDROID__
+struct PanelWatch {
+    vsync::PeriodEstimator estimate;
+    AChoreographer* choreographer = nullptr;
+    bool posted = false;
+};
+void panel_refresh_seen(int64_t frame_time_ns, void* data) {
+    auto* w = static_cast<PanelWatch*>(data);
+    w->posted = false;
+    g_panel_period_ns.store(w->estimate.on_refresh(frame_time_ns), std::memory_order_relaxed);
+    g_panel_refresh_ns.store(frame_time_ns, std::memory_order_relaxed);
+    if (g_links_running.load(std::memory_order_relaxed) > 0) {
+        AChoreographer_postFrameCallback64(w->choreographer, &panel_refresh_seen, w);
+        w->posted = true;
+    }
+}
+void start_panel_watch() {
+    static std::once_flag s_once;
+    std::call_once(s_once, [] {
+        std::thread([] {
+            pthread_setname_np(pthread_self(), "mlr-panel-vsync");
+            static PanelWatch w;  // outlives every callback
+            ALooper* looper = ALooper_prepare(0);
+            w.choreographer = AChoreographer_getInstance();
+            if (!looper || !w.choreographer) {
+                MLR_LOGW(kTag, "CVDisplayLink: no frame callbacks from the system (looper %p, choreographer %p): the "
+                         "link keeps its own timer", static_cast<void*>(looper), static_cast<void*>(w.choreographer));
+                return;
+            }
+            for (;;) {
+                if (!w.posted && g_links_running.load(std::memory_order_relaxed) > 0) {
+                    AChoreographer_postFrameCallback64(w.choreographer, &panel_refresh_seen, &w);
+                    w.posted = true;
+                }
+                ALooper_pollOnce(250, nullptr, nullptr, nullptr);  // runs the callback; wakes to look for a new link
+            }
+        }).detach();
+    });
+}
+#else
+void start_panel_watch() {}
+#endif
+
 int32_t ue4_cv_display_link_create(void** out) {
     if (!out) return -6661;  // kCVReturnInvalidArgument
     *out = objc::make_object<DisplayLinkObj>(g_cls_display_link);
@@ -2352,35 +2420,92 @@ int32_t ue4_cv_display_link_start(void* link) {
     const uint32_t mine = l->run.fetch_add(1) + 1;
     std::thread([l, mine] {
         pthread_setname_np(pthread_self(), "CVDisplayLink");
-        using clock = std::chrono::steady_clock;
-        auto next = clock::now();
-        int64_t frame = 0;
+        t_display_link_thread = true;
+        g_links_running.fetch_add(1);
+        if (!g_free_display_link.load(std::memory_order_relaxed)) start_panel_watch();
+        int64_t last = 0, video_time = 0;
+        int followed = -1;      // refreshes per tick at the last tick (0 = own timer), -1 before the first
+        uint32_t changes = 0;
+        // What the ticks did, every 10 s: a game that shows fewer frames than there were ticks had no frame ready
+        // at some of them; a callback that runs past the next tick costs that tick (as on a Mac).
+        int64_t win_start = monotonic_ns(), cb_sum = 0, cb_max = 0;
+        uint32_t win_ticks = 0, win_long = 0, win_skipped = 0;
         while (l->running.load() && l->run.load() == mine) {
-            const double hz = refresh_hz();
-            const auto period = std::chrono::nanoseconds(static_cast<int64_t>(1e9 / hz));
-            next += period;
-            const auto now = clock::now();
-            if (next < now) next = now + period;
-            std::this_thread::sleep_until(next);
+            const int64_t nominal = static_cast<int64_t>(1e9 / refresh_hz());
+            // Each tick on a refresh of the panel when the system tells them (vsync_pacer.hpp); a timer of its own
+            // otherwise, as it was until 0.3.68.
+            vsync::Panel panel;
+            if (!g_free_display_link.load(std::memory_order_relaxed)) {
+                panel = {g_panel_refresh_ns.load(std::memory_order_relaxed), g_panel_period_ns.load(std::memory_order_relaxed)};
+            }
+            const vsync::Tick tick = vsync::next_tick(last, nominal, panel, monotonic_ns());
+            if (tick.refreshes != followed) {
+                followed = tick.refreshes;
+                darwin::placement::set_frame_tick_ns(followed > 0 ? tick.period_ns : nominal);
+                if (++changes <= 6 || changes % 64 == 0) {
+                    if (followed > 0) {
+                        MLR_LOGI(kTag, "CVDisplayLink: ticks follow the panel, one every %d refresh(es) of %.3f ms = %.3f ms "
+                                 "(the game was told %.3f ms); change #%u", followed,
+                                 static_cast<double>(panel.period_ns) / 1e6, static_cast<double>(tick.period_ns) / 1e6,
+                                 static_cast<double>(nominal) / 1e6, changes);
+                    } else {
+                        MLR_LOGI(kTag, "CVDisplayLink: ticks come from its own timer, %.3f ms apart (%s); change #%u",
+                                 static_cast<double>(nominal) / 1e6,
+                                 g_free_display_link.load(std::memory_order_relaxed) ? "launcher Debug switch"
+                                 : panel.period_ns <= 0 ? "no refresh of the panel seen yet"
+                                 : "the panel's refreshes do not divide the game's period, or none was seen lately",
+                                 changes);
+                    }
+                }
+            }
+            timespec until{};
+            until.tv_sec = static_cast<time_t>(tick.at_ns / 1'000'000'000LL);
+            until.tv_nsec = static_cast<long>(tick.at_ns % 1'000'000'000LL);
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, nullptr) == EINTR) {}
+            if (last > 0 && tick.period_ns > 0 && tick.at_ns - last > tick.period_ns * 3 / 2) {
+                win_skipped += static_cast<uint32_t>((tick.at_ns - last + tick.period_ns / 2) / tick.period_ns - 1);
+            }
+            last = tick.at_ns;
             if (!l->running.load() || l->run.load() != mine) break;
             CVOutputCallback cb = l->callback.load();
             if (!cb) continue;
-            ++frame;
+            const int64_t period = tick.period_ns;
+            video_time += period;
             CVTimeStampD t_now{}, t_out{};
             for (CVTimeStampD* t : {&t_now, &t_out}) {
                 t->video_time_scale = 1000000000;
-                t->video_refresh_period = period.count();
+                t->video_refresh_period = period;
                 t->rate_scalar = 1.0;
                 t->flags = 0x1 | 0x2 | 0x8 | 0x10;  // video time, host time, rate scalar, refresh period valid
             }
             t_now.host_time = darwin_mach_absolute_time();
-            t_now.video_time = frame * period.count();
-            t_out.host_time = t_now.host_time + static_cast<uint64_t>(period.count());
-            t_out.video_time = (frame + 1) * period.count();
+            t_now.video_time = video_time;
+            t_out.host_time = t_now.host_time + static_cast<uint64_t>(period);
+            t_out.video_time = video_time + period;
             uint64_t flags_out = 0;
-            objc::AutoreleasePoolScope pool;
-            cb(l, &t_now, &t_out, 0, &flags_out, l->context.load());
+            const int64_t cb_start = monotonic_ns();
+            {
+                objc::AutoreleasePoolScope pool;
+                cb(l, &t_now, &t_out, 0, &flags_out, l->context.load());
+            }
+            const int64_t cb_end = monotonic_ns();
+            ++win_ticks;
+            cb_sum += cb_end - cb_start;
+            cb_max = std::max(cb_max, cb_end - cb_start);
+            if (cb_end > tick.at_ns + period) ++win_long;
+            if (cb_end - win_start >= 10'000'000'000LL) {
+                MLR_LOGI(kTag, "CVDisplayLink %.1fs: %u ticks %.3f ms apart (%s), the game's callback took avg %.2f max %.1f "
+                         "ms; %u callbacks ran past the next tick, %u ticks were passed over",
+                         static_cast<double>(cb_end - win_start) / 1e9, win_ticks, static_cast<double>(period) / 1e6,
+                         followed > 0 ? "on the panel's refreshes" : "its own timer",
+                         win_ticks ? static_cast<double>(cb_sum) / 1e6 / win_ticks : 0.0, static_cast<double>(cb_max) / 1e6,
+                         win_long, win_skipped);
+                win_start = cb_end;
+                cb_sum = cb_max = 0;
+                win_ticks = win_long = win_skipped = 0;
+            }
         }
+        g_links_running.fetch_sub(1);
         objc::release_object(l);
     }).detach();
     return 0;
@@ -2651,6 +2776,17 @@ int32_t io_registry_entry_get_name(uint32_t entry, char* name) {
     const char* n = entry == kHidPadService ? "Controller" : io_entry_class(entry);
     if (!name || !n) return kIOReturnError;
     std::snprintf(name, 128, "%s", n);
+    return 0;
+}
+// IORegistryEntryGetPath(entry, plane, char path[512]): "<plane>:/<name>" for the entries this registry has (no parents
+// are modelled, so the path is one step long); code that tells devices apart by their registry path gets a stable,
+// distinct text for each. Missing until 0.3.60.
+int32_t io_registry_entry_get_path(uint32_t entry, const char* plane, char* path) {
+    char name[128];
+    if (!path || io_registry_entry_get_name(entry, name) != 0) return kIOReturnError;
+    uint64_t id = 0;
+    ue4_io_registry_entry_id(entry, &id);
+    std::snprintf(path, 512, "%s:/%s@%llx", plane && *plane ? plane : "IOService", name, static_cast<unsigned long long>(id));
     return 0;
 }
 // No parents are modelled (the pad has no USB device entry above it): kIOReturnNoDevice, parent MACH_PORT_NULL.
@@ -2986,7 +3122,8 @@ void ue4_nslog_observer(const std::string& text) {
 // --- AppKit pieces UE4's Mac application layer asks for (selectors from the device logs) ----------------------------
 // NSBitmapImageRep and NSImage live in the core extras (frameworks_appkit_extra.inl): FMacCursor::CreateCursorFromRGBABuffer
 // makes a rep with initWithBitmapDataPlanes:NULL ..., copies the cursor PNG's pixels to -bitmapData and hands it to
-// NSImage / NSCursor (cursors are not drawn on the phone: the touch scheme has no pointer).
+// NSImage / NSCursor (the game's cursor images are not drawn on the phone; the mouse mode of the on-screen controls
+// draws an arrow of its own).
 void register_ue4_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
     (void)resolver;
     (void)nsobj;
@@ -3319,6 +3456,59 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         const std::u16string u = cf_string_utf16(s);
         return index >= 0 && static_cast<size_t>(index) < u.size() ? static_cast<uint16_t>(u[index]) : 0;
     });
+    // CFStringGetCharactersPtr(string): the string's UTF-16 units in place when it keeps them so, else NULL ("may
+    // return NULL at any time; be prepared to call CFStringGetCharacters", CFString.h). The strings here are kept as
+    // UTF-8: always NULL, and CFStringGetCharacters(string, range, buffer) copies the units (a CFRange is two
+    // registers). The Long Dark 2.61 (Rewired 1.1.59.1 reading the product name of a HID game pad, 0.3.59 log
+    // 20261213_150108): both were missing, an EntryPointNotFoundException, and Rewired gave the game pad up.
+    reg("CoreFoundation", "_CFStringGetCharactersPtr", +[](void*) -> const uint16_t* { return nullptr; });
+    reg("CoreFoundation", "_CFStringGetCharacters", +[](void* s, long location, long length, uint16_t* buffer) {
+        if (!s || !buffer || location < 0 || length <= 0) return;
+        const std::u16string u = cf_string_utf16(s);
+        for (long i = 0; i < length; ++i) {
+            const size_t at = static_cast<size_t>(location) + static_cast<size_t>(i);
+            buffer[i] = at < u.size() ? static_cast<uint16_t>(u[at]) : 0;
+        }
+    });
+    // The other calls with which such code copies a property out (a HID device's are strings, numbers, an array of
+    // usage pairs and the report descriptor's bytes); none of them was registered.
+    // CFNumberGetType / CFNumberGetByteSize / CFNumberIsFloatType: a number here keeps a 64-bit integer or a double,
+    // not the type it was made with. It is reported as the smaller of SInt32 / SInt64 that holds the value: IOKit's HID
+    // properties (VendorID, ProductID, the usages ...) are 32-bit numbers, a UniqueID a 64-bit one, and code that reads
+    // by size must find them so. The Long Dark 2.61 (0.3.60 log 20261213_153211): after the strings Rewired asked for
+    // CFNumberGetTypeID and CFNumberGetByteSize; the second was missing and the game pad was given up again.
+    reg("CoreFoundation", "_CFNumberGetType", +[](void* n) -> long {
+        CfNumberValue v;
+        if (!n || !cf_number_value(n, &v)) return 0;
+        if (v.is_float) return 6;  // kCFNumberFloat64Type
+        return v.i >= INT32_MIN && v.i <= INT32_MAX && !v.is_unsigned ? 3 /* kCFNumberSInt32Type */ : 4 /* SInt64 */;
+    });
+    reg("CoreFoundation", "_CFNumberGetByteSize", +[](void* n) -> long {
+        CfNumberValue v;
+        if (!n || !cf_number_value(n, &v)) return 0;
+        return !v.is_float && !v.is_unsigned && v.i >= INT32_MIN && v.i <= INT32_MAX ? 4 : 8;
+    });
+    reg("CoreFoundation", "_CFNumberIsFloatType", +[](void* n) -> uint8_t {
+        CfNumberValue v;
+        return n && cf_number_value(n, &v) && v.is_float ? 1 : 0;
+    });
+    // CFStringGetSystemEncoding: kCFStringEncodingMacRoman (0), what macOS answers for the common locales; the strings
+    // of this runtime are converted from and to UTF-8 whatever encoding a caller then names for ASCII text.
+    reg("CoreFoundation", "_CFStringGetSystemEncoding", +[]() -> uint32_t { return 0; });
+    reg("CoreFoundation", "_CFArrayGetValues", +[](void* a, long location, long length, const void** values) {
+        if (!a || !values || location < 0 || length <= 0 || cf_kind_of(a) != CfKind::kArray) return;
+        const long count = msg<long>(a, "count");
+        for (long i = 0; i < length; ++i) {
+            values[i] = location + i < count ? msg<const void*>(a, "objectAtIndex:", location + i) : nullptr;
+        }
+    });
+    reg("CoreFoundation", "_CFDataGetBytes", +[](void* d, long location, long length, uint8_t* buffer) {
+        if (!d || !buffer || location < 0 || length <= 0 || cf_kind_of(d) != CfKind::kData) return;
+        const auto* bytes = msg<const uint8_t*>(d, "bytes");
+        const long size = msg<long>(d, "length");
+        if (!bytes || location >= size) return;
+        std::memcpy(buffer, bytes + location, static_cast<size_t>(std::min(length, size - location)));
+    });
     reg("CoreFoundation", "_CFURLCreateWithFileSystemPath", +[](void*, void* path, long /*style*/, uint8_t) -> void* {
         void* url = path_to_url(path);
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
@@ -3483,11 +3673,6 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         timespec ts{};
         clock_gettime(CLOCK_MONOTONIC, &ts);
         return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
-    });
-    // CGGetLastMouseDelta writes its two outputs: no motion outside the event stream (deltas come with NSEvents).
-    reg("CoreGraphics", "_CGGetLastMouseDelta", +[](int32_t* dx, int32_t* dy) {
-        if (dx) *dx = 0;
-        if (dy) *dy = 0;
     });
     // UpdateSystemActivity (keeps a Mac from sleeping while the game runs): the Android activity keeps the screen on.
     reg("CoreServices", "_UpdateSystemActivity", +[](uint8_t) -> int16_t { return 0; });
@@ -4350,6 +4535,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(io, "_IOObjectConformsTo", &io_object_conforms_to);
     reg(io, "_IOObjectIsEqualTo", &io_object_is_equal_to);
     reg(io, "_IORegistryEntryGetName", &io_registry_entry_get_name);
+    reg(io, "_IORegistryEntryGetPath", &io_registry_entry_get_path);
     reg(io, "_IORegistryEntryGetParentEntry", &io_registry_entry_get_parent);
     reg(io, "_IORegistryEntryGetChildIterator", &ue4_io_registry_child_iterator);
     reg(io, "_IORegistryEntryGetRegistryEntryID", &ue4_io_registry_entry_id);
@@ -4749,6 +4935,8 @@ bool set_mac_address(const std::string& text) {
              g_mac_address[0], g_mac_address[1], g_mac_address[5]);
     return true;
 }
+
+void set_free_display_link(bool on) { g_free_display_link.store(on, std::memory_order_relaxed); }
 
 void set_steam_drm_free(bool on) {
     g_steam_drm_free = on;

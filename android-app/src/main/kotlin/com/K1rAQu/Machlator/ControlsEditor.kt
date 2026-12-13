@@ -223,6 +223,7 @@ class ControlsEditor(private val activity: Activity, private val onDone: () -> U
         el.bind == ControlElement.Bind.SETTINGS -> tr("Settings button", "Кнопка настроек", "Кнопка налаштувань")
         el.bind == ControlElement.Bind.HIDE_CONTROLS -> tr("Hide the controls", "Скрыть управление", "Сховати керування")
         el.bind == ControlElement.Bind.SWITCH_LAYOUT -> tr("Next layout", "Следующая раскладка", "Наступна розкладка")
+        el.bind == ControlElement.Bind.POINTER_MODE -> tr("Touch / mouse", "Тач / мышь", "Тач / миша")
         el.kind == ControlElement.Kind.TOUCHPAD -> tr("Touch camera", "Тач-камера", "Тач-камера")
         el.kind == ControlElement.Kind.WHEEL -> tr("Radial menu", "Радиальное меню", "Радіальне меню")
         el.kind == ControlElement.Kind.DPAD -> tr("D-pad", "Крестовина", "Хрестовина")
@@ -496,6 +497,7 @@ class ControlsEditor(private val activity: Activity, private val onDone: () -> U
         group(tr("Service", "Служебные", "Службові"), listOf(
             Kind(tr("Hide the controls", "Скрыть управление", "Сховати керування")) { ControlTemplates.hideButton(ControlProfile.Type.GAMEPAD) },
             Kind(tr("Next layout", "Следующая раскладка", "Наступна розкладка")) { ControlTemplates.switchButton() },
+            Kind(tr("Touch / mouse", "Тач / мышь", "Тач / миша")) { ControlTemplates.pointerButton() },
             Kind(tr("Menus: right click", "В меню: правый клик", "У меню: правий клік")) {
                 ControlElement("", B, ControlElement.Bind.RIGHT_CLICK_NEXT, hw = 6.5f, hh = 3.6f, shape = ControlElement.Shape.PILL)
             },
@@ -585,7 +587,8 @@ class ControlsEditor(private val activity: Activity, private val onDone: () -> U
 
     private val buttonBinds = listOf(ControlElement.Bind.KEY, ControlElement.Bind.MOUSE_BUTTON, ControlElement.Bind.PAD_BUTTON,
         ControlElement.Bind.WHEEL_UP, ControlElement.Bind.WHEEL_DOWN, ControlElement.Bind.MACRO, ControlElement.Bind.LAYER,
-        ControlElement.Bind.RIGHT_CLICK_NEXT, ControlElement.Bind.HIDE_CONTROLS, ControlElement.Bind.SWITCH_LAYOUT)
+        ControlElement.Bind.RIGHT_CLICK_NEXT, ControlElement.Bind.POINTER_MODE, ControlElement.Bind.HIDE_CONTROLS,
+        ControlElement.Bind.SWITCH_LAYOUT)
     private val stickBinds = listOf(ControlElement.Bind.KEYS_STICK, ControlElement.Bind.MOUSE_STICK,
         ControlElement.Bind.PAD_STICK_LEFT, ControlElement.Bind.PAD_STICK_RIGHT)
     private val dpadBinds = listOf(ControlElement.Bind.PAD_DPAD, ControlElement.Bind.KEYS_STICK)
@@ -614,6 +617,7 @@ class ControlsEditor(private val activity: Activity, private val onDone: () -> U
         ControlElement.Bind.RADIAL -> tr("Radial menu", "Радиальное меню", "Радіальне меню")
         ControlElement.Bind.HIDE_CONTROLS -> tr("Hide / show every control", "Скрыть / показать всё управление", "Сховати / показати все керування")
         ControlElement.Bind.SWITCH_LAYOUT -> tr("The game's next layout", "Следующая раскладка игры", "Наступна розкладка гри")
+        ControlElement.Bind.POINTER_MODE -> tr("Cursor: touch / mouse", "Курсор: тач / мышь", "Курсор: тач / миша")
     }
 
     private fun defaultCodes(bind: ControlElement.Bind, old: ControlElement): IntArray = when (bind) {
@@ -728,6 +732,10 @@ class ControlsEditor(private val activity: Activity, private val onDone: () -> U
             ControlElement.Bind.SWITCH_LAYOUT -> c.addView(ui.body(tr("A tap puts the game's next layout on screen (on foot / driving, gamepad / keys).",
                 "Касание выводит следующую раскладку игры (пешком / за рулём, геймпад / клавиши).",
                 "Дотик виводить наступну розкладку гри (пішки / за кермом, геймпад / клавіші)."), Ui.MUTED, 12.5f))
+            ControlElement.Bind.POINTER_MODE -> c.addView(ui.body(tr("A tap switches what a finger does in a keyboard-and-mouse layout while the game shows its cursor: the cursor is under the finger (touch), or the finger steers a pointer, as on a laptop's trackpad (mouse).",
+                "Касание переключает, что делает палец в раскладке «клавиатура и мышь», пока игра показывает курсор: курсор под пальцем (тач) или палец ведёт стрелку, как на тачпаде ноутбука (мышь).",
+                "Дотик перемикає, що робить палець у розкладці «клавіатура і миша», поки гра показує курсор: курсор під " +
+                "пальцем (тач) чи палець веде стрілку, як на тачпаді ноутбука (миша)."), Ui.MUTED, 12.5f))
             else -> {}
         }
 

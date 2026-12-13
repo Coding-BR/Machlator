@@ -186,7 +186,7 @@ void register_classes(objc::ObjcClass* nsobj) {
     }));
     objc::register_method(g_cls, "device", reinterpret_cast<IMP>(+[](Encoder*, objc::SEL) -> void* { return g_default_device; }));
     objc::register_method(g_cls, "label", reinterpret_cast<IMP>(+[](Encoder*, objc::SEL) -> void* { return nullptr; }));
-    objc::register_method(g_cls, "setLabel:", reinterpret_cast<IMP>(+[](Encoder*, objc::SEL, void*) {}));
+    objc::register_method(g_cls, "setLabel:", reinterpret_cast<IMP>(&objc::unkept_arg_method));
     objc::register_method(g_cls, "setArgumentBuffer:offset:",
         reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, MlrMTLBuffer* b, uint64_t off) {
             if (!e) return;

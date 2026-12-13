@@ -30,6 +30,48 @@ static bool literal_dictionary_retains() {
     return got == arr && fw::cf_kind_of(got) == fw::CfKind::kArray;
 }
 
+// A string from +stringWithUTF8String: is released by the pool that was open when it was made, but only after a use
+// that keeps no pointer vouched for it (0.3.65: a Unity game names every pass, buffer and texture with such a string).
+static int g_owed_dtors = 0;
+static bool owed_strings_follow_their_pool() {
+    namespace objc = machlator::objc;
+    auto send = [](void* obj, const char* sel, auto... args) {
+        using Fn = void* (*)(void*, objc::SEL, decltype(args)...);
+        return reinterpret_cast<Fn>(&objc::mlr_objc_msgSend)(obj, objc::register_selector(sel), args...);
+    };
+    auto make = [&](const char* text) {  // short text: the counting destructor below leaves nothing behind
+        auto* s = static_cast<objc::ObjcObject*>(send(objc::lookup_class("NSString"), "stringWithUTF8String:", text));
+        objc::set_object_dtor(s, +[](objc::ObjcObject*) { ++g_owed_dtors; });
+        return s;
+    };
+    g_owed_dtors = 0;
+    void* pool = objc::autorelease_pool_push();
+    objc::ObjcObject* used = make("a");       // used as a label only
+    objc::ObjcObject* unused = make("b");     // nobody vouched
+    objc::ObjcObject* stored = make("c");     // used as a label, and kept by a container that does not retain
+    objc::ObjcObject* held = make("d");       // used as a label while the game holds its own reference
+    objc::vouch_unkept(used);
+    objc::vouch_unkept(used);                 // twice is once
+    objc::vouch_unkept(stored);
+    objc::keep_owed(stored);
+    objc::vouch_unkept(held);
+    objc::retain_object(held);
+    objc::vouch_unkept(nullptr);
+    void* inner = objc::autorelease_pool_push();
+    objc::ObjcObject* inner_used = make("e");
+    objc::vouch_unkept(inner_used);
+    objc::autorelease_pool_pop(inner);
+    if (g_owed_dtors != 1) return false;      // only the inner pool's string went with the inner pool
+    objc::autorelease_pool_pop(pool);
+    if (g_owed_dtors != 2) return false;      // `used` went with its own pool
+    if (objc::retain_count(unused) != 1 || objc::retain_count(stored) != 1 || objc::retain_count(held) != 1) return false;
+    objc::ObjcObject* no_pool = make("f");    // no pool open: nothing is owed
+    objc::vouch_unkept(no_pool);
+    pool = objc::autorelease_pool_push();
+    objc::autorelease_pool_pop(pool);
+    return g_owed_dtors == 2 && objc::retain_count(no_pool) == 1;
+}
+
 static bool receipt_foundation_helpers_work() {
     namespace objc = machlator::objc;
     namespace fw = machlator::frameworks;
@@ -96,6 +138,10 @@ int main(int argc, char** argv) {
 
     if (!literal_dictionary_retains()) {
         std::fprintf(stderr, "FAIL: a literal NSDictionary does not retain its values\n");
+        return 1;
+    }
+    if (!owed_strings_follow_their_pool()) {
+        std::fprintf(stderr, "FAIL: +stringWith... strings are not released with their pool as expected\n");
         return 1;
     }
     if (!receipt_foundation_helpers_work()) {

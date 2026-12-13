@@ -25,7 +25,7 @@ SOFTWARE.
 This licence covers the code written for CyPort-Android. Some directories hold
 third-party code under its own licence, and that licence applies there:
 
-  runtime/third_party/lsfg/   GNU General Public License v3.0 (see its LICENSE.bannerlator)
+  runtime/third_party/lsfg/   GNU General Public License v3.0 (see its LICENSE)
   runtime/third_party/dxbc/   zlib licence (see its LICENSE.md)
 
 An APK that contains the library built from runtime/third_party/lsfg/

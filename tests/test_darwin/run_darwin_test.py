@@ -58,6 +58,7 @@ def main() -> int:
         ROOT / "runtime" / "darwin" / "darwin_errno_fs.cpp",
         ROOT / "runtime" / "darwin" / "darwin_memory.cpp",
         ROOT / "runtime" / "darwin" / "darwin_threads.cpp",
+        ROOT / "runtime" / "darwin" / "thread_placement.cpp",
         ROOT / "runtime" / "darwin" / "darwin_dispatch.cpp",
         ROOT / "runtime" / "darwin" / "darwin_sysctl_env.cpp",
         ROOT / "runtime" / "darwin" / "darwin_crt.cpp",

@@ -32,7 +32,7 @@ ADB = pathlib.Path(os.environ.get("LOCALAPPDATA", "")) / "Android" / "Sdk" / "pl
 
 COMP_TYPES = ("DEVICE", "CLIENT", "SOLID_COLOR", "CURSOR", "SIDEBAND", "DISPLAY_DECORATION",
               "REFRESH_RATE_INDICATOR", "INVALID")
-DEFAULT_MATCH = ("machlator", "ludashi")
+DEFAULT_MATCH = ("machlator", "ludashi", "tencent.ig")
 
 
 def adb(*args: str, timeout: int = 60) -> str:
@@ -107,7 +107,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--samples", type=int, default=5)
     ap.add_argument("--interval", type=float, default=1.0)
-    ap.add_argument("--match", action="append", help="substring of the game's layer name (default: machlator, ludashi)")
+    ap.add_argument("--match", action="append", help="substring of the game's layer name (default: machlator, ludashi, tencent.ig)")
     ap.add_argument("--save", help="also write the last full dumpsys output to this file")
     args = ap.parse_args()
     match = tuple(args.match) if args.match else DEFAULT_MATCH

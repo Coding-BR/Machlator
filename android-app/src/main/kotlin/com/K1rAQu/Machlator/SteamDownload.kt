@@ -228,6 +228,11 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
         val content = "steam ${game.appId} " + used.joinToString(",") { "${it.id}:${it.manifestId}" }
         val plan = StoreDownload.layOut(game.name, dest, journalDir, byPath.values, folders, linkItems, notes, content)
         plan.launchApps = game.macLaunch.map { it.app to it.description }
+        // The add-ons whose depots were read with a key (Steam gave it: the account owns them) and are part of the plan.
+        plan.addOnIds = reads.filter { it.note == null && it.key != null && it.manifest != null }
+            .mapNotNull { r -> listOf(r.part.depot.dlcAppId, r.part.appId, r.part.fallbackAppId).firstOrNull { it != 0 && it != game.appId } }
+            .distinct().map { it.toString() }
+        log("steam: add-ons in this plan: " + plan.addOnIds.joinToString().ifEmpty { "none" })
         log("steam: launch options for macOS: " + game.macLaunch.joinToString("; ") { "${it.app} '${it.description}' (${it.type})" }.ifEmpty { "none" })
         log("steam: plan for ${game.name}: ${plan.files.size} files, ${plan.bytes} bytes, $content; left out: $notes; " +
             "${plan.links.size} links as copies, ${plan.skippedLinks.size} links left out")

@@ -9,7 +9,6 @@
 // lsfg_bridge.h): Lossless Scaling's shader chain, translated from the player's own Lossless.dll. GPL-3.0 / zlib,
 // several tens of thousands of lines. Nothing here links against the library: it is opened with dlopen, and a missing
 // or broken one means "frame generation is unavailable" with the reason in the log, never a game that does not start.
-// (0.1.209-0.1.234 a second library, libmlr_flowfg.so, offered the WFG and Win-FG engines; removed in 0.1.235.)
 //
 // The present path (metal_runtime.cpp) drives it: begin_frame() -> process() -> generate() for every generated frame.
 namespace machlator::gfx::framegen {

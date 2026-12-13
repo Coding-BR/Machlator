@@ -4,6 +4,9 @@
 // port was developed on). The names the game sees (sysctl machdep.cpu.brand_string, MTLDevice.name, CGDisplay
 // vendor / model, NSProcessInfo OS version) are built from it, and the log opens with a device line.
 
+#include <unistd.h>
+
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -30,8 +33,16 @@ void set_soc_brand(const char* name);
 std::string soc_brand();
 
 // The cores this process may run on right now: the app's cpuset and the launcher's "CPU cores" mask (jni_bridge
-// applies it to every thread), as the main thread's affinity shows them. At least 1.
+// applies it to every thread), as the affinity of the reference thread shows them. At least 1.
 int usable_cpu_count();
+// The thread whose affinity is the process's: the app's main thread, until the thread placement binds that one to some
+// of the cores and names its own thread, which it never binds (darwin/thread_placement.cpp).
+inline std::atomic<int> g_cpu_mask_reference{0};
+inline void set_cpu_mask_reference(int tid) { g_cpu_mask_reference.store(tid, std::memory_order_relaxed); }
+inline int cpu_mask_reference() {
+    const int tid = g_cpu_mask_reference.load(std::memory_order_relaxed);
+    return tid ? tid : static_cast<int>(getpid());
+}
 
 // The GPU, from the Vulkan physical device (vk_context.cpp calls this once the device is chosen).
 void set_gpu_identity(uint32_t vendor_id, uint32_t device_id, const char* vk_device_name);

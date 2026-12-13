@@ -32,11 +32,14 @@ def compile_app(tc: toolchain.Toolchain) -> None:
     import steam_libs  # the Steam client's jars are on the app's class path (tools/build_apk.py)
     sources = sorted((ROOT / "android-app" / "src" / "main" / "kotlin").rglob("*.kt"))
     jars = steam_libs.for_apk(download=False)
-    # The class path goes through an argument file: the compiler's .bat wrapper splits a command line at ";".
+    # The class path goes through an argument file: the compiler's .bat wrapper splits a command line at ";". The sources
+    # too: from a checkout with a long path (a git worktree) their names alone were over cmd's 8191 characters.
+    def quoted(s: str) -> str:
+        return '"' + s.replace("\\", "\\\\") + '"'
     args = WORK / "kotlinc.args"
-    args.write_text('-classpath "' + os.pathsep.join([str(tc.platform_jar), *map(str, jars)]).replace("\\", "\\\\") + '"\n',
-                    encoding="utf-8")
-    cmd = [str(tc.kotlinc), "-jvm-target", "17", f"@{args}", "-d", str(WORK / "app_classes.jar"), *map(str, sources)]
+    args.write_text("\n".join(["-classpath " + quoted(os.pathsep.join([str(tc.platform_jar), *map(str, jars)])),
+                               *(quoted(str(s)) for s in sources)]) + "\n", encoding="utf-8")
+    cmd = [str(tc.kotlinc), "-jvm-target", "17", f"@{args}", "-d", str(WORK / "app_classes.jar")]
     print(f">> kotlinc: {len(sources)} sources of the app (compile only)", flush=True)
     subprocess.run(cmd, check=True, env=tc.env())
     print("App Kotlin sources compile.")

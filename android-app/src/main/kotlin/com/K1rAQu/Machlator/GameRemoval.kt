@@ -302,7 +302,11 @@ class RemoveDialog(private val activity: Activity, private val ui: UiKit, privat
         val ctx = activity.applicationContext
         val library = GameLibrary.load(ctx)
         val name = e?.name ?: left!!.name
-        val ids = e?.let { listOf(it.id) } ?: left!!.bundles.map { it.bundleId }.distinct()
+        // A bundle the library does not list: what was filed under its bundle id, or under the key it had beside another
+        // bundle of that id ([LibraryIds]) - but never under a key a listed game has now (that game's data).
+        val ids = e?.let { listOf(it.id) } ?: left!!.bundles
+            .flatMap { listOf(it.bundleId, "${it.bundleId}${LibraryIds.TAG}${LibraryIds.tagOf(it.appDir.absolutePath)}") }
+            .distinct().filter { id -> library.none { it.id == id } }
         // What would be deleted, decided once, here.
         val target: GameRemoval.Target = if (e != null) GameRemoval.targetFor(ctx, e, library) else {
             val why = GameRemoval.refusal(ctx, left!!.dir, left.bundles.map { it.appDir }, library, emptySet())

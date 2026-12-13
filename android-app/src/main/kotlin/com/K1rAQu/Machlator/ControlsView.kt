@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
@@ -28,7 +29,8 @@ import kotlin.math.min
  * (nativeGetCursorMode):
  *  - gameplay (cursor locked): a swipe on the free part of the screen, or inside the layout's camera area, turns the
  *    camera (mouse deltas);
- *  - menus (cursor free): a finger is the cursor: tap = click, drag = drag with the left button, two fingers = wheel.
+ *  - menus (cursor free): a finger is the cursor: tap = click, drag = drag with the left button, two fingers = wheel; or,
+ *    in the mouse mode (LiveSettings.pointerMouse), it steers a pointer of its own ([pointerView]).
  * A layout may mix both kinds of controls; the kind of the profile decides only that free-screen behaviour.
  *
  * Editor ([editing] = true): touches no longer reach the game. One finger selects and drags a control (it lines up
@@ -77,6 +79,7 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
             engine.reset()
             engine.enabled = v
             wake()
+            updatePointer()
         }
 
     /** The gear was tapped: GameActivity opens the settings panel. */
@@ -88,10 +91,57 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
     /** The "next layout" button was tapped: GameActivity puts the game's next layout on screen. */
     var onSwitchLayout: (() -> Unit)? = null
 
+    /** The touch / mouse button was tapped: GameActivity switches the setting. */
+    var onPointerMode: (() -> Unit)? = null
+
     /** Look sensitivity, percent (LiveSettings.lookSens). */
     var lookSens: Int
         get() = engine.lookSens
         set(v) { engine.lookSens = v }
+
+    /** A free cursor: a pointer the finger steers instead of a cursor under the finger (LiveSettings.pointerMouse). */
+    var pointerMouse: Boolean
+        get() = engine.pointerMouse
+        set(v) {
+            if (engine.pointerMouse == v) return
+            engine.pointerMouse = v
+            updatePointer()
+            invalidate()
+        }
+
+    /** Speed of that pointer, percent (LiveSettings.pointerSpeed). */
+    var pointerSpeed: Int
+        get() = engine.pointerSpeed
+        set(v) { engine.pointerSpeed = v }
+
+    /**
+     * The pointer of the mouse mode. A view of its own, the size of the arrow, moved by its translation: the controls are
+     * not drawn again for every step of the finger, and their opacity and fading do not touch it.
+     */
+    val pointerView = PointerView(ctx)
+
+    private var cursorHidden = false
+
+    /** Puts the pointer where the engine has it; gone when the mouse mode is not at work. */
+    private fun updatePointer() {
+        val on = active && controlsEnabled && !editing && engine.steering && visibility == VISIBLE && width > 0
+        if (!on) {
+            if (pointerView.visibility != INVISIBLE) pointerView.visibility = INVISIBLE
+            return
+        }
+        pointerView.setUnit(min(width, height) / 100f)
+        pointerView.held = engine.mouseHeld
+        val (x, y) = engine.pointerOnView()
+        pointerView.placeTip(x + left, y + top)
+        // The game hid the cursor (it draws its own, or wants none): ours stays, faint, so the finger knows where it is.
+        pointerView.alpha = if (cursorHidden) 0.35f else 1f
+        if (pointerView.visibility != VISIBLE) pointerView.visibility = VISIBLE
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        updatePointer()
+    }
 
     /** Size of every control, 0.6..1.4 of the layout's (LiveSettings.padScale). */
     var scale = 1f
@@ -136,6 +186,7 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
     override fun mouseButton(button: Int, down: Boolean) = MachlatorJni.nativeMouseButton(button, down)
     override fun mouseMove(dx: Float, dy: Float) = MachlatorJni.nativeMouseMove(dx, dy)
     override fun mouseMoveTo(nx: Float, ny: Float) = MachlatorJni.nativeMouseMoveTo(nx, ny)
+    override fun mousePointer(nx: Float, ny: Float, dnx: Float, dny: Float) = MachlatorJni.nativeMousePointer(nx, ny, dnx, dny)
     override fun mouseScroll(dx: Float, dy: Float) = MachlatorJni.nativeMouseScroll(dx, dy)
     override fun pad(buttons: Int, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float) =
         MachlatorJni.nativeSetGamepadState(buttons, lx, ly, rx, ry, lt, rt)
@@ -145,6 +196,7 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
             ControlElement.Bind.SETTINGS -> onGearTap?.invoke()
             ControlElement.Bind.KEYBOARD -> onKeyboardTap?.invoke()
             ControlElement.Bind.SWITCH_LAYOUT -> onSwitchLayout?.invoke()
+            ControlElement.Bind.POINTER_MODE -> onPointerMode?.invoke()
             else -> {}
         }
     }
@@ -184,6 +236,7 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
         systemGestureExclusionRects = engine.items.filter { !it.isService && !it.isTouchpad }.take(24).map {
             Rect((it.cx - it.hw - m).toInt(), (it.cy - it.hh - m).toInt(), (it.cx + it.hw + m).toInt(), (it.cy + it.hh + m).toInt())
         }
+        updatePointer()
         invalidate()
     }
 
@@ -204,18 +257,27 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
             engine.reset()
             removeCallbacks(poller)
             if (v && isAttachedToWindow) post(poller)
+            updatePointer()
         }
+
+    /** The mouse mode: the game moved its cursor itself, the pointer follows it before the next finger's move counts. */
+    private fun followGameCursor() {
+        if (!engine.steering) return
+        val at = MachlatorJni.nativeTakeCursorWarp()
+        if (at != -1L) engine.pointerWarped(Float.fromBits((at ushr 32).toInt()), Float.fromBits(at.toInt()))
+    }
 
     private val poller = object : Runnable {
         override fun run() {
             if (!active) return
             if (engine.isKbm) {
+                followGameCursor()
                 val menu = MachlatorJni.nativeGetCursorMode() != 2
                 if (menu != engine.menuMode) {
-                    engine.reset()
-                    engine.menuMode = menu
+                    engine.changeMode(menu)
                     invalidate()
                 }
+                if (engine.steering) cursorHidden = MachlatorJni.nativeIsCursorHidden()
                 // The game re-checks its cursor lock when the mouse moves. While nothing touches the screen, a zero
                 // move now and then lets it say when a menu opened or closed by itself (cut-scene, load).
                 val now = SystemClock.uptimeMillis()
@@ -224,6 +286,7 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
                     MachlatorJni.nativeMouseMove(0f, 0f)
                 }
             }
+            updatePointer()
             postDelayed(this, POLL_MS)
         }
     }
@@ -249,6 +312,7 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
             ticking = false
             if (!active || editing) return
             engine.tick(SystemClock.uptimeMillis())
+            updatePointer()
             val look = lookOfState()
             if (look != lastLook) {
                 lastLook = look
@@ -331,6 +395,7 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
 
     private fun controlTouch(ev: MotionEvent) {
         val now = SystemClock.uptimeMillis()
+        followGameCursor()
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 // The touches of this gesture come as the screen reports them, not gathered into one event per display
@@ -355,12 +420,14 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
             }
             MotionEvent.ACTION_CANCEL -> engine.syncPointers(IntArray(0), now)
         }
+        updatePointer()
         schedule()
     }
 
     /** Neutral state to the game: keys, buttons, latches and sticks released. */
     fun reset() {
         engine.reset()
+        updatePointer()
         invalidate()
     }
 
@@ -409,6 +476,7 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
             guideY = Float.NaN
             select(null)
             wake()
+            updatePointer()
             invalidate()
         }
 
@@ -649,7 +717,7 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
         if (!editing) {
             for (it in engine.items) if (it.isWheel && it.pressed) painter.drawWheelRing(canvas, it)
             // Menus of a keyboard-and-mouse layout: where the cursor is (the game's own cursor image is not drawn here).
-            if (engine.isKbm && engine.menuMode && engine.cursorX >= 0f && SystemClock.uptimeMillis() < engine.cursorShownUntil) {
+            if (engine.isKbm && engine.menuMode && !engine.steering && engine.cursorX >= 0f && SystemClock.uptimeMillis() < engine.cursorShownUntil) {
                 stroke.pathEffect = null
                 stroke.strokeWidth = 0.5f * u
                 stroke.color = Ui.ACCENT
@@ -691,5 +759,58 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
         // Two short strokes: the corner grip.
         canvas.drawLine(hx - 0.7f * u, hy + 0.5f * u, hx + 0.5f * u, hy - 0.7f * u, stroke)
         canvas.drawLine(hx + 0.1f * u, hy + 0.7f * u, hx + 0.7f * u, hy + 0.1f * u, stroke)
+    }
+}
+
+/** The arrow of the mouse mode ([ControlsView.pointerView]): white with a dark rim, in the accent while a button is held. */
+class PointerView(ctx: Context) : View(ctx) {
+    private var unit = 0f
+    private var h = 0f
+    private var rim = 0f
+    private val path = Path()
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+        color = 0xE6101418.toInt()
+    }
+
+    var held = false
+        set(v) {
+            if (field == v) return
+            field = v
+            invalidate()
+        }
+
+    init {
+        visibility = INVISIBLE
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    /** One layout unit (1 % of the screen's short side) in pixels: the arrow is five of them tall. */
+    fun setUnit(u: Float) {
+        if (u == unit) return
+        unit = u
+        h = 5f * u
+        rim = max(0.5f * u, 2f)
+        stroke.strokeWidth = rim
+        ControlPainter.pointerPath(path, rim, rim, h)
+        requestLayout()
+        invalidate()
+    }
+
+    /** The arrow's tip to a point of the parent. */
+    fun placeTip(x: Float, y: Float) {
+        translationX = x - rim
+        translationY = y - rim
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) =
+        setMeasuredDimension((h * 0.6f + rim * 2f).toInt() + 1, (h + rim * 2f).toInt() + 1)
+
+    override fun onDraw(canvas: Canvas) {
+        canvas.drawPath(path, stroke)
+        fill.color = if (held) Ui.ACCENT else 0xFFFFFFFF.toInt()
+        canvas.drawPath(path, fill)
     }
 }

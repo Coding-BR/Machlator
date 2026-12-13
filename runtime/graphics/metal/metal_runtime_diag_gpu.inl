@@ -19,6 +19,8 @@ std::atomic<bool> g_legacy_record_paths{false};
 inline bool legacy_record_paths() { return g_legacy_record_paths.load(std::memory_order_relaxed); }
 // Phase 3 M2 A/B switch (MetalDebugOptions::legacy_private_mapped): Private MTLBuffers mapped as up to 0.1.226.
 std::atomic<bool> g_legacy_private_mapped{false};
+// MetalDebugOptions::uncached_buffers: the memory of Shared / Managed MTLBuffers (new_mtl_buffer).
+std::atomic<bool> g_uncached_buffers{false};
 
 std::mutex g_trace_mtx;
 std::unordered_map<const void*, std::string> g_cb_trace;  // legacy_record_paths only (otherwise MlrMTLCommandBuffer::trace)

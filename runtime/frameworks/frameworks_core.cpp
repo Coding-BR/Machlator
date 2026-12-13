@@ -52,6 +52,7 @@
 #include "av_objects.hpp"
 #include "host_net.hpp"
 #include "host_net_util.hpp"
+#include "vsync_pacer.hpp"
 
 extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
@@ -185,7 +186,8 @@ struct NSTimerObj : objc::ObjcObject {
     void* user_info = nullptr;
     bool repeats = false;
     bool valid = true;
-    int64_t next_fire_ms = 0;
+    bool frames = false;       // starts the game's frames (is_frame_timer)
+    int64_t next_fire_ns = 0;  // steady clock
 };
 
 struct NotifEntry {
@@ -206,6 +208,45 @@ int64_t now_steady_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+int64_t now_steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// --- The timer that starts the game's frames (hold_frame_timer, vsync::timer_period) ---
+std::atomic<bool> g_has_frame_timer{false};
+std::atomic<int64_t> g_frame_hold_ns{0};
+// Unity's player: -[PlayerAppDelegate TimerTick], -UpdatePlayer in the versions before 6000.
+bool is_frame_timer(objc::SEL sel, bool repeats) {
+    return repeats && sel && (std::strcmp(sel, "TimerTick") == 0 || std::strcmp(sel, "UpdatePlayer") == 0);
+}
+int64_t timer_period_ns(const NSTimerObj* t) {
+    const float hz = get_display_config().refresh_hz;
+    return vsync::timer_period(static_cast<int64_t>(t->interval_sec * 1e9), t->frames,
+                               static_cast<int64_t>(1e9 / (hz >= 20.0f ? hz : 60.0f)), panel_refresh_period_ns(),
+                               t->frames ? g_frame_hold_ns.load(std::memory_order_relaxed) : 0);
+}
+// What the timer did, every 10 s (main thread only). "Late" frames began after their moment: the one before was not done.
+void note_frame_timer(int64_t due_ns, int64_t now_ns, int64_t period_ns, double asked_s) {
+    static int64_t s_start = 0, s_late_ns = 0;
+    static uint32_t s_fires = 0, s_late = 0;
+    if (s_start == 0) s_start = now_ns;
+    ++s_fires;
+    if (now_ns - due_ns > 1'000'000) {
+        ++s_late;
+        s_late_ns += now_ns - due_ns;
+    }
+    if (now_ns - s_start < 10'000'000'000LL) return;
+    MLR_LOGI(kTag, "Frame timer %.1fs: the game began %u frames; one per %.3f ms at most (it asked for %.4f s%s) | %u began "
+             "late, %.1f ms on average", static_cast<double>(now_ns - s_start) / 1e9, s_fires,
+             static_cast<double>(period_ns) / 1e6, asked_s,
+             g_frame_hold_ns.load(std::memory_order_relaxed) > 0 ? ", held by the frame rate limit" : "", s_late,
+             s_late ? static_cast<double>(s_late_ns) / 1e6 / s_late : 0.0);
+    s_start = now_ns;
+    s_fires = s_late = 0;
+    s_late_ns = 0;
 }
 
 void pump_virtual_gamepad();
@@ -230,16 +271,19 @@ void tick_run_loop_timers() {
     // 2026-12-09 nothing was retained or removed: g_timers only grew, and a target the game released while its timer
     // was still scheduled was messaged after it was freed.
     std::vector<NSTimerObj*> due, dead;
-    int64_t now = now_steady_ms();
+    const int64_t now = now_steady_ns();
     {
         std::lock_guard lock(g_timer_mtx);
         for (NSTimerObj* t : g_timers) {
-            if (t && t->valid && now >= t->next_fire_ms) {
+            if (t && t->valid && now >= t->next_fire_ns) {
                 objc::retain_object(t);  // alive through its callback, which may invalidate it
                 due.push_back(t);
                 if (t->repeats) {
-                    int64_t step = static_cast<int64_t>(t->interval_sec * 1000.0);
-                    t->next_fire_ms = now + (step > 0 ? step : 16);
+                    // On a grid, as Foundation's are: a late one does not move the ones after it (up to one interval).
+                    // Until 0.3.75 the steps were whole milliseconds from the late moment: 60 a second was 62.5.
+                    const int64_t period = timer_period_ns(t);
+                    if (t->frames) note_frame_timer(t->next_fire_ns, now, period, t->interval_sec);
+                    t->next_fire_ns = vsync::limit_slot(t->next_fire_ns, period, now, period);
                 } else {
                     t->valid = false;
                 }
@@ -286,18 +330,18 @@ void wake_main_run_loop() {
 
 // Waits at most cap_ms, less if an NSTimer comes due sooner; returns at once if a wake-up came since the last wait.
 void wait_main_run_loop(int64_t cap_ms) {
-    int64_t wait_ms = cap_ms;
+    int64_t wait_ns = cap_ms * 1'000'000;
     {
-        const int64_t now = now_steady_ms();
+        const int64_t now = now_steady_ns();
         std::lock_guard lock(g_timer_mtx);
         for (const NSTimerObj* t : g_timers) {
-            if (t && t->valid) wait_ms = std::min(wait_ms, t->next_fire_ms - now);
+            if (t && t->valid) wait_ns = std::min(wait_ns, t->next_fire_ns - now);
         }
     }
     std::unique_lock lock(g_wake_mtx);
-    if (wait_ms > 0 && !g_wake_flag) {
+    if (wait_ns > 0 && !g_wake_flag) {
         g_run_loop_waits.fetch_add(1, std::memory_order_relaxed);
-        if (g_wake_cv.wait_for(lock, std::chrono::milliseconds(wait_ms), [] { return g_wake_flag; })) {
+        if (g_wake_cv.wait_for(lock, std::chrono::nanoseconds(wait_ns), [] { return g_wake_flag; })) {
             g_run_loop_wakes.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -394,6 +438,7 @@ struct NSEventObj : objc::ObjcObject {
     // NSEventTypeApplicationDefined (+otherEventWithType:...): -subtype, -data1, -data2.
     int16_t subtype;
     int64_t data1, data2;
+    int64_t clicks;   // clickCount
 };
 
 // Key code of a keyDown / keyUp that carries text from the Android keyboard (no key of a Mac keyboard: kVK 0x34 is
@@ -406,6 +451,7 @@ struct PendingInputEvent {
     uint64_t flags = 0;
     uint16_t key_code = 0;
     int64_t button = 0;
+    int64_t clicks = 0;
     uint32_t text_cp = 0;  // key_code == kTextKeyCode: the Unicode character typed on the Android keyboard
 };
 
@@ -419,12 +465,27 @@ std::vector<PendingInputEvent> g_input_queue;  // FIFO, popped from the front (s
 size_t g_input_head = 0;
 double g_cursor_x = -1.0, g_cursor_y = -1.0;   // < 0: not placed yet (centre)
 uint32_t g_mouse_buttons = 0;                  // bit MouseButton
+// -clickCount: presses of one button within the double-click time and near one another count up, as AppKit counts them.
+// It was always 1 up to 0.3.71: a game that takes a double click from the event never saw one.
+constexpr double kDoubleClickSeconds = 0.5;    // +[NSEvent doubleClickInterval], the Mac's default
+double g_click_at = -1.0e9, g_click_x = 0.0, g_click_y = 0.0;
+int g_click_button = -1;
+int64_t g_click_count = 0;
 uint64_t g_modifier_flags = 0;
 constexpr size_t kInputQueueCap = 512;
+double g_last_delta_x = 0.0, g_last_delta_y = 0.0;  // CGGetLastMouseDelta: motion since its last call, +y = down
+bool g_cursor_warped = false;                       // the game put the free cursor somewhere (take_cursor_warp)
 std::atomic<uint64_t> g_input_pushed{0}, g_input_delivered{0}, g_input_dropped{0};
 
 double view_w() { return static_cast<double>(g_display.width); }
 double view_h() { return static_cast<double>(g_display.height); }
+// Where the pointer can be on a display: x from 0 to just below the width, y (counted from the bottom) from just above 0
+// to the height. macOS keeps the pointer in steps of 1/256 point, so the last place on the right is width - 1/256. At
+// x = width a game took the pointer for one outside its window, and a strategy game did not scroll its map at that edge;
+// a whole point short of it (0.3.72), a test for "past the last point" never came true.
+constexpr double kPointerStep = 1.0 / 256.0;
+double cursor_clamp_x(double x) { return std::clamp(x, 0.0, std::max(view_w() - kPointerStep, 0.0)); }
+double cursor_clamp_y(double y) { return std::clamp(y, std::min(kPointerStep, view_h()), view_h()); }
 
 // Caller holds g_input_mtx.
 void cursor_place_default_locked() {
@@ -475,6 +536,19 @@ void input_enqueue_locked(const PendingInputEvent& e, bool coalesce) {
     g_input_pushed.fetch_add(1, std::memory_order_relaxed);
 }
 
+// Caller holds g_input_mtx; a button went down. A finger taps less exactly than a mouse clicks: 2 % of the height.
+int64_t count_click_locked(int button, double now) {
+    const double reach = std::max(view_h() * 0.02, 4.0);
+    const bool again = button == g_click_button && now - g_click_at <= kDoubleClickSeconds &&
+                       std::abs(g_cursor_x - g_click_x) <= reach && std::abs(g_cursor_y - g_click_y) <= reach;
+    g_click_count = again ? g_click_count + 1 : 1;
+    g_click_button = button;
+    g_click_at = now;
+    g_click_x = g_cursor_x;
+    g_click_y = g_cursor_y;
+    return g_click_count;
+}
+
 uint64_t move_type_locked() {
     if (g_mouse_buttons & (1u << kMouseLeft)) return kEvLeftMouseDragged;
     if (g_mouse_buttons & (1u << kMouseRight)) return kEvRightMouseDragged;
@@ -483,6 +557,8 @@ uint64_t move_type_locked() {
 }
 
 void enqueue_move_locked(double dx, double dy) {
+    g_last_delta_x += dx;
+    g_last_delta_y += dy;
     PendingInputEvent e;
     e.type = move_type_locked();
     e.x = g_cursor_x;
@@ -623,6 +699,7 @@ void* input_next_event(uint64_t mask, bool dequeue) {
     slot->flags = e.flags;
     slot->key_code = e.key_code;
     slot->button = e.button;
+    slot->clicks = e.clicks;
     slot->timestamp = event_timestamp();
     slot->subtype = 0;
     slot->data1 = slot->data2 = 0;
@@ -1110,11 +1187,13 @@ void cf_release(void* obj) {
 }
 
 // --- NSString / NSData / NSArray / NSProcessInfo / NSApplication / NSScreen / NSWindow ObjC IMPs ---
+// The +stringWith... constructors hand their result to the caller's pool: objc::autorelease_owed (released when that
+// pool closes if the string was only used where nothing keeps it, e.g. as a Metal label; left alone otherwise).
 void* nsstr_stringWithUTF8String(objc::ObjcClass*, objc::SEL, const char* s) {
-    return make_nsstring(s ? s : "");
+    return objc::autorelease_owed(make_nsstring(s ? s : ""));
 }
 void* nsstr_stringWithCStringEncoding(objc::ObjcClass*, objc::SEL, const char* s, uint64_t /*enc*/) {
-    return make_nsstring(s ? s : "");
+    return objc::autorelease_owed(make_nsstring(s ? s : ""));
 }
 void* nsstr_initWithUTF8String(objc::ObjcObject* self, objc::SEL, const char* s) {
     if (!self) return nullptr;
@@ -1263,14 +1342,18 @@ void* make_owning_dict(void* raw) {
     objc::set_object_dtor(d, &owning_dict_dtor);
     return d;
 }
+// A container that does not retain keeps its values by plain pointer: objc::keep_owed, so that a string from a
+// +stringWith... constructor that is also used as a Metal label is not released under it.
 void arr_insert(CFArrayObj* a, size_t pos, void* v) {
     if (a->owns_values) ns_value_retain(v);
+    else objc::keep_owed(v);
     a->items.insert(a->items.begin() + static_cast<ptrdiff_t>(std::min(pos, a->items.size())), v);
 }
 void arr_replace(CFArrayObj* a, size_t i, void* v) {
     void* old = a->items[i];
     if (old == v) return;
     if (a->owns_values) ns_value_retain(v);
+    else objc::keep_owed(v);
     a->items[i] = v;
     if (a->owns_values) ns_value_release(old);
 }
@@ -1298,6 +1381,7 @@ void dict_put(CFDictObj* d, const std::string& k, void* v) {
     auto it = d->kv.find(k);
     if (it != d->kv.end() && it->second == v) return;
     if (d->owns_values) ns_value_retain(v);
+    else objc::keep_owed(v);
     if (it == d->kv.end()) {
         d->kv.emplace(k, v);
         return;
@@ -1428,8 +1512,9 @@ void* nstimer_scheduled(objc::ObjcClass* cls, objc::SEL, double ti, void* target
     if (user_info) objc::retain_object(static_cast<objc::ObjcObject*>(user_info));
     t->repeats = repeats;
     t->valid = true;
-    int64_t step = static_cast<int64_t>(ti * 1000.0);
-    t->next_fire_ms = now_steady_ms() + (step > 0 ? step : 1);
+    t->frames = is_frame_timer(selector, repeats);
+    if (t->frames) g_has_frame_timer.store(true, std::memory_order_relaxed);
+    t->next_fire_ns = now_steady_ns() + std::max<int64_t>(static_cast<int64_t>(ti * 1e9), vsync::kFastestTimerNs);
     {
         std::lock_guard lock(g_timer_mtx);
         g_timers.push_back(t);
@@ -1858,7 +1943,7 @@ NSRect nsrect_from_backing(objc::ObjcObject*, objc::SEL, NSRect r) {
     return {r.x / s, r.y / s, r.w / s, r.h / s};
 }
 int64_t nsscreen_maximumFramesPerSecond(objc::ObjcObject*, objc::SEL) {
-    return static_cast<int64_t>(g_display.refresh_hz);
+    return std::lround(g_display.refresh_hz);
 }
 
 void* nsurl_fileURLWithPath(objc::ObjcClass*, objc::SEL, void* path) {
@@ -1906,6 +1991,11 @@ void cg_mode_release(void*) {}
 // camera, the cursor stays put) and associate it in menus. The touch scheme reads this to pick its layout.
 int cg_associate_mouse(bool connected) {
     const int mode = connected ? kCursorFree : kCursorLocked;
+    if (!connected) {
+        // Unity parks the cursor at the centre just before it locks it: the player's pointer keeps its own place.
+        std::lock_guard lock(g_input_mtx);
+        g_cursor_warped = false;
+    }
     if (g_cursor_mode.exchange(mode, std::memory_order_acq_rel) != mode) {
         MLR_LOGI(kTag, "CGAssociateMouseAndMouseCursorPosition(%d): cursor %s", connected ? 1 : 0,
                  connected ? "free (menu)" : "locked (gameplay)");
@@ -1915,9 +2005,25 @@ int cg_associate_mouse(bool connected) {
 // Quartz global display coordinates: origin top-left. The game warps the cursor to the window centre when it locks it.
 int cg_warp_mouse(NSPoint p) {
     std::lock_guard lock(g_input_mtx);
-    g_cursor_x = std::clamp(p.x, 0.0, view_w());
-    g_cursor_y = std::clamp(view_h() - p.y, 0.0, view_h());
+    g_cursor_x = cursor_clamp_x(p.x);
+    g_cursor_y = cursor_clamp_y(view_h() - p.y);
+    // With the cursor locked this is the game parking it at its window's centre; the player's pointer is not moved by that.
+    if (g_cursor_mode.load(std::memory_order_relaxed) != kCursorLocked) g_cursor_warped = true;
     return 0;
+}
+// CGGetLastMouseDelta: the mouse's motion since the last call, in whole points, +y = down; what is left of a point stays
+// for the next call. Unity's Input.GetAxis("Mouse X" / "Mouse Y") is this whenever no GCMouse gave it motion, and older
+// Unity players have nothing else: it was 0 up to 0.3.72.
+void cg_get_last_mouse_delta(int32_t* dx, int32_t* dy) {
+    std::lock_guard lock(g_input_mtx);
+    const auto whole = [](double& v) {
+        const double w = std::clamp(std::trunc(v), -32768.0, 32767.0);
+        v -= w;
+        return static_cast<int32_t>(w);
+    };
+    const int32_t x = whole(g_last_delta_x), y = whole(g_last_delta_y);
+    if (dx) *dx = x;
+    if (dy) *dy = y;
 }
 
 // CGGetDisplaysWithPoint / WithRect (Quartz global coordinates): the one display covers [0, w) x [0, h). RE Village asks
@@ -1949,6 +2055,19 @@ void* cg_event_create(void*) {
     e->y = g_cursor_y;
     e->flags = g_modifier_flags;
     e->timestamp = event_timestamp();
+    return e;
+}
+// CGEventCreateMouseEvent(source, CGEventType, location, CGMouseButton): the event types have NSEventType's numbers, and
+// +[NSEvent eventWithCGEvent:] gives the same object back. Unity makes a "mouse moved" one at the window's centre when it
+// locks the cursor and reads its location as the mouse's new place.
+void* cg_event_create_mouse(void*, uint32_t type, NSPoint at, uint32_t button) {
+    auto* e = static_cast<NSEventObj*>(cg_event_create(nullptr));
+    if (!e) return nullptr;
+    e->type = type;
+    e->x = at.x;
+    e->y = view_h() - at.y;
+    e->button = button;
+    e->clicks = type == kEvMouseMoved ? 0 : 1;
     return e;
 }
 // Quartz location: origin top-left (the event keeps AppKit's bottom-left one).
@@ -3076,8 +3195,8 @@ void push_mouse_move_relative(float dx, float dy) {
         cursor_place_default_locked();
         // Locked (gameplay): the cursor stays where the game warped it, only the deltas count.
         if (g_cursor_mode.load(std::memory_order_relaxed) != kCursorLocked) {
-            g_cursor_x = std::clamp(g_cursor_x + dx, 0.0, view_w());
-            g_cursor_y = std::clamp(g_cursor_y - dy, 0.0, view_h());
+            g_cursor_x = cursor_clamp_x(g_cursor_x + dx);
+            g_cursor_y = cursor_clamp_y(g_cursor_y - dy);
         }
         enqueue_move_locked(dx, dy);
     }
@@ -3090,15 +3209,38 @@ void push_mouse_move_absolute(float nx, float ny) {
     {
         std::lock_guard lock(g_input_mtx);
         cursor_place_default_locked();
-        const double x = std::clamp(static_cast<double>(nx), 0.0, 1.0) * view_w();
-        const double y = (1.0 - std::clamp(static_cast<double>(ny), 0.0, 1.0)) * view_h();
+        const double x = cursor_clamp_x(static_cast<double>(nx) * view_w());
+        const double y = cursor_clamp_y((1.0 - static_cast<double>(ny)) * view_h());
         const double dx = x - g_cursor_x, dy = g_cursor_y - y;  // deltaY: + = down
+        g_cursor_warped = false;  // a finger on the picture is the newer word
         g_cursor_x = x;
         g_cursor_y = y;
         enqueue_move_locked(dx, dy);
         gc_mouse_feed(dx, -dy, -1, false, 0.0, 0.0);
     }
     wake_main_run_loop();
+}
+
+void push_mouse_pointer(float nx, float ny, float dnx, float dny) {
+    if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(dnx) || !std::isfinite(dny)) return;
+    const double dx = static_cast<double>(dnx) * view_w(), dy = static_cast<double>(dny) * view_h();
+    {
+        std::lock_guard lock(g_input_mtx);
+        g_cursor_x = cursor_clamp_x(static_cast<double>(nx) * view_w());
+        g_cursor_y = cursor_clamp_y((1.0 - static_cast<double>(ny)) * view_h());
+        enqueue_move_locked(dx, dy);
+    }
+    gc_mouse_feed(dx, -dy, -1, false, 0.0, 0.0);
+    wake_main_run_loop();
+}
+
+bool take_cursor_warp(float& nx, float& ny) {
+    std::lock_guard lock(g_input_mtx);
+    if (!g_cursor_warped) return false;
+    g_cursor_warped = false;
+    nx = static_cast<float>(g_cursor_x / std::max(view_w(), 1.0));
+    ny = static_cast<float>(1.0 - g_cursor_y / std::max(view_h(), 1.0));
+    return true;
 }
 
 void push_mouse_button(int button, bool down) {
@@ -3117,6 +3259,7 @@ void push_mouse_button(int button, bool down) {
         e.y = g_cursor_y;
         e.flags = g_modifier_flags;
         e.button = button;
+        e.clicks = down ? count_click_locked(button, event_timestamp()) : button == g_click_button ? g_click_count : 1;
         input_enqueue_locked(e, false);
     }
     // MouseButton order (left, right, other) is GCMouseInput's left / right / middle.
@@ -3210,6 +3353,16 @@ void push_text(const std::string& utf8) {
 
 int cursor_mode() { return g_cursor_mode.load(std::memory_order_acquire); }
 
+namespace {
+std::atomic<int> g_cursor_hides{0};
+}
+void cursor_hide() { g_cursor_hides.fetch_add(1, std::memory_order_acq_rel); }
+void cursor_unhide() {
+    int n = g_cursor_hides.load(std::memory_order_acquire);
+    while (n > 0 && !g_cursor_hides.compare_exchange_weak(n, n - 1, std::memory_order_acq_rel)) {}
+}
+bool cursor_hidden() { return g_cursor_hides.load(std::memory_order_acquire) > 0; }
+
 void set_display_config(const DisplayConfig& cfg) { g_display = cfg; }
 
 namespace {
@@ -3257,6 +3410,9 @@ void set_screen_edr(float edr) {
     g_screen_edr.store(edr, std::memory_order_relaxed);
 }
 DisplayConfig get_display_config() { return g_display; }
+void set_screen_rate(float hz) {
+    if (hz >= 20.0f && hz <= 480.0f) g_display.refresh_hz = hz;
+}
 void set_app_paths(const std::string& bundle_dir, const std::string& docs_dir) {
     g_bundle_dir = bundle_dir;
     g_docs_dir = docs_dir;
@@ -3312,6 +3468,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
 
     // Register core ObjC classes
     g_cls_nsstring = objc::register_class("NSString", nsobj, sizeof(CFStringObj));
+    objc::set_owed_on_autorelease(g_cls_nsstring, true);  // a string the game autoreleases: objc::autorelease_owed
     objc::register_class_method(g_cls_nsstring, "stringWithUTF8String:", reinterpret_cast<objc::IMP>(&nsstr_stringWithUTF8String));
     objc::register_class_method(g_cls_nsstring, "stringWithCString:encoding:", reinterpret_cast<objc::IMP>(&nsstr_stringWithCStringEncoding));
     objc::register_method(g_cls_nsstring, "initWithUTF8String:", reinterpret_cast<objc::IMP>(&nsstr_initWithUTF8String));
@@ -5698,6 +5855,14 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             return current_mouse_location();
         }));
         objc::register_class_method(cls_ev, "setMouseCoalescingEnabled:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, bool) {}));
+        // +[NSEvent eventWithCGEvent:]: a CGEvent here is an NSEvent already (cg_event_create*), the caller gets its own
+        // reference, as from any autoreleased factory method.
+        objc::register_class_method(cls_ev, "eventWithCGEvent:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void* ev) -> void* {
+            if (!ev) return nullptr;
+            auto* e = static_cast<objc::ObjcObject*>(ev);
+            objc::retain_object(e);
+            return objc::autorelease_object(e);
+        }));
         // Events made by input_next_event (touch scheme). The game's handlers read type, locationInWindow, deltaX / Y,
         // scrollingDeltaX / Y, modifierFlags and keyCode; the rest is what AppKit reports for a plain mouse / key.
         g_cls_nsevent = cls_ev;
@@ -5725,7 +5890,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(cls_ev, "keyCode", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> uint16_t { return e ? e->key_code : 0; }));
         objc::register_method(cls_ev, "isARepeat", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> bool { return false; }));
         objc::register_method(cls_ev, "buttonNumber", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> int64_t { return e ? e->button : 0; }));
-        objc::register_method(cls_ev, "clickCount", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> int64_t { return 1; }));
+        objc::register_method(cls_ev, "clickCount", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> int64_t {
+            return e ? std::max<int64_t>(e->clicks, 1) : 1;
+        }));
+        objc::register_class_method(cls_ev, "doubleClickInterval", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) -> double {
+            return kDoubleClickSeconds;
+        }));
         objc::register_method(cls_ev, "pressure", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> float { return 1.0f; }));
         objc::register_method(cls_ev, "subtype", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> int16_t { return e ? e->subtype : 0; }));
         objc::register_method(cls_ev, "data1", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> int64_t { return e ? e->data1 : 0; }));
@@ -5772,8 +5942,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         return s_cursor;
     }));
     objc::register_method(g_cls_nscursor, "set", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) {}));
-    objc::register_class_method(g_cls_nscursor, "hide", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) {}));
-    objc::register_class_method(g_cls_nscursor, "unhide", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) {}));
+    objc::register_class_method(g_cls_nscursor, "hide", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) { cursor_hide(); }));
+    objc::register_class_method(g_cls_nscursor, "unhide", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) { cursor_unhide(); }));
     // -[GameView keyDown:] hands text-input keys to [self inputContext] handleEvent:. No IME here: nil (the
     // message to nil does nothing), keys still reach the engine through keyDown: itself.
     objc::register_method(g_cls_nsview, "inputContext", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return nullptr; }));
@@ -5993,6 +6163,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     reg_cg("_CGGetDisplaysWithPoint", &cg_get_displays_with_point);
     reg_cg("_CGGetDisplaysWithRect", &cg_get_displays_with_rect);
     reg_cg("_CGEventCreate", &cg_event_create);
+    reg_cg("_CGEventCreateMouseEvent", &cg_event_create_mouse);
+    reg_cg("_CGGetLastMouseDelta", &cg_get_last_mouse_delta);
     reg_cg("_CGEventGetLocation", &cg_event_get_location);
     reg_cg("_CGEventGetUnflippedLocation", &cg_event_get_unflipped_location);
     reg_cg("_CGEventSourceButtonState", &cg_event_source_button_state);
@@ -6089,6 +6261,11 @@ void set_main_run_loop_extra_tick(void (*fn)()) { g_main_loop_extra_tick = fn; }
 void set_nslog_observer(void (*fn)(const std::string&)) { g_nslog_observer.store(fn, std::memory_order_release); }
 void set_open_url_sink(OpenUrlSink sink) { g_open_url_sink.store(sink, std::memory_order_release); }
 void wake_main_run_loop_now() { wake_main_run_loop(); }
+bool hold_frame_timer(int64_t period_ns) {
+    if (!g_has_frame_timer.load(std::memory_order_relaxed)) return false;
+    g_frame_hold_ns.store(period_ns, std::memory_order_relaxed);
+    return true;
+}
 void main_run_loop_tick() {
     quit_if_asked_on_main();
     tick_run_loop_timers();

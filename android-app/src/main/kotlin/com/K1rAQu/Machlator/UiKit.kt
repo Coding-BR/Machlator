@@ -842,8 +842,10 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
         // fades in over the one that stays, growing the last few percent into place; on the way back the one that
         // leaves fades out the same way in reverse over the one under it, so the two directions can be told apart (a
         // bare 120 ms fade, up to 0.3.49, read as a flicker: user, 2026-12-13). There is no generated R class in this
-        // build, so the three are looked up by name.
-        fun anim(name: String): Int = activity.resources.getIdentifier(name, "anim", activity.packageName)
+        // build, so the three are looked up by name, in the package the resources are compiled for: that of the
+        // classes, not activity.packageName, which is another one in the variants of tools/build_apk.py.
+        val pkg = Ui::class.java.name.substringBeforeLast('.')
+        fun anim(name: String): Int = activity.resources.getIdentifier(name, "anim", pkg)
         val fadeIn = anim("screen_in")
         val fadeOut = anim("screen_out")
         val hold = anim("screen_hold")

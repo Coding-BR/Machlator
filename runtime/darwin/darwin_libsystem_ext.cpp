@@ -48,6 +48,7 @@
 
 #include "../core/logger.hpp"
 #include "darwin_abi.hpp"
+#include "fork_in_place.hpp"
 #include "guest_pthread.hpp"
 #include "darwin_libarchive.hpp"
 #include "../vfs/net_vfs.hpp"
@@ -2186,20 +2187,59 @@ std::vector<std::string> string_list(char* const* list) {
     return exec_accepted(what, path, argv.data(), envp, with_env, caller);
 }
 
+// --- exec in the child's part of a fork (fork_in_place.hpp): the way a Mac program starts another one beside itself.
+// The program is handed to the runner as posix_spawn's is (spawn_program), and the child's part is over: fork returns
+// in the parent. A program the runner does not take is exec's error, and the child's part goes on to its own _exit.
+[[gnu::noinline]] int spawn_from_list(const char* path, const char* arg0, char* const* stack, bool search, const void* caller) {
+    std::vector<char*> argv;
+    if (arg0) {
+        argv.push_back(const_cast<char*>(arg0));
+        for (char* const* a = stack; *a; ++a) argv.push_back(*a);
+    }
+    argv.push_back(nullptr);
+    return spawn_program(nullptr, path, argv.data(), search, caller);
+}
+// Nothing with a destructor is alive when the child's part ends: fork_in_place::end_child leaves without unwinding.
+int exec_in_fork_child(const char* what, const char* path, int err) {
+    if (err != 0) {
+        MLR_LOGW(kTag, "%s('%s') in the child's part of fork: the program is not started (Darwin errno %d), the call "
+                 "returns -1 as a failed exec does", what, path ? path : "(null)", err);
+        set_err(err);
+        return -1;
+    }
+    MLR_LOGI(kTag, "%s('%s') in the child's part of fork: taken as the start of that program; the child's part ends "
+             "here and fork returns in the parent", what, path ? path : "(null)");
+    fork_in_place::end_child(true);
+}
+
 int execv_impl(const char* path, char* const* argv) {
+    if (fork_in_place::in_child())
+        return exec_in_fork_child("execv", path, spawn_program(nullptr, path, argv, false, __builtin_return_address(0)));
     if (exec_accepted("execv", path, argv, nullptr, false, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
+int execvp_impl(const char* path, char* const* argv) {
+    if (fork_in_place::in_child())
+        return exec_in_fork_child("execvp", path, spawn_program(nullptr, path, argv, true, __builtin_return_address(0)));
+    if (exec_accepted("execvp", path, argv, nullptr, false, __builtin_return_address(0))) g_exec_commit();
+    return -1;
+}
 int execve_impl(const char* path, char* const* argv, char* const* envp) {
+    if (fork_in_place::in_child())
+        return exec_in_fork_child("execve", path, spawn_program(nullptr, path, argv, false, __builtin_return_address(0)));
     if (exec_accepted("execve", path, argv, envp, true, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
 }  // namespace
 extern "C" int mlr_execl_stk(const char* path, const char* arg0, char* const* stack) {
+    if (fork_in_place::in_child())
+        return exec_in_fork_child("execl", path, spawn_from_list(path, arg0, stack, true, __builtin_return_address(0)));
     if (execl_accepted("execl", path, arg0, stack, false, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
 extern "C" int mlr_execle_stk(const char* path, const char* arg0, char* const* stack) {
+    if (fork_in_place::in_child())
+        return exec_in_fork_child("execle", path, spawn_from_list(path, arg0, stack, false, __builtin_return_address(0)));
     if (execl_accepted("execle", path, arg0, stack, true, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
@@ -2234,7 +2274,48 @@ int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, 
     return err;
 }
 
+// --- fork / vfork ---------------------------------------------------------------------------------------------------
+// No second process: the child's part of the caller runs first, in this thread, up to its exec or _exit, then fork
+// returns again with the child's pid (fork_in_place.hpp says why and how). The Long Dark 2.61 starts its WINTERMUTE
+// build with fork + exec (ExternalProcess.RunCommand; 0.3.63 log 20261213_162927: "fork: no child processes: -1
+// (ENOSYS)", and the game quit with nothing started).
+// A child's part that starts nothing makes the fork a failed one: -1, as every fork was before 0.3.64. Valheim's Mono
+// runs /bin/ln this way (System.Diagnostics.Process); with a pid it would wait for a process that does not exist.
+bool in_fork_child() { return fork_in_place::in_child(); }
+
+void end_fork_child_on_exit(const char* what, int code) {
+    if (!fork_in_place::in_child()) return;
+    MLR_LOGI(kTag, "%s(%d) in the child's part of fork: the child ends without having started a program", what, code);
+    fork_in_place::end_child(false);
+}
+
 namespace {
+int fork_impl() {
+    const int pid = g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
+    MLR_LOGI(kTag, "fork() from %s: no second process here - the child's part of the caller runs first, in this thread, "
+             "up to its exec or _exit; then fork returns %d in the parent", caller_text(__builtin_return_address(0)).c_str(), pid);
+    const int r = fork_in_place::begin(pid);
+    if (r < 0) {
+        if (r == fork_in_place::kNothingStarted) {
+            MLR_LOGI(kTag, "fork(): no program was started, so there is no child: -1 (EAGAIN) in the parent");
+        } else {
+            MLR_LOGW(kTag, "fork(): not possible now (another fork is in its child's part, or the caller's frames "
+                     "cannot be followed): -1 (EAGAIN)");
+        }
+        set_err(35);  // EAGAIN
+        return -1;
+    }
+    if (r > 0) MLR_LOGI(kTag, "fork(): the child's part has ended; the caller goes on as the parent of %d", r);
+    return r;
+}
+// setsid() in the child's part is the child making a session of its own: nothing to do for a program that is started
+// by the launcher. Anywhere else the process is a group leader already, which is macOS's EPERM.
+int setsid_impl() {
+    if (fork_in_place::in_child()) return fork_in_place::state().child_pid;
+    set_err(1);  // EPERM
+    return -1;
+}
+
 int posix_spawn_impl(pid_t* pid, const char* path, const void*, const void*, char* const* argv, char* const*) {
     return spawn_program(pid, path, argv, false, __builtin_return_address(0));  // returns the error number
 }
@@ -2563,7 +2644,10 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_execl", &mlr_darwin_execl);
     reg(sys, "_execlp", &mlr_darwin_execl);
     reg(sys, "_execle", &mlr_darwin_execle);
-    reg(sys, "_execvp", &execv_impl);
+    reg(sys, "_execvp", &execvp_impl);
+    reg(sys, "_fork", &fork_impl);
+    reg(sys, "_vfork", &fork_impl);
+    reg(sys, "_setsid", &setsid_impl);
     reg(sys, "_posix_spawn", &posix_spawn_impl);
     reg(sys, "_posix_spawnp", &posix_spawnp_impl);
     reg(sys, "_posix_spawn_file_actions_addopen", +[](void*, int, const char*, int, mode_t) -> int { return 0; });

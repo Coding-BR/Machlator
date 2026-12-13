@@ -1,6 +1,6 @@
 #pragma once
-// C interface of libmlr_lsfg.so: native LSFG frame generation (Lossless Scaling 3.1's shader chain, ported to Android
-// by Bannerlator, GPL-3.0: LICENSE.bannerlator; this directory and ../dxbc came through the user's nx2android port).
+// C interface of libmlr_lsfg.so: native LSFG frame generation (Lossless Scaling 3.1's shader chain, ported to Android;
+// GPL-3.0: LICENSE, origin in THIRD_PARTY_NOTICES.md; this directory and ../dxbc came through the user's nx2android port).
 // The 25 compute shaders are not ours to ship: the player supplies their own copy of Lossless.dll (Lossless Scaling,
 // Steam app 993090). It is read as data (never loaded), its DXBC shaders are translated to SPIR-V once by DXVK's
 // translator (../dxbc, zlib licence) on a thread of their own, and cached next to it.

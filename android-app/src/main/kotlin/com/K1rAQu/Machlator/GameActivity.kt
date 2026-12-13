@@ -344,6 +344,17 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         )
     }
 
+    /**
+     * What the start screen's steps said (the store's sign-in). The runtime's log is not open while they run, so up to
+     * 0.3.59 these lines reached logcat only, and a log of a start that needed "Try again" did not say why
+     * (2026-12-13). They are kept here and written with the run's first facts ([logStartFacts]).
+     */
+    private val startNotes = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    private fun startNote(line: String) {
+        startNotes += line
+        MachlatorJni.nativeLogLine(line)
+    }
+
     /** Sensor value in degrees C (sysfs reports millidegrees on Qualcomm, degrees on some sensors). */
     /**
      * Once per run, into the runtime log: the launcher's game file check that let this start through, and how the
@@ -352,6 +363,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      * the system keeps the reason (ApplicationExitInfo), so the next run's log says which it was.
      */
     private fun logStartFacts() {
+        while (true) MachlatorJni.nativeLogLine("Before the game started: " + (startNotes.poll() ?: break))
         try {
             val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
             val me = android.os.Process.myPid()
@@ -1136,10 +1148,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             controlsView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
+        root.addView(
+            controlsView.pointerView,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.LEFT),
+        )
         gyroAim = GyroAim(this) { yaw, pitch, dt -> controlsView.gyro(yaw, pitch, dt) }
         applyPadSettings()
         controlsView.onGearTap = { openSettings() }
         controlsView.onSwitchLayout = { switchLayout() }
+        controlsView.onPointerMode = { switchPointerMode() }
         // The keyboard button: the Android keyboard types into the game's focused text field. It opens over the game
         // (ADJUST_NOTHING: the surface keeps its size, the game is not resized or paused).
         textInput = GameTextInput(this)
@@ -1318,6 +1335,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (controlsView.profile !== controls.selected) controlsView.profile = controls.selected
         controlsView.active = true
         controlsView.lookSens = live.lookSens
+        controlsView.pointerMouse = live.pointerMouse
+        controlsView.pointerSpeed = live.pointerSpeed
         // A real controller replaces the on-screen controls; only the gear stays, and it always fades out then.
         controlsView.controlsEnabled = live.padEnabled && !physicalConnected
         val hideMs = live.padAutoHideSec * 1000L
@@ -1349,6 +1368,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         ControlStore.save(this, controls)
         applyPadSettings()
         Toast.makeText(this, tr("Layout: ${p.name}", "Раскладка: ${p.name}", "Розкладка: ${p.name}"), Toast.LENGTH_SHORT).show()
+    }
+
+    /** The touch / mouse button of the on-screen controls: what a finger does while the game's cursor is free. */
+    private fun switchPointerMode() {
+        live.pointerMouse = !live.pointerMouse
+        live.save(this)
+        applyPadSettings()
+        Toast.makeText(this, if (live.pointerMouse) tr("Mouse: the finger steers the pointer", "Мышь: палец ведёт стрелку", "Миша: палець веде стрілку")
+            else tr("Touch: the cursor is under the finger", "Тач: курсор под пальцем", "Тач: курсор під пальцем"), Toast.LENGTH_SHORT).show()
     }
 
     private fun openSettings() {
@@ -1491,6 +1519,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val displayHz = (display?.refreshRate ?: 60f).let { if (it >= 24f && it <= 480f) it else 60f }
         sentDisplayHz = displayHz  // the start value goes through nativeRunGame; changes through checkDisplayRate
         MachlatorJni.nativeSetFpsLimit(if (psoWarmupOnly) 0 else live.fpsLimit)
+        // The fastest mode the game's window asks for (updatePreferredDisplayMode), not what the launcher's screen ran at.
+        val panelHz = display?.let { d ->
+            d.supportedModes.filter { it.physicalWidth == d.mode.physicalWidth && it.physicalHeight == d.mode.physicalHeight }
+                .maxOfOrNull { it.refreshRate }
+        } ?: displayHz
+        MachlatorJni.nativeSetGameScreenRate(live.toldScreenHz(panelHz))
         MachlatorJni.nativeSetThermalGuard(!psoWarmupOnly && live.thermalGuard)
         MachlatorJni.nativeSetCompileMode(live.compileMode)
         MachlatorJni.nativeSetLowLatency(!psoWarmupOnly && live.lowLatency)
@@ -1607,7 +1641,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 profileId,
                 appBundle,
                 exePath,
-                GameLibrary.current?.id ?: "",
+                GameLibrary.current?.bundleId ?: "",
             )
             // The runtime is gone once nativeRunGame returned (it saved the pipeline cache and flushed the log
             // itself): nothing native may be called from here on.
@@ -1811,6 +1845,16 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // The host's log next to the game's: machlator_<time>.log -> steam_host_<time>.log.
         val hostLog = File(logPath).takeIf { logPath.isNotEmpty() }?.let { File(it.parentFile, it.name.replace("machlator_", "steam_host_")).path }
         val t0 = SystemClock.elapsedRealtime()
+        // A host that runs but has lost its sign-in. Seen 2026-12-13 (The Long Dark): the launcher's own Steam session
+        // had taken the host's place ten minutes earlier (SteamSession.loginId), Valve's client did not sign in again
+        // by itself, and the wait below ran its whole minute before "Try again" started the host anew. No game uses
+        // the host at this point (this is the game's process, before the runtime starts): it is started anew at once.
+        if (SteamHost.alive(this) && SteamHost.status(this)["state"] == "reconnecting") {
+            startNote("Steam: the host runs but has lost its sign-in (state reconnecting): started anew")
+            SteamHost.stop(this)
+            val until = SystemClock.elapsedRealtime() + 5000
+            while (SteamHost.alive(this) && SystemClock.elapsedRealtime() < until) Thread.sleep(200)
+        }
         while (true) {
             steamSkipped = false
             val cannot = SteamHost.start(this, app, hostLog)
@@ -1823,7 +1867,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
             if (steamSkipped) {
-                MachlatorJni.nativeLogLine("Steam: skipped on the start screen, the game starts offline")
+                startNote("Steam: skipped on the start screen after ${(SystemClock.elapsedRealtime() - t0) / 1000} s " +
+                    "(host state ${SteamHost.status(this)["state"] ?: "none"}), the game starts offline")
                 return true
             }
             if (failed == null) {
@@ -1833,14 +1878,17 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     val held = SteamHost.holdForGame(this) {
                         MachlatorJni.nativeLogLine("Steam host process is gone while the game runs: Valve's client in the game ends the game on this")
                     }
-                    MachlatorJni.nativeLogLine(if (held) "Steam host held at the game's own priority"
+                    startNote(if (held) "Steam host held at the game's own priority"
                         else "Steam host could not be held at the game's priority: the system may end it when memory runs short")
-                    MachlatorJni.nativeLogLine("Steam: signed in in ${(SystemClock.elapsedRealtime() - t0) / 1000} s, the game starts with Steam")
+                    startNote("Steam: signed in in ${(SystemClock.elapsedRealtime() - t0) / 1000} s, the game starts with Steam")
                     return true
                 }
             }
             val why = failed ?: tr("The Steam client is not downloaded.", "Клиент Steam не скачан.", "Клієнт Steam не завантажено.")
-            MachlatorJni.nativeLogLine("Steam: not signed in: $why")
+            val st = SteamHost.status(this)
+            startNote("Steam: not signed in after ${(SystemClock.elapsedRealtime() - t0) / 1000} s: host " +
+                "${if (SteamHost.alive(this)) "running" else "not running"}, state ${st["state"] ?: "none"}" +
+                "${st["detail"]?.let { " ($it)" } ?: ""}; shown to the player: $why")
             // "Try again" only where it can help: not for a missing client or a missing sign-in (the launcher's job).
             val choices = buildList {
                 if (cannot == null) add(tr("Try again", "Повторить", "Повторити") to StoreAnswer.RETRY)
@@ -1870,6 +1918,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             android.system.Os.setenv("Steam3Master", SteamHost.MASTER, true)
             android.system.Os.setenv("SteamClientService", SteamHost.SERVICE, true)
             android.system.Os.setenv("STEAM_SSL_CERT_FILE", File(SteamRuntime.root(this), "home/cacert.pem").path, true)
+            // The add-ons the launcher installed with this game: Valve's client on the phone installed nothing and
+            // says "not installed" for each (steam_bridge.cpp; The Long Dark offered to download WINTERMUTE).
+            val addOns = SteamStore.installedAddOnIds(this, appId)
+            android.system.Os.setenv("MACHLATOR_STEAM_DLC", addOns.joinToString(","), true)
+            startNote("Steam: add-ons of app $appId the launcher installed: ${addOns.joinToString().ifEmpty { "none" }}")
         }.onFailure { android.util.Log.w("MLR_STEAM", "steam env: $it") }
     }
 

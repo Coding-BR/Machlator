@@ -1,8 +1,7 @@
 # Third-party notices
 
 Machlator's own code is under the MIT licence (`LICENSE`). This file lists third-party code that is part of the
-repository or the APK, its licence, and where it is used. It also lists projects that were only studied as
-references and contributed no code.
+repository or the APK, its licence, and where it is used.
 
 The APK contains the LSFG frame-generation engine, which is under the GPL-3.0. The APK as a whole is therefore
 distributed under the terms of the GPL-3.0 (`GPL-3.0.txt` below); the licences of the other components allow that.
@@ -15,7 +14,7 @@ The APK carries these texts under `assets/licenses/`:
 |---|---|
 | `LICENSE.txt` | `LICENSE` |
 | `THIRD_PARTY_NOTICES.md` | this file |
-| `GPL-3.0.txt` | `runtime/third_party/lsfg/LICENSE.bannerlator` |
+| `GPL-3.0.txt` | `runtime/third_party/lsfg/LICENSE` |
 | `DXVK-zlib.txt` | `runtime/third_party/dxbc/LICENSE.md` |
 | `AMD-FidelityFX-MIT.txt` | `runtime/third_party/fsr3/LICENSE.txt` |
 | `Kotlin-Apache-2.0.txt`, `Kotlin-NOTICE.txt` | `license/LICENSE.txt` and `license/NOTICE.txt` of the Kotlin compiler used for the build |
@@ -23,13 +22,14 @@ The APK carries these texts under `assets/licenses/`:
 
 Not part of this project, and never in the repository or the APK: the files of any game, the `Lossless.dll` of
 Lossless Scaling, Valve's Steam client, and any GPU driver the user installs. The user supplies these (the Steam
-client is downloaded on the phone from Valve's servers).
+client is downloaded on the phone from Valve's servers). There is no Apple code either: the Metal, MetalFX, Objective-C
+runtime and Darwin interfaces that the runtime provides are written from scratch.
 
 ## Summary
 
 | Component | Licence | Where | In the APK |
 |---|---|---|---|
-| LSFG frame-generation engine (from Bannerlator) | GPL-3.0 | `runtime/third_party/lsfg/` | yes, as the separate `libmlr_lsfg.so` |
+| LSFG frame-generation engine | GPL-3.0 | `runtime/third_party/lsfg/` | yes, as the separate `libmlr_lsfg.so` |
 | DXVK DXBC → SPIR-V translator 2.6.2 | zlib | `runtime/third_party/dxbc/` | yes, inside `libmlr_lsfg.so` |
 | Khronos SPIR-V headers (`spirv.hpp`, `GLSL.std.450.h`) | Khronos (MIT-style) | `runtime/third_party/dxbc/include/spirv/thirdparty/` | compiled in |
 | AMD FidelityFX Super Resolution 1 (EASU, RCAS) | MIT | `runtime/graphics/metal/shaders/mtlfx_rcas.comp`, `fsr1_easu.frag`, `fsr1_rcas.frag` | yes, as SPIR-V inside `libmachlator.so` |
@@ -39,9 +39,8 @@ client is downloaded on the phone from Valve's servers).
 | Libraries of the launcher's Steam client: JavaSteam and what it needs at run time (see below) | MIT, BSD, Apache-2.0 | downloaded from Maven Central by `tools/steam_libs.py`; not in the repository | yes, in `classes.dex`; zstd-jni also as `libzstd-jni-*.so` |
 | LLVM libc++ / libc++abi (Android NDK) | Apache-2.0 WITH LLVM-exception | statically linked | yes, in every `.so` |
 | CyPort (Thijs2004/CyPort) | MIT | reference and specification; see below | no code |
-| libadrenotools, liblinkernsbypass | BSD-2-Clause | technique reference only | no code |
+| [libadrenotools](https://github.com/bylaws/libadrenotools), [liblinkernsbypass](https://github.com/bylaws/liblinkernsbypass) | BSD-2-Clause | the loader of custom Vulkan drivers (`runtime/graphics/vulkan/vk_driver_loader.cpp`) follows their method and takes their driver packages (a `.zip` with `meta.json`) | no code: an implementation of our own |
 | Mesa BPTC tables (BC6H / BC7 partitions, anchors, modes) | MIT | `runtime/graphics/metal/shaders/bcn_decode_tables.glsl` | yes, as SPIR-V inside `libmachlator.so` |
-| Mesa (Turnip, ir3) | MIT | reference only | no code |
 
 ---
 
@@ -50,10 +49,10 @@ client is downloaded on the phone from Valve's servers).
 - Where: `runtime/third_party/lsfg/`. It is built into its own library, `libmlr_lsfg.so`. The runtime (`libmachlator.so`)
   does not link against it. It loads the library with `dlopen` only when the user has chosen a `Lossless.dll`, and
   talks to it only through the C functions in `lsfg_bridge.h`.
-- Origin: ported from Bannerlator (<https://github.com/The412Banner/bannerlator>, GPL-3.0,
-  `app/src/main/cpp/winlator/lsfg`). Bannerlator credits, among others, Winlator, lsfg-vk, WinNative and the Eden
-  emulator. `runtime/third_party/README.md` lists the changes made here.
-- Licence: GNU General Public License, version 3. The full text is in `runtime/third_party/lsfg/LICENSE.bannerlator`,
+- Origin: taken from Bannerlator (<https://github.com/The412Banner/bannerlator>, GPL-3.0,
+  `app/src/main/cpp/winlator/lsfg`), which ported it from WinNative; the port is credited to Camille LaVey / the Eden
+  Emulator Project and follows lsfg-vk. `runtime/third_party/README.md` lists the changes made here.
+- Licence: GNU General Public License, version 3. The full text is in `runtime/third_party/lsfg/LICENSE`,
   and in the APK as `assets/licenses/GPL-3.0.txt`.
 - Source: the complete source of `libmlr_lsfg.so`, and the build script that produces it (`tools/build_apk.py`,
   `build_lsfg`), are in this repository.
@@ -318,9 +317,7 @@ THE SOFTWARE.
 
 ---
 
-## Projects used as references (no code copied)
-
-### CyPort: MIT
+## CyPort: MIT
 
 CyPort (<https://github.com/Thijs2004/CyPort>) runs the macOS build of Cyberpunk 2077 on iOS. CyPort-Android is a
 separate project for Android. It reuses none of CyPort's iOS code (Swift launcher, UIKit, direct Metal). It does use
@@ -357,38 +354,3 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
-
-### libadrenotools and liblinkernsbypass: BSD-2-Clause
-
-<https://github.com/bylaws/libadrenotools> and <https://github.com/bylaws/liblinkernsbypass>. The custom Vulkan driver
-loader (`runtime/graphics/vulkan/vk_driver_loader.cpp`, `vk_driver_hook.cpp`, `vk_unique_dlopen.hpp`) uses the same
-technique: load a driver package from the app's storage past the linker namespace, and hook its dependencies. It is an
-independent implementation. The driver package format it accepts (a `.zip` with `meta.json`) is the adrenotools
-format.
-
-### Mesa: MIT
-
-<https://gitlab.freedesktop.org/mesa/mesa>. The source of the Turnip Vulkan driver and the ir3 shader compiler was read
-to explain driver behaviour and to name the `TU_DEBUG`, `TU_AUTOTUNE_ALGO` and `IR3_SHADER_DEBUG` options the
-launcher offers. Apart from the BPTC tables listed above, no Mesa code is in this repository. Turnip drivers are
-installed by the user. The split of large indexed draws on Adreno 830 (`runtime/graphics/metal/indexed_draw_split.hpp`)
-follows the idea of a Turnip fix for Mesa issue 17166 (chunks of 6144 indices with a wait between them); it is written
-from scratch against Vulkan, no Mesa code was copied. For Mali, the Panfrost / PanVK compiler was run on a PC (as an
-offline shader compiler, under `work/`, outside the APK) to read shader statistics, and Mesa's ASTC decoder was used
-there to check the BC → ASTC encoder (`runtime/graphics/metal/shaders/astc_encode.glsl`, written from the ASTC
-specification; its tables are generated by `tools/gen_astc_tables.py`).
-
-### WinlatorMali (via Bannerlator): MIT
-
-<https://github.com/The412Banner/Bannerlator> carries `mali_counters.cpp` from WinlatorMali (MIT). Machlator's Mali
-hardware counter reader (`runtime/graphics/vulkan/mali_counters.cpp`) follows its approach: open `/dev/mali0`, accept
-only CSF GPUs, set up the kbase hardware counter reader, take the GPU active cycles from the front-end block and the
-clock from two kbase time-info readings. The ioctl layouts come from the Arm kbase uapi headers. It is an independent
-implementation; no code was copied.
-
-### Others
-
-- Bannerlator's environment-variable editor (`EnvVarsEditor.kt`) is the source of the "Bannerlator preset" and of the
-  two old-Turnip `TU_DEBUG` flags listed in the launcher (`noconform`, `deck_emu`). These are flag names only.
-- The Metal, MetalFX, Objective-C runtime and Darwin interfaces that the runtime provides are written from scratch,
-  following what the game binary actually imports (`tools/macho_inspect.py`). No Apple code is in this repository.

@@ -108,8 +108,22 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
 4. Tap the game, then **Start**. The first start compiles a large number of shaders and can take several minutes. Later
    starts reuse the cache.
 
+**Three APKs, one app.** Releases after 0.3.58 also carry the same build under two other package names:
+
+| File | Package name | Name on the phone |
+|---|---|---|
+| `Machlator-<version>.apk` | `com.K1rAQu.Machlator` | Machlator |
+| `Machlator-<version>-ludashi.apk` | `com.ludashi.benchmark` | Machlator LD |
+| `Machlator-<version>-pubg.apk` | `com.tencent.ig` | Machlator PG |
+
+Some phones lift their performance limits for apps they know by name, and these two borrow the names of the Ludashi
+benchmark and PUBG Mobile for that. Whether it changes anything depends on the phone's firmware: if the normal APK runs
+well, take that one. Only the package name is borrowed; the APKs are signed with Machlator's key and contain nothing of
+those apps. Each installs as a separate app with its own library, settings and saves, and none can be installed while
+the real app of that name is on the phone.
+
 **Updating:** since 0.3.18 the launcher can do it: **Settings → Version and updates** checks this repository's latest
-release, downloads the APK, verifies it and hands it to Android to install. Or install the new APK over the old one by
+release, downloads the APK of the same package name, verifies it and hands it to Android to install. Or install the new APK over the old one by
 hand. Your games, saves and settings stay. Every release is signed with
 the same key; if Android refuses to update (a build from somewhere else), back up your saves before uninstalling.
 
@@ -134,7 +148,8 @@ Never attach game files.
 
 The APK is built with `python tools/build_apk.py` (or `build.bat` / `build.sh`). It needs Python 3.9+; the JDK, the
 Kotlin compiler and the Android SDK / NDK are found on the machine or downloaded into `.deps/`. Every build increases
-`versionCode` / `versionName`. The result is `work/Machlator.apk`.
+`versionCode` / `versionName`. The result is `work/Machlator.apk`; `--ludashi` and `--pubg` also build the two variants
+under other package names.
 
 ## Credits
 
@@ -159,7 +174,7 @@ texts.
 ## Disclaimer
 
 Machlator is an unofficial fan project. It is not affiliated with, endorsed by, or supported by Apple, Valve, Epic
-Games, GOG, Qualcomm, AMD, Google, or the developers and publishers of any game. Game titles, *Steam*, *Epic Games*,
+Games, GOG, Qualcomm, AMD, Google, Ludashi, Tencent, KRAFTON, or the developers and publishers of any game. Game titles, *Steam*, *Epic Games*,
 *GOG*, *Metal*, *macOS* and *Apple silicon* are trademarks of their respective owners.
 
 - Machlator contains **no game code or assets**. It is meant for people who own their games and want to play them on

@@ -886,8 +886,10 @@ class LibraryActivity : Activity() {
             return
         }
 
-        // A game being deleted shows as its deletion's card, not as itself.
-        val sorted: List<Any> = (games.filter { it.id !in removing } + pending)
+        // A game being deleted shows as its deletion's card, not as itself. A further program of a game (The Long
+        // Dark's episodes beside the survival game) has no tile unless the player asked for it in the game's details.
+        val parts = GameLibrary.hiddenParts(this, games)
+        val sorted: List<Any> = (games.filter { it.id !in removing && it.id !in parts } + pending)
             .sortedBy { (if (it is GameEntry) it.name else (it as Pending).name).lowercase() }
         val widthDp = (contentWidth() / resources.displayMetrics.density).toInt()
         if (asList) {
@@ -945,7 +947,7 @@ class LibraryActivity : Activity() {
                 addView(LinearLayout(this@LibraryActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     addView(ui.ghost(tr("Add to library", "Добавить в библиотеку", "Додати до бібліотеки")) {
-                        for (b in l.bundles) GameLibrary.add(applicationContext, b)
+                        for (b in l.bundles) GameLibrary.add(applicationContext, b, beside = l.bundles.map { it.appDir })
                         Toast.makeText(this@LibraryActivity, tr("${l.name} is back in the library.", "${l.name} снова в библиотеке.",
                             "${l.name} знову в бібліотеці."),
                             Toast.LENGTH_SHORT).show()
@@ -1142,10 +1144,16 @@ class LibraryActivity : Activity() {
     }
 
     private fun showDetails(e: GameEntry) {
+        // The game's further programs (bundles under it in the same installation): named here, with their tiles on
+        // the player's word.
+        val partIds = GameLibrary.partsOf(games).filterValues { it == e.id }.keys
+        val partNames = games.filter { it.id in partIds }
+            .map { GameLibrary.bundleLabel(it.appDir, it.installDir).ifEmpty { it.name } }.sorted()
+        val partsShown = GameLibrary.showsParts(this, e.id)
         fun text(cache: String): String = listOf(
             tr("Status", "Статус", "Статус") to (verdictLong(e) + if (e.problem.isNotEmpty()) "\n${e.shownProblem()}" else ""),
             tr("Profile", "Профиль", "Профіль") to e.profileId.ifEmpty { tr("none", "нет", "немає") },
-            "Bundle id" to e.id,
+            "Bundle id" to e.bundleId,
             tr("Version", "Версия", "Версія") to e.version.ifEmpty { "?" },
             tr("Engine", "Движок", "Рушій") to e.engine.ifEmpty { tr("not recognised", "не определён", "не визначено") },
             tr("Store", "Магазин", "Магазин") to e.store.ifEmpty { tr("not recognised", "не определён", "не визначено") },
@@ -1156,6 +1164,13 @@ class LibraryActivity : Activity() {
         ).plus(if (e.isNet) listOf(tr("Runs from a PC", "Запускается с ПК", "Запускається з ПК") to
             ((NetHosts.find(this, e.netHost)?.let { "${it.name} (${it.addr})" } ?: e.netHost) +
                 "\n" + e.netRoot + (if (e.netBase.isEmpty()) "" else "/" + e.netBase))) else emptyList())
+            .plus(if (partNames.isEmpty()) emptyList() else listOf(
+                tr("Other programs of this game", "Другие программы этой игры", "Інші програми цієї гри") to
+                    (partNames.joinToString(", ") + "\n" + if (partsShown) tr("Each has a tile of its own in the library.",
+                        "У каждой своя плитка в библиотеке.", "Кожна має власну плитку в бібліотеці.")
+                    else tr("The game starts them from its own menu, so they have no tiles in the library.",
+                        "Игра запускает их из своего меню, поэтому отдельных плиток в библиотеке у них нет.",
+                        "Гра запускає їх зі свого меню, тому окремих плиток у бібліотеці вони не мають."))))
             .plus(tr("Machlator's data for this game", "Данные Machlator для этой игры", "Дані Machlator для цієї гри") to cache)
             .joinToString("\n\n") { (k, v) -> "$k\n$v" }
 
@@ -1170,6 +1185,15 @@ class LibraryActivity : Activity() {
             .setTitle(e.name)
             .setView(ScrollView(this).apply { addView(body) })
             .setPositiveButton("OK", null)
+            .apply {
+                if (partNames.isNotEmpty()) {
+                    setNeutralButton(if (partsShown) tr("Hide their tiles", "Скрыть их плитки", "Сховати їхні плитки")
+                        else tr("Show their tiles", "Показать их плитки", "Показати їхні плитки")) { _, _ ->
+                        GameLibrary.setShowsParts(this@LibraryActivity, e.id, !partsShown)
+                        libraryChanged()
+                    }
+                }
+            }
             .show()
         // Settings and caches of this game in the app's storage (thousands of shader files: summed off the UI thread).
         Thread {
@@ -1338,8 +1362,9 @@ class LibraryActivity : Activity() {
                 .show()
             return
         }
-        // One bundle id once (the same game copied twice in the folder: the first copy found).
-        val bundles = found.distinctBy { it.bundleId }
+        // Every bundle found, also two with one bundle id: they may be two games (The Long Dark and its Episode 5 build;
+        // up to 0.3.58 only the first was offered). The list below shows each one's folder, for a second copy of a game.
+        val bundles = found
         if (bundles.size == 1) {
             addBundles(bundles)
             return
@@ -1352,15 +1377,17 @@ class LibraryActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle(tr("Found ${bundles.size} games", "Найдено игр: ${bundles.size}", "Знайдено ігор: ${bundles.size}"))
             .setMultiChoiceItems(labels, checked) { _, i, on -> checked[i] = on }
-            .setPositiveButton(tr("Add", "Добавить", "Додати")) { _, _ -> addBundles(bundles.filterIndexed { i, _ -> checked[i] }) }
+            .setPositiveButton(tr("Add", "Добавить", "Додати")) { _, _ -> addBundles(bundles.filterIndexed { i, _ -> checked[i] }, bundles) }
             .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
             .show()
     }
 
-    private fun addBundles(bundles: List<MacBundle>) {
+    /** [together]: every bundle found in the folder the player chose; those are not each other's replacement. */
+    private fun addBundles(bundles: List<MacBundle>, together: List<MacBundle> = bundles) {
         if (bundles.isEmpty()) return
         Thread {
-            val added = bundles.map { GameLibrary.add(applicationContext, it) }
+            val beside = together.map { it.appDir }
+            val added = bundles.map { GameLibrary.add(applicationContext, it, beside = beside) }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 games = GameLibrary.load(this)

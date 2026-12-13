@@ -134,7 +134,7 @@ object MachlatorJni {
         // The game's .app folder and its executable (Contents/MacOS/<CFBundleExecutable>), as the library found them.
         appBundleDir: String,
         exePath: String,
-        // CFBundleIdentifier of the game (the library entry's id).
+        // CFBundleIdentifier of the game (GameEntry.bundleId; the entry's key may carry a tag after it).
         bundleId: String,
     ): Int
 
@@ -202,7 +202,14 @@ object MachlatorJni {
      * The old-code-path A/B switches and the one-off experiments were retired on 2026-12-08 (their bits are free
      * but not reused); DEBUG_FLAGS_KNOWN masks a saved value to what the Debug tab still offers.
      */
+    const val EXP_OLD_THREAD_PLACEMENT = 0x1000  // threads on cores and clocks as before 0.3.72
+    const val EXP_OLD_WAKES = 0x2000  // a semaphore signal wakes every sleeper itself, as before 0.3.72
     const val EXP_NO_UBO_CBUFFERS = 0x4000  // Qualcomm driver: constant buffers by address, no push-descriptor UBOs
+    const val EXP_FREE_DISPLAY_LINK = 0x8000  // CVDisplayLink ticks from its own timer, not on the screen's refreshes
+    const val EXP_UNCACHED_BUFFERS = 0x1000000  // Shared / Managed MTLBuffers in write-combined memory
+    const val EXP_RELAXED_MATH = 0x2000000  // 16-bit float maths in every pixel shader where the runtime allows it
+    const val EXP_CPU_PROFILE = 0x8000000  // which functions the CPU time goes to ("CPU profile" log lines)
+    const val EXP_APPLE_DRAW_ORDER = 0x100000  // Unity: no sorting near to far, as on an Apple GPU (as before 0.3.75)
     const val EXP_RAM_8GB = 0x200000  // behave like an 8 GB phone (GPU memory balloon + 8 GB budgets)
     const val EXP_SYNC_FULL_BLIT = 0x400000  // full barrier after every blit / copy and at render pass begin
     const val EXP_ZERO_NEW_TEXTURES = 0x800000  // every new color texture cleared to zero
@@ -213,7 +220,9 @@ object MachlatorJni {
     const val EXP_CPU_COUNT_SHIFT = 16 // 4 bits: CPU count told to the game, 0 = the system's
     const val EXP_CPU_COUNT_MASK = 0xF shl EXP_CPU_COUNT_SHIFT
     const val DEBUG_FLAGS_KNOWN = EXP_RAM_8GB or EXP_SYNC_FULL_BLIT or EXP_ZERO_NEW_TEXTURES or EXP_BARRIERS_ALL or
-        EXP_ROBUST_BUFFER or EXP_DRAW_BOUNDS or EXP_RT_GPU_FAMILY or EXP_CPU_COUNT_MASK or EXP_NO_UBO_CBUFFERS
+        EXP_ROBUST_BUFFER or EXP_DRAW_BOUNDS or EXP_RT_GPU_FAMILY or EXP_CPU_COUNT_MASK or EXP_NO_UBO_CBUFFERS or
+        EXP_FREE_DISPLAY_LINK or EXP_OLD_THREAD_PLACEMENT or EXP_OLD_WAKES or EXP_UNCACHED_BUFFERS or
+        EXP_RELAXED_MATH or EXP_CPU_PROFILE or EXP_APPLE_DRAW_ORDER
 
     @JvmStatic
     external fun nativeGetPerfStats(outStats: LongArray)
@@ -248,6 +257,17 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeMouseMoveTo(nx: Float, ny: Float)
 
+    /**
+     * The mouse mode's pointer at a point of the game picture (0..1, origin top-left) and how far the mouse itself went
+     * ([dnx], [dny]: parts of the picture, + = right / down): at an edge the pointer stays and the mouse goes on.
+     */
+    @JvmStatic
+    external fun nativeMousePointer(nx: Float, ny: Float, dnx: Float, dny: Float)
+
+    /** Where the game itself put the free cursor since the last call (float bits: x high, y low), -1 = it did not. */
+    @JvmStatic
+    external fun nativeTakeCursorWarp(): Long
+
     // button: 0 left, 1 right, 2 middle.
     @JvmStatic
     external fun nativeMouseButton(button: Int, down: Boolean)
@@ -265,6 +285,10 @@ object MachlatorJni {
     // 0 = unknown yet, 1 = cursor free (menus), 2 = cursor locked by the game (gameplay).
     @JvmStatic
     external fun nativeGetCursorMode(): Int
+
+    /** The game hid the system pointer (it draws its own cursor, or wants none). */
+    @JvmStatic
+    external fun nativeIsCursorHidden(): Boolean
 
     /** The game's swapchain is HDR10 at the moment (the game turned HDR on and the platform accepted it). */
     @JvmStatic
@@ -366,6 +390,11 @@ object MachlatorJni {
     // Frame rate limit of the game: 0 = off, otherwise frames per second (5..240). May be called before the game starts.
     @JvmStatic
     external fun nativeSetFpsLimit(fps: Int)
+
+    /** The refresh rate the game is told its screen has ([LiveSettings.toldScreenHz]); before [nativeRunGame]. */
+    @JvmStatic
+    external fun nativeSetGameScreenRate(hz: Float)
+
     /** Thermal guard (game settings, on by default); the marker machlator_no_thermal_guard turns it off as well. */
     external fun nativeSetThermalGuard(on: Boolean)
     /** Shader compiling: 0 fast, 1 balanced, 2 quiet (LiveSettings.compileMode); before nativeRunGame. */

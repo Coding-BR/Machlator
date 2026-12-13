@@ -590,6 +590,31 @@ object SteamStore {
         prefs(ctx).edit().putString("choice_${game.appId}", choice.language + "|" + choice.addOns.joinToString(",") { it.appId.toString() }).apply()
     }
 
+    /**
+     * An installation of [appId] is done: the add-ons it holds are kept ([ids]: those whose depots were downloaded,
+     * [StoreDownload.Plan.addOnIds]), with the owned add-ons that have no files of their own (part of the game's files,
+     * installed with it). A game started with Steam is told this list ([installedAddOnIds]).
+     */
+    fun noteInstalledAddOns(ctx: Context, appId: String, ids: List<String>) {
+        val id = appId.toIntOrNull() ?: return
+        val game = games.firstOrNull { it.appId == id }
+        val inGame = if (game == null) emptyList() else addOnsOf(game).filter { it.second == 0L }.map { it.first.appId.toString() }
+        val all = (ids + inGame).distinct()
+        prefs(ctx).edit().putString("installed_addons_$id", all.joinToString(",")).apply()
+        log("install: add-ons of $appId on the phone: ${all.joinToString().ifEmpty { "none" }} (${ids.size} downloaded, ${inGame.size} in the game's own files)")
+    }
+
+    /**
+     * The add-ons of [appId] the launcher installed: what the last installation kept; for a game installed before
+     * 0.3.62, the add-ons the player chose for it (their download was that installation). Read in the game's process.
+     */
+    fun installedAddOnIds(ctx: Context, appId: Int): List<Int> {
+        val p = ctx.getSharedPreferences("machlator_steam", Context.MODE_PRIVATE)
+        val kept = p.getString("installed_addons_$appId", null)
+        val text = kept ?: p.getString("choice_$appId", null)?.split('|')?.getOrNull(1).orEmpty()
+        return text.split(',').mapNotNull { it.trim().toIntOrNull() }.filter { it > 0 }.distinct()
+    }
+
     /** The owned add-ons of [game], each with what it adds to a download (0: its content is part of the game). */
     fun addOnsOf(game: SteamSession.Game): List<Pair<SteamSession.Game, Long>> {
         return addOns.filter { it.parent == game.appId }.map { it to SteamDownload.addOnBytes(game, it) }

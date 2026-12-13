@@ -87,7 +87,7 @@ def main() -> int:
     if shell("echo connected").strip() != "connected":
         print("No phone answers adb.")
         return 3
-    running = shell("ps -A -o NAME | grep -E 'ludashi|machlator'")
+    running = shell("ps -A -o NAME | grep -E 'ludashi|machlator|tencent.ig'")
     if ":game" in running:
         print("The game is running on the phone: close it first (a hung GPU job would stall it).")
         return 3

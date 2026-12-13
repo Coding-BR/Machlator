@@ -907,6 +907,32 @@ int darwin_dup2(int from, int to) {
     return r;
 }
 
+// In the child's part of a fork (fork_in_place.hpp) a close or dup2 is the child arranging its own descriptors before
+// exec; here they are the game's, and stay as they are. The tail calls keep the caller's address for the functions
+// that report it.
+int close_unless_fork_child(int fd) {
+    if (in_fork_child()) return 0;
+    [[clang::musttail]] return darwin_close(fd);
+}
+int dup2_unless_fork_child(int from, int to) {
+    if (in_fork_child()) return to;
+    [[clang::musttail]] return darwin_dup2(from, to);
+}
+// A read the child's part would wait in: only the parent's part could write the bytes, and it runs after the child's.
+// Mono's child waits this way for "the parent has noted my pid" and goes on to exec whatever the read returns.
+bool fork_child_would_wait(int fd) {
+    if (!in_fork_child()) return false;
+    pollfd p{fd, POLLIN, 0};
+    if (::poll(&p, 1, 0) != 0) return false;  // bytes, end of file, or not a descriptor: read() answers
+    MLR_LOGI("MLR_CRT", "read(fd %d) in the child's part of fork would wait for the parent, which runs after it: end of "
+             "file", fd);
+    return true;
+}
+ssize_t read_unless_fork_child_waits(int fd, void* buf, size_t n) {
+    if (fork_child_would_wait(fd)) return 0;
+    [[clang::musttail]] return darwin_read(fd, buf, n);
+}
+
 FILE* darwin_fdopen(int fd, const char* mode) {
     if (!vfs::ensure_fd(fd)) {
         errno = EIO;
@@ -1576,8 +1602,10 @@ void register_darwin_symbols(
 #else
     reg("_open", &darwin_open);
 #endif
-    reg("_close", &darwin_close);
-    reg("_read", &darwin_read);
+    // In the child's part of a fork (fork_in_place.hpp) a close or dup2 is the child arranging its own descriptors
+    // before exec; here they are the game's, and stay. The tail calls keep the caller's address for darwin_close.
+    reg("_close", &close_unless_fork_child);
+    reg("_read", &read_unless_fork_child_waits);
     reg("_write", &darwin_write);
     reg("_pread", &darwin_pread);
     reg("_pwrite", &darwin_pwrite);
@@ -1614,6 +1642,12 @@ void register_darwin_symbols(
     // Logged: Unreal sets its working directory to its Binaries/Mac folder and then opens "../../../<Project>/..."
     // relative to it (Frostpunk 2 log 195939: the relative Paks folder was not found).
     reg("_chdir", +[](const char* path) -> int {
+        if (in_fork_child()) {
+            // The child of a fork choosing the folder of the program it is about to exec: the game stays where it is.
+            MLR_LOGI("MLR_FS", "chdir('%s') in the child's part of fork: accepted, the game's own folder is not changed",
+                     path ? path : "<null>");
+            return 0;
+        }
         const int rc = errno_synced<&chdir, Fails::kMinusOne>(path);
         const int e = errno;
         char cwd[512];
@@ -1662,7 +1696,7 @@ void register_darwin_symbols(
         }
         return r;
     });
-    reg("_dup2", &darwin_dup2);
+    reg("_dup2", &dup2_unless_fork_child);
 
     // Stdio
     reg("_fopen", &darwin_fopen);
@@ -1810,6 +1844,7 @@ void register_darwin_symbols(
     reg("_localeconv", &localeconv);
     reg("_abort", &std::abort);
     reg("_exit", +[](int code) {
+        end_fork_child_on_exit("exit", code);  // the child's part of a fork ends here, the process does not
         MLR_LOGW("MLR_CRT", "Guest called exit(%d) from %p", code, __builtin_return_address(0));
         {
             // Who decided to quit: the frame-pointer chain above the call (return addresses as the game's own
@@ -1848,6 +1883,7 @@ void register_darwin_symbols(
     });
     // _exit(code): ends the process at once, without atexit handlers or stdio flushing (Control imports it).
     reg("__exit", +[](int code) {
+        end_fork_child_on_exit("_exit", code);
         MLR_LOGW("MLR_CRT", "Guest called _exit(%d) from %p", code, __builtin_return_address(0));
         if (code == 173) {
             MLR_LOGI("MLR_CRT", "_exit(173): Mac App Store receipt check bypassed (DRM-free). The game continues");

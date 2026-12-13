@@ -399,6 +399,7 @@ class ControlElement(
         RADIAL,                                        // Kind.WHEEL: the ring's sectors are the element's steps
         HIDE_CONTROLS,                                 // hides every control but the service buttons, and shows them again
         SWITCH_LAYOUT,                                 // the next layout of the game
+        POINTER_MODE,                                  // a free cursor: under the finger (touch), or a pointer the finger steers (mouse)
     }
 
     enum class Shape { CIRCLE, ROUNDED, SQUARE, PILL }
@@ -442,9 +443,10 @@ class ControlElement(
 
     val toggle: Boolean get() = press == Press.TOGGLE
 
-    /** A service button: the gear, the keyboard, hide, the next layout. Tapped, never held; drawn small and quiet. */
+    /** A service button: the gear, the keyboard, hide, the next layout, touch / mouse. Tapped, never held; drawn small and quiet. */
     val isService: Boolean
-        get() = bind == Bind.SETTINGS || bind == Bind.KEYBOARD || bind == Bind.HIDE_CONTROLS || bind == Bind.SWITCH_LAYOUT
+        get() = bind == Bind.SETTINGS || bind == Bind.KEYBOARD || bind == Bind.HIDE_CONTROLS || bind == Bind.SWITCH_LAYOUT ||
+            bind == Bind.POINTER_MODE
 
     /** The two buttons every layout keeps (ControlProfile.ensureGear). */
     val isFixed: Boolean get() = bind == Bind.SETTINGS || bind == Bind.KEYBOARD
@@ -899,9 +901,9 @@ object ControlTemplates {
             list += MINIMAL to tr("Minimal: stick, camera, six buttons", "Минимальный: стик, камера, шесть кнопок",
                 "Мінімальний: стік, камера, шість кнопок")
         } else {
-            list += RTS to tr("Strategy: all keys always on screen, finger is the cursor",
-                "Стратегия: все клавиши всегда на экране, палец — курсор",
-                "Стратегія: усі клавіші завжди на екрані, палець — курсор")
+            list += RTS to tr("Strategy: all keys always on screen, touch / mouse button",
+                "Стратегия: все клавиши всегда на экране, кнопка «тач / мышь»",
+                "Стратегія: усі клавіші завжди на екрані, кнопка «тач / миша»")
             list += FPS to tr("FPS: the shooter layout, every control shown in menus too",
                 "FPS: как «Шутер», но все кнопки видны и в меню",
                 "FPS: як «Шутер», але всі кнопки видно і в меню")
@@ -946,6 +948,9 @@ object ControlTemplates {
 
     fun switchButton(): ControlElement = service("switch", ControlElement.Bind.SWITCH_LAYOUT, -18f, 5.5f)
 
+    /** Touch / mouse: what a finger does while the game's cursor is free (LiveSettings.pointerMouse). */
+    fun pointerButton(): ControlElement = service("pointer", ControlElement.Bind.POINTER_MODE, 54f, 6.5f)
+
     private fun services(type: ControlProfile.Type): List<ControlElement> = listOf(hideButton(type), keyboardButton(type), gear(type))
 
     // ---- pieces ----
@@ -988,7 +993,7 @@ object ControlTemplates {
         ControlElement.Bind.MACRO -> tr("Macro", "Макрос", "Макрос")
         ControlElement.Bind.RADIAL -> tr("Wheel", "Колесо", "Колесо")
         ControlElement.Bind.SETTINGS, ControlElement.Bind.KEYBOARD, ControlElement.Bind.HIDE_CONTROLS,
-        ControlElement.Bind.SWITCH_LAYOUT -> ""
+        ControlElement.Bind.SWITCH_LAYOUT, ControlElement.Bind.POINTER_MODE -> ""
     }
 
     fun mouseButtonName(button: Int): String = when (button) {
@@ -1113,8 +1118,9 @@ object ControlTemplates {
 
     /**
      * A strategy game (Civilization VI, RTS): every control is shown in menus and on the map alike (mode BOTH), the
-     * finger is the cursor (a tap clicks), the arrows pan the map, the wheel zooms, and the keys such games use most
-     * sit along the edges: number keys and Tab at the top, Shift / Ctrl / Space / Enter / Backspace at the bottom.
+     * finger is the cursor (a tap clicks) or steers a mouse pointer (the button under Esc switches), the arrows pan the
+     * map, the wheel zooms, and the keys such games use most sit along the edges: number keys and Tab at the top,
+     * Shift / Ctrl / Space / Enter / Backspace at the bottom.
      */
     private fun rts(): List<ControlElement> = listOf(
         arrowsStick("pan").apply { mode = BOTH; label = tr("Map", "Карта", "Карта") },
@@ -1136,6 +1142,7 @@ object ControlTemplates {
         key("enter", MacKeys.ENTER, "Enter", 0.5f, 1f, 7f, -6f, 6f, 3.6f, PILL, color = ControlColors.ACCENT, mode = BOTH),
         key("backspace", MacKeys.BACKSPACE, "⌫", 0.5f, 1f, 21f, -6f, 6f, 3.6f, PILL, mode = BOTH),
         key("esc", MacKeys.ESCAPE, "Esc", 1f, 0f, -10f, 6.5f, 6f, 3.6f, PILL, mode = BOTH),
+        pointerButton().apply { ax = 1f; dx = -10f; dy = 16f },
     ) + services(KM)
 
     /**

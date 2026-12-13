@@ -286,6 +286,13 @@ void add_virtual_dir_entry(const std::string& dir_suffix, const std::string& nam
 using DlsymOverrideFn = void* (*)(const char* symbol);
 void set_dlsym_override(const std::string& image_basename, DlsymOverrideFn fn);
 
+// dlsym on the library with this file name passes through `fn`: it gets the symbol's C name (without '_') and the
+// address the library itself has for it (null: none), and returns what the caller gets; `real` back leaves the answer
+// as it is. For a function of a loaded library that needs a word of the runtime's own (steam_bridge.cpp: which
+// add-ons the launcher installed). Before the game starts; one hook per library.
+using DlsymHookFn = void* (*)(const char* symbol, void* real);
+void set_dlsym_hook(const std::string& image_basename, DlsymHookFn fn);
+
 // File I/O journal (darwin_errno_fs.cpp): failed and short reads of the game's files, and the files it opened last.
 // write_file_io_report: one summary line ("File reads: N failed, M short in K file(s)"); with `details` (a crash on
 // the game's own check) also the last read problems, the files opened last and a conclusion. Async-signal-tolerant:

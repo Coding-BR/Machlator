@@ -33,6 +33,10 @@ bool set_mac_address(const std::string& text);
 // so a game that refuses to start without Steam can run offline. Before the game starts.
 void set_steam_drm_free(bool on);
 
+// Launcher Debug switch "Free-running frame timer": CVDisplayLink ticks from a timer of its own again, as before
+// 0.3.69, instead of on the panel's refreshes (vsync_pacer.hpp). Before the game starts.
+void set_free_display_link(bool on);
+
 // Version-0 run loop sources of this runtime's CFRunLoop, for host code (iokit_hid.cpp): `perform(info)` runs on the
 // thread of every run loop the source is scheduled on (`mode`: a CFString, nullptr = default mode) after a signal.
 // The source is returned +1 and holds `info` unretained.

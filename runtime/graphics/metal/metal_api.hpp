@@ -71,6 +71,10 @@ bool present_unlocked_requested();  // the last set_present_unlocked value (the 
 // read at every present.
 void set_present_upscaler(uint32_t mode, float sharpness);
 
+// Called after every present of the game with the number of frames presented so far, on the presenting thread and with
+// no lock held. For what an engine module checks once a frame (at most four; more are refused).
+void add_present_observer(void (*fn)(uint64_t frame));
+
 // Shader bring-up diagnostics. Must be set before register_metal_framework().
 struct MetalDebugOptions {
     // Directory for shader dumps (empty = no dumps). Vertex/fragment functions used in a
@@ -211,10 +215,6 @@ struct MetalDebugOptions {
     // DIAGNOSTIC (marker file machlator_slot_quarantine [N], 0.1.75, texture garbage in Lies of P / Stray): a bindless
     // texture slot the GPU is done with is given to a new texture only N presents later (0 = at once, as before).
     uint32_t slot_quarantine = 0;
-    // DIAGNOSTICS (launcher Debug, 0.1.76, texture garbage hunt): every sampler reads only the largest mip; every cube
-    // texture reads a black fallback cube.
-    bool top_mip_only = false;
-    bool black_cubes = false;
     // DIAGNOSTIC (marker file machlator_no_depth_clamp, 0.1.195, black strands over trees on Turnip only):
     // setDepthClipMode:Clamp is ignored and geometry outside the depth range is clipped, as on Qualcomm's driver
     // (it has no dynamic depth clamp). Pipelines stay the same (the state is still dynamic, only its value is off).
@@ -261,6 +261,11 @@ struct MetalDebugOptions {
     // CPU reader inside the runtime maps it on demand (VkContext::map_lazily). true = mapped host-visible memory, zeroed
     // by memset below 1 MiB, -contents returns the mapping, as up to 0.1.226. Applies to buffers created afterwards.
     bool legacy_private_mapped = false;
+    // A/B (launcher Debug "Buffers in uncached memory", 0.3.72): Shared / Managed MTLBuffers with the default CPU cache
+    // mode go to write-combined memory, as up to 0.1.127, not to cached memory the GPU reads through the CPU's caches
+    // (IO-coherent). Unity and others keep all their meshes in such buffers: whether the snooping costs vertex fetch
+    // speed shows in the "GPU top" lines (ms against verts of the depth-only passes). Buffers created afterwards.
+    bool uncached_buffers = false;
 };
 void set_debug_options(const MetalDebugOptions& opts);
 

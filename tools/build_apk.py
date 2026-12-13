@@ -29,8 +29,14 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_DIR = ROOT / "android-app"
 WORK = ROOT / "work" / "apk_build"
 OUT_APK = ROOT / "work" / "Machlator.apk"
-# The same build under a benchmark app's package name (--ludashi), installable next to the main one.
-OUT_APK_LUDASHI = ROOT / "work" / "Machlator-ludashi.apk"
+# The same build under the package name of an app that phone firmwares know and give full performance to (--ludashi,
+# --pubg), installable next to the main one: tag -> (package, launcher label, suffix of its icons, output file). The
+# launcher's own update looks for the same packages (AppRelease.VARIANTS): a release carries them as
+# "Machlator-<version>-<tag>.apk".
+VARIANTS = {
+    "ludashi": ("com.ludashi.benchmark", "Machlator LD", "ld", ROOT / "work" / "Machlator-ludashi.apk"),
+    "pubg": ("com.tencent.ig", "Machlator PG", "pg", ROOT / "work" / "Machlator-pubg.apk"),
+}
 # Object files and dependency lists survive between builds (WORK is wiped every time): only translation units whose
 # source, headers or flags changed are compiled again.
 OBJ_CACHE = ROOT / "work" / "obj_cache"
@@ -52,7 +58,7 @@ RES_DIR = APP_DIR / "src" / "main" / "res"
 LICENSE_FILES = [
     (ROOT / "LICENSE", "LICENSE.txt"),
     (ROOT / "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
-    (ROOT / "runtime" / "third_party" / "lsfg" / "LICENSE.bannerlator", "GPL-3.0.txt"),
+    (ROOT / "runtime" / "third_party" / "lsfg" / "LICENSE", "GPL-3.0.txt"),
     (ROOT / "runtime" / "third_party" / "dxbc" / "LICENSE.md", "DXVK-zlib.txt"),
     (ROOT / "runtime" / "third_party" / "fsr3" / "LICENSE.txt", "AMD-FidelityFX-MIT.txt"),
 ]
@@ -283,9 +289,9 @@ def package_apk(tag: str, package: str, label: str | None, out_apk: Path, base_p
                 version_name: str, native_libs: list[Path], keystore: Path) -> None:
     """aapt2 link + dex + native libraries + zipalign + sign for one variant of the APK.
 
-    A variant under another package name (the "ludashi" build) is the same code: aapt2 --rename-manifest-package
-    changes the application id and keeps the class names (com.K1rAQu.Machlator.*, which the JNI symbols are named
-    after). Two installed apps cannot declare the same provider authority, so the manifest copy of such a variant
+    A variant under another package name (VARIANTS) is the same code: aapt2 --rename-manifest-package changes the
+    application id and keeps the class names (com.K1rAQu.Machlator.*, which the JNI symbols are named after) and the
+    resources' package. Two installed apps cannot declare the same provider authority, so the manifest copy of such a variant
     gets "<package>.logs" and "<package>.saves" (LogFileProvider and SavesDocumentsProvider build the same strings
     from Context.packageName).
     """
@@ -303,9 +309,10 @@ def package_apk(tag: str, package: str, label: str | None, out_apk: Path, base_p
                               flags=re.S)
             if n != 1:
                 raise SystemExit(f"android:label of <application> not found in {MANIFEST}")
-        text, n_icon = re.subn(r'android:icon="@mipmap/ic_launcher"', 'android:icon="@mipmap/ic_launcher_ld"', text)
+        icon = VARIANTS[tag][2]
+        text, n_icon = re.subn(r'android:icon="@mipmap/ic_launcher"', f'android:icon="@mipmap/ic_launcher_{icon}"', text)
         text, n_round = re.subn(r'android:roundIcon="@mipmap/ic_launcher_round"',
-                                'android:roundIcon="@mipmap/ic_launcher_ld_round"', text)
+                                f'android:roundIcon="@mipmap/ic_launcher_{icon}_round"', text)
         if n_icon != 1 or n_round != 1:
             raise SystemExit(f"expected android:icon and android:roundIcon in {MANIFEST}")
         manifest = WORK / f"AndroidManifest.{tag}.xml"
@@ -389,8 +396,8 @@ def install_variants(variants: list[tuple[str, str, str | None, Path]], base_pac
         print(f"\n== Installing [{tag}] {package} on {serial} ==")
         run([ADB, "-s", serial, "install", "-r", str(out_apk)])
     tags = {tag: package for tag, package, _l, _o in variants}
-    # "auto": the benchmark-named build when it was built (it is the one the test run is for), else the main one.
-    target = ("ludashi" if "ludashi" in tags else "main") if launch == "auto" else launch
+    # "auto": the renamed build when one was built (it is the one the test run is for), else the main one.
+    target = next((t for t in VARIANTS if t in tags), "main") if launch == "auto" else launch
     if target in tags:
         # The activity class keeps its original package under a renamed application id.
         run([ADB, "-s", serial, "shell", "am", "start", "-n", f"{tags[target]}/{base_package}.LibraryActivity"])
@@ -407,13 +414,12 @@ def main() -> int:
                         help="Answer 'y' to sdkmanager's Android SDK licence questions (only if you accept them)")
     parser.add_argument("--install", action="store_true",
                         help="Install the built APK(s) via adb when a phone is connected, then start the launcher")
-    parser.add_argument("--launch", choices=["auto", "main", "ludashi", "none"], default="auto",
-                        help="Which variant --install starts afterwards (auto: ludashi when built, else main)")
-    parser.add_argument("--ludashi", action="store_true",
-                        help="Also build the same APK under a benchmark app's package name (see --ludashi-package): "
-                             "some vendor firmwares give full performance to known benchmark packages")
-    parser.add_argument("--ludashi-package", default="com.ludashi.benchmark",
-                        help="Package name of the second variant (default: com.ludashi.benchmark)")
+    parser.add_argument("--launch", choices=["auto", "main", *VARIANTS, "none"], default="auto",
+                        help="Which variant --install starts afterwards (auto: a renamed one when built, else main)")
+    for tag, (package, label, _icon, _out) in VARIANTS.items():
+        parser.add_argument(f"--{tag}", action="store_true",
+                            help=f"Also build the same APK under the package name {package} (\"{label}\"): some vendor "
+                                 "firmwares give full performance to packages they know")
     parser.add_argument("--clean", action="store_true", help="Drop the object cache: recompile every source")
     parser.add_argument("--core-only", action="store_true",
                         help="Check that the core builds without any game profile: compile and link the sources of "
@@ -664,8 +670,8 @@ def main() -> int:
     base_package = manifest_package()
     # (tag, package, launcher label, output file)
     variants = [("main", base_package, None, OUT_APK)]
-    if args.ludashi:
-        variants.append(("ludashi", args.ludashi_package, "Machlator LD", OUT_APK_LUDASHI))
+    variants += [(tag, package, label, out) for tag, (package, label, _icon, out) in VARIANTS.items()
+                 if getattr(args, tag)]
     for tag, package, label, out_apk in variants:
         package_apk(tag, package, label, out_apk, base_package, version_code, version_name, native_libs, keystore)
     store_version(version_code, version_name)

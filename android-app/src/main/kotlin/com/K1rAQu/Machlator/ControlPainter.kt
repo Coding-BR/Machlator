@@ -46,9 +46,22 @@ class ControlPainter {
     private val path = Path()
     private var am = 1f  // the opacity of the control being drawn
 
-    private companion object {
-        const val GLASS = 0xFF0C0E13.toInt()
-        const val WHITE = 0xFFFFFFFF.toInt()
+    companion object {
+        private const val GLASS = 0xFF0C0E13.toInt()
+        private const val WHITE = 0xFFFFFFFF.toInt()
+
+        /** The arrow of a mouse pointer: its tip at ([x], [y]), [h] tall. */
+        fun pointerPath(p: Path, x: Float, y: Float, h: Float) {
+            p.reset()
+            p.moveTo(x, y)
+            p.lineTo(x, y + h * 0.86f)
+            p.lineTo(x + h * 0.20f, y + h * 0.68f)
+            p.lineTo(x + h * 0.33f, y + h)
+            p.lineTo(x + h * 0.47f, y + h * 0.94f)
+            p.lineTo(x + h * 0.34f, y + h * 0.63f)
+            p.lineTo(x + h * 0.60f, y + h * 0.61f)
+            p.close()
+        }
     }
 
     private fun c(color: Int, alpha: Int): Int = Ui.alpha(color, (alpha * am).toInt().coerceIn(0, 255))
@@ -277,6 +290,7 @@ class ControlPainter {
             ControlElement.Bind.KEYBOARD -> drawKeyboard(canvas, it)
             ControlElement.Bind.HIDE_CONTROLS -> drawEye(canvas, it, active)
             ControlElement.Bind.SWITCH_LAYOUT -> drawLayers(canvas, it)
+            ControlElement.Bind.POINTER_MODE -> drawPointer(canvas, it, active)
             else -> drawGear(canvas, it)
         }
     }
@@ -332,6 +346,14 @@ class ControlPainter {
         canvas.drawPath(path, stroke)
         canvas.drawCircle(c.cx, c.cy, w * 0.28f, fill)
         if (hidden) canvas.drawLine(c.cx - w * 0.8f, c.cy + w * 0.8f, c.cx + w * 0.8f, c.cy - w * 0.8f, stroke)
+    }
+
+    /** Touch / mouse: the mouse pointer, filled while the finger steers one. */
+    private fun drawPointer(canvas: Canvas, c: ControlsEngine.Item, mouse: Boolean) {
+        val h = min(c.hw, c.hh) * 1.25f
+        pointerPath(path, c.cx - h * 0.28f, c.cy - h * 0.5f, h)
+        if (mouse) canvas.drawPath(path, fill)
+        canvas.drawPath(path, stroke)
     }
 
     /** The next layout: two sheets, one behind the other. */

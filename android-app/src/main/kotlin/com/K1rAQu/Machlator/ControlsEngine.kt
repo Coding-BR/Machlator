@@ -19,11 +19,16 @@ interface ControlSink {
     fun mouseMove(dx: Float, dy: Float)
     /** The cursor to a point of the game picture, 0..1 from its top left. */
     fun mouseMoveTo(nx: Float, ny: Float)
+    /**
+     * The mouse mode's pointer at a point of the game picture, and how far the mouse itself went in parts of the picture:
+     * at an edge the pointer stays and the mouse goes on, so a game that turns its camera by the motion keeps turning.
+     */
+    fun mousePointer(nx: Float, ny: Float, dnx: Float, dny: Float)
     fun mouseScroll(dx: Float, dy: Float)
     fun pad(buttons: Int, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float)
     /** A control took a press: the light vibration, when the player has it on. */
     fun haptic()
-    /** A service button was tapped: SETTINGS, KEYBOARD or SWITCH_LAYOUT (hiding the controls is the engine's own). */
+    /** A service button was tapped: SETTINGS, KEYBOARD, SWITCH_LAYOUT or POINTER_MODE (hiding the controls is the engine's own). */
     fun service(bind: ControlElement.Bind)
 }
 
@@ -38,6 +43,15 @@ object ControlMath {
         val t = ((len - d) / (1f - d)).coerceIn(0f, 1f)
         val e = curvePct.coerceIn(50, 300) / 100f
         return if (e == 1f) t else t.toDouble().pow(e.toDouble()).toFloat()
+    }
+
+    /**
+     * The mouse mode: how far the pointer goes for a finger's way at [speed] (short sides of the screen per second).
+     * A slow finger is exact (a little less than its own way), a quick one crosses the screen in one swipe.
+     */
+    fun pointerGain(speed: Float): Float {
+        val t = ((speed - 0.3f) / 2.2f).coerceIn(0f, 1f)
+        return 0.85f + 1.65f * t
     }
 
     /** The sector (0 = up, clockwise) of [n] that the offset (dx right, dy down) points into. */
@@ -120,6 +134,18 @@ class ControlsEngine(private val sink: ControlSink) {
         const val GYRO_POINTS_PER_RAD = 900f
         const val GYRO_FULL_RATE = 2.4f
         const val GYRO_NOISE = 0.012f
+        /** The mouse mode: a touch no longer than this that stays within [TAP_SLOP_UNITS] is a click. */
+        const val TAP_MS = 250L
+        const val TAP_SLOP_UNITS = 2f
+        /** The mouse mode: the pointer starts to move when the finger has gone this far, units. */
+        const val STEER_SLOP_UNITS = 0.7f
+        /** The mouse mode: a touch this soon after a click, near it, holds the button: double click, or drag. */
+        const val DRAG_AGAIN_MS = 220L
+        const val DRAG_AGAIN_UNITS = 15f
+        /** The mouse mode: a second finger down for no longer than this is a right click. */
+        const val PAIR_TAP_MS = 300L
+        /** How long the button of a click is down: a game that asks once a frame sees it. */
+        const val CLICK_MS = 40
         const val GYRO_OFF = 0
         const val GYRO_MARKED = 1
         const val GYRO_ALWAYS = 2
@@ -149,6 +175,8 @@ class ControlsEngine(private val sink: ControlSink) {
         internal var lastY = 0f
         internal var aiming = false
         internal var pressedAt = 0L
+        /** How the press now held lets go (a tap-on / tap-off mouse button is a plain one under the mouse mode's pointer). */
+        internal var pressAs = ControlElement.Press.HOLD
         internal val held = ArrayList<ControlAction>()
         internal val dirs = BooleanArray(4)
         internal var edgeHeld: ControlAction? = null
@@ -193,8 +221,28 @@ class ControlsEngine(private val sink: ControlSink) {
     /** The player hid the controls with the hide button: only the service buttons are drawn and take touches. */
     var hidden = false
         private set
-    /** A keyboard-and-mouse layout while the game's cursor is free: a finger is the cursor. */
+    /** A keyboard-and-mouse layout while the game's cursor is free: a finger is the cursor, or steers the pointer ([pointerMouse]). */
     var menuMode = true
+    /**
+     * What a finger does with a free cursor. Off (touch): the cursor is under the finger, a tap clicks there. On
+     * (mouse): the pointer stays on screen and a finger steers it from anywhere, as on a laptop's trackpad: a tap
+     * clicks at the pointer, a tap and a touch right after it hold the button (drag), a tap with a second finger is
+     * the right button, two fingers turn the wheel. The layout's own mouse buttons work at the pointer too, and a
+     * finger that slides while it holds one drags.
+     */
+    var pointerMouse = false
+        set(v) {
+            if (field == v) return
+            reset()
+            field = v
+        }
+    /** The mouse mode: the pointer's speed, percent (LiveSettings.pointerSpeed). */
+    var pointerSpeed = 100
+    /** The mouse mode: where the pointer is in the game picture, 0..1 from its top left. */
+    var pointerX = 0.5f
+        private set
+    var pointerY = 0.5f
+        private set
     /** Look sensitivity, percent (LiveSettings.lookSens). */
     var lookSens = 100
     var gyroMode = GYRO_OFF
@@ -205,6 +253,12 @@ class ControlsEngine(private val sink: ControlSink) {
     var toGame: ((Float, Float) -> Pair<Float, Float>)? = null
 
     val isKbm: Boolean get() = profile?.type == ControlProfile.Type.KBM
+
+    /** The mouse mode is at work: the pointer is on screen and fingers steer it. */
+    val steering: Boolean get() = pointerMouse && isKbm && menuMode
+
+    /** A mouse button is held now (the pointer shows it). */
+    val mouseHeld: Boolean get() = mouseRefs.isNotEmpty()
 
     /** The shift layer is on: buttons that have an alternative send it (and show its name). */
     val layerOn: Boolean
@@ -301,6 +355,11 @@ class ControlsEngine(private val sink: ControlSink) {
         if (it.isService) return true
         if (hidden) return false
         if (!isKbm) return true
+        if (steering) {
+            // The pointer needs the layout's mouse buttons in menus too; its right button replaces "the next tap is one".
+            if (it.el.bind == ControlElement.Bind.MOUSE_BUTTON) return true
+            if (it.el.bind == ControlElement.Bind.RIGHT_CLICK_NEXT && items.any(::isRightButton)) return false
+        }
         return when (it.el.mode) {
             ControlElement.Mode.BOTH -> true
             ControlElement.Mode.GAME -> !menuMode
@@ -308,10 +367,13 @@ class ControlsEngine(private val sink: ControlSink) {
         }
     }
 
-    /** Drawn as active: touched, latched, a turbo or macro at work, an armed right click. */
+    private fun isRightButton(it: Item): Boolean = it.el.bind == ControlElement.Bind.MOUSE_BUTTON && it.el.codes.firstOrNull() == 1
+
+    /** Drawn as active: touched, latched, a turbo or macro at work, an armed right click, the mouse mode's switch. */
     fun active(it: Item): Boolean =
         it.pressed || it.latched || it.running || (it.el.bind == ControlElement.Bind.RIGHT_CLICK_NEXT && rmbArmed) ||
-            (it.el.bind == ControlElement.Bind.HIDE_CONTROLS && hidden)
+            (it.el.bind == ControlElement.Bind.HIDE_CONTROLS && hidden) ||
+            (it.el.bind == ControlElement.Bind.POINTER_MODE && pointerMouse)
 
     // ---------------------------------------------------------------- output, counted
 
@@ -456,6 +518,16 @@ class ControlsEngine(private val sink: ControlSink) {
         else -> ControlElement.Look.MOUSE
     }
 
+    /** Mouse movement in look points; while the mouse mode steers a pointer, the pointer makes it. */
+    private fun mouseBy(dx: Float, dy: Float) {
+        if (!steering) {
+            sink.mouseMove(dx, dy)
+            return
+        }
+        val k = min(width, height) / LOOK_POINTS_PER_SHORT_SIDE
+        movePointer(dx * k, dy * k)
+    }
+
     private fun lookScale(): Float = LOOK_POINTS_PER_SHORT_SIDE / min(width, height).coerceAtLeast(1f) * lookSens / 100f
 
     /** A finger of [e] moved by ([dxPx], [dyPx]): turn the camera with what the control looks through. */
@@ -473,7 +545,7 @@ class ControlsEngine(private val sink: ControlSink) {
                 swipes[1].accX += dx
                 swipes[1].accY += dy
             }
-            else -> sink.mouseMove(dx, dy)
+            else -> mouseBy(dx, dy)
         }
     }
 
@@ -587,7 +659,11 @@ class ControlsEngine(private val sink: ControlSink) {
     }
 
     private fun pressHeld(b: Item) {
-        when (b.el.press) {
+        // A button that aims in gameplay (tap on / tap off) is an ordinary mouse button under the pointer, unless the
+        // player put it in menus as well and so means it.
+        b.pressAs = if (steering && b.el.press == ControlElement.Press.TOGGLE && b.el.bind == ControlElement.Bind.MOUSE_BUTTON &&
+            b.el.mode == ControlElement.Mode.GAME && !b.latched) ControlElement.Press.HOLD else b.el.press
+        when (b.pressAs) {
             ControlElement.Press.HOLD, ControlElement.Press.TURBO -> engage(b)
             ControlElement.Press.TOGGLE -> {
                 b.latched = !b.latched
@@ -619,27 +695,61 @@ class ControlsEngine(private val sink: ControlSink) {
         }
         when (e.bind) {
             ControlElement.Bind.RIGHT_CLICK_NEXT, ControlElement.Bind.LAYER -> {}
-            ControlElement.Bind.MACRO -> if (e.chord && e.press != ControlElement.Press.TOGGLE) disengage(b)
-            else -> if (e.press != ControlElement.Press.TOGGLE) disengage(b)
+            ControlElement.Bind.MACRO -> if (e.chord && b.pressAs != ControlElement.Press.TOGGLE) disengage(b)
+            else -> if (b.pressAs != ControlElement.Press.TOGGLE) disengage(b)
         }
     }
 
     /** Everything the game controls hold is let go; the service buttons and the free screen are left alone. */
     private fun releaseGameControls() {
-        for (it in items) {
-            if (it.isService) continue
-            if (it.isStick) {
-                if (it.pointer >= 0 || it.nx != 0f || it.ny != 0f) releaseStick(it)
-            } else {
-                disengage(it)
-                it.pointer = -1
-                it.pressed = false
-                it.latched = false
-                it.sector = -1
-            }
-        }
+        for (it in items) if (!it.isService) letGo(it)
         stopMacros()
         padDirty = true
+        flushPad()
+    }
+
+    private fun letGo(it: Item) {
+        if (it.isStick) {
+            if (it.pointer >= 0 || it.nx != 0f || it.ny != 0f) releaseStick(it)
+            return
+        }
+        disengage(it)
+        it.pointer = -1
+        it.pressed = false
+        it.latched = false
+        it.sector = -1
+    }
+
+    /**
+     * The game locked its cursor or let it go. In the touch mode everything held is released: the finger means
+     * something else now. The mouse mode keeps what is still on screen held and the finger steering: a game that locks
+     * the cursor while a button turns its map would see the button go up otherwise, and unlock it again.
+     */
+    fun changeMode(menu: Boolean) {
+        if (menu == menuMode) return
+        if (!pointerMouse || !isKbm) {
+            reset()
+            menuMode = menu
+            return
+        }
+        menuMode = menu
+        for (it in items) if (!it.isService && !shown(it)) letGo(it)
+        rmbArmed = false
+        if (menu) {
+            if (lookPointer >= 0) {
+                steerFrom(lookPointer, lookX, lookY)
+                lookPointer = -1
+            }
+            sendPointer()
+        } else {
+            if (steerPointer >= 0) {
+                lookPointer = steerPointer
+                lookX = steerX
+                lookY = steerY
+            }
+            steerPointer = -1
+            pairPointer = -1
+        }
         flushPad()
     }
 
@@ -693,6 +803,222 @@ class ControlsEngine(private val sink: ControlSink) {
         cursorShownUntil = now + 1500L
     }
 
+    // ---------------------------------------------------------------- the mouse mode: a finger steers the pointer
+
+    private var steerPointer = -1
+    private var steerDownAt = 0L
+    private var steerDownX = 0f
+    private var steerDownY = 0f
+    private var steerX = 0f              // the finger's last place
+    private var steerY = 0f
+    private var steerFromX = 0f          // where the pointer was when the finger came: a click lands there
+    private var steerFromY = 0f
+    private var steerMoving = false      // out of the first units, the pointer follows
+    private var steerNoTap = false       // moved too far, or took part in something else: lifting it is no click
+    private var steerButton = -1         // the mouse button this finger holds (a touch right after a click), -1 = none
+    private var steerAt = 0L
+    private var steerWay = 0f
+    private var steerSpeed = 0f
+    private var clickAt = 0L             // the last click of the finger and its place on the glass
+    private var clickX = 0f
+    private var clickY = 0f
+    private var pairPointer = -1         // the second finger: wheel, or the right button when it only taps
+    private var pairDownAt = 0L
+    private var pairDownX = 0f
+    private var pairDownY = 0f
+    private var pairX = 0f
+    private var pairY = 0f
+    private var pairBaseX = 0f           // where the first finger was when the second came
+    private var pairBaseY = 0f
+    private var pairNoTap = false
+
+    /** A pixel of the view as a part of the game picture. */
+    private fun pictureScale(): Pair<Float, Float> {
+        val w = width.coerceAtLeast(1f)
+        val h = height.coerceAtLeast(1f)
+        val f = toGame ?: return (1f / w) to (1f / h)
+        val a = f(0f, 0f)
+        val b = f(w, h)
+        return ((b.first - a.first) / w) to ((b.second - a.second) / h)
+    }
+
+    /** Where the pointer is on the view. */
+    fun pointerOnView(): Pair<Float, Float> {
+        val f = toGame ?: return (pointerX * width) to (pointerY * height)
+        val a = f(0f, 0f)
+        val (kx, ky) = pictureScale()
+        if (kx <= 0f || ky <= 0f) return (pointerX * width) to (pointerY * height)
+        return ((pointerX - a.first) / kx) to ((pointerY - a.second) / ky)
+    }
+
+    private fun sendPointer() = sink.mousePointer(pointerX, pointerY, 0f, 0f)
+
+    /**
+     * Moves the pointer by view pixels. It stops at the picture's edges, the mouse does not: the game gets the whole
+     * motion, as on a Mac, where a camera goes on turning with the pointer pushed against the screen's edge.
+     */
+    private fun movePointer(dxPx: Float, dyPx: Float) {
+        val (kx, ky) = pictureScale()
+        val dx = dxPx * kx
+        val dy = dyPx * ky
+        if (dx == 0f && dy == 0f) return
+        pointerX = (pointerX + dx).coerceIn(0f, 1f)
+        pointerY = (pointerY + dy).coerceIn(0f, 1f)
+        sink.mousePointer(pointerX, pointerY, dx, dy)
+    }
+
+    /** The game put its cursor somewhere itself (0..1 of the picture): the pointer goes on from there. */
+    fun pointerWarped(nx: Float, ny: Float) {
+        if (!steering) return
+        pointerX = nx.coerceIn(0f, 1f)
+        pointerY = ny.coerceIn(0f, 1f)
+        steerFromX = pointerX
+        steerFromY = pointerY
+    }
+
+    /** A finger went ([dx], [dy]) pixels: the pointer follows at its speed, further for a quick finger. */
+    private fun steer(dx: Float, dy: Float, now: Long) {
+        steerWay += hypot(dx, dy)
+        if (now > steerAt) {
+            val v = steerWay / min(width, height).coerceAtLeast(1f) / ((now - steerAt) / 1000f)
+            steerSpeed += (v - steerSpeed) * 0.5f
+            steerWay = 0f
+            steerAt = now
+        }
+        val k = ControlMath.pointerGain(steerSpeed) * pointerSpeed / 100f
+        movePointer(dx * k, dy * k)
+    }
+
+    private fun steerRestart(now: Long) {
+        steerAt = now
+        steerWay = 0f
+        steerSpeed = 0f
+    }
+
+    /** A finger that was doing something else steers from here on; lifting it is no click. */
+    private fun steerFrom(id: Int, x: Float, y: Float) {
+        steerPointer = id
+        steerDownX = x
+        steerDownY = y
+        steerX = x
+        steerY = y
+        steerMoving = false
+        steerNoTap = true
+    }
+
+    private fun steerDown(id: Int, x: Float, y: Float, now: Long) {
+        if (steerPointer >= 0) {
+            // The second finger. Not while the first one drags: a thumb that brushes the screen must not let go of it.
+            if (pairPointer >= 0 || steerButton >= 0) return
+            pairPointer = id
+            pairDownAt = now
+            pairDownX = x
+            pairDownY = y
+            pairX = x
+            pairY = y
+            pairBaseX = steerX
+            pairBaseY = steerY
+            pairNoTap = false
+            scrollAccum = 0f
+            steerNoTap = true
+            return
+        }
+        steerFrom(id, x, y)
+        steerNoTap = false
+        steerDownAt = now
+        steerFromX = pointerX
+        steerFromY = pointerY
+        steerRestart(now)
+        val again = clickAt != 0L && now - clickAt <= DRAG_AGAIN_MS && hypot(x - clickX, y - clickY) <= DRAG_AGAIN_UNITS * unit
+        clickAt = 0L
+        if (again) {
+            // Right after a click: the button is down for as long as the finger is (a double click, or a drag).
+            steerButton = 0
+            sendPointer()
+            hold(ControlAction.mouse(0), true)
+            sink.haptic()
+        }
+    }
+
+    private fun steerMove(id: Int, x: Float, y: Float, now: Long) {
+        if (pairPointer >= 0) {
+            if (id == pairPointer) {
+                if (hypot(x - pairDownX, y - pairDownY) > TAP_SLOP_UNITS * unit) pairNoTap = true
+                scrollBy(y - pairY)
+                pairX = x
+                pairY = y
+            } else {
+                if (hypot(x - pairBaseX, y - pairBaseY) > TAP_SLOP_UNITS * unit) pairNoTap = true
+                steerX = x
+                steerY = y
+            }
+            return
+        }
+        if (id != steerPointer) return
+        val way = hypot(x - steerDownX, y - steerDownY)
+        if (way > TAP_SLOP_UNITS * unit) steerNoTap = true
+        if (!steerMoving) {
+            if (way <= STEER_SLOP_UNITS * unit) {
+                steerX = x
+                steerY = y
+                return
+            }
+            steerMoving = true
+            steerRestart(now)
+        }
+        steer(x - steerX, y - steerY, now)
+        steerX = x
+        steerY = y
+    }
+
+    private fun releaseSteerButton() {
+        if (steerButton >= 0) hold(ControlAction.mouse(steerButton), false)
+        steerButton = -1
+    }
+
+    private fun steerUp(id: Int, now: Long, cancelled: Boolean) {
+        if (pairPointer >= 0) {
+            if (!cancelled && !pairNoTap && now - pairDownAt <= PAIR_TAP_MS) {
+                sendPointer()
+                tap(ControlAction.mouse(1), CLICK_MS, now)
+                sink.haptic()
+            }
+            // The finger that stays steers on.
+            if (id == steerPointer) steerFrom(pairPointer, pairX, pairY) else steerFrom(steerPointer, steerX, steerY)
+            pairPointer = -1
+            return
+        }
+        steerPointer = -1
+        val short = !cancelled && !steerNoTap && now - steerDownAt <= TAP_MS
+        if (steerButton >= 0) {
+            releaseSteerButton()
+        } else if (short) {
+            // The finger may have trembled: the click lands where the pointer was when it came.
+            pointerX = steerFromX
+            pointerY = steerFromY
+            sendPointer()
+            tap(ControlAction.mouse(if (rmbArmed) 1 else 0), CLICK_MS, now)
+            rmbArmed = false
+            sink.haptic()
+        }
+        if (short) {
+            clickAt = now
+            clickX = steerDownX
+            clickY = steerDownY
+        }
+    }
+
+    /** Fingers down = content down = wheel up; one notch per 4 % of the short side. */
+    private fun scrollBy(dy: Float) {
+        scrollAccum += dy
+        val step = 4f * unit
+        while (abs(scrollAccum) >= step) {
+            val dir = if (scrollAccum > 0f) 1f else -1f
+            sink.mouseScroll(0f, dir)
+            scrollAccum -= dir * step
+        }
+    }
+
     // ---------------------------------------------------------------- touches
 
     fun pointerDown(id: Int, x: Float, y: Float, now: Long) {
@@ -723,7 +1049,10 @@ class ControlsEngine(private val sink: ControlSink) {
                 grabStick(it, id, x, y)
                 return
             }
-            items.lastOrNull { it.isTouchpad && shown(it) && it.pointer < 0 && it.hit(x, y, 0f) }?.let {
+            items.lastOrNull {
+                it.isTouchpad && shown(it) && it.pointer < 0 && it.hit(x, y, 0f) &&
+                    !(steering && lookTarget(it.el) == ControlElement.Look.MOUSE)  // the whole screen is the trackpad then
+            }?.let {
                 it.pointer = id
                 it.pressed = true
                 it.lastX = x
@@ -739,6 +1068,10 @@ class ControlsEngine(private val sink: ControlSink) {
                 lookX = x
                 lookY = y
             }
+            return
+        }
+        if (pointerMouse) {
+            steerDown(id, x, y, now)
             return
         }
         if (cursorPointer == -1 && scrollPointer < 0) {
@@ -782,6 +1115,20 @@ class ControlsEngine(private val sink: ControlSink) {
                     val dy = y - held.cy
                     held.sector = if (hypot(dx, dy) < min(held.hw, held.hh) * 0.9f) -1 else ControlMath.sector(dx, dy, e.steps.size)
                 }
+                steering && e.bind == ControlElement.Bind.MOUSE_BUTTON -> {
+                    // A finger that holds a mouse button and slides drags with it, unless another finger steers.
+                    if (!held.aiming && steerPointer < 0 && hypot(x - held.downX, y - held.downY) > TAP_SLOP_UNITS * unit) {
+                        held.aiming = true
+                        held.lastX = x
+                        held.lastY = y
+                        steerRestart(now)
+                    }
+                    if (held.aiming) {
+                        if (steerPointer < 0) steer(x - held.lastX, y - held.lastY, now)
+                        held.lastX = x
+                        held.lastY = y
+                    }
+                }
                 e.aim -> {
                     // Fire and aim: the binding stays held, and from a small move on the finger turns the camera.
                     if (!held.aiming && hypot(x - held.downX, y - held.downY) > AIM_SLOP_UNITS * unit) {
@@ -819,16 +1166,13 @@ class ControlsEngine(private val sink: ControlSink) {
             if (dx != 0f || dy != 0f) sink.mouseMove(dx, dy)
             return
         }
+        if (id == steerPointer || id == pairPointer) {
+            steerMove(id, x, y, now)
+            return
+        }
         if (id == scrollPointer) {
-            // Fingers down = content down = wheel up; one notch per 4 % of the short side.
-            scrollAccum += y - scrollLastY
+            scrollBy(y - scrollLastY)
             scrollLastY = y
-            val step = 4f * unit
-            while (abs(scrollAccum) >= step) {
-                val dir = if (scrollAccum > 0f) 1f else -1f
-                sink.mouseScroll(0f, dir)
-                scrollAccum -= dir * step
-            }
             return
         }
         if (id == cursorPointer && scrollPointer < 0) {
@@ -862,6 +1206,11 @@ class ControlsEngine(private val sink: ControlSink) {
         }
         if (id == lookPointer) {
             lookPointer = -1
+            releaseSteerButton()  // the mouse mode: a drag that went on after the game locked the cursor
+            return
+        }
+        if (id == steerPointer || id == pairPointer) {
+            steerUp(id, now, cancelled)
             return
         }
         if (id == scrollPointer || (id == cursorPointer && scrollPointer >= 0)) {
@@ -930,7 +1279,7 @@ class ControlsEngine(private val sink: ControlSink) {
                     val k = ControlMath.response(len, e.dead, e.curve) / len * MOUSE_STICK_POINTS_PER_SEC * dt * lookSens / 100f * e.sens / 100f
                     val dx = it.nx * k * (if (e.invertX) -1f else 1f)
                     val dy = -it.ny * k * (if (e.invertY) -1f else 1f)
-                    if (dx != 0f || dy != 0f) sink.mouseMove(dx, dy)
+                    if (dx != 0f || dy != 0f) mouseBy(dx, dy)
                 }
             }
         }
@@ -1066,6 +1415,10 @@ class ControlsEngine(private val sink: ControlSink) {
         cursorPointer = -1
         scrollPointer = -1
         lookPointer = -1
+        steerPointer = -1
+        steerButton = -1
+        pairPointer = -1
+        clickAt = 0L
         rmbArmed = false
         pointers.clear()
         padDirty = true

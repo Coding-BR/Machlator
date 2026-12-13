@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "../../core/logger.hpp"
+#include "../../darwin/thread_placement.hpp"
 #include "../../darwin/thread_policy.hpp"
 
 namespace machlator::gfx::vk::perf_hint {
@@ -95,6 +96,7 @@ double g_period_ema = 0.0;  // present-to-present period, 1/8 per frame
 int64_t g_target_ns = 0;
 struct Window {
     uint64_t frames = 0, report_errors = 0, target_updates = 0, paced_frames = 0, cpu_frames = 0, lost_threads = 0;
+    uint64_t boosted = 0;
     int last_error = 0;
     double actual_sum = 0, actual_max = 0, gpu_sum = 0, wait_sum = 0, target_sum = 0, period_sum = 0;
     double cpu_max_sum = 0, cpu_max_max = 0, cpu_all_sum = 0;
@@ -232,6 +234,9 @@ std::vector<int32_t> scan_threads(int32_t self, uint32_t* workers, uint32_t* gam
         while (const dirent* e = readdir(d)) {
             if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
             const int tid = std::atoi(e->d_name);
+            // Android's and the launcher's own threads: the overlay's HWUI thread is called "RenderThread" as
+            // Unreal's is, and was hinted as frame work whenever the touch controls were drawn.
+            if (machlator::darwin::placement::is_app_thread(tid)) continue;
             const std::string n = thread_comm(tid);
             if (n.rfind(kRedEngineWorker, 0) == 0 || has_extra_prefix(n)) {
                 ++*workers;
@@ -583,13 +588,14 @@ void log_window(int64_t now) {
                  g_win.wait_sum / n, cpu, static_cast<unsigned long long>(g_win.report_errors), g_win.last_error, hb);
     } else {
         MLR_LOGI(kTag, "ADPF %.1fs (V2): %llu frames on %zu threads | target = pacing period avg %.1f ms (%s; %llu "
-                 "updates), frame period avg %.1f ms | reported = %s; reported avg %.1f max %.1f ms | GPU per frame avg "
-                 "%.1f ms, pacing waits avg %.1f ms | report errors %llu (last %d) | thermal headroom %s", secs,
+                 "updates), frame period avg %.1f ms | reported = %s; reported avg %.1f max %.1f ms, %llu frames as late "
+                 "(frame clock raised) | GPU per frame avg %.1f ms, pacing waits avg %.1f ms | report errors %llu (last "
+                 "%d) | thermal headroom %s", secs,
                  static_cast<unsigned long long>(g_win.frames), g_tids.size(), g_win.target_sum / n,
                  g_win.paced_frames * 2 > g_win.frames ? "the runtime's frame rate limit" : "measured present period",
                  static_cast<unsigned long long>(g_win.target_updates), g_win.period_sum / n, cpu,
-                 g_win.actual_sum / n, g_win.actual_max, g_win.gpu_sum / n, g_win.wait_sum / n,
-                 static_cast<unsigned long long>(g_win.report_errors), g_win.last_error, hb);
+                 g_win.actual_sum / n, g_win.actual_max, static_cast<unsigned long long>(g_win.boosted), g_win.gpu_sum / n,
+                 g_win.wait_sum / n, static_cast<unsigned long long>(g_win.report_errors), g_win.last_error, hb);
     }
     g_win = Window{};
 }
@@ -624,6 +630,7 @@ void add_frame_thread_prefix(const char* prefix) {
     }
     std::snprintf(g_extra_prefix[n], sizeof(g_extra_prefix[n]), "%s", prefix);  // comm holds 15 characters
     g_extra_prefix_n.store(n + 1, std::memory_order_release);
+    machlator::darwin::placement::add_frame_prefix(g_extra_prefix[n]);
     MLR_LOGI(kTag, "ADPF: threads named '%s*' count as frame threads of the hint session", g_extra_prefix[n]);
 }
 
@@ -701,6 +708,16 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period
         actual = std::max<int64_t>(cpu.max_ns, kMinActualNs);
         target = std::clamp<int64_t>(paced_period_ns > 0 ? paced_period_ns : std::llround(g_period_ema), kMinTargetNs,
                                      kMaxTargetNs);
+        // Frames that miss the screen's tick although no thread is busy for a whole frame (0.3.72): the main thread,
+        // its workers, the render thread and the GPU wait for one another in turn. With the measured period as the
+        // target the report said "in time" and the clocks stayed low (Death Must Die: target 25-29 ms, reported
+        // 11.6 ms, main thread at 1.9 GHz). While the thread placement raises the clock, the target is the tick and
+        // the report is the time the frame took; the placement ends this again when it does not shorten the frames.
+        if (machlator::darwin::placement::boosting() && machlator::darwin::placement::target_ns() > 0) {
+            target = std::clamp<int64_t>(machlator::darwin::placement::target_ns(), kMinTargetNs, kMaxTargetNs);
+            actual = std::max(actual, std::min(period, 3 * target));  // one hitch must not look like a slow game
+            ++g_win.boosted;
+        }
     }
     if (!g_session) {
         if (now_ns < g_retry_ns) return;
@@ -717,7 +734,10 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period
         }
     }
     if (!legacy && !cpu.valid) return;  // no hinted thread could be read (all ended): nothing true to report
-    if (std::llabs(target - g_target_ns) * 10 > g_target_ns) {  // more than 10 % off
+    // A measured period moves by itself: only a change of more than 10 % is a new target. A frame rate limit is exact,
+    // and a step of its slider may be smaller than that (55 to 60 fps left the target at 18.2 ms up to 0.3.73).
+    const int64_t steady = paced_period_ns > 0 ? 50 : 10;
+    if (std::llabs(target - g_target_ns) * steady > g_target_ns) {
         if (g_api.update_target(g_session, target) == 0) {
             g_target_ns = target;
             ++g_win.target_updates;

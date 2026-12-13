@@ -41,7 +41,7 @@ def run(cmd: list[str | Path], check: bool = True) -> subprocess.CompletedProces
 
 
 def game_running() -> bool:
-    out = subprocess.run([str(ADB), "shell", "ps -A -o NAME | grep -E 'machlator|ludashi'"], capture_output=True,
+    out = subprocess.run([str(ADB), "shell", "ps -A -o NAME | grep -E 'machlator|ludashi|tencent.ig'"], capture_output=True,
                          text=True).stdout
     return any(line.strip().endswith(":game") for line in out.splitlines())
 
@@ -57,6 +57,8 @@ def build() -> Path:
         TEST_DIR / "darwin_sync_test.cpp",
         ROOT / "runtime" / "darwin" / "darwin_sync.cpp",
         ROOT / "runtime" / "darwin" / "darwin_threads.cpp",
+        ROOT / "runtime" / "darwin" / "thread_placement.cpp",
+        ROOT / "runtime" / "core" / "device_info.cpp",
         ROOT / "runtime" / "core" / "logger.cpp",
     ]
     run([CLANGXX, TARGET, *CXXFLAGS, "-I", ROOT / "runtime", "-I", GTEST / "include", *sources, gtest_obj,

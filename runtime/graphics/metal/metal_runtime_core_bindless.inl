@@ -797,18 +797,15 @@ void register_bindless_texture_id(uint64_t gpu_id, VkImageView array_view,
     uint32_t slot = static_cast<uint32_t>(gpu_id - 0x10000001ULL);
     const uint32_t table = sampled_binding == 0 ? kMaxBindlessTextures : g_max_bindless_extra;
     if (slot >= table) {
-        MLR_LOGW(kTag, "bindless texture slot %u exceeds binding %u table (%u); texture unbound",
-                 slot, sampled_binding, table);
+        static std::atomic<uint64_t> s_full{0};
+        const uint64_t n = s_full.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+            MLR_LOGW(kTag, "bindless texture slot %u exceeds binding %u table (%u); texture unbound (x%llu)", slot,
+                     sampled_binding, table, static_cast<unsigned long long>(n));
+        }
         std::lock_guard lock(g_bindless_mtx);
         if (SlotDiag* d = slot_diag_locked(gpu_id)) d->sampled_binding = 0xFF;
         return;
-    }
-    if (sampled_binding == 4 && g_dbg_black_cubes.load(std::memory_order_relaxed) && g_fallback_view_cube != VK_NULL_HANDLE) {
-        // Launcher Debug "Black cube maps" (texture garbage hunt): every cube texture reads the zeroed fallback cube
-        // (reflection captures, sky light). The view keeps its own layout rule: the fallback is GENERAL.
-        array_view = g_fallback_view_cube;
-        layout = VK_IMAGE_LAYOUT_GENERAL;
-        storage_view = VK_NULL_HANDLE;
     }
     std::lock_guard lock(g_bindless_mtx);
     SlotDiag* sdiag = slot_diag_locked(gpu_id);
@@ -900,7 +897,12 @@ void register_texture_buffer(MlrMTLTexture* tex, uint64_t addr, uint8_t* host, u
     }
     const uint32_t slot = static_cast<uint32_t>(tex->gpu_id - 0x10000001ULL);
     if (!ensure_bindless_infra() || !g_tbuf_table.mapped || tex->gpu_id < 0x10000001ULL || slot >= kMaxBindlessTextures) {
-        MLR_LOGW(kTag, "Texture buffer slot %u not published (table full or unavailable)", slot);
+        static std::atomic<uint64_t> s_full{0};
+        const uint64_t n = s_full.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+            MLR_LOGW(kTag, "Texture buffer slot %u not published (table full or unavailable) (x%llu)", slot,
+                     static_cast<unsigned long long>(n));
+        }
         return;
     }
     const uint64_t elems = (bpp && kind) ? std::min<uint64_t>(bytes / bpp, tex->width) : 0;
@@ -1301,6 +1303,7 @@ void args_ring_check_reuse(ArgsChunk& c, size_t index, bool forced) MLR_REQUIRES
 bool args_ring_next_chunk() MLR_REQUIRES(g_bindless_mtx) {
     if (g_args_chunks.empty()) g_args_chunks.push_back({g_args_ring, {}, false, 0});
     g_args_chunks[g_args_cur].ticket = make_retire_ticket();
+    g_args_chunks[g_args_cur].ticket.open_mark = 0;  // ArgsChunk::open counts the command buffers that use it
     g_args_chunks[g_args_cur].retired = true;
     size_t pick = SIZE_MAX;
     bool forced = false;

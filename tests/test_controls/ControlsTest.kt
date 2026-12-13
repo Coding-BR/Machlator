@@ -54,6 +54,16 @@ private class Recorder : ControlSink {
         cursor = nx to ny
     }
 
+    /** The mouse mode's own motion, in parts of the picture. */
+    var wayX = 0f
+    var wayY = 0f
+
+    override fun mousePointer(nx: Float, ny: Float, dnx: Float, dny: Float) {
+        cursor = nx to ny
+        wayX += dnx
+        wayY += dny
+    }
+
     override fun mouseScroll(dx: Float, dy: Float) {
         scroll += dy
     }
@@ -235,6 +245,19 @@ private fun testTemplates() {
                 val apart = if (round(a) && round(b)) kotlin.math.hypot(a.cx - b.cx, a.cy - b.cy) >= a.hw + b.hw
                 else abs(a.cx - b.cx) >= a.hw + b.hw || abs(a.cy - b.cy) >= a.hh + b.hh
                 check(apart, "template $t: ${a.el.id} and ${b.el.id} do not overlap")
+            }
+            if (type == ControlProfile.Type.KBM) {
+                e.menuMode = true
+                e.pointerMouse = true
+                val seen = solid.filter { e.shown(it) }
+                for (i in seen.indices) for (j in i + 1 until seen.size) {
+                    val a = seen[i]
+                    val b = seen[j]
+                    val round = a.el.shape == ControlElement.Shape.CIRCLE && b.el.shape == ControlElement.Shape.CIRCLE
+                    val apart = if (round) kotlin.math.hypot(a.cx - b.cx, a.cy - b.cy) >= a.hw + b.hw
+                    else abs(a.cx - b.cx) >= a.hw + b.hw || abs(a.cy - b.cy) >= a.hh + b.hh
+                    check(apart, "template $t, mouse mode: ${a.el.id} and ${b.el.id} do not overlap")
+                }
             }
         }
     }
@@ -700,6 +723,262 @@ private fun testGyro() {
     check(recP.idle, "gyroscope switched off: the stick is let go")
 }
 
+/** The mouse mode (pointerMouse): a finger steers a pointer of the engine's own while the game's cursor is free. */
+private fun testPointer() {
+    check(ControlMath.pointerGain(0f) < ControlMath.pointerGain(3f), "a quick finger moves the pointer further")
+
+    val p = ControlProfile("p", "RTS", ControlProfile.Type.KBM, ControlTemplates.RTS,
+        ControlTemplates.build(ControlTemplates.RTS, ControlProfile.Type.KBM).toMutableList())
+    val rec = Recorder()
+    val e = engineFor(p, rec)
+    var t = 1000L
+    val mode = e.items.first { it.el.bind == ControlElement.Bind.POINTER_MODE }
+    e.pointerDown(1, mode.cx, mode.cy, t)
+    e.pointerUp(1, mode.cx, mode.cy, t + 20)
+    eq(rec.services, listOf(ControlElement.Bind.POINTER_MODE), "the touch / mouse button reaches the activity")
+    e.menuMode = true
+    check(!e.steering && !e.active(mode), "touch mode by default")
+    e.pointerMouse = true
+    check(e.steering && e.active(mode), "the mouse mode is on and its button shows it")
+
+    // A tap far from the pointer clicks at the pointer, and the finger does not drag the pointer to itself.
+    rec.log.clear()
+    e.pointerDown(1, 700f, 300f, t)
+    check(rec.mouse.isEmpty(), "a touch alone presses nothing")
+    e.pointerMove(1, 702f, 301f, t + 20)
+    e.pointerUp(1, 702f, 301f, t + 60)
+    eq(rec.cursor, 0.5f to 0.5f, "the click lands at the pointer, not under the finger")
+    check(0 in rec.mouse, "a tap presses the left button")
+    t = e.run(t + 60, 80)
+    check(rec.idle, "and lets it go a moment later")
+    eq(rec.log, listOf("+M0", "-M0"), "one click")
+    t += 1000
+
+    // Steering: the pointer moves with the finger, relative to where it was; lifting is no click.
+    rec.log.clear()
+    e.pointerDown(1, 700f, 500f, t)
+    for (i in 1..20) {
+        t += 8
+        e.pointerMove(1, 700f + i * 10f, 500f, t)
+        e.tick(t)
+    }
+    check(e.pointerX > 0.55f && abs(e.pointerY - 0.5f) < 1e-4f, "the pointer went right with the finger (${e.pointerX})")
+    check(abs(rec.wayX - (e.pointerX - 0.5f)) < 1e-4f && rec.wayY == 0f, "and the game got that way as the mouse's motion (${rec.wayX})")
+    eq(rec.cursor, e.pointerX to e.pointerY, "the game has the pointer's place")
+    e.pointerUp(1, 900f, 500f, t)
+    t = e.run(t, 80)
+    check(rec.log.isEmpty(), "steering clicks nothing")
+    val at = e.pointerX
+    t += 1000
+
+    // The second time the finger comes elsewhere: the pointer stays where it was.
+    e.pointerDown(1, 500f, 300f, t)
+    eq(e.pointerX, at, "the pointer does not jump to a new touch")
+    e.pointerUp(1, 500f, 300f, t + 400)
+    t = e.run(t + 400, 80)
+    check(rec.log.isEmpty(), "a long touch is no click")
+    t += 1000
+
+    // A tap and a touch right after it: the button is held while the finger drags (a selection box).
+    e.pointerDown(1, 700f, 500f, t)
+    e.pointerUp(1, 700f, 500f, t + 50)
+    t = e.run(t + 50, 80)
+    e.pointerDown(1, 705f, 505f, t)
+    check(0 in rec.mouse, "the touch after a tap holds the left button")
+    for (i in 1..10) {
+        t += 8
+        e.pointerMove(1, 705f + i * 10f, 505f + i * 10f, t)
+        e.tick(t)
+    }
+    check(0 in rec.mouse && e.mouseHeld && e.pointerX > at && e.pointerY > 0.5f, "and drags with it")
+    e.pointerUp(1, 805f, 605f, t)
+    check(rec.idle, "until the finger leaves")
+    eq(rec.log, listOf("+M0", "-M0", "+M0", "-M0"), "a click, then the drag")
+    t += 1000
+
+    // Two taps: a double click (two presses).
+    rec.log.clear()
+    e.pointerDown(1, 700f, 500f, t)
+    e.pointerUp(1, 700f, 500f, t + 40)
+    t = e.run(t + 40, 60)
+    e.pointerDown(1, 700f, 500f, t)
+    e.pointerUp(1, 700f, 500f, t + 40)
+    t = e.run(t + 40, 60)
+    eq(rec.log, listOf("+M0", "-M0", "+M0", "-M0"), "two taps are two clicks")
+    check(rec.idle, "a double click leaves nothing held")
+    t += 1000
+
+    // A tap with a second finger: the right button.
+    rec.log.clear()
+    e.pointerDown(1, 700f, 500f, t)
+    e.pointerDown(2, 900f, 500f, t + 30)
+    e.pointerUp(2, 900f, 500f, t + 90)
+    check(1 in rec.mouse && 0 !in rec.mouse, "a second finger's tap is the right button")
+    e.pointerUp(1, 700f, 500f, t + 100)
+    t = e.run(t + 100, 80)
+    eq(rec.log, listOf("+M1", "-M1"), "one right click and no left one")
+    t += 1000
+
+    // Two fingers sliding: the wheel, no click.
+    rec.log.clear()
+    rec.scroll = 0f
+    e.pointerDown(1, 700f, 400f, t)
+    e.pointerDown(2, 900f, 400f, t + 10)
+    val px = e.pointerX
+    e.pointerMove(1, 700f, 400f + 4f * e.unit * 2.5f, t + 30)
+    e.pointerMove(2, 900f, 400f + 4f * e.unit * 2.5f, t + 30)
+    eq(rec.scroll, 2f, "two fingers turn the wheel")
+    eq(e.pointerX, px, "and leave the pointer alone")
+    e.pointerUp(2, 900f, 490f, t + 60)
+    e.pointerUp(1, 700f, 490f, t + 70)
+    t = e.run(t + 70, 80)
+    check(rec.log.isEmpty() && rec.idle, "the wheel clicks nothing")
+    t += 1000
+
+    // The edge of the picture: the pointer stops there (games scroll their map at it), the mouse goes on: a game that
+    // turns its camera by the motion keeps turning, whatever edge the pointer is pushed against.
+    e.pointerDown(1, 1500f, 200f, t)
+    for (i in 1..120) {
+        t += 8
+        e.pointerMove(1, 1500f - i * 12f, 200f, t)
+    }
+    for (i in 1..120) {
+        t += 8
+        e.pointerMove(1, 60f + i * 12f, 200f, t)
+        t += 8
+        e.pointerMove(1, 60f, 200f, t)
+        if (e.pointerX == 0f) break
+    }
+    e.pointerUp(1, 60f, 200f, t)
+    check(e.pointerX in 0f..1f && e.pointerY in 0f..1f, "the pointer never leaves the picture")
+    t += 1000
+    for ((dx, dy) in listOf(-1f to 0f, 1f to 0f, 0f to -1f, 0f to 1f)) {
+        val what = "($dx, $dy)"
+        repeat(8) {
+            e.pointerDown(1, 1000f, 450f, t)
+            for (i in 1..40) {
+                t += 8
+                e.pointerMove(1, 1000f + dx * i * 10f, 450f + dy * i * 10f, t)
+            }
+            e.pointerUp(1, 1000f + dx * 400f, 450f + dy * 400f, t)
+            t += 1000
+        }
+        val stuckX = e.pointerX
+        val stuckY = e.pointerY
+        check(if (dx != 0f) stuckX == (if (dx > 0f) 1f else 0f) else stuckY == (if (dy > 0f) 1f else 0f), "pushed against the edge $what")
+        rec.wayX = 0f
+        rec.wayY = 0f
+        e.pointerDown(1, 1000f, 450f, t)
+        for (i in 1..40) {
+            t += 8
+            e.pointerMove(1, 1000f + dx * i * 10f, 450f + dy * i * 10f, t)
+        }
+        e.pointerUp(1, 1000f + dx * 400f, 450f + dy * 400f, t)
+        t += 1000
+        check(e.pointerX == stuckX && e.pointerY == stuckY && rec.cursor == (stuckX to stuckY), "the pointer stays at the edge $what")
+        check(rec.wayX * dx + rec.wayY * dy > 0.1f, "and the motion goes on $what (${rec.wayX}, ${rec.wayY})")
+    }
+
+    // The game puts its cursor somewhere itself: the pointer goes on from there.
+    e.pointerWarped(0.25f, 0.5f)
+    e.pointerDown(1, 900f, 450f, t)
+    for (i in 1..10) {
+        t += 8
+        e.pointerMove(1, 900f + i * 5f, 450f, t)
+    }
+    e.pointerUp(1, 950f, 450f, t)
+    check(e.pointerX > 0.25f && e.pointerX < 0.4f && e.pointerY == 0.5f, "the pointer follows the game's own move of the cursor (${e.pointerX})")
+    e.pointerWarped(0.5f, 0.5f)
+    t += 1000
+
+    // The layout's own left button held by a thumb, the pointer steered by the other finger.
+    rec.log.clear()
+    val lmb = e.item("lmb")
+    e.pointerDown(1, lmb.cx, lmb.cy, t)
+    check(0 in rec.mouse, "the on-screen left button presses at the pointer")
+    val from = e.pointerX
+    e.pointerDown(2, 900f, 400f, t + 10)
+    for (i in 1..10) {
+        t += 8
+        e.pointerMove(2, 900f + i * 10f, 400f, t + 10)
+    }
+    check(0 in rec.mouse && e.pointerX > from, "another finger steers while it is held")
+    e.pointerUp(2, 1000f, 400f, t + 20)
+    check(0 in rec.mouse, "lifting the steering finger does not let go of it")
+    e.pointerUp(1, lmb.cx, lmb.cy, t + 30)
+    t = e.run(t + 30, 80)
+    eq(rec.log, listOf("+M0", "-M0"), "held from the thumb's touch to its lift")
+    t += 1000
+
+    // The same thumb slides: it drags by itself.
+    val was = e.pointerX
+    e.pointerDown(1, lmb.cx, lmb.cy, t)
+    for (i in 1..10) {
+        t += 8
+        e.pointerMove(1, lmb.cx - i * 15f, lmb.cy, t)
+    }
+    check(0 in rec.mouse && e.pointerX < was, "a thumb that slides off the left button drags with it")
+    e.pointerUp(1, lmb.cx - 150f, lmb.cy, t)
+    check(rec.idle, "and lets go when it is lifted")
+    t += 1000
+
+    // The right button turns the camera: the game locks the cursor while it is held, and frees it after.
+    rec.log.clear()
+    val rmb = e.item("rmbtn")
+    e.pointerDown(1, rmb.cx, rmb.cy, t)
+    e.pointerDown(2, 900f, 400f, t + 10)
+    e.changeMode(false)
+    check(1 in rec.mouse && !e.steering, "the game locks the cursor: the right button stays held")
+    rec.moveX = 0f
+    e.pointerMove(2, 960f, 400f, t + 20)
+    check(rec.moveX > 0f, "the steering finger turns the camera now")
+    e.pointerUp(1, rmb.cx, rmb.cy, t + 30)
+    e.changeMode(true)
+    val back = e.pointerX
+    e.pointerMove(2, 1000f, 400f, t + 40)
+    e.pointerMove(2, 1060f, 400f, t + 50)
+    check(e.pointerX > back, "the cursor is free again: the same finger steers the pointer")
+    e.pointerUp(2, 1060f, 400f, t + 60)
+    t = e.run(t + 60, 80)
+    eq(rec.log, listOf("+M1", "-M1"), "one press of the right button through it all")
+    check(rec.idle, "nothing is left held")
+
+    // Touch mode again: what was held goes, the cursor is under the finger.
+    e.pointerDown(1, lmb.cx, lmb.cy, t)
+    e.pointerMouse = false
+    check(rec.idle && !e.steering, "switching the mode lets everything go")
+    e.syncPointers(IntArray(0), t)
+    t += 1000
+    e.pointerDown(1, 500f, 450f, t)
+    eq(rec.cursor, 0.25f to 0.5f, "touch: the cursor goes under the finger")
+    e.pointerUp(1, 500f, 450f, t + 20)
+    check(rec.idle, "touch: a tap leaves nothing held")
+
+    // General layouts: the mouse buttons of the game part appear in menus, "right click next" goes.
+    val k = ControlProfile("k", "KBM", ControlProfile.Type.KBM, ControlTemplates.KBM,
+        ControlTemplates.build(ControlTemplates.KBM, ControlProfile.Type.KBM).toMutableList())
+    val recK = Recorder()
+    val g = engineFor(k, recK)
+    g.menuMode = true
+    val left = g.item("lmb")
+    val next = g.item("rmb")
+    check(!g.shown(left) && g.shown(next), "touch: menus show the right-click button, not the game's mouse buttons")
+    g.pointerMouse = true
+    check(g.shown(left) && g.shown(g.item("rmbtn")) && !g.shown(next), "mouse: menus show the mouse buttons instead")
+    check(!g.shown(g.item("space")), "mouse: the game's keys stay out of menus")
+    // The aim button is tap-on / tap-off in the game; under the pointer it is a plain right button.
+    val aim = g.item("rmbtn")
+    g.pointerDown(1, aim.cx, aim.cy, t)
+    g.pointerUp(1, aim.cx, aim.cy, t + 30)
+    t = g.run(t + 30, 80)
+    check(recK.idle, "mouse: a tap on the aim button is a right click, it does not latch")
+
+    // Bars beside the picture: the pointer's place on the screen follows the picture's.
+    g.toGame = { x, y -> ((x - 200f) / 1600f) to (y / H) }
+    val (vx, vy) = g.pointerOnView()
+    check(abs(vx - (200f + g.pointerX * 1600f)) < 0.5f && abs(vy - g.pointerY * H) < 0.5f, "the pointer is drawn over the picture (got $vx, $vy)")
+}
+
 fun main() {
     testJson()
     testV1()
@@ -713,6 +992,7 @@ fun main() {
     testShooterKbm()
     testShooterPad()
     testGyro()
+    testPointer()
     println("controls test: $passed checks passed, $failed failed")
     if (failed > 0) exitProcess(1)
 }

@@ -74,10 +74,9 @@ object TuDebugFlags {
                 Flag("comm", "comm debugging", "Отладка comm"),
             ),
         ),
-        // Present in Bannerlator's TU_DEBUG list (The412Banner/Bannerlator, EnvVarsEditor.kt) but no longer
-        // in Mesa main's tu_debug_options[]: only Turnip builds on an older Mesa base / forks read them.
+        // No longer in Mesa main's tu_debug_options[]: only Turnip builds on an older Mesa base / forks read them.
         Group(
-            "Old Turnip builds (from Bannerlator)", "Старые сборки Turnip (из Bannerlator)",
+            "Old Turnip builds", "Старые сборки Turnip",
             listOf(
                 Flag("noconform", "Expose features that did not pass conformance (old builds)",
                     "Открывать возможности, не прошедшие conformance (старые сборки)"),
@@ -85,9 +84,6 @@ object TuDebugFlags {
             ),
         ),
     )
-
-    /** Bannerlator's default container TU_DEBUG (Container.DEFAULT_ENV_VARS). */
-    val BANNERLATOR_PRESET = setOf("noconform", "sysmem")
 
     val ALL: List<Flag> = GROUPS.flatMap { it.flags }
 

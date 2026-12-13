@@ -6,7 +6,9 @@
 #   ./build.sh install    build, install on the phone connected over USB and start it
 #   ./build.sh deps       only check / download the toolchain
 #   ./build.sh clean      rebuild every native object
-#   ./build.sh ludashi    also build the benchmark-named variant (see build.bat), install both, start that one
+#   ./build.sh ludashi    also build the variant named after the Ludashi benchmark (see build.bat), install both, start it
+#   ./build.sh pubg       the same with the variant named after PUBG Mobile
+#   ./build.sh release    build all three APKs, install nothing
 # Further arguments go to tools/build_apk.py (e.g. --accept-licenses, --no-download).
 set -eu
 cd "$(dirname "$0")"
@@ -20,7 +22,9 @@ case "$mode" in
     deps)    set -- --deps-only "$@" ;;
     clean)   set -- --clean "$@" ;;
     ludashi) set -- --ludashi --install --launch ludashi "$@" ;;
-    *) echo "Unknown mode '$mode'. Use: build, install, deps, clean or ludashi." >&2; exit 2 ;;
+    pubg)    set -- --pubg --install --launch pubg "$@" ;;
+    release) set -- --ludashi --pubg "$@" ;;
+    *) echo "Unknown mode '$mode'. Use: build, install, deps, clean, ludashi, pubg or release." >&2; exit 2 ;;
 esac
 
 PY="${PYTHON:-python3}"

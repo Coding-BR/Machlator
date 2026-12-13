@@ -1,0 +1,224 @@
+// runtime/darwin/thread_placement_logic.hpp: cores for the frame threads and the background work, which thread is
+// which, and when the frame threads' clock is raised. No devices, no system calls.
+//   g++ -std=c++20 -O2 tests/test_darwin/thread_placement_test.cpp && ./a.out
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "../../runtime/darwin/thread_placement_logic.hpp"
+
+using namespace machlator::darwin::placement;
+
+static int g_failed = 0, g_checks = 0;
+#define CHECK(cond)                                                    \
+    do {                                                               \
+        ++g_checks;                                                    \
+        if (!(cond)) {                                                 \
+            ++g_failed;                                                \
+            std::printf("FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                              \
+    } while (0)
+
+static CoreMask cores(std::initializer_list<int> list) {
+    CoreMask m = 0;
+    for (int c : list) m |= CoreMask{1} << c;
+    return m;
+}
+
+// Slowest first, as darwin_threads.cpp reads them.
+static const std::vector<CoreClass> k8sGen4 = {{2016000, cores({0, 1})}, {2803200, cores({5, 6})},
+                                               {3014400, cores({2, 3, 4})}, {3206400, cores({7})}};
+static const std::vector<CoreClass> k8Elite = {{3532800, cores({0, 1, 2, 3, 4, 5})}, {4320000, cores({6, 7})}};
+static const std::vector<CoreClass> k8Gen2 = {{2016000, cores({0, 1, 2})}, {2803200, cores({3, 4, 5, 6})},
+                                              {3187200, cores({7})}};
+
+static void masks() {
+    const CoreMask all = 0xFF;
+    Masks m = pick_masks(k8sGen4, all, 2);
+    CHECK(m.frame == cores({2, 3, 4, 7}));
+    CHECK(m.background == cores({0, 1, 5, 6}));
+    CHECK(m.helper == m.background);
+    CHECK(pick_masks(k8sGen4, all, 1) == m);  // one frame thread or four: the same cores
+    CHECK(pick_masks(k8sGen4, all, 4) == m);
+
+    m = pick_masks(k8Elite, all, 2);  // main + render thread: the two prime cores
+    CHECK(m.frame == cores({6, 7}));
+    CHECK(m.background == cores({0, 1, 2, 3, 4, 5}));
+    CHECK(m.helper == 0);
+    m = pick_masks(k8Elite, all, 3);  // they would need every core: free, background work still leaves the prime ones
+    CHECK(m.frame == 0);
+    CHECK(m.background == cores({0, 1, 2, 3, 4, 5}));
+
+    m = pick_masks(k8Gen2, all, 2);
+    CHECK(m.frame == cores({3, 4, 5, 6, 7}));
+    CHECK(m.background == cores({0, 1, 2}));
+    CHECK(m.helper == 0);  // only small cores are left: touch and overlay stay free
+
+    // The player's own choice of cores.
+    CHECK(pick_masks(k8sGen4, cores({3, 7}), 2) == Masks{});
+    CHECK(pick_masks(k8sGen4, cores({7}), 2) == Masks{});
+    m = pick_masks(k8sGen4, cores({2, 3, 4, 5, 6}), 2);
+    CHECK(m.frame == cores({2, 3, 4}));
+    CHECK(m.background == cores({5, 6}));
+    m = pick_masks(k8sGen4, cores({2, 3, 4, 7}), 2);  // the four fast ones only
+    CHECK((m.frame & ~cores({2, 3, 4, 7})) == 0);
+    CHECK((m.background & ~cores({2, 3, 4, 7})) == 0);
+    // One class, or nothing readable: nothing is bound.
+    CHECK(pick_masks({{2000000, 0xFF}}, all, 2) == Masks{});
+    CHECK(pick_masks({}, all, 2) == Masks{});
+}
+
+static ThreadInfo thread(int tid, const char* name, double share) {
+    ThreadInfo t;
+    t.tid = tid;
+    t.name = name;
+    t.share = share;
+    return t;
+}
+
+static void roles() {
+    // Death Must Die, log 20261213_190353.
+    std::vector<ThreadInfo> ts;
+    ts.push_back(thread(18796, "tid_496c", 0.45)), ts.back().main = true;
+    ts.push_back(thread(18867, "UnityGfxDeviceW", 0.17)), ts.back().commits = true;
+    ts.push_back(thread(18900, "CVDisplayLink", 0.01)), ts.back().commits = ts.back().presents = true;
+    for (int i = 0; i < 7; ++i) ts.push_back(thread(18841 + i, ("Job.Worker " + std::to_string(i)).c_str(), 0.06));
+    for (int i = 0; i < 16; ++i) ts.push_back(thread(18850 + i, ("Background Job." + std::to_string(i)).c_str(), 0.0));
+    ts.push_back(thread(16699, ".Machlator:game", 0.15)), ts.back().app = true;
+    ts.push_back(thread(18761, "RenderThread", 0.18)), ts.back().app = true, ts.back().frame_name = true;
+    ts.push_back(thread(18865, "Loading.AsyncRe", 0.05));
+    std::vector<Role> r = assign_roles(ts);
+    CHECK(r[0] == Role::kFrame && r[1] == Role::kFrame && r[2] == Role::kFrame);
+    for (int i = 0; i < 7; ++i) CHECK(r[3 + i] == Role::kFree);
+    for (int i = 0; i < 16; ++i) CHECK(r[10 + i] == Role::kBackground);
+    CHECK(r[26] == Role::kHelper && r[27] == Role::kHelper);  // Android's HWUI thread is no frame thread by its name
+    CHECK(r[28] == Role::kFree);
+
+    // Unreal: the engine's names; its main thread only waits.
+    ts.clear();
+    ts.push_back(thread(1, "main", 0.01)), ts.back().main = true;
+    ts.push_back(thread(2, "GameThread", 0.8)), ts.back().frame_name = true;
+    ts.push_back(thread(3, "RenderThread 1", 0.7)), ts.back().frame_name = true;
+    ts.push_back(thread(4, "RHIThread", 0.4)), ts.back().frame_name = ts.back().commits = ts.back().presents = true;
+    ts.push_back(thread(5, "FAsyncPurge", 0.0)), ts.back().low_class = true;
+    r = assign_roles(ts);
+    CHECK(r[0] == Role::kFree);
+    CHECK(r[1] == Role::kFrame && r[2] == Role::kFrame && r[3] == Role::kFrame);
+    CHECK(r[4] == Role::kBackground);
+
+    // Workers that commit (an engine that encodes in parallel) are a pool, whatever else they are.
+    ts.clear();
+    ts.push_back(thread(1, "GameThread", 0.5)), ts.back().main = true;
+    for (int i = 1; i <= 7; ++i) {
+        ts.push_back(thread(1 + i, ("redDispatcher" + std::to_string(i)).c_str(), 0.6));
+        ts.back().commits = ts.back().frame_name = true;
+    }
+    r = assign_roles(ts);
+    CHECK(r[0] == Role::kFrame);
+    for (int i = 1; i <= 7; ++i) CHECK(r[static_cast<size_t>(i)] == Role::kFree);
+
+    // Near the line: a frame thread stays one until it is nearly idle.
+    ts.clear();
+    ts.push_back(thread(1, "a", 0.03)), ts.back().main = true;
+    CHECK(assign_roles(ts)[0] == Role::kFree);
+    ts[0].before = Role::kFrame;
+    CHECK(assign_roles(ts)[0] == Role::kFrame);
+    ts[0].share = 0.01;
+    CHECK(assign_roles(ts)[0] == Role::kFree);
+
+    // Never more than kMaxFrameThreads; the presenting one is among them.
+    ts.clear();
+    const char* names[] = {"a", "b", "c", "d", "e", "f"};
+    for (int i = 0; i < 6; ++i) ts.push_back(thread(i + 1, names[i], 0.9 - 0.1 * i)), ts.back().commits = true;
+    ts.back().presents = true;
+    r = assign_roles(ts);
+    CHECK(std::count(r.begin(), r.end(), Role::kFrame) == static_cast<long>(kMaxFrameThreads));
+    CHECK(r[5] == Role::kFrame && r[0] == Role::kFrame && r[4] == Role::kFree);
+}
+
+using Event = BoostController::Event;
+static BoostInput in(double period, double gpu, double cpu, bool hot = false) {
+    return BoostInput{period, 16.56, gpu, cpu, hot};
+}
+
+static void boost() {
+    {  // Death Must Die: 25 ms a frame, GPU 6 ms, main thread 11 ms; full clock brings 18 ms.
+        BoostController b;
+        CHECK(b.tick(in(25, 6, 11)) == Event::kNone);
+        CHECK(b.tick(in(25, 6, 11)) == Event::kNone);
+        CHECK(b.tick(in(25, 6, 11)) == Event::kTrial);
+        CHECK(b.level() == BoostController::kFull);
+        CHECK(b.tick(in(24, 6, 11)) == Event::kNone);  // the change itself is not judged
+        CHECK(b.tick(in(18, 6, 7)) == Event::kNone);
+        CHECK(b.tick(in(18, 6, 7)) == Event::kNone);
+        CHECK(b.tick(in(18, 6, 7)) == Event::kNone);
+        CHECK(b.tick(in(18, 6, 7)) == Event::kKept);
+        CHECK(b.before_ms() > 24.9 && b.before_ms() < 25.1 && b.after_ms() > 17.9 && b.after_ms() < 18.1);
+        for (int i = 0; i < 300; ++i) CHECK(b.tick(in(18, 6, 7)) == Event::kNone);
+        CHECK(b.level() == BoostController::kFull);
+        // The game keeps its rate now: down step by step, up again when it misses frames.
+        Event e = Event::kNone;
+        int ticks = 0;
+        while (e == Event::kNone && ticks++ < 50) e = b.tick(in(16.6, 6, 6.5));
+        CHECK(e == Event::kLowered && b.level() < BoostController::kFull && b.active());
+        CHECK(b.tick(in(20, 6, 9)) == Event::kRaised);
+        CHECK(b.level() == BoostController::kFull);
+        e = Event::kNone;
+        int longer = 0;
+        while (e == Event::kNone && longer++ < 100) e = b.tick(in(16.6, 6, 6.5));
+        CHECK(e == Event::kLowered && longer > ticks);  // it waits longer before it tries again
+    }
+    {  // A game that caps itself at 30: no gain, and the trials get rare.
+        BoostController b;
+        int boosted = 0, trials = 0;
+        for (int i = 0; i < 600; ++i) {
+            if (b.tick(in(33.1, 6, 10)) == Event::kTrial) ++trials;
+            boosted += b.active();
+        }
+        CHECK(trials >= 3 && trials <= 6);
+        CHECK(boosted < 40);
+    }
+    {  // The GPU holds the frames back, or the CPU has nothing to do: never tried.
+        BoostController b;
+        for (int i = 0; i < 100; ++i) CHECK(b.tick(in(30, 28, 12)) == Event::kNone);
+        for (int i = 0; i < 100; ++i) CHECK(b.tick(in(33, 5, 4)) == Event::kNone);
+        for (int i = 0; i < 100; ++i) CHECK(b.tick(in(16.6, 5, 9)) == Event::kNone);
+        CHECK(!b.active());
+    }
+    {  // Heat ends it at once and for a while; a pause (loading) ends it too.
+        BoostController b;
+        for (int i = 0; i < 3; ++i) b.tick(in(25, 6, 11));
+        CHECK(b.active());
+        CHECK(b.tick(in(25, 6, 11, true)) == Event::kHot);
+        CHECK(!b.active());
+        for (int i = 0; i < 20; ++i) CHECK(b.tick(in(25, 6, 11)) == Event::kNone);
+        CHECK(!b.active());
+        BoostController c;
+        for (int i = 0; i < 3; ++i) c.tick(in(25, 6, 11));
+        c.pause();
+        CHECK(!c.active() && c.level() == 0);
+        CHECK(c.tick(in(25, 6, 11)) == Event::kNone);
+    }
+    {  // Kept, then the scene changes to one the GPU limits: off after a few seconds.
+        BoostController b;
+        for (int i = 0; i < 3; ++i) b.tick(in(25, 6, 11));
+        for (int i = 0; i < 5; ++i) b.tick(in(18, 6, 7));
+        CHECK(b.active());
+        Event e = Event::kNone;
+        for (int i = 0; i < 4 && e == Event::kNone; ++i) e = b.tick(in(30, 29, 7));
+        CHECK(e == Event::kOff && !b.active());
+    }
+    {  // No numbers: nothing happens.
+        BoostController b;
+        CHECK(b.tick(BoostInput{}) == Event::kNone);
+    }
+}
+
+int main() {
+    masks();
+    roles();
+    boost();
+    std::printf("thread_placement_test: %d checks, %d failed\n", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+}

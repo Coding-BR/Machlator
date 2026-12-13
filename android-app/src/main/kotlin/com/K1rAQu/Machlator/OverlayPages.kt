@@ -219,6 +219,32 @@ internal object ControlsPage {
                 h.onPadChanged()
             },
             onDone = { h.save() })
+        val extras = ArrayList<OverlayRow>()
+        fun paint() = extras.forEach { it.shown = live.pointerMouse }
+        h.selectRow(tr("Cursor in menus and on the map", "Курсор в меню и на карте", "Курсор у меню й на мапі"),
+            tr("Keyboard-and-mouse layouts. Touch: the cursor is under the finger. Mouse: the finger steers a pointer from any " +
+                "place. A tap clicks, a tap and a touch right after it drag, a tap with a second finger is the right " +
+                "button, two fingers turn the wheel; LMB and RMB on screen work too.",
+                "Для раскладок «клавиатура и мышь». Тач: курсор под пальцем. Мышь: палец ведёт стрелку из любого места экрана. " +
+                "Касание — клик, касание и сразу второе с движением — перетаскивание, касание вторым пальцем — правая " +
+                "кнопка, два пальца — колесо; экранные ЛКМ и ПКМ тоже работают.",
+                "Для розкладок «клавіатура і миша». Тач: курсор під пальцем. Миша: палець веде стрілку з будь-якого місця " +
+                "екрана. Дотик — клік, дотик і одразу другий із рухом — перетягування, дотик другим пальцем — права " +
+                "кнопка, два пальці — колесо; екранні ЛКМ і ПКМ теж працюють."),
+            LiveSettings.POINTER_LABELS, if (live.pointerMouse) 1 else 0) { i ->
+            live.pointerMouse = i == 1
+            h.save()
+            h.onPadChanged()
+            paint()
+        }
+        extras += h.sliderRow(tr("Pointer speed", "Скорость стрелки", "Швидкість стрілки"), "", LiveSettings.LOOK_SENS_MIN,
+            LiveSettings.LOOK_SENS_MAX, live.pointerSpeed, 10, { "$it %" },
+            onChange = { v ->
+                live.pointerSpeed = v
+                h.onPadChanged()
+            },
+            onDone = { h.save() }).first
+        paint()
     }
 
     @Suppress("UNUSED_PARAMETER")

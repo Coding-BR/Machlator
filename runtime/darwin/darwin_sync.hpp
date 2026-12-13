@@ -11,6 +11,10 @@
 // unfair_lock_* serve os_unfair_lock with the lock word layout the runtime always used (0 free, 1 held, 2 held with
 // possible sleepers; a private futex on the word), plus a bounded adaptive spin before sleeping.
 //
+// A signal does not wake a thread for every count it hands over (0.3.72, set_wake_chain): see FutexSemaphore::signal.
+// Where waits are usually over within tens of microseconds a waiter stays awake for them (0.3.73), with its core
+// standing still rather than spinning (0.3.75): see wait_registered.
+//
 // set_legacy_sync(true) (launcher debug mode "Runtime A/B", set by the runner before any game thread exists) puts
 // dispatch semaphores, Mach semaphores and os_unfair_lock back on the code paths used before stage 2.
 
@@ -24,6 +28,10 @@ namespace machlator::darwin {
 // sem_t Mach semaphores, os_unfair_lock without a spin). Called once by the runner before the game's threads exist;
 // without a call the futex path is used. The mode is logged once.
 void set_legacy_sync(bool legacy);
+
+// A/B switch, before the game's threads exist: false = every signal wakes one sleeper itself, as before 0.3.72, and a
+// waiter sleeps after the fixed short spin whatever its semaphore's waits are like (so no waiting in place either).
+void set_wake_chain(bool on);
 
 namespace detail {
 extern std::atomic<bool> g_legacy_sync;
@@ -47,6 +55,12 @@ public:
     // registered waiters in this design, so callers refuse it (Darwin does too) and it is clamped to 0 here.
     void reset(int32_t initial) noexcept;
 
+    // A semaphore from a pool whose memory is reused for semaphores only and never goes back to the heap. A signaller
+    // still looks at the semaphore (who sleeps, who is on the way) after the waiter it released has returned - and
+    // perhaps destroyed it, which a program may do right after its wait. give_back(): no thread waits on it any more.
+    static FutexSemaphore* take(int32_t initial, SemKind kind);
+    static void give_back(FutexSemaphore* sem);
+
     // Adds one count. With a waiter the count is handed to exactly one of them and true is returned (the
     // dispatch_semaphore_signal "a thread was woken" result); with none it stays free and false is returned.
     bool signal() noexcept;
@@ -67,7 +81,13 @@ public:
     bool idle() const noexcept;
 
 private:
+    static constexpr uint32_t kAvgWaitStart = 200'000;  // a new one: no long spin until its waits prove short
+    static constexpr int32_t kInPlaceGainStart = -15'000;
     bool wait_registered(const timespec* deadline) noexcept;
+    uint64_t spin_budget_ns() const noexcept;
+    void note_wait(uint64_t ns) noexcept;
+    void wake_sleepers(uint32_t on_the_way, int count, bool by_woken) noexcept;
+    void woken_arrived() noexcept;
     bool take_handoff() noexcept;
     uint32_t* futex_word() noexcept;
 
@@ -75,7 +95,13 @@ private:
     // registered waiters and not yet taken ("handoffs"); this half is the futex word sleepers wait on.
     std::atomic<uint64_t> state_;
     std::atomic<uint32_t> sleepers_{0};  // threads that may be inside FUTEX_WAIT (signal skips the wake when 0)
-    SemKind kind_;
+    std::atomic<uint32_t> waking_{0};    // threads woken and not running yet (never more than there are)
+    std::atomic<uint64_t> wake_clock_{0};  // spin clock at the last wake
+    std::atomic<uint32_t> avg_wait_ns_{kAvgWaitStart};  // how long its waits last: a moving average, clipped
+    std::atomic<int32_t> in_place_gain_ns_{kInPlaceGainStart};  // what not sleeping gains a wait: a moving average
+    // Atomic: a signaller may still read it for the statistics while the pool gives the semaphore to its next user.
+    std::atomic<SemKind> kind_;
+    unsigned kind() const noexcept { return static_cast<unsigned>(kind_.load(std::memory_order_relaxed)); }
 };
 
 // os_unfair_lock. `word` is the game's 32-bit lock (OS_UNFAIR_LOCK_INIT = 0). Flags: OS_UNFAIR_LOCK_ADAPTIVE_SPIN
@@ -96,6 +122,13 @@ struct SemStats {
     uint64_t late_handoffs = 0;  // timed waits whose timeout fired while a signal handed them a count (taken: success)
     uint64_t handoffs = 0;     // signals that handed their count to a waiter
     uint64_t wake_calls = 0;   // FUTEX_WAKE system calls made by signals
+    uint64_t chain_wakes = 0;  // FUTEX_WAKE system calls made by threads a signal had woken
+    uint64_t wakes_left = 0;   // signals that made none, because threads they count on were already on the way
+    uint64_t long_spins = 0;   // waits that stayed awake longer than the fixed spin, because waits there are short
+    uint64_t long_spin_ns = 0;  // the time they spun or stood still
+    uint64_t long_spin_hits = 0;  // of them, served in that time
+    static constexpr int kLengths = 7;
+    uint64_t length[kLengths] = {};  // slow waits by their length: under 5, 15, 40, 100, 300, 1000 us, longer
 };
 struct SyncStats {
     SemStats sem[3];               // indexed by SemKind

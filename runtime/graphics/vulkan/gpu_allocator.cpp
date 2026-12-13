@@ -31,6 +31,13 @@ constexpr KindLimits kLimits[2] = {
 constexpr int64_t kActiveNs = 10'000'000'000LL;    // a pool allocated from this recently is "in use"
 constexpr int64_t kIdleBlockNs = 4'000'000'000LL;  // an empty block older than this is freed (unless needed)
 constexpr int64_t kTickNs = 500'000'000LL;          // the reserve thread looks at the pools at least this often
+// Released buffers' own memory kept for the next ones (kept_memory.hpp): a frame of Unity's tessellation buffers is about
+// 50-60 MiB, and a busy GPU gives two or three frames back at once: with a fixed 96 MiB every sixth buffer still went to
+// the kernel (0.3.73, Valheim: 1.5 ms a frame to allocate, 0.6 ms to free). Everything kept goes back once nothing has
+// asked for it this long, or at once when the phone runs low on memory (trim).
+constexpr VkDeviceSize kKeptCap = 96ULL << 20;
+constexpr VkDeviceSize kKeptMost = 256ULL << 20;  // the cap grows up to here for a game that needs it
+constexpr int64_t kKeptNs = 1'500'000'000LL;
 
 // TLSF classes: below 4 KiB one class per 256 B granule (first level 0), above that 16 classes per power of two.
 constexpr unsigned kSlLog = 4;
@@ -281,6 +288,10 @@ void GpuAllocator::start() {
         std::lock_guard lk(thread_mtx_);
         stop_ = false;
     }
+    {
+        std::lock_guard lk(kept_mtx_);
+        kept_.set_cap(kKeptCap, kKeptMost);
+    }
     thread_ = std::thread([this] { reserve_main(); });
     MLR_LOGI(kTag, "GPU allocator (M1): on | buffers in %llu MiB blocks (up to %llu MiB each, %llu MiB kept free in a "
              "pool in use), images in %llu MiB blocks (up to %llu MiB, %llu MiB kept free) | blocks made and freed on "
@@ -301,6 +312,14 @@ void GpuAllocator::shutdown() {
     }
     thread_cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    std::vector<KeptMemory::Piece> gone;
+    {
+        std::lock_guard lk(kept_mtx_);
+        kept_.clear(gone);
+    }
+    for (const KeptMemory::Piece& p : gone) {
+        ctx_.free_device_memory(reinterpret_cast<VkDeviceMemory>(p.mem), p.bytes, VkContext::kAllocBuffer);
+    }
     run_queued_frees();
     for (auto& by_kind : pools_) {
         for (auto& by_map : by_kind) {
@@ -589,6 +608,38 @@ void GpuAllocator::queue_free(VkDeviceMemory mem, VkDeviceSize bytes, uint8_t ki
     thread_cv_.notify_one();
 }
 
+void GpuAllocator::release_buffer_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint32_t mem_type, uint8_t kind) {
+    if (mem == VK_NULL_HANDLE) return;
+    if (!running_.load(std::memory_order_relaxed) || mem_type >= kMaxTypes) {
+        queue_free(mem, bytes, kind);
+        return;
+    }
+    std::vector<KeptMemory::Piece> gone;
+    {
+        std::lock_guard lk(kept_mtx_);
+        kept_.keep({reinterpret_cast<uint64_t>(mem), bytes, mem_type, now_ns()}, gone);
+    }
+    free_kept(gone);
+}
+
+bool GpuAllocator::reuse_buffer_memory(uint32_t mem_type, VkDeviceSize need, VkDeviceSize most, VkDeviceMemory& mem,
+                                       VkDeviceSize& bytes) {
+    std::lock_guard lk(kept_mtx_);
+    KeptMemory::Piece p;
+    if (!kept_.take(mem_type, need, most, p)) return false;
+    mem = reinterpret_cast<VkDeviceMemory>(p.mem);
+    bytes = p.bytes;
+    ++w_reused_;
+    w_reused_bytes_ += p.bytes;
+    return true;
+}
+
+void GpuAllocator::free_kept(const std::vector<KeptMemory::Piece>& gone) {
+    for (const KeptMemory::Piece& p : gone) {
+        queue_free(reinterpret_cast<VkDeviceMemory>(p.mem), p.bytes, VkContext::kAllocBuffer);
+    }
+}
+
 void GpuAllocator::trim() {
     {
         std::lock_guard lk(thread_mtx_);
@@ -630,6 +681,23 @@ void GpuAllocator::reserve_main() {
             wake_ = false;
             trim_all = trim_requested_;
             trim_requested_ = false;
+        }
+        {
+            std::vector<KeptMemory::Piece> gone;
+            {
+                std::lock_guard lk(kept_mtx_);
+                if (trim_all) {
+                    kept_.clear(gone);
+                } else {
+                    kept_.expire(now_ns() - kKeptNs, gone);
+                }
+            }
+            if (!gone.empty()) {
+                std::lock_guard lk(free_mtx_);  // this thread frees them right below: no wake-up
+                for (const KeptMemory::Piece& p : gone) {
+                    queued_.push_back({reinterpret_cast<VkDeviceMemory>(p.mem), p.bytes, VkContext::kAllocBuffer});
+                }
+            }
         }
         run_queued_frees();
         tick(trim_all);
@@ -757,6 +825,14 @@ GpuAllocator::Stats GpuAllocator::take_window() {
     s.queued_frees = w_queued_frees_.exchange(0, std::memory_order_relaxed);
     s.queued_free_bytes = w_queued_free_bytes_.exchange(0, std::memory_order_relaxed);
     s.queued_free_ns = w_queued_free_ns_.exchange(0, std::memory_order_relaxed);
+    {
+        std::lock_guard lk(kept_mtx_);
+        s.kept = kept_.count();
+        s.kept_bytes = kept_.bytes();
+        s.reused = w_reused_;
+        s.reused_bytes = w_reused_bytes_;
+        w_reused_ = w_reused_bytes_ = 0;
+    }
     return s;
 }
 

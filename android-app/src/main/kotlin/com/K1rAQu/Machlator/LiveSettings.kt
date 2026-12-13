@@ -71,6 +71,12 @@ class LiveSettings {
     var controlScheme = SCHEME_PAD
     /** Look sensitivity of the touch scheme's swipe, percent. */
     var lookSens = 100
+    /**
+     * Keyboard-and-mouse layouts while the game's cursor is free: false = the cursor is under the finger (touch), true =
+     * a pointer on screen that the finger steers (mouse; ControlsEngine.pointerMouse), at [pointerSpeed] percent.
+     */
+    var pointerMouse = false
+    var pointerSpeed = 100
     /** Size of every on-screen control, percent of what the layout says. */
     var padScale = 100
     /** Vibration when a control takes a press: 0 off, 1 light, 2 strong. */
@@ -93,8 +99,7 @@ class LiveSettings {
     var hudPipelines = false
     /**
      * Frame generation (LSFG, needs the player's Lossless.dll): 0 = off, 2 = x2, 3 = x3; LSFG's flow scale in percent;
-     * the mode (true = LSFG's performance chain, false = its quality chain). (0.1.209-0.1.234 an engine choice offered
-     * WFG and Win-FG as well; removed in 0.1.235.)
+     * the mode (true = LSFG's performance chain, false = its quality chain).
      */
     var frameGen = 0
     var fgFlow = 50
@@ -127,6 +132,12 @@ class LiveSettings {
     var cpuMask = 0L
     /** Frame rate limit of the game in fps, 0 = off. */
     var fpsLimit = 0
+    /**
+     * The refresh rate the game is told its screen has: SCREEN_RATE_PANEL (the phone's own, 90 / 120 / 144 Hz; the
+     * default) or SCREEN_RATE_60. Up to 0.3.72 every game was told 60 Hz: one with vertical sync on (most Unity games)
+     * never went past 60 fps, and a frame that missed its moment waited 16.7 ms for the next one instead of 8.3.
+     */
+    var screenRate = SCREEN_RATE_PANEL
     /** Thermal guard: 30 fps while the phone is about to overheat (gfx::metal::set_thermal_guard); on by default. */
     var thermalGuard = true
     /**
@@ -167,6 +178,13 @@ class LiveSettings {
     fun setGfxLevel(g: GameGraphics.Group, level: Int) {
         if (level >= g.ultra) gfxLevels.remove(g.id) else gfxLevels[g.id] = g.levels[level.coerceAtLeast(0)].key
     }
+
+    /**
+     * What the game is told, for a panel of [panelHz]. With frame generation on it stays 60: the game would otherwise
+     * take the refreshes the generated frames are for.
+     */
+    fun toldScreenHz(panelHz: Float): Float =
+        if (screenRate == SCREEN_RATE_60 || frameGen != 0 || panelHz < 60f) 60f else Math.round(panelHz).toFloat()
 
     /** "off" or "30 fps". */
     fun fpsLimitLabel(): String = if (fpsLimit == 0) tr("off", "выкл", "вимк") else "$fpsLimit fps"
@@ -234,6 +252,8 @@ class LiveSettings {
         p.setProperty(K_PAD_OPACITY, padOpacity.toString())
         p.setProperty(K_CONTROL_SCHEME, controlScheme.toString())
         p.setProperty(K_LOOK_SENS, lookSens.toString())
+        p.setProperty(K_POINTER_MOUSE, pointerMouse.toString())
+        p.setProperty(K_POINTER_SPEED, pointerSpeed.toString())
         p.setProperty(K_PAD_SCALE, padScale.toString())
         p.setProperty(K_PAD_HAPTICS, padHaptics.toString())
         p.setProperty(K_GYRO_MODE, gyroMode.toString())
@@ -257,6 +277,7 @@ class LiveSettings {
         p.setProperty(K_GAME_FG_ENGINE, gameFgEngine.toString())
         p.setProperty(K_CPU_MASK, cpuMask.toString())
         p.setProperty(K_FPS_LIMIT, fpsLimit.toString())
+        p.setProperty(K_SCREEN_RATE, screenRate.toString())
         p.setProperty(K_THERMAL_GUARD, thermalGuard.toString())
         p.setProperty(K_HDR_OUTPUT, hdrOutput.toString())
         p.setProperty(K_COMPILE_MODE, compileMode.toString())
@@ -287,6 +308,8 @@ class LiveSettings {
         const val SCHEME_PAD = 0
         const val SCHEME_TOUCH = 1
         val SCHEME_LABELS get() = listOf(tr("Gamepad", "Геймпад", "Геймпад"), tr("Touch", "Касания", "Дотики"))
+        /** [pointerMouse] as the choice the settings show: 0 = touch, 1 = mouse. */
+        val POINTER_LABELS get() = listOf(tr("Touch", "Тач", "Тач"), tr("Mouse", "Мышь", "Миша"))
         const val LOOK_SENS_MIN = 20
         const val LOOK_SENS_MAX = 300
         val AUTO_HIDE_SECONDS = listOf(0, 3, 5, 10)
@@ -361,7 +384,6 @@ class LiveSettings {
          * only" (GAME_FG_VECTORS) behaved the same and is gone from the choice; a saved one loads as METALFX.
          */
         val GAME_FG_CHOICES = listOf(GAME_FG_AUTO, GAME_FG_CAMERA, GAME_FG_LSFG, GAME_FG_FSR)
-        /** The third generator is LSFG ("FG ENGINE" 0.1.209-0.1.234, while WFG / Win-FG could take its place). */
         val GAME_FG_LABELS get() = listOf("MetalFX", tr("Camera", "Камера", "Камера"), "LSFG", "FSR 3.1")
         fun gameFgIndex(engine: Int): Int = GAME_FG_CHOICES.indexOf(engine).coerceAtLeast(0)
 
@@ -377,6 +399,8 @@ class LiveSettings {
         private const val K_PAD_OPACITY = "pad_opacity"
         private const val K_CONTROL_SCHEME = "control_scheme"
         private const val K_LOOK_SENS = "look_sens"
+        private const val K_POINTER_MOUSE = "pointer_mouse"
+        private const val K_POINTER_SPEED = "pointer_speed"
         private const val K_PAD_SCALE = "pad_scale"
         private const val K_PAD_HAPTICS = "pad_haptics"
         private const val K_GYRO_MODE = "gyro_mode"
@@ -408,6 +432,10 @@ class LiveSettings {
         private const val K_GAME_FG_ENGINE = "game_fg_engine"
         private const val K_CPU_MASK = "cpu_mask"
         private const val K_FPS_LIMIT = "fps_limit"
+        private const val K_SCREEN_RATE = "screen_rate"
+        const val SCREEN_RATE_PANEL = 0
+        const val SCREEN_RATE_60 = 1
+        val SCREEN_RATE_LABELS get() = listOf(tr("As the phone's", "Как у телефона", "Як у телефона"), tr("60 Hz", "60 Гц", "60 Гц"))
         private const val K_WIDESCREEN = "widescreen"
         private const val K_ASPECT = "aspect_mode"
         private const val K_THERMAL_GUARD = "thermal_guard"
@@ -507,6 +535,8 @@ class LiveSettings {
             s.padOpacity = int(K_PAD_OPACITY, 80).coerceIn(20, 100)
             s.controlScheme = int(K_CONTROL_SCHEME, SCHEME_PAD).let { if (it == SCHEME_TOUCH) it else SCHEME_PAD }
             s.lookSens = int(K_LOOK_SENS, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
+            s.pointerMouse = bool(K_POINTER_MOUSE, false)
+            s.pointerSpeed = int(K_POINTER_SPEED, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
             // Without a saved mode: the old HUD log switch of builds up to 0.1.97 if the launcher still has it,
             // otherwise the FPS line.
             val hudFallback = when {
@@ -541,6 +571,7 @@ class LiveSettings {
             s.cpuMask = (p.getProperty(K_CPU_MASK)?.trim()?.toLongOrNull() ?: 0L) and allCoresMask()
             if (s.cpuMask == allCoresMask()) s.cpuMask = 0L
             s.fpsLimit = int(K_FPS_LIMIT, 0).let { if (it == 0) 0 else it.coerceIn(FPS_LIMIT_MIN, FPS_LIMIT_MAX) }
+            s.screenRate = int(K_SCREEN_RATE, SCREEN_RATE_PANEL).coerceIn(SCREEN_RATE_PANEL, SCREEN_RATE_60)
             s.thermalGuard = bool(K_THERMAL_GUARD, true)
             s.hdrOutput = bool(K_HDR_OUTPUT, false)
             s.compileMode = int(K_COMPILE_MODE, COMPILE_BALANCED).coerceIn(COMPILE_FAST, COMPILE_QUIET)

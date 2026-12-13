@@ -150,7 +150,7 @@ std::string soc_brand() {
 int usable_cpu_count() {
     cpu_set_t set;
     CPU_ZERO(&set);
-    if (sched_getaffinity(getpid(), sizeof(set), &set) == 0) {
+    if (sched_getaffinity(cpu_mask_reference(), sizeof(set), &set) == 0) {
         const int n = CPU_COUNT(&set);
         if (n > 0) return n;
     }

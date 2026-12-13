@@ -554,7 +554,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // each kept alive until completion). Stamped with the submission number at commit (host_read_on_commit).
     std::vector<MlrMTLBuffer*> host_read_writes;
     std::atomic<uint32_t> status{0};
-    uint64_t open_serial = 0;     // cb_open_register, 0 once committed
+    OpenCmdBufs::Entry open{};    // open_cmdbufs.hpp: released objects wait for it until it is committed
     uint64_t enqueue_serial = 0;  // its place in the queue's order: set by -enqueue, else by -commit (enqueue_order)
     const void* queue = nullptr;  // the MTLCommandQueue that made it (an address only: for the order above)
     std::atomic<int64_t> gpu_start_ns{0};  // when the GPU began it, as far as the CPU can tell (completion thread)

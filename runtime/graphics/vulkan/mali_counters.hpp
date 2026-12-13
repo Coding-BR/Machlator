@@ -15,7 +15,7 @@ namespace machlator::gfx::vk::mali {
 // out of range and not used; the top clock is used for the load then).
 //
 // Only on a CSF kbase driver (version check ioctl 52, which a job-manager driver refuses): on old MediaTek Bifrost
-// kernels the counter reader or the time-info ioctl rebooted the phone (Bannerlator / WinlatorMali tester report,
+// kernels the counter reader or the time-info ioctl rebooted the phone (WinlatorMali tester report,
 // Helio G95), so job-manager Malis are left alone. Approach and ioctl layout as in WinlatorMali's mali_counters.cpp
 // (MIT, GunaCharanTeja), following the kbase r44p1 uapi headers; this implementation is written for this runtime.
 //

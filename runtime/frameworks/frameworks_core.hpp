@@ -19,6 +19,18 @@ struct DisplayConfig {
 void set_display_config(const DisplayConfig& cfg);
 // The screen the game sees (NSScreen / NSWindow / CGDisplay); CAMetalLayer drawables default to this size.
 DisplayConfig get_display_config();
+// The refresh rate the game is told (NSScreen, CGDisplayMode, CVDisplayLink); 60 without a call. Before the game starts.
+void set_screen_rate(float hz);
+// The interval between the panel's refreshes as the system reports them, ns; 0 when none was seen lately. They are
+// watched while a CVDisplayLink of the game runs (darwin_compat_shims.cpp).
+int64_t panel_refresh_period_ns();
+// The calling thread is in the callback of a CVDisplayLink.
+bool on_display_link_thread();
+// Unity's player starts its frames from a repeating NSTimer of the main run loop and shows them from the display link's
+// callback: waiting in nextDrawable holds the picture back, not the game, which goes on drawing frames nobody sees
+// (Valheim, limit 30: 30 shown, 53 drawn, the GPU at 99 %). Holds that timer to one frame per period_ns (0 = not held).
+// False when the game has no such timer: its frames have to be held where it takes the drawable.
+bool hold_frame_timer(int64_t period_ns);
 // The phone screen's HDR capabilities (android.view.Display.HdrCapabilities): `hdr_types` bit (type - 1) per
 // supported type (1 Dolby Vision, 2 HDR10, 3 HLG, 4 HDR10+), luminances in nits. Sent by the launcher before the run.
 void set_display_hdr(uint32_t hdr_types, float max_nits, float max_avg_nits, float min_nits);
@@ -81,6 +93,12 @@ enum MouseButton : int { kMouseLeft = 0, kMouseRight = 1, kMouseOther = 2 };
 void push_mouse_move_relative(float dx, float dy);
 // Cursor to a point of the game view: 0..1, origin top-left (Android); sent as a mouse move with that delta.
 void push_mouse_move_absolute(float nx, float ny);
+// The mouse mode's pointer: its place (0..1, origin top-left) and how far the mouse itself went, in parts of the view
+// (+dny = down). At an edge the pointer stays and the mouse goes on: macOS keeps sending the motion then, and a game that
+// turns its camera by it goes on turning.
+void push_mouse_pointer(float nx, float ny, float dnx, float dny);
+// The game moved the free cursor itself (CGWarpMouseCursorPosition) since the last call: where to, 0..1 from the top left.
+bool take_cursor_warp(float& nx, float& ny);
 void push_mouse_button(int button, bool down);
 // Wheel: +dy = scroll up (NSEvent scrollingDeltaY).
 void push_mouse_scroll(float dx, float dy);
@@ -93,6 +111,11 @@ void push_text(const std::string& utf8);
 // kCursorFree (menus: the cursor follows the mouse) or kCursorLocked (gameplay: the mouse turns the camera).
 enum CursorMode : int { kCursorUnknown = 0, kCursorFree = 1, kCursorLocked = 2 };
 int cursor_mode();
+// The game hid the system pointer (it draws its own, or none): +[NSCursor hide] / +unhide and CGDisplayHideCursor /
+// CGDisplayShowCursor nest and share one count, as on macOS. The phone's pointer of the mouse mode fades then.
+void cursor_hide();
+void cursor_unhide();
+bool cursor_hidden();
 
 // The rumble motors for CoreHaptics (core_haptics.cpp): run the left and the right handle's motor at `left` / `right`
 // 0..255 for `duration_ms`, replacing what runs; both 0 = stop. The Android side picks the actuator: the motors of the

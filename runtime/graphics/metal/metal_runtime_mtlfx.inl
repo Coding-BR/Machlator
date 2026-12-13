@@ -3574,10 +3574,13 @@ void interpolate_copy(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* cb) {
     RecGuard rg(cb);
     flush_compute_writes_locked(cb);
     VkCommandBuffer cmd = cb->cmd;
-    cmd_transition_image(cmd, src->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, src->vk_img.mip_levels,
-                         src->vk_img.array_layers, layout_now(src->vk_img), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    cmd_transition_image(cmd, dst->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, dst->vk_img.mip_levels,
-                         dst->vk_img.array_layers, layout_now(dst->vk_img), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    {
+        ScopedBarrierBatch both(cmd);
+        cmd_transition_image(cmd, src->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, src->vk_img.mip_levels,
+                             src->vk_img.array_layers, layout_now(src->vk_img), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        cmd_transition_image(cmd, dst->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, dst->vk_img.mip_levels,
+                             dst->vk_img.array_layers, layout_now(dst->vk_img), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    }
     if (src->vk_img.format == dst->vk_img.format && sw == dw && sh == dh) {
         VkImageCopy ic{};
         ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, src->view_base_mip, src->view_base_layer, 1};
@@ -3594,10 +3597,13 @@ void interpolate_copy(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* cb) {
         vkCmdBlitImage(cmd, src->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->vk_img.image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib, VK_FILTER_LINEAR);
     }
-    cmd_transition_image(cmd, src->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, src->vk_img.mip_levels,
-                         src->vk_img.array_layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src_after);
-    cmd_transition_image(cmd, dst->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, dst->vk_img.mip_levels,
-                         dst->vk_img.array_layers, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst_after);
+    {
+        ScopedBarrierBatch both(cmd);
+        cmd_transition_image(cmd, src->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, src->vk_img.mip_levels,
+                             src->vk_img.array_layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src_after);
+        cmd_transition_image(cmd, dst->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, dst->vk_img.mip_levels,
+                             dst->vk_img.array_layers, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst_after);
+    }
     set_layout(src->vk_img, src_after);
     set_layout(dst->vk_img, dst_after);
     cb->raster_owner = nullptr;
@@ -3682,7 +3688,7 @@ std::string game_fg_status_text() {
         total += made[i];
     }
     if (total == 0) return "";
-    // The fourth generator is LSFG (WFG and Win-FG could take its place 0.1.209-0.1.234).
+    // The fourth generator is LSFG.
     const char* fg_name = framegen::engine_name();
     const char* const kNow[game_fg::kEngines] = {"frame copy (nothing to generate)", "from the camera",
                                                  "from the game's motion vectors", fg_name, "FSR 3.1"};

@@ -108,6 +108,9 @@ std::unordered_map<const void*, std::shared_ptr<Heap>> g_heaps;  // automatic MT
 std::unordered_map<uint64_t, Placed> g_placed;                    // VkBuffer / VkImage handle -> its range
 Stats g_st;
 thread_local const void* t_heap = nullptr;  // the MTLHeap a resource is being made from (heap_new_buf / heap_new_tex)
+// The resource being made from t_heap takes memory the heap has handed out many times before (Heap::take_fresh): on a Mac
+// it holds what the resource before it left there, so it is not zeroed here either.
+thread_local bool t_stale_ok = false;
 thread_local bool t_over_alias = false;     // this thread's last placement overlaps a live aliasable resource
 thread_local uint64_t t_last_handle = 0;    // ... its handle, and the aliasable resources it overlaps (log)
 thread_local std::string t_over_what;
@@ -115,8 +118,14 @@ thread_local std::string t_over_what;
 // Sets t_heap for the duration of a heap's newBuffer / newTexture call.
 struct Scope {
     const void* prev;
-    explicit Scope(const void* heap) : prev(t_heap) { t_heap = heap; }
-    ~Scope() { t_heap = prev; }
+    explicit Scope(const void* heap, bool stale_ok = false) : prev(t_heap) {
+        t_heap = heap;
+        t_stale_ok = stale_ok;
+    }
+    ~Scope() {
+        t_heap = prev;
+        t_stale_ok = false;
+    }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
 };

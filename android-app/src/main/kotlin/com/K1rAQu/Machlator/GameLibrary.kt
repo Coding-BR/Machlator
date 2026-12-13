@@ -7,10 +7,12 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * One game of the library: what [MacBundles.inspect] read from its .app when it was added or last changed. The key is
- * the bundle id (CFBundleIdentifier); the game's settings and caches in the app's own storage are filed under it.
+ * One game of the library: what [MacBundles.inspect] read from its .app when it was added or last changed. The key
+ * ([id]) is the bundle id (CFBundleIdentifier), with a tag for a further bundle of the same id ([LibraryIds]); the
+ * game's settings and caches in the app's own storage are filed under it.
  */
 class GameEntry(
+    /** The library's key of the game. Not always the bundle's identifier: that is [bundleId]. */
     val id: String,
     val name: String,
     val version: String,
@@ -67,6 +69,9 @@ class GameEntry(
     val problemUk: String = "",
 ) {
     val isNet: Boolean get() = netHost.isNotEmpty()
+
+    /** The bundle's CFBundleIdentifier: what the game itself, its profile and its save archives go by. */
+    val bundleId: String get() = LibraryIds.bundleIdOf(id)
 
     /** [problem] for the player, in the interface language. */
     fun shownProblem(): String = when {
@@ -131,12 +136,13 @@ class GameEntry(
 
         private fun strings(a: JSONArray?): List<String> = if (a == null) emptyList() else (0 until a.length()).map { a.optString(it) }
 
+        /** [id]: the library's key of the entry ([LibraryIds.keyFor]); the bundle's identifier when none is given. */
         fun fromBundle(b: MacBundle, updated: Boolean = false, installedBy: String = "", installDir: String = "",
                        netHost: String = "", netRoot: String = "", netBase: String = "", storeTitle: String = "",
-                       storeAppId: String = ""): GameEntry {
+                       storeAppId: String = "", id: String = b.bundleId): GameEntry {
             val plist = MacBundles.child(MacBundles.child(b.appDir, "Contents"), "Info.plist")
             return GameEntry(
-                id = b.bundleId, name = storeTitle.ifEmpty { b.name }, version = b.version, appDir = b.appDir.absolutePath,
+                id = id, name = storeTitle.ifEmpty { b.name }, version = b.version, appDir = b.appDir.absolutePath,
                 exePath = b.executable?.absolutePath ?: "", dataRoot = b.dataRoot.absolutePath, engine = b.engine,
                 store = b.store, arch = b.arch.describe(), problem = b.problem ?: "",
                 profileId = GameLibrary.profileFor(b.bundleId),
@@ -274,7 +280,7 @@ object GameLibrary {
         "com.remedygames.control-ue",   // Control Ultimate Edition
     )
 
-    fun isConfirmed(e: GameEntry): Boolean = e.id in CONFIRMED
+    fun isConfirmed(e: GameEntry): Boolean = e.bundleId in CONFIRMED
 
     /** The runtime's profile id for a bundle id, "" for none (also when the native library cannot be loaded here). */
     fun profileFor(bundleId: String): String = try {
@@ -284,38 +290,77 @@ object GameLibrary {
     }
 
     /**
-     * Adds a game or replaces the entry with the same bundle id; its icon is copied out of the bundle's .icns.
+     * Adds a game or replaces its entry; its icon is copied out of the bundle's .icns. The entry replaced is the one of
+     * the same .app, or - as before 0.3.59 - the one with the same bundle id somewhere else (the game moved, or a second
+     * copy of it): the new entry takes its key, and with it its settings and saves. [beside]: the .app folders that
+     * belong with this one (the bundles of one installation); an entry with the same bundle id at one of them stays,
+     * and this bundle gets a key of its own ([LibraryIds]).
      * [installedBy] / [installDir]: set when Machlator itself installed the game (Store tab, disk image) into a folder of
      * its own; when not given, what the entry of the same .app said is kept.
      */
     fun add(ctx: Context, bundle: MacBundle, installedBy: String = "", installDir: String = "", storeTitle: String = "",
-            storeAppId: String = ""): GameEntry {
-        val old = load(ctx).firstOrNull { it.id == bundle.bundleId && it.appDir == bundle.appDir.absolutePath }
-        val entry = if (installedBy.isNotEmpty()) GameEntry.fromBundle(bundle, installedBy = installedBy, installDir = installDir,
-                        storeTitle = storeTitle.trim(), storeAppId = storeAppId)
-                    else GameEntry.fromBundle(bundle, installedBy = old?.installedBy ?: "", installDir = old?.installDir ?: "",
-                        storeTitle = old?.storeTitle ?: "", storeAppId = old?.storeAppId ?: "")
+            storeAppId: String = "", beside: Collection<File> = emptyList()): GameEntry {
+        val path = bundle.appDir.absolutePath
+        // The key is chosen and the list changed under one lock: two bundles added at once must not get the same key.
+        val entry = synchronized(this) {
+            val games = load(ctx)
+            val id = LibraryIds.keyFor(games.map { LibraryIds.Rec(it.id, it.appDir) }, bundle.bundleId, path, beside.map { it.absolutePath })
+            val old = games.firstOrNull { it.id == id && it.appDir == path }
+            val e = if (installedBy.isNotEmpty()) GameEntry.fromBundle(bundle, installedBy = installedBy, installDir = installDir,
+                            storeTitle = storeTitle.trim(), storeAppId = storeAppId, id = id)
+                        else GameEntry.fromBundle(bundle, installedBy = old?.installedBy ?: "", installDir = old?.installDir ?: "",
+                            storeTitle = old?.storeTitle ?: "", storeAppId = old?.storeAppId ?: "", id = id)
+            if (id != bundle.bundleId && games.none { it.id == id }) {
+                StoreLog.i("MLR_STORE", "library: $path has the bundle id of " +
+                    games.filter { it.bundleId == bundle.bundleId }.joinToString { it.appDir } + ": both stay, this one as $id")
+            }
+            edit(ctx) { now -> now.filter { it.id != e.id } + e }
+            e
+        }
         bundle.wrapper?.let { StoreLog.i("MLR_STORE", "library: ${bundle.name} is a Windows game in a wrapper: ${it.describe()}") }
-        edit(ctx) { games -> games.filter { it.id != entry.id } + entry }
-        extractIcon(ctx, bundle)
+        extractIcon(ctx, bundle, entry.id)
         return entry
     }
 
     /**
      * The library's game whose program is [exe] (".../X.app/Contents/MacOS/x"), added when it is not there yet: another
      * app of the game asked for it as it quit ([Relaunch]). A bundle added so takes the installation of the game that
-     * asked ([fromId]). Null when [exe] is not the program of a readable .app bundle.
+     * asked ([fromId]), and no entry's place: the game that asked may have the same bundle id (The Long Dark and its
+     * Episode 5 build), and up to 0.3.58 it lost its tile to the app it started. Null when [exe] is not the program of
+     * a readable .app bundle.
      */
     fun forProgram(ctx: Context, exe: String, fromId: String?): GameEntry? {
         val at = exe.lastIndexOf("/Contents/MacOS/")
         if (at <= 0) return null
         val app = File(exe.substring(0, at))
-        load(ctx).firstOrNull { File(it.appDir).absolutePath == app.absolutePath }?.let { return it }
+        val games = load(ctx)
+        games.firstOrNull { File(it.appDir).absolutePath == app.absolutePath }?.let { return it }
         val b = MacBundles.inspect(app) ?: return null
         val from = find(ctx, fromId)
         StoreLog.i("MLR_STORE", "library: ${app.absolutePath} added: ${from?.name ?: "a game"} starts it")
-        return add(ctx, b, from?.installedBy ?: "", from?.installDir ?: "", "", from?.storeAppId ?: "")
+        return add(ctx, b, from?.installedBy ?: "", from?.installDir ?: "", "", from?.storeAppId ?: "", beside = games.map { File(it.appDir) })
     }
+
+    /**
+     * The games of [games] that are further programs of another game of the list ([LibraryIds.partsOf]), each with
+     * that game's key. The library shows no tile for them unless the player asked to see them ([showsParts]).
+     */
+    fun partsOf(games: List<GameEntry>): Map<String, String> =
+        LibraryIds.partsOf(games.map { LibraryIds.Tile(it.id, it.appDir, it.installDir) })
+
+    private fun partsKey(gameId: String) = "library_parts_shown_" + gameId
+
+    /** Whether the further programs of the game [gameId] have tiles of their own (the player's choice; off at first). */
+    fun showsParts(ctx: Context, gameId: String): Boolean =
+        ctx.getSharedPreferences(LogStorage.PREFS_NAME, Context.MODE_PRIVATE).getBoolean(partsKey(gameId), false)
+
+    fun setShowsParts(ctx: Context, gameId: String, shown: Boolean) {
+        ctx.getSharedPreferences(LogStorage.PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(partsKey(gameId), shown).apply()
+    }
+
+    /** The keys of the games that have no tile: parts of a game whose player did not ask to see them. */
+    fun hiddenParts(ctx: Context, games: List<GameEntry>): Set<String> =
+        partsOf(games).filter { (_, game) -> !showsParts(ctx, game) }.keys
 
     /**
      * What tells apart bundles of one installation (one store download, several .app): the folder that holds the bundle,
@@ -346,7 +391,7 @@ object GameLibrary {
     fun addNet(ctx: Context, bundle: MacBundle, hostId: String, root: String, base: String): GameEntry {
         val entry = GameEntry.fromBundle(bundle, netHost = hostId, netRoot = root, netBase = base)
         edit(ctx) { games -> games.filter { it.id != entry.id } + entry }
-        extractIcon(ctx, bundle)
+        extractIcon(ctx, bundle, entry.id)
         return entry
     }
 
@@ -356,8 +401,8 @@ object GameLibrary {
     /** files/games/<id>/overlay: every file such a game writes into its own folder (the PC's copy is never changed). */
     fun overlayDir(ctx: Context, id: String): File = File(gameDir(ctx, id), "overlay")
 
-    private fun extractIcon(ctx: Context, bundle: MacBundle) {
-        val out = iconFile(ctx, bundle.bundleId)
+    private fun extractIcon(ctx: Context, bundle: MacBundle, id: String) {
+        val out = iconFile(ctx, id)
         val icns = bundle.iconFile
         // .icns files run to a few MiB (Lies of P: 2.8); anything far larger is not an icon.
         val pic = if (icns != null && icns.length() in 1..(32L shl 20)) {
@@ -424,6 +469,8 @@ object GameLibrary {
      * tile says so): the storage may only be unmounted. Returns the list as it is now.
      */
     fun refresh(ctx: Context): List<GameEntry> {
+        if (Environment.isExternalStorageManager()) runCatching { addHiddenSiblings(ctx) }
+            .onFailure { StoreLog.i("MLR_STORE", "library: the look for bundles left out of the list stopped: $it") }
         applyStoreTitles(ctx)
         val games = load(ctx)
         if (!Environment.isExternalStorageManager()) return games
@@ -440,13 +487,13 @@ object GameLibrary {
             val exe = File(e.exePath)
             val same = plist != null && plist.lastModified() == e.plistMtime &&
                 (e.exePath.isEmpty() || (exe.length() == e.exeSize && exe.lastModified() == e.exeMtime)) &&
-                e.profileId == profileFor(e.id) && e.checks == CHECKS
+                e.profileId == profileFor(e.bundleId) && e.checks == CHECKS
             if (same) return@mapNotNull null
             val b = MacBundles.inspect(app) ?: return@mapNotNull null
             b.wrapper?.let { StoreLog.i("MLR_STORE", "library: ${b.name} is a Windows game in a wrapper: ${it.describe()}") }
             // An entry read with older checks may now name another executable (CHECKS 3): not an update of the game.
             val differs = b.version != e.version || (e.checks == CHECKS && (b.executable?.length() ?: 0L) != e.exeSize)
-            if (differs) extractIcon(ctx, b)
+            if (differs) extractIcon(ctx, b, e.id)
             Read(e, b, differs)
         }
         if (read.isEmpty()) return load(ctx)
@@ -454,10 +501,47 @@ object GameLibrary {
             now.map { e ->
                 val r = read.firstOrNull { it.of.id == e.id && it.of.appDir == e.appDir && it.of.exeMtime == e.exeMtime &&
                     it.of.plistMtime == e.plistMtime && it.of.checks == e.checks } ?: return@map e
+                // The entry keeps its key; a bundle whose identifier changed on the disk is filed under the new one, as before.
                 GameEntry.fromBundle(r.bundle, updated = e.updated || r.differs, installedBy = e.installedBy, installDir = e.installDir,
-                    storeTitle = e.storeTitle, storeAppId = e.storeAppId)
+                    storeTitle = e.storeTitle, storeAppId = e.storeAppId, id = if (e.bundleId == r.bundle.bundleId) e.id else r.bundle.bundleId)
             }
         }
+    }
+
+    private const val KEY_SIBLINGS_LOOKED = "library_siblings_looked"
+
+    /**
+     * Once for every folder a store installed into: the bundles the key rule of up to 0.3.58 kept out of the list
+     * ([LibraryIds]) - a .app in that folder with the bundle id of a listed one, which took its place (The Long Dark's
+     * survival game beside its Episode 5 build). No such bundle can have been taken out of the list by the player:
+     * the list could not hold both. A folder that cannot be read now (a drive not connected) is looked at next time.
+     * Off the UI thread; reads the bundles' Info.plist and executables, changes nothing but the list.
+     */
+    private fun addHiddenSiblings(ctx: Context) {
+        val prefs = ctx.getSharedPreferences(LogStorage.PREFS_NAME, Context.MODE_PRIVATE)
+        val looked = prefs.getStringSet(KEY_SIBLINGS_LOOKED, emptySet()).orEmpty()
+        val games = load(ctx)
+        val dirs = games.filter { it.installedBy in TITLED_STORES && it.installDir.isNotEmpty() && !it.isNet }.map { it.installDir }.distinct()
+            .filter { it !in looked }
+        if (dirs.isEmpty()) return
+        val done = HashSet(looked)
+        for (d in dirs) {
+            val dir = File(d)
+            if (!dir.isDirectory) continue
+            val found = MacBundles.scan(dir)
+            // Nothing found where the list has a game: the folder was not read (the storage went away meanwhile).
+            if (found.isEmpty()) continue
+            val of = games.filter { it.installDir == d }
+            val listed = of.map { File(it.appDir).absolutePath }.toSet()
+            for (b in found) {
+                if (b.appDir.absolutePath in listed || of.none { it.bundleId == b.bundleId }) continue
+                val from = of.first()
+                val e = add(ctx, b, from.installedBy, d, "", from.storeAppId, beside = found.map { it.appDir })
+                StoreLog.i("MLR_STORE", "library: ${b.appDir.absolutePath} was left out of the list by an earlier version: added as ${e.id}")
+            }
+            done += d
+        }
+        if (done.size != looked.size) prefs.edit().putStringSet(KEY_SIBLINGS_LOOKED, done).apply()
     }
 
     fun storeRecs(games: List<GameEntry>): List<StoreInstalls.Rec> =
@@ -500,7 +584,10 @@ object GameLibrary {
             // where the folder is already in the title.
             if (e.installedBy in TITLED_STORES && e.installDir.isNotEmpty() && (perDir[e.installDir] ?: 0) > 1) {
                 val label = bundleLabel(e.appDir, e.installDir)
-                if (label.isEmpty() && e.name.isNotEmpty()) return@map e
+                // The one bundle at the top of the installation is the game the store names (The Long Dark's tld.app,
+                // shown as "tld" up to 0.3.60); several bundles there keep their own names, which tell them apart.
+                val atTop = games.count { it.installDir == e.installDir && bundleLabel(it.appDir, it.installDir).isEmpty() }
+                if (label.isEmpty() && e.name.isNotEmpty() && atTop > 1) return@map e
                 val base = runCatching { storeTitleOf(ctx, e) }.getOrNull()?.trim().orEmpty().ifEmpty { e.storeTitle.substringBefore(" (").ifEmpty { e.name } }
                 val tag = if (label.isEmpty()) "" else if (base.contains(label, ignoreCase = true)) e.version else label
                 val title = if (tag.isEmpty()) base else "$base ($tag)"

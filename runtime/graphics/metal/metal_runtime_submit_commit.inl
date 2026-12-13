@@ -239,6 +239,7 @@ void cb_commit(MlrMTLCommandBuffer* cb, objc::SEL) {
 // was held, on the thread that committed the buffer it waited for.
 void cb_commit_now(MlrMTLCommandBuffer* cb) {
     cb->commit_tid = static_cast<int32_t>(gettid());
+    machlator::darwin::placement::note_commit();
     cb->lock_wait_at_commit_ns = stage0::rec_lock_wait_ns();
     cb->presents = cb->pending_present != nullptr;
     PendingPresent pp;
@@ -272,7 +273,7 @@ void cb_commit_now(MlrMTLCommandBuffer* cb) {
 void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
     cb->submit_seq = ++g_next_submit_seq;
     g_last_submitted_seq.store(cb->submit_seq, std::memory_order_release);
-    cb_open_unregister(cb->open_serial);
+    g_open_cbs.close(cb->open);  // g_last_submitted_seq covers it now
     enqueue_order::on_commit(cb);
     ev_order::on_commit(cb, cb->submit_seq);
     cb->submit_ns = mono_now_ns();
@@ -1108,6 +1109,11 @@ void present_after_commit(const PendingPresent& pp) {
                      static_cast<unsigned long long>(fs.left_out));
         }
     }
+    for (const std::atomic<void (*)(uint64_t)>& slot : g_present_observers) {
+        void (*fn)(uint64_t) = slot.load(std::memory_order_acquire);
+        if (!fn) break;
+        fn(g_present_count.load(std::memory_order_relaxed) + 1);
+    }
     {
         // The statistics below keep function statics (fps window, log_frame_pacing's snapshot) that g_vk_cmd_mtx used
         // to serialise; presents from two threads at once are rare, but must not tear them.
@@ -1139,6 +1145,8 @@ void present_after_commit(const PendingPresent& pp) {
         }
         g_last_present_ns.store(now_ns, std::memory_order_relaxed);
         alloc_log::on_present(fnum, vk::VkContext::now_ns());
+        machlator::darwin::placement::note_present(now_ns, g_stat_gpu_busy_ns.load(std::memory_order_relaxed),
+                                                   g_paced_period_ns.load(std::memory_order_relaxed));
         vk::perf_hint::on_present(now_ns, g_stat_gpu_busy_ns.load(std::memory_order_relaxed),
                                   g_paced_period_ns.load(std::memory_order_relaxed));
         maybe_save_pipeline_cache();

@@ -107,25 +107,38 @@ struct RunnerConfig {
     static constexpr uint32_t kAbLegacyAllocation = 1024u;     // VkContext::set_suballocation(false): dedicated + P10 (M1/M3)
     // 0.1.271 (DXVK / vkd3d-proton review): pipelines named by shader module identifier (old = always from SPIR-V).
     static constexpr uint32_t kAbLegacyModuleIds = 0x800u;     // VkContext::set_module_identifiers_requested(false)
-    // kExp*: experiments of the thread policy matrix (D4b, D2, D4c), off by default; a set bit turns one on.
-    static constexpr uint32_t kExpBigCoreAffinity = 0x1000u;   // darwin::set_big_core_affinity
-    static constexpr uint32_t kExpStagedYield = 0x2000u;       // darwin::set_staged_yield
+    // kExp*: experiments, off by default; a set bit turns one on.
+    // 0x1000 was kExpBigCoreAffinity (D4b, retired 2026-12-08; no launcher has saved it since). 0.3.72: the system
+    // places the game's threads and sets their clock again (darwin::placement::set_enabled(false)).
+    static constexpr uint32_t kExpOldThreadPlacement = 0x1000u;
+    // 0x2000 was kExpStagedYield (D2, retired with it). 0.3.72: a semaphore signal wakes its thread itself each time
+    // again (darwin::set_wake_chain(false)).
+    static constexpr uint32_t kExpOldWakes = 0x2000u;
     // 0.1.272: [[buffer(0..7)]] constant buffers read as push-descriptor UBOs, Qualcomm proprietary driver only.
     // Qualcomm's driver only: constant buffers read through their device address, not push-descriptor UBOs
     // (VkContext::set_ubo_cbuffers_requested(false)). The bit was kExpQcomUboCbuffers (UBOs on) until 0.1.279; since
     // then UBOs are the default and the bit turns them off (A/B, RE Village G-buffer on the system driver, 0.2.64).
     static constexpr uint32_t kExpNoUboCbuffers = 0x4000u;
-    static constexpr uint32_t kExpBcDecode = 0x8000u;          // retired in 0.1.282 (decode only when the driver lacks BC): ignored
-    static constexpr uint32_t kExpNoRobustImage = 0x100000u;   // VkContext::set_robust_image_off(true)
+    // 0x8000 was kExpBcDecode until 0.1.282 (no launcher has saved it since the 2026-12-08 clean-up). 0.3.69:
+    // CVDisplayLink ticks from its own timer again instead of on the panel's refreshes (frameworks::set_free_display_link).
+    static constexpr uint32_t kExpFreeDisplayLink = 0x8000u;
+    // 0x100000 was kExpNoRobustImage until 0.3.74 (no launcher has saved it since the 2026-12-08 clean-up). 0.3.75:
+    // Unity keeps the draw order it uses on an Apple GPU (runtime/engines/unity/unity_player.cpp).
+    static constexpr uint32_t kExpAppleDrawOrder = 0x100000u;
     static constexpr uint32_t kExpRam8Gb = 0x200000u;          // 8 GB phone: GPU memory balloon + 8 GB budgets
     static constexpr uint32_t kExpSyncFullBlit = 0x400000u;    // MetalDebugOptions sync_test: full barriers at blits + render pass begin
     static constexpr uint32_t kExpZeroNewTextures = 0x800000u; // every new color texture cleared (clear_new_textures)
     // 0.1.76, texture garbage hunt (Lies of P / Stray): launcher Debug switches.
-    static constexpr uint32_t kExpTopMipOnly = 0x1000000u;     // MetalDebugOptions::top_mip_only
-    static constexpr uint32_t kExpBlackCubes = 0x2000000u;     // MetalDebugOptions::black_cubes
+    // 0x1000000 was kExpTopMipOnly until 2026-12-08 (no launcher has saved it since). 0.3.72: Shared / Managed MTLBuffers
+    // in write-combined memory instead of cached, IO-coherent memory (MetalDebugOptions::uncached_buffers).
+    static constexpr uint32_t kExpUncachedBuffers = 0x1000000u;
+    // 0x2000000 was kExpBlackCubes until 0.3.74. 0.3.75: every pixel shader's float maths may run in 16 bits where the
+    // driver likes (gfx::metal::set_relaxed_precision).
+    static constexpr uint32_t kExpRelaxedMath = 0x2000000u;
     static constexpr uint32_t kExpBarriersAll = 0x4000000u;    // sync_test: full barriers at all four sites (dispatches too)
-    static constexpr uint32_t kExpSlotQuarantine = 0x8000000u; // MetalDebugOptions::slot_quarantine = 300 presents
-    static constexpr uint32_t kExpObjcLifecycle = 0x10000000u; // 0.1.77: guest -dealloc / .cxx_* + UE frame pools (test)
+    // 0x8000000 was kExpSlotQuarantine until 0.3.74 (its marker file stays). 0.3.75: the CPU profiler (cpu_profiler.hpp).
+    static constexpr uint32_t kExpCpuProfile = 0x8000000u;
+    // 0x10000000 was kExpObjcLifecycle (guest -dealloc / .cxx_* + UE frame pools) until 0.3.74: free.
     // Adreno 830 DEVICE_LOST hunt (from CyPort 0.1.296-0.1.297): launcher Debug switches.
     static constexpr uint32_t kExpRobustBuffer = 0x20000000u;  // VkContext::set_robust_buffer_on(true)
     static constexpr uint32_t kExpDrawBounds = 0x40000000u;    // MetalDebugOptions::draw_bounds_check
@@ -137,11 +150,13 @@ struct RunnerConfig {
     static constexpr uint32_t kExpRtGpuFamily = 0x80000000u;   // gfx::metal::set_rt_gpu_family(true)
     // What the launcher's Debug tab still offers (2026-12-08 clean-up, the user's request): the old-code-path A/B
     // switches (kAbLegacy*), the thread policy experiments, robustImageAccess off, the object life cycle test and the
-    // texture garbage hunt switches (top mip, black cubes, slot quarantine) are retired. Bits of retired switches that
+    // texture garbage hunt switches (black cubes, slot quarantine; top mip is gone) are retired. Bits of retired switches that
     // an older launcher saved are dropped here (jni_bridge), so they cannot stay on unseen.
     static constexpr uint32_t kAbKnown = kExpRam8Gb | kExpCpuCountMask | kExpSyncFullBlit | kExpZeroNewTextures |
                                          kExpBarriersAll | kExpRobustBuffer | kExpDrawBounds | kExpRtGpuFamily |
-                                         kExpNoUboCbuffers;
+                                         kExpNoUboCbuffers | kExpFreeDisplayLink | kExpOldThreadPlacement |
+                                         kExpOldWakes | kExpUncachedBuffers | kExpAppleDrawOrder | kExpRelaxedMath |
+                                         kExpCpuProfile;
     uint32_t ab_flags = 0;
 };
 

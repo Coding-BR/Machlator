@@ -1,5 +1,6 @@
 #include "objc_runtime.hpp"
 
+#include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -76,11 +77,14 @@ constexpr uint64_t kImpCacheMinCapacity = 1024;
 struct HostObjHeader {
     uint64_t magic;
     std::atomic<int32_t> refcount;
-    std::atomic<uint32_t> has_assoc;  // objc_setAssociatedObject was used on it (zero from calloc)
+    std::atomic<uint32_t> flags;  // kHdr* bits (zero from calloc)
     void (*dtor)(ObjcObject*);
     ObjcClass* cls;  // class at allocation time (object accounting, autorelease policy)
 };
 static_assert(sizeof(HostObjHeader) == 32, "host objects must stay 16-byte aligned");
+constexpr uint32_t kHdrAssoc = 1;    // objc_setAssociatedObject was used on it
+constexpr uint32_t kHdrOwed = 2;     // autorelease_owed: its creating pool holds an entry for it
+constexpr uint32_t kHdrVouched = 4;  // vouch_unkept: that pool may release it
 
 std::mutex g_objc_mtx;  // classes, selectors, method tables, associated objects
 std::unordered_map<std::string, ObjcClass*, SelNameHash, std::equal_to<>> g_classes;
@@ -274,6 +278,12 @@ enum StatId : unsigned {
     kStRvOutside,     // objc_autoreleaseReturnValue returning outside the game image (our C++ called the method)
     kStRvNoMarker,    // objc_autoreleaseReturnValue whose caller has no `mov x29, x29` after the call
     kStRvStale,       // a hand-off that the next call did not claim (given to the pool instead)
+    kStOwedMade,      // autorelease_owed: objects handed out at +0 whose creating pool took an entry
+    kStOwedNoPool,    // autorelease_owed on a thread with no pool open (the object stays, as before 0.3.65)
+    kStOwedVouched,   // vouch_unkept: a use that keeps no pointer
+    kStOwedReleased,  // released when the creating pool closed (vouched for)
+    kStOwedLeft,      // the creating pool closed with nobody vouching: the object stays, as before 0.3.65
+    kStOwedAutoreleased,  // of kStOwedMade: owed because the game autoreleased it (ObjcClass::owed_on_autorelease)
     kStCount
 };
 struct ClassStats {
@@ -922,7 +932,7 @@ void release_object(ObjcObject* obj) {
                 // The class's own -dealloc took the object over (no [super dealloc]): its memory is not ours to free.
                 if (!run_dealloc(obj, hdr)) return;
             }
-            if (hdr->has_assoc.load(std::memory_order_acquire)) drop_associations(obj);
+            if (hdr->flags.load(std::memory_order_acquire) & kHdrAssoc) drop_associations(obj);
             if (hdr->dtor) hdr->dtor(obj);
             if (hdr->cls) count_object_freed(hdr->cls);
             hdr->magic = 0;  // a stale extra release of freed memory must not run the dtor twice
@@ -946,6 +956,77 @@ void set_object_dtor(ObjcObject* obj, void (*dtor)(ObjcObject*)) {
 namespace {
 std::atomic<bool> g_autorelease_enabled{true};
 std::atomic<uint64_t> g_ar_added{0}, g_ar_released{0}, g_ar_no_pool{0}, g_ar_pushes{0}, g_ar_ignored{0};
+
+// --- Objects owed to a pool (0.3.65) ---
+// Foundation's convenience constructors (+stringWithFormat:, +stringWithUTF8String: ...) return an object that the
+// current pool releases. Ours returned it with one reference that nobody released, because host code keeps such
+// objects by plain pointer in many places (containers that do not retain, see frameworks_core.cpp), so honouring
+// autorelease for the whole class would free objects that are still pointed at. A Unity game's Metal code names every
+// pass, buffer and texture with such a string: The Long Dark made 340-400 of them a frame and the count of live
+// NSString objects reached a million in 80 s of play (log 0.3.60 153211).
+// So the release is tied to a use that is known to keep nothing: the constructor puts a tagged entry for the object
+// into the thread's innermost pool (autorelease_owed), a method that reads the object and keeps no pointer vouches for
+// it (vouch_unkept: -setLabel:, -pushDebugGroup: ...), and when that pool closes the object is released if somebody
+// vouched and left as it was otherwise. An object that was vouched for is therefore released exactly when Foundation
+// would release it; everything else behaves as before.
+constexpr uintptr_t kOwedEntry = 1;  // low bit of a PoolTls::objs entry (objects are 16-byte aligned)
+
+// Who autoreleases objects of classes that are not pool-managed (a counted no-op that leaves the reference for good):
+// the return addresses the calls came from, for the "ObjC objects" log line. The Long Dark showed 140-170 such calls a
+// frame on NSString (log 0.3.60 153211) and nothing said from where. One slot per return address, found by a short
+// probe; an address that finds no slot is not counted (the table holds the first 64 call sites seen).
+struct IgnoredCaller {
+    std::atomic<uintptr_t> ra{0};
+    std::atomic<const ObjcClass*> cls{nullptr};  // of the latest call from there
+    std::atomic<uint64_t> n{0};
+};
+constexpr unsigned kIgnoredCallers = 64;
+IgnoredCaller g_ignored_callers[kIgnoredCallers];
+
+void note_ignored_caller(const ObjcClass* cls, const void* ra) {
+    const auto u = reinterpret_cast<uintptr_t>(ra);
+    if (!u) return;
+    auto i = static_cast<unsigned>((static_cast<uint64_t>(u >> 2) * kImpHashMul) >> 58);
+    for (unsigned k = 0; k < 8; ++k, i = (i + 1) % kIgnoredCallers) {
+        IgnoredCaller& c = g_ignored_callers[i];
+        uintptr_t cur = c.ra.load(std::memory_order_relaxed);
+        if (cur == 0 && c.ra.compare_exchange_strong(cur, u, std::memory_order_relaxed)) cur = u;
+        if (cur != u) continue;
+        c.cls.store(cls, std::memory_order_relaxed);
+        c.n.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+}
+
+// For the log: "game vm 0x..." inside the main executable, "runtime+0x..." inside this library (tools resolve it with
+// the build's symbols), the plain address in any other image of the game (the log's "Mapped ... at" lines place it).
+std::string caller_place(uintptr_t ra) {
+    char b[64];
+    if (const uint64_t vm = game_vm_of(reinterpret_cast<const void*>(ra))) {
+        std::snprintf(b, sizeof(b), "game vm 0x%llx", static_cast<unsigned long long>(vm));
+        return b;
+    }
+    Dl_info own{}, at{};
+    if (dladdr(reinterpret_cast<const void*>(&caller_place), &own) && dladdr(reinterpret_cast<const void*>(ra), &at) &&
+        own.dli_fbase && at.dli_fbase == own.dli_fbase) {
+        std::snprintf(b, sizeof(b), "runtime+0x%zx", static_cast<size_t>(ra - reinterpret_cast<uintptr_t>(own.dli_fbase)));
+        return b;
+    }
+    std::snprintf(b, sizeof(b), "0x%zx", static_cast<size_t>(ra));
+    return b;
+}
+
+void owed_pool_closed(ObjcObject* obj) {
+    HostObjHeader* hdr = header_of(obj);
+    if (hdr->magic != kHostObjMagic) return;  // freed by an unbalanced release of the game
+    const uint32_t was = hdr->flags.fetch_and(~(kHdrOwed | kHdrVouched), std::memory_order_acq_rel);
+    if ((was & (kHdrOwed | kHdrVouched)) == (kHdrOwed | kHdrVouched)) {
+        stat_add(kStOwedReleased);
+        release_object(obj);
+    } else if (was & kHdrOwed) {
+        stat_add(kStOwedLeft);
+    }
+}
 
 struct PoolTls {
     static constexpr size_t kNoMark = ~size_t{0};
@@ -975,6 +1056,10 @@ struct PoolTls {
         while (objs.size() > mark) {
             ObjcObject* o = objs.back();
             objs.pop_back();
+            if (reinterpret_cast<uintptr_t>(o) & kOwedEntry) {  // autorelease_owed: released only if vouched for
+                owed_pool_closed(reinterpret_cast<ObjcObject*>(reinterpret_cast<uintptr_t>(o) & ~kOwedEntry));
+                continue;
+            }
             if (shared_counter) {
                 g_ar_released.fetch_add(1, std::memory_order_relaxed);
             } else {
@@ -1022,7 +1107,7 @@ ObjcObject* pool_object_alloc(ObjcClass* cls) {
     std::memset(static_cast<void*>(obj), 0, cls->instance_size);  // the body alloc_object made for this class
     hdr->refcount.store(1, std::memory_order_relaxed);
     hdr->dtor = nullptr;
-    hdr->has_assoc.store(0, std::memory_order_relaxed);
+    hdr->flags.store(0, std::memory_order_relaxed);
     hdr->cls = cls;
     hdr->magic = kHostObjMagic;
     obj->isa = cls;
@@ -1053,6 +1138,9 @@ bool autorelease_enabled() { return g_autorelease_enabled.load(std::memory_order
 
 void set_pool_managed(ObjcClass* cls, bool managed) {
     if (cls) cls->pool_managed.store(managed, std::memory_order_relaxed);
+}
+void set_owed_on_autorelease(ObjcClass* cls, bool on) {
+    if (cls) cls->owed_on_autorelease.store(on, std::memory_order_relaxed);
 }
 
 size_t set_pool_managed_by_prefix(std::initializer_list<const char*> prefixes) {
@@ -1170,7 +1258,15 @@ void autorelease_checkpoint_hit() {
     }
 }
 
-ObjcObject* autorelease_object(ObjcObject* obj) {
+namespace {
+ObjcObject* autorelease_from(ObjcObject* obj, const void* ra);
+bool owe_to_pool(ObjcObject* obj, HostObjHeader* hdr);
+}
+ObjcObject* autorelease_object(ObjcObject* obj) { return autorelease_from(obj, __builtin_return_address(0)); }
+
+namespace {
+// `ra`: where the call came from (the game's code for objc_autorelease and -autorelease, ours otherwise).
+ObjcObject* autorelease_from(ObjcObject* obj, const void* ra) {
     if (!is_valid_heap_objc_ptr(obj)) return obj;
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
     if (hdr->magic != kHostObjMagic) {
@@ -1179,7 +1275,17 @@ ObjcObject* autorelease_object(ObjcObject* obj) {
     }
     ObjcClass* cls = hdr->cls;
     if (!cls || !cls->pool_managed.load(std::memory_order_relaxed) || !autorelease_enabled()) {
-        if (cls) count_autorelease_ignored(cls);
+        // A string the game autoreleases itself (one call site of Unity's player did so 50-90 times a frame in
+        // Saleblazers, log 0.3.67 175705, and those strings stayed for good): owed to the pool like a string from a
+        // convenience constructor, so released with it only after a use that keeps nothing.
+        if (cls && cls->owed_on_autorelease.load(std::memory_order_relaxed) && owe_to_pool(obj, hdr)) {
+            stat_add(kStOwedAutoreleased);
+            return obj;
+        }
+        if (cls) {
+            count_autorelease_ignored(cls);
+            note_ignored_caller(cls, ra);
+        }
         count_event(kStArIgnored, g_ar_ignored);
         return obj;
     }
@@ -1198,6 +1304,73 @@ ObjcObject* autorelease_object(ObjcObject* obj) {
     }
     return obj;
 }
+}  // namespace
+
+namespace {
+// true: the thread's innermost pool took an entry for the (host) object. false: nothing changed (no pool open, the
+// legacy paths, autorelease off, or the object has an entry already: one reference per object is owed at a time).
+bool owe_to_pool(ObjcObject* obj, HostObjHeader* hdr) {
+    if (legacy() || !autorelease_enabled()) return false;
+    PoolTls& t = pool_tls();
+    if (t.depth == 0) {  // nothing would release it on macOS either
+        stat_add(kStOwedNoPool);
+        return false;
+    }
+    if (hdr->flags.fetch_or(kHdrOwed, std::memory_order_acq_rel) & kHdrOwed) return false;
+    t.objs.push_back(reinterpret_cast<ObjcObject*>(reinterpret_cast<uintptr_t>(obj) | kOwedEntry));
+    stat_add(kStOwedMade);
+    return true;
+}
+}  // namespace
+
+ObjcObject* retain_autorelease(ObjcObject* obj, const void* ra) {
+    if (!is_valid_heap_objc_ptr(obj)) return obj;
+    retain_object(obj);
+    HostObjHeader* hdr = header_of(obj);
+    if (hdr->magic == kHostObjMagic && hdr->cls && hdr->cls->owed_on_autorelease.load(std::memory_order_relaxed) &&
+        !legacy() && autorelease_enabled()) {
+        PoolTls& t = pool_tls();
+        if (t.depth != 0) {
+            t.objs.push_back(obj);
+            count_event(kStArAdded, g_ar_added);
+            return obj;
+        }
+    }
+    return autorelease_from(obj, ra);
+}
+
+ObjcObject* autorelease_owed(ObjcObject* obj) {
+    if (!is_valid_heap_objc_ptr(obj)) return obj;
+    HostObjHeader* hdr = header_of(obj);
+    if (hdr->magic == kHostObjMagic) owe_to_pool(obj, hdr);
+    return obj;
+}
+
+void vouch_unkept(void* p) {
+    auto* obj = static_cast<ObjcObject*>(p);
+    if (!is_valid_heap_objc_ptr(obj)) return;
+    HostObjHeader* hdr = header_of(obj);
+    if (hdr->magic != kHostObjMagic) return;  // a constant of the game: nothing to release
+    uint32_t f = hdr->flags.load(std::memory_order_relaxed);
+    while ((f & (kHdrOwed | kHdrVouched)) == kHdrOwed) {
+        if (hdr->flags.compare_exchange_weak(f, f | kHdrVouched, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            stat_add(kStOwedVouched);
+            return;
+        }
+    }
+}
+
+void keep_owed(void* p) {
+    auto* obj = static_cast<ObjcObject*>(p);
+    if (!is_valid_heap_objc_ptr(obj)) return;
+    HostObjHeader* hdr = header_of(obj);
+    if (hdr->magic != kHostObjMagic) return;
+    if (hdr->flags.load(std::memory_order_relaxed) & kHdrOwed) {
+        hdr->flags.fetch_and(~(kHdrOwed | kHdrVouched), std::memory_order_acq_rel);
+    }
+}
+
+void unkept_arg_method(void*, SEL, void* arg) { vouch_unkept(arg); }
 
 // --- Return-value handshake (runtime audit O10) ---
 // ARC code that keeps a returned object emits `bl <call>; mov x29, x29; bl objc_retainAutoreleasedReturnValue`, and a
@@ -1325,6 +1498,31 @@ void log_object_stats(double secs, uint64_t frames) {
                       static_cast<double>(rows[i].ignored) / f);
         by_ignored += buf;
     }
+    // Where those ignored autoreleases came from: the busiest call sites of this window.
+    {
+        struct Site {
+            uintptr_t ra;
+            const ObjcClass* cls;
+            uint64_t n;
+        };
+        static uint64_t s_seen[kIgnoredCallers] = {};
+        std::vector<Site> sites;
+        for (unsigned i = 0; i < kIgnoredCallers; ++i) {
+            const uint64_t n = g_ignored_callers[i].n.load(std::memory_order_relaxed);
+            if (n > s_seen[i]) {
+                sites.push_back({g_ignored_callers[i].ra.load(std::memory_order_relaxed),
+                                 g_ignored_callers[i].cls.load(std::memory_order_relaxed), n - s_seen[i]});
+            }
+            s_seen[i] = n;
+        }
+        std::sort(sites.begin(), sites.end(), [](const Site& a, const Site& b) { return a.n > b.n; });
+        if (!sites.empty()) by_ignored += " | called from:";
+        for (size_t i = 0; i < sites.size() && i < 5; ++i) {
+            std::snprintf(buf, sizeof(buf), " %s at %s=%.1f/frame", sites[i].cls && sites[i].cls->name ? sites[i].cls->name : "?",
+                          caller_place(sites[i].ra).c_str(), static_cast<double>(sites[i].n) / f);
+            by_ignored += buf;
+        }
+    }
     const uint64_t added = g_ar_added.load(std::memory_order_relaxed) + stat_total(kStArAdded);
     const uint64_t released = g_ar_released.load(std::memory_order_relaxed) + stat_total(kStArReleased);
     const uint64_t no_pool = g_ar_no_pool.load(std::memory_order_relaxed) + stat_total(kStArNoPool);
@@ -1395,6 +1593,14 @@ void log_object_stats(double secs, uint64_t frames) {
              secs, pf(kStPoolReused), pf(kStPoolFresh), pf(kStSuperHits), pf(kStSuperMisses), pf(kStKindOf),
              pf(kStRvElided), pf(kStRvNotManaged), pf(kStRvOutside), pf(kStRvNoMarker),
              static_cast<unsigned long long>(d[kStRvStale]));
+    // Objects owed to a pool (autorelease_owed): how many the constructors handed out, how many a use that keeps no
+    // pointer vouched for, how many the closing pool released, and how many stayed because nobody vouched.
+    MLR_LOGI(kTag, "Objects owed to a pool %.1fs (strings from +stringWith... and strings the game autoreleased): "
+             "%.1f/frame made (%.1f of them autoreleased by the game), %.1f/frame used as a Metal label or debug group, "
+             "%.1f/frame released when their pool closed, %.1f/frame left (no such use), %.1f/frame with no pool open "
+             "(left)",
+             secs, pf(kStOwedMade), pf(kStOwedAutoreleased), pf(kStOwedVouched), pf(kStOwedReleased), pf(kStOwedLeft),
+             pf(kStOwedNoPool));
 }
 
 // +initialize: before the first message to a class or to an instance of it, superclasses first, once. The first message
@@ -1771,7 +1977,7 @@ ObjcObject* ns_new(ObjcClass* cls, SEL s) {
 }
 ObjcObject* ns_retain(ObjcObject* self, SEL) { retain_object(self); return self; }
 void ns_release(ObjcObject* self, SEL) { release_object(self); }
-ObjcObject* ns_autorelease(ObjcObject* self, SEL) { return autorelease_object(self); }
+ObjcObject* ns_autorelease(ObjcObject* self, SEL) { return autorelease_from(self, __builtin_return_address(0)); }
 
 // NSAutoreleasePool: -init opens a pool on the calling thread, -release / -drain pop it (and free the object).
 // The game's Metal backend creates and drains thousands of them per frame (metal-cpp NS::AutoreleasePool: +alloc,
@@ -1907,7 +2113,7 @@ void rt_objc_release(void* obj) {
 // caller carries the `mov x29, x29` marker, the callee's reference is handed over and both halves are skipped (see
 // autorelease_return_value for where that applies). For classes that are not pool-managed autorelease_object does
 // nothing and the pair leaves one reference for ever, as before 0.1.96, on both paths.
-void* rt_objc_autorelease(void* obj) { return autorelease_object(static_cast<ObjcObject*>(obj)); }
+void* rt_objc_autorelease(void* obj) { return autorelease_from(static_cast<ObjcObject*>(obj), __builtin_return_address(0)); }
 // The game reaches this through its __stubs (adrp / ldr / br x16), which keep x30: our return address is the one the
 // game's method would have returned to, i.e. the caller's return point when the method tail-called us.
 void* rt_objc_autoreleaseReturnValue(void* obj) {
@@ -1927,8 +2133,11 @@ void* rt_objc_unsafeClaimAutoreleasedReturnValue(void* obj) {
     return obj;
 }
 void* rt_objc_retainAutorelease(void* obj) {
-    rt_objc_retain(obj);
-    return autorelease_object(static_cast<ObjcObject*>(obj));
+    if (legacy()) {
+        rt_objc_retain(obj);
+        return autorelease_from(static_cast<ObjcObject*>(obj), __builtin_return_address(0));
+    }
+    return retain_autorelease(static_cast<ObjcObject*>(obj), __builtin_return_address(0));
 }
 // objc4's objc_retainAutoreleaseReturnValue: retain, then the return-value half of the handshake.
 void* rt_objc_retainAutoreleaseReturnValue(void* obj) {
@@ -2053,7 +2262,7 @@ void rt_objc_setAssociatedObject(void* obj, const void* key, void* value, uintpt
             slot = {value, owned};
             auto* o = static_cast<ObjcObject*>(obj);
             if (is_valid_heap_objc_ptr(o) && header_of(o)->magic == kHostObjMagic) {
-                header_of(o)->has_assoc.store(1, std::memory_order_release);
+                header_of(o)->flags.fetch_or(kHdrAssoc, std::memory_order_release);
             }
         } else if (auto it = g_assoc_objects.find(obj); it != g_assoc_objects.end()) {
             if (auto k = it->second.find(key); k != it->second.end()) {

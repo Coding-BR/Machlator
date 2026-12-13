@@ -26,6 +26,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/loader/macho_parser.cpp"
     "${RUNTIME_DIR}/loader/symbol_resolver.cpp"
     "${RUNTIME_DIR}/loader/tls_manager.cpp"
+    "${RUNTIME_DIR}/loader/macho_functions.cpp"
     "${RUNTIME_DIR}/loader/macho_mapper.cpp"
     "${RUNTIME_DIR}/loader/macho_unwind.cpp"
     "${RUNTIME_DIR}/loader/dyld_compat.cpp"
@@ -33,6 +34,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/darwin/darwin_memory.cpp"
     "${RUNTIME_DIR}/darwin/darwin_threads.cpp"
     "${RUNTIME_DIR}/darwin/darwin_sync.cpp"
+    "${RUNTIME_DIR}/darwin/thread_placement.cpp"
     "${RUNTIME_DIR}/darwin/darwin_dispatch.cpp"
     "${RUNTIME_DIR}/darwin/darwin_sysctl_env.cpp"
     "${RUNTIME_DIR}/darwin/gog_services.cpp"
@@ -89,6 +91,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/graphics/metal/constexpr_sampler.cpp"
     "${RUNTIME_DIR}/graphics/metal/compile_governor.cpp"
     "${RUNTIME_DIR}/graphics/metal/metal_runtime.cpp"
+    "${RUNTIME_DIR}/game/cpu_profiler.cpp"
     "${RUNTIME_DIR}/game/game_runner.cpp"
     "${RUNTIME_DIR}/game/program_image.cpp"
     "${RUNTIME_DIR}/game/game_profile.cpp"
@@ -104,6 +107,7 @@ add_library(machlator SHARED
 # Engine modules (runtime/engines/<id>/) and game profiles.
 target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/engines/ue4/ue4_module.cpp"
+    "${RUNTIME_DIR}/engines/unity/unity_player.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_profile.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_build.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_cvars.cpp"
@@ -130,7 +134,7 @@ target_compile_options(mlr_vkhook PRIVATE -fno-exceptions -fno-rtti -fvisibility
 target_link_options(mlr_vkhook PRIVATE -nostdlib++ -Wl,-z,global)
 target_link_libraries(mlr_vkhook PRIVATE dl log)
 
-# LSFG frame generation, a library of its own (runtime/third_party/README.md): Bannerlator's port of the Lossless
+# LSFG frame generation, a library of its own (runtime/third_party/README.md): an Android port of the Lossless
 # Scaling 3.1 shader chain (GPL-3.0) and DXVK's DXBC -> SPIR-V translator (zlib) that turns the shaders of the player's
 # own Lossless.dll into Vulkan shaders. libmachlator.so does not link it: graphics/framegen/lsfg_host.cpp opens it with
 # dlopen only when the launcher passed a Lossless.dll, and talks to it through the C functions of lsfg_bridge.h.

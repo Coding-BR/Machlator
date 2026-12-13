@@ -13,9 +13,12 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../darwin/darwin_abi.hpp"
+#include "steam_sem_compat.hpp"
 
 namespace machlator::frameworks {
 namespace {
@@ -75,13 +78,21 @@ void restore_signals(const char* where) {
 void load_client() {
     std::call_once(g_load_once, [] {
         save_signals();
+        // Each library gets working named semaphores as soon as it is loaded (steam_sem_compat.hpp: Android has no
+        // sem_open, and the client's semaphores are all made with it).
+        int sem_slots = 0;
         for (const char* dep : {"libtier0_s.so", "libvstdlib_s.so", "libsteamnetworkingsockets.so"}) {
             const std::string p = g_lib_dir + "/" + dep;
             void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_GLOBAL);
             if (!h) MLR_LOGE(kTag, "Steam: cannot load %s: %s", p.c_str(), dlerror());
+            else sem_slots += std::max(0, mlr_sem_compat::patch_library(dep));
         }
         const std::string path = g_lib_dir + "/libsteamclient.so";
         g_client = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+        if (g_client) sem_slots += std::max(0, mlr_sem_compat::patch_library("libsteamclient.so"));
+        MLR_LOGI(kTag, "Steam: named semaphores for Valve's client come from the runtime (Android's C library has "
+                 "none): %d import slots of sem_open / sem_close set%s", sem_slots,
+                 sem_slots == 0 ? " - NONE found, a wait on a client semaphore will not return" : "");
         restore_signals("dlopen");
         if (!g_client) {
             MLR_LOGE(kTag, "Steam: cannot load %s: %s - the game finds no Steam client", path.c_str(), dlerror());
@@ -191,6 +202,163 @@ int bootstrap_look_up(uint32_t, const char* name, uint32_t* port) {
 
 void put32(std::vector<uint8_t>& b, size_t at, uint32_t v) { std::memcpy(b.data() + at, &v, 4); }
 
+// --- Add-ons the launcher installed -------------------------------------------------------------------------------
+// Valve's client answers ISteamApps::BIsDlcInstalled from its own installation records, and it installed nothing
+// here: the launcher downloaded the game and its add-ons. An owned add-on that is on the disk was "not installed",
+// and The Long Dark 2.61 offered to download WINTERMUTE instead of starting it (owner, 2026-12-13; the game asks
+// GetDLCCount, BGetDLCDataByIndex and BIsDlcInstalled through libsteam_api's flat functions). The launcher names the
+// add-ons it installed (MACHLATOR_STEAM_DLC: their app ids). For those the answer is whether the account owns the
+// add-on, which stays Steam's own word (BIsSubscribedApp of the same client). Only the flat function is covered,
+// the one Steamworks.NET (Unity) calls; a game that calls the interface's virtual function itself still gets the
+// client's answer.
+std::vector<uint32_t> g_installed_dlc;
+loader::DyldRuntime* g_dyld_rt = nullptr;
+using AppsBoolFn = bool (*)(void* self, uint32_t app);
+AppsBoolFn g_client_dlc_installed = nullptr;
+
+bool dlc_installed(void* self, uint32_t app) {
+    if (g_client_dlc_installed && g_client_dlc_installed(self, app)) return true;
+    if (std::find(g_installed_dlc.begin(), g_installed_dlc.end(), app) == g_installed_dlc.end()) return false;
+    static std::once_flag s_once;
+    static AppsBoolFn s_subscribed = nullptr;
+    std::call_once(s_once, [] {
+        auto* img = g_dyld_rt ? g_dyld_rt->find_loaded("libsteam_api.dylib") : nullptr;
+        if (img) s_subscribed = reinterpret_cast<AppsBoolFn>(g_dyld_rt->lookup_symbol(img, "SteamAPI_ISteamApps_BIsSubscribedApp"));
+    });
+    const bool owned = s_subscribed && s_subscribed(self, app);
+    static std::mutex s_mu;
+    static std::vector<uint32_t> s_said;
+    std::lock_guard<std::mutex> lock(s_mu);
+    if (std::find(s_said.begin(), s_said.end(), app) == s_said.end()) {
+        s_said.push_back(app);
+        MLR_LOGI(kTag, "Steam: BIsDlcInstalled(%u): the client says no (it installed nothing here); the launcher "
+                 "installed this add-on, and Steam says the account %s it -> %s", app,
+                 !s_subscribed ? "cannot be asked whether it owns" : owned ? "owns" : "does not own", owned ? "yes" : "no");
+    }
+    return owned;
+}
+
+// --- Lobby list: what the game asks Steam for and what comes back -------------------------------------------------
+// Saleblazers (0.3.63, log 163115) asked for the lobby list with one string filter, showed no server, and the log had
+// neither the filter nor the answer: the calls go from the game's libsteam_api.dylib straight into Valve's client.
+// Steamworks.NET (Unity) calls the flat functions and reads the results of calls with
+// SteamAPI_ManualDispatch_GetAPICallResult; those pass through here and are written down. Nothing is changed.
+using LobbyStrFn = void (*)(void*, const char*, const char*, int);
+using LobbyNumFn = void (*)(void*, const char*, int, int);
+using LobbyNearFn = void (*)(void*, const char*, int);
+using LobbyIntFn = void (*)(void*, int);
+using LobbyRequestFn = uint64_t (*)(void*);
+using CallResultFn = bool (*)(int32_t, uint64_t, void*, int, int, bool*);
+LobbyStrFn g_lobby_str = nullptr;
+LobbyNumFn g_lobby_num = nullptr;
+LobbyNearFn g_lobby_near = nullptr;
+LobbyIntFn g_lobby_slots = nullptr, g_lobby_distance = nullptr, g_lobby_max = nullptr;
+LobbyRequestFn g_lobby_request = nullptr;
+CallResultFn g_call_result = nullptr;
+std::mutex g_lobby_mu;
+std::string g_lobby_filters;  // added since the last request
+constexpr uint32_t kLobbyLogMax = 40;
+
+void lobby_note(const std::string& what) {
+    std::lock_guard<std::mutex> lock(g_lobby_mu);
+    if (g_lobby_filters.size() < 900) g_lobby_filters += (g_lobby_filters.empty() ? "" : "; ") + what;
+}
+const char* lobby_cmp(int c) {
+    switch (c) {
+        case -2: return "<=";
+        case -1: return "<";
+        case 0: return "==";
+        case 1: return ">";
+        case 2: return ">=";
+        case 3: return "!=";
+        default: return "?";
+    }
+}
+void lobby_str_filter(void* self, const char* key, const char* value, int cmp) {
+    lobby_note(std::string("'") + (key ? key : "") + "' " + lobby_cmp(cmp) + " '" + (value ? value : "") + "'");
+    g_lobby_str(self, key, value, cmp);
+}
+void lobby_num_filter(void* self, const char* key, int value, int cmp) {
+    lobby_note(std::string("'") + (key ? key : "") + "' " + lobby_cmp(cmp) + " " + std::to_string(value));
+    g_lobby_num(self, key, value, cmp);
+}
+void lobby_near_filter(void* self, const char* key, int value) {
+    lobby_note(std::string("'") + (key ? key : "") + "' near " + std::to_string(value));
+    g_lobby_near(self, key, value);
+}
+void lobby_slots_filter(void* self, int n) {
+    lobby_note("free slots >= " + std::to_string(n));
+    g_lobby_slots(self, n);
+}
+void lobby_distance_filter(void* self, int d) {
+    static const char* const kNames[] = {"close", "default", "far", "worldwide"};
+    lobby_note(std::string("distance ") + (d >= 0 && d < 4 ? kNames[d] : "?"));
+    g_lobby_distance(self, d);
+}
+void lobby_max_filter(void* self, int n) {
+    lobby_note("at most " + std::to_string(n) + " results");
+    g_lobby_max(self, n);
+}
+uint64_t lobby_request(void* self) {
+    const uint64_t call = g_lobby_request(self);
+    static std::atomic<uint32_t> s_logged{0};
+    std::string filters;
+    {
+        std::lock_guard<std::mutex> lock(g_lobby_mu);
+        filters.swap(g_lobby_filters);
+    }
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) < kLobbyLogMax) {
+        MLR_LOGI(kTag, "Steam: the game asks for the lobby list (call 0x%llx), filters: %s",
+                 static_cast<unsigned long long>(call),
+                 filters.empty() ? "none of its own (Steam's default distance applies)" : filters.c_str());
+    }
+    return call;
+}
+// Results of asynchronous calls, as Steamworks.NET reads them. 510 LobbyMatchList_t { uint32 lobbies },
+// 513 LobbyCreated_t { int32 result; uint64 lobby } (4-byte packing), 504 LobbyEnter_t { uint64 lobby; uint32 ... }.
+bool call_result(int32_t pipe, uint64_t call, void* out, int size, int expected, bool* failed) {
+    const bool ok = g_call_result(pipe, call, out, size, expected, failed);
+    if (expected != 510 && expected != 513 && expected != 504) return ok;
+    static std::atomic<uint32_t> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) >= kLobbyLogMax) return ok;
+    const bool bad = !ok || (failed && *failed);
+    uint32_t first = 0;
+    if (out && size >= 4) std::memcpy(&first, out, 4);
+    if (expected == 510) {
+        MLR_LOGI(kTag, "Steam: lobby list answer (call 0x%llx): %s", static_cast<unsigned long long>(call),
+                 bad ? "the call failed" : (std::to_string(first) + " lobbies match").c_str());
+    } else if (expected == 513) {
+        MLR_LOGI(kTag, "Steam: lobby created (call 0x%llx): %s, result code %u (1 = OK)",
+                 static_cast<unsigned long long>(call), bad ? "the call failed" : "answered", first);
+    } else {
+        MLR_LOGI(kTag, "Steam: lobby entered (call 0x%llx): %s", static_cast<unsigned long long>(call),
+                 bad ? "the call failed" : "answered");
+    }
+    return ok;
+}
+
+void* steam_api_hook(const char* symbol, void* real) {
+    if (!real || std::strncmp(symbol, "SteamAPI_", 9) != 0) return real;
+    const char* s = symbol + 9;
+    auto take = [&](auto& slot, auto* ours) -> void* {
+        slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(real);
+        return reinterpret_cast<void*>(ours);
+    };
+    if (!std::strcmp(s, "ISteamApps_BIsDlcInstalled")) {
+        if (g_installed_dlc.empty()) return real;
+        return take(g_client_dlc_installed, &dlc_installed);
+    }
+    if (!std::strcmp(s, "ISteamMatchmaking_AddRequestLobbyListStringFilter")) return take(g_lobby_str, &lobby_str_filter);
+    if (!std::strcmp(s, "ISteamMatchmaking_AddRequestLobbyListNumericalFilter")) return take(g_lobby_num, &lobby_num_filter);
+    if (!std::strcmp(s, "ISteamMatchmaking_AddRequestLobbyListNearValueFilter")) return take(g_lobby_near, &lobby_near_filter);
+    if (!std::strcmp(s, "ISteamMatchmaking_AddRequestLobbyListFilterSlotsAvailable")) return take(g_lobby_slots, &lobby_slots_filter);
+    if (!std::strcmp(s, "ISteamMatchmaking_AddRequestLobbyListDistanceFilter")) return take(g_lobby_distance, &lobby_distance_filter);
+    if (!std::strcmp(s, "ISteamMatchmaking_AddRequestLobbyListResultCountFilter")) return take(g_lobby_max, &lobby_max_filter);
+    if (!std::strcmp(s, "ISteamMatchmaking_RequestLobbyList")) return take(g_lobby_request, &lobby_request);
+    if (!std::strcmp(s, "ManualDispatch_GetAPICallResult")) return take(g_call_result, &call_result);
+    return real;
+}
+
 }  // namespace
 
 bool steam_bridge_enabled() {
@@ -285,6 +453,27 @@ bool register_steam_bridge(loader::SymbolResolver& resolver, loader::DyldRuntime
     reg(sc, "_SteamMiniDumpInit", &sc_breakpad_init);
     reg(sc, "_SteamWriteMiniDumpSetComment", &sc_breakpad_comment);
     reg(sc, "_SteamWriteMiniDumpUsingExceptionInfoWithBuildId", &sc_breakpad_write);
+
+    g_dyld_rt = &dyld;
+    if (const char* dlc = std::getenv("MACHLATOR_STEAM_DLC")) {
+        for (const char* p = dlc; *p;) {
+            char* end = nullptr;
+            const unsigned long id = std::strtoul(p, &end, 10);
+            if (end == p) break;
+            if (id > 0 && id <= UINT32_MAX) g_installed_dlc.push_back(static_cast<uint32_t>(id));
+            p = *end == ',' ? end + 1 : end;
+        }
+    }
+    // Always in Steam mode: the lobby list functions are only passed through and written down (steam_api_hook).
+    darwin::set_dlsym_hook("libsteam_api.dylib", &steam_api_hook);
+    if (!g_installed_dlc.empty()) {
+        std::string ids;
+        for (uint32_t id : g_installed_dlc) ids += (ids.empty() ? "" : ", ") + std::to_string(id);
+        MLR_LOGI(kTag, "Steam: add-ons the launcher installed for this game: %s (BIsDlcInstalled says so for the ones "
+                 "the account owns)", ids.c_str());
+    } else {
+        MLR_LOGI(kTag, "Steam: the launcher names no installed add-on for this game");
+    }
     return true;
 }
 

@@ -1,5 +1,6 @@
 #include "game_runner.hpp"
 #include "cpu_compat.hpp"
+#include "cpu_profiler.hpp"
 #include "engine_module.hpp"
 #include "game_profile.hpp"
 #include "program_image.hpp"
@@ -54,6 +55,7 @@
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "../darwin/darwin_sync.hpp"
 #include "../darwin/libcxx_bridge.hpp"
+#include "../darwin/thread_placement.hpp"
 #include "../darwin/thread_policy.hpp"
 #include "../frameworks/darwin_compat_shims.hpp"
 #include "../frameworks/discord_stub.hpp"
@@ -68,6 +70,7 @@
 #include "../graphics/metal/spirv_relaxed.hpp"
 #include "../graphics/vulkan/vk_context.hpp"
 #include "../loader/dyld_compat.hpp"
+#include "../loader/macho_functions.hpp"
 #include "../loader/symbol_resolver.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
@@ -917,6 +920,21 @@ void start_stall_sampler() {
              static_cast<double>(kStallNs) * 1e-9, kMaxStallDumps);
 }
 
+// The function profiler's knowledge of an image of the game (launcher Debug, kExpCpuProfile).
+void profile_image(const RunnerConfig& cfg, const loader::LoadedImage& img) {
+    if (!(cfg.ab_flags & RunnerConfig::kExpCpuProfile)) return;
+    cpu_profiler::Image p;
+    const size_t slash = img.parsed.path.rfind('/');
+    p.name = slash == std::string::npos ? img.parsed.path : img.parsed.path.substr(slash + 1);
+    p.base = img.base;
+    p.span = img.span_start + img.span_size - img.base;
+    p.starts = loader::function_starts(img);
+    p.names = loader::function_names(img, p.starts);
+    MLR_LOGI(kTag, "CPU profiler: %s has %zu functions, %zu of them with a name", p.name.c_str(), p.starts.size(),
+             p.names.size());
+    cpu_profiler::add_image(std::move(p));
+}
+
 // Called twice (before the PSO warm-up and again where the game starts, with the test timer): the actions found the
 // first time are the ones chained to; the host module table is refreshed each time (the Vulkan driver is loaded in
 // between).
@@ -1571,7 +1589,8 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
     dc.width = cfg.width;
     dc.height = cfg.height;
     frameworks::set_display_config(dc);
-    MLR_LOGI(kTag, "Render resolution (game screen): %ux%u", dc.width, dc.height);
+    MLR_LOGI(kTag, "Render resolution (game screen): %ux%u, the game is told %.0f Hz (the phone's screen: %.0f Hz)",
+             dc.width, dc.height, static_cast<double>(dc.refresh_hz), static_cast<double>(cfg.display_hz));
     return paths;
 }
 
@@ -1595,12 +1614,19 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
     mdo.legacy_record_paths = bit(RunnerConfig::kAbLegacyRecordPaths);
     mdo.legacy_rwlock = bit(RunnerConfig::kAbLegacyRwlock);
     mdo.legacy_private_mapped = bit(RunnerConfig::kAbLegacyPrivateMapped);  // M2
+    mdo.uncached_buffers = bit(RunnerConfig::kExpUncachedBuffers);
     darwin::set_legacy_sync(bit(RunnerConfig::kAbLegacyDarwinSync));
     // Thread policy matrix (docs/runtime-audit.md D4, D2, V2): logged by the darwin layer ("Thread policy" line) and by
     // ADPF ("ADPF (P1): ... measure").
     darwin::set_runtime_thread_policy(!bit(RunnerConfig::kAbLegacyRuntimeThreads));
-    darwin::set_big_core_affinity(bit(RunnerConfig::kExpBigCoreAffinity));
-    darwin::set_staged_yield(bit(RunnerConfig::kExpStagedYield));
+    darwin::set_staged_yield(false);  // D2: retired, the switch is gone
+    // 0.3.72: frame threads on the fastest cores at a clock that keeps the frame rate, background work on the others;
+    // and a semaphore's sleepers woken by one another.
+    darwin::placement::set_enabled(!bit(RunnerConfig::kExpOldThreadPlacement));
+    darwin::placement::set_thermal_source(&gfx::vk::perf_hint::thermal_headroom);
+    darwin::placement::set_frame_tick_ns(static_cast<int64_t>(1e9 / std::clamp(frameworks::get_display_config().refresh_hz,
+                                                                              20.0f, 480.0f)));
+    darwin::set_wake_chain(!bit(RunnerConfig::kExpOldWakes));
     darwin::set_reported_cpu_count(static_cast<int>(RunnerConfig::exp_cpu_count(f)));
     gfx::vk::perf_hint::set_legacy_measure(bit(RunnerConfig::kAbLegacyAdpfMeasure));
     audio::set_legacy_spatial_output(bit(RunnerConfig::kAbLegacySpatialAudio));  // O2
@@ -1608,14 +1634,12 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
     gfx::vk::set_device_dispatch(!bit(RunnerConfig::kAbLegacyVkDispatch));
     // O4/O10: the old ObjC paths; read when the ObjC runtime is registered.
     objc::set_legacy_paths(bit(RunnerConfig::kAbLegacyObjc));
-    // 0.1.77: the guest object life cycle (-dealloc / .cxx_construct / .cxx_destruct) and the UE frame autorelease
-    // pools are a test switch, off by default (they crashed Palworld in 0.1.74-0.1.76: a guest -dealloc freed memory
-    // of ours through the game's allocator). Read when the game's images are registered, after this.
-    if (bit(RunnerConfig::kExpObjcLifecycle)) {
-        objc::set_object_lifecycle(true);
-        MLR_LOGW(kTag, "Debug (launcher): ObjC object life cycle + frame autorelease pools ON (test)");
-    }
+    // The guest object life cycle (-dealloc / .cxx_construct / .cxx_destruct) and the UE frame autorelease pools stay
+    // off (they crashed Palworld in 0.1.74-0.1.76: a guest -dealloc freed memory of ours through the game's allocator);
+    // their Debug bit went in 0.3.75.
     // M1/M3 (old = own allocations + P10) is set on the VkContext in init_vulkan.
+    // 0.3.69: the display link's ticks follow the panel's refreshes; the switch brings back its own timer.
+    frameworks::set_free_display_link(bit(RunnerConfig::kExpFreeDisplayLink));
 
     if (f == 0) return;  // a normal run: nothing to say
     auto on_off = [&bit](uint32_t b) { return bit(b) ? "ON" : "off"; };
@@ -1627,9 +1651,15 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
         std::snprintf(cpu_text, sizeof(cpu_text), "system");
     }
     MLR_LOGW("MLR_RUN", "Debug switches (launcher, flags 0x%x): 8 GB phone simulation %s, robustBufferAccess %s, "
-             "draw bounds check %s, ray tracing GPU family %s, CPU count told to the game %s",
+             "draw bounds check %s, ray tracing GPU family %s, free-running frame timer %s, old thread scheduling %s, "
+             "old thread wake-ups %s, buffers in uncached memory %s, 16-bit maths in pixel shaders %s, function profiler "
+             "%s, Unity's draw order as on an Apple GPU %s, CPU count told to the game %s",
              f, on_off(RunnerConfig::kExpRam8Gb), on_off(RunnerConfig::kExpRobustBuffer),
-             on_off(RunnerConfig::kExpDrawBounds), on_off(RunnerConfig::kExpRtGpuFamily), cpu_text);
+             on_off(RunnerConfig::kExpDrawBounds), on_off(RunnerConfig::kExpRtGpuFamily),
+             on_off(RunnerConfig::kExpFreeDisplayLink), on_off(RunnerConfig::kExpOldThreadPlacement),
+             on_off(RunnerConfig::kExpOldWakes), on_off(RunnerConfig::kExpUncachedBuffers),
+             on_off(RunnerConfig::kExpRelaxedMath), on_off(RunnerConfig::kExpCpuProfile),
+             on_off(RunnerConfig::kExpAppleDrawOrder), cpu_text);
 }
 
 // Options of the Metal layer: shader dump folder, launcher switches, A/B switches, markers, the RelaxedPrecision
@@ -1690,11 +1720,8 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     // Launcher Debug "Draw bounds check" (Adreno 830 DEVICE_LOST hunt): logged by the Metal layer when it turns on.
     mdo.draw_bounds_check = (cfg.ab_flags & RunnerConfig::kExpDrawBounds) != 0;
     mdo.slot_quarantine = m.slot_quarantine;
-    // 0.1.76 launcher Debug switches of the texture garbage hunt (Lies of P / Stray).
+    // 0.1.76 launcher Debug switch of the texture garbage hunt (Lies of P / Stray).
     if (cfg.ab_flags & RunnerConfig::kExpBarriersAll) mdo.sync_test_sites |= 15u;  // rpbegin, rpend, dispatch, blit
-    if ((cfg.ab_flags & RunnerConfig::kExpSlotQuarantine) && mdo.slot_quarantine == 0) mdo.slot_quarantine = 300;
-    mdo.top_mip_only = (cfg.ab_flags & RunnerConfig::kExpTopMipOnly) != 0;
-    mdo.black_cubes = (cfg.ab_flags & RunnerConfig::kExpBlackCubes) != 0;
     if (cfg.ab_flags & RunnerConfig::kExpBarriersAll) {
         MLR_LOGW(kTag, "Debug (launcher): full barriers at every render pass start / end, dispatch and blit");
     }
@@ -1705,10 +1732,13 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     mdo.split_indexed_draws = cfg.split_indexed_draws <= 2 ? cfg.split_indexed_draws : 0;
     mdo.split_indexed_threshold = m.split_indexed_threshold;
     mdo.mali_draw_records = m.mali_draw_records;  // ARM Mali only (ensure_bindless_infra)
+    const char* relaxed_list = profile ? profile->relaxed_precision_shaders() : nullptr;
     if (m.relaxed_marker) {
         gfx::metal::set_relaxed_precision(m.relaxed_precision, m.relaxed_shaders.c_str());
-    } else if (const char* list = profile ? profile->relaxed_precision_shaders() : nullptr; list && *list) {
-        gfx::metal::set_relaxed_precision(true, list);
+    } else if (cfg.ab_flags & RunnerConfig::kExpRelaxedMath) {  // launcher Debug: every pixel shader
+        gfx::metal::set_relaxed_precision(true, (std::string("fs ") + (relaxed_list ? relaxed_list : "")).c_str());
+    } else if (relaxed_list && *relaxed_list) {
+        gfx::metal::set_relaxed_precision(true, relaxed_list);
     }  // otherwise off (the translator's default), and nothing is logged
     // The launcher sets the guard from the game's settings; the debugging marker turns it off over that.
     if (!m.thermal_guard) {
@@ -1924,7 +1954,7 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     vk_ctx.set_suballocation((cfg.ab_flags & RunnerConfig::kAbLegacyAllocation) == 0);
     // DXVK / vkd3d-proton review item 1: pipelines named by module identifier (A/B bit: always from SPIR-V).
     vk_ctx.set_module_identifiers_requested((cfg.ab_flags & RunnerConfig::kAbLegacyModuleIds) == 0);
-    vk_ctx.set_robust_image_off((cfg.ab_flags & RunnerConfig::kExpNoRobustImage) != 0);
+    vk_ctx.set_robust_image_off(false);  // its Debug bit went in 0.3.75
     vk_ctx.set_robust_buffer_on((cfg.ab_flags & RunnerConfig::kExpRobustBuffer) != 0);
     vk_ctx.set_ubo_cbuffers_requested((cfg.ab_flags & RunnerConfig::kExpNoUboCbuffers) == 0);
     if ((cfg.ab_flags & RunnerConfig::kExpNoUboCbuffers) != 0) {
@@ -2199,6 +2229,7 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
     }
     frameworks::report_discord_stub_unknown(dyld.resolver());
     apply_cpu_compat_patches(main_img);
+    profile_image(cfg, *main_img);
     GameImage gi;
     gi.image = main_img;
     gi.cfg = &cfg;
@@ -2402,6 +2433,9 @@ int run_game(const RunnerConfig& cfg) {
         darwin_set_reported_memory(kSim8GbPhoneBytes);
     }
     configure_metal(cfg, markers, profile);
+    // Here: the switch is known, and the threads that exist now are Android's and the launcher's. This thread becomes
+    // the game's main thread.
+    darwin::placement::start();
     const gfx::vk::VkDriverConfig vk_driver = configure_driver(cfg, markers);
     configure_frame_generation(cfg);
 
@@ -2444,8 +2478,10 @@ int run_game(const RunnerConfig& cfg) {
     // The CPU compatibility patches too, for every dylib and bundle (until 0.1.88 only the executable's: Unity's code
     // is all in UnityPlayer.dylib, whose 87 TPIDRRO_EL0 reads stayed unpatched and the first one ended Disco Elysium
     // right after LC_MAIN, 0.1.87 log). Before the image's initializers, as for the executable.
-    dyld.set_image_mapped_hook([](loader::LoadedImage& img) {
+    dyld.set_image_mapped_hook([cfg](loader::LoadedImage& img) {  // a copy: a library may load after run_game returned
         apply_cpu_compat_patches(&img);
+        run_image_hooks(img, cfg);
+        profile_image(cfg, img);
         objc::register_macho_objc_metadata(img);
         MLR_LOGI(kTag, "ObjC metadata of %s registered", img.parsed.path.c_str());
     });
@@ -2497,6 +2533,8 @@ int run_game(const RunnerConfig& cfg) {
     disable_heap_pointer_tags();
     install_crash_handlers(cfg.alarm_seconds);
     start_stall_sampler();
+    // SIGRTMIN + 7: the stall sampler; + 9, + 10: darwin_libsystem_ext.cpp.
+    if (cfg.ab_flags & RunnerConfig::kExpCpuProfile) cpu_profiler::start(SIGRTMIN + 8, g_va_mask);
 
     darwin::set_exec_handler(&exec_prepare, &exec_commit);
     darwin::set_spawn_handler(&spawn_prepare);

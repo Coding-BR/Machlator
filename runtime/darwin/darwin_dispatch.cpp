@@ -293,8 +293,8 @@ struct DispatchQueue : objc::ObjcObject {
     }
 
     void worker_loop() {
-        // A worker is started by whichever thread enqueues; under the big-core affinity experiment (audit D4b) that
-        // thread may be bound to the big cores, and the worker would inherit the binding without asking for it.
+        // A worker is started by whichever thread enqueues; a frame thread is bound to the fastest cores
+        // (thread_placement.hpp), and the worker would inherit the binding without being one.
         reset_inherited_affinity();
         // A name of its own: a thread inherits its creator's ("GameThread", "RenderThread" ...), and the ADPF thread
         // scan (perf_hint.cpp) picks the game's frame threads by name. The game may rename it from a block.
@@ -338,14 +338,16 @@ struct DispatchQueue : objc::ObjcObject {
 struct DispatchSemaphore : objc::ObjcObject {
     DispatchSemaphore(long value, bool legacy_path)
         : count(value),
-          fsem(legacy_path ? 0 : static_cast<int32_t>(value), SemKind::Dispatch),
+          fsem(*FutexSemaphore::take(legacy_path ? 0 : static_cast<int32_t>(value), SemKind::Dispatch)),
           legacy(legacy_path) {}
+    ~DispatchSemaphore() { FutexSemaphore::give_back(&fsem); }
     // Legacy path.
     std::mutex mtx;
     std::condition_variable cv;
     long count = 0;
-    // Futex path.
-    FutexSemaphore fsem;
+    // Futex path. Not part of the object: a program may release the semaphore as soon as its wait returns, while the
+    // thread that signalled it is still inside signal().
+    FutexSemaphore& fsem;
     const bool legacy;
 };
 

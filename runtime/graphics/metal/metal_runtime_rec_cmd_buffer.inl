@@ -4,6 +4,13 @@
 // so everything above in metal_runtime.cpp and its earlier parts is visible here (docs/runtime-audit.md,
 // phase 5: split without changing the compiled code).
 
+// MTLCommandBufferDescriptor (registered with the other descriptors, metal_runtime_setup_register.inl).
+struct CmdBufDesc : objc::ObjcObject {
+    bool retained;  // retainedReferences, YES by default
+    uint64_t error_options;
+    void* log_state;
+};
+
 // --- CommandQueue -> CommandBuffer -> RenderCommandEncoder ---
 void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
     auto* cb = static_cast<MlrMTLCommandBuffer*>(objc::alloc_object(g_cls_cmd_buf, sizeof(MlrMTLCommandBuffer)));
@@ -12,7 +19,7 @@ void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
     // +0 like -[MTLCommandQueue commandBuffer]: the caller's pool owns the creation reference; from commit to
     // completion the completion queue holds one of its own (enqueue_completion).
     objc::set_object_dtor(cb, &cmd_buffer_dtor);
-    cb->open_serial = cb_open_register();
+    cb->open.tracked = true;  // counts as open from the first thing recorded into it (open_cmdbufs.hpp)
     objc::autorelease_object(cb);
     if (g_cb_trace_used.load(std::memory_order_relaxed) || g_breadcrumb_buf.buffer != VK_NULL_HANDLE) {
         // The allocation may reuse a never-committed command buffer's address: drop its stale traces. Since 2026-11-30

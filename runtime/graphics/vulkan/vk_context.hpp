@@ -48,6 +48,7 @@ struct VkAllocatedBuffer {
     // type: create_linear_alias_image binds images over the buffer's bytes there. Null memory: not known.
     VkDeviceMemory bound_memory = VK_NULL_HANDLE;
     VkDeviceSize bound_offset = 0;
+    VkDeviceSize memory_bytes = 0;  // size of `memory` (at least alloc_bytes: it may come from a larger released buffer)
     uint32_t mem_type = UINT32_MAX;
 };
 
@@ -139,12 +140,17 @@ public:
     // Drops the swapchain (surface going away). Caller guarantees the device is idle.
     void release_swapchain() { destroy_swapchain(); }
 
+    // How a buffer too large for the allocator's pools may take the memory a released one left (kept_memory.hpp). Its
+    // contents are stale then, so the caller has to ask for it: kReuse for one that may live long (up to a quarter more
+    // than it needs), kReuseShortLived for working memory of a frame or so (up to half more).
+    enum MemoryReuse : uint8_t { kFreshMemory = 0, kReuse = 1, kReuseShortLived = 2 };
     bool create_buffer(
         VkDeviceSize size,
         VkBufferUsageFlags usage,
         VkMemoryPropertyFlags mem_props,
         VkAllocatedBuffer& out_buf,
-        const MemoryPlacer* placer = nullptr);  // see MemoryPlacer
+        const MemoryPlacer* placer = nullptr,  // see MemoryPlacer
+        MemoryReuse reuse = kFreshMemory);
     void destroy_buffer(VkAllocatedBuffer& buf);
 
     bool create_image(

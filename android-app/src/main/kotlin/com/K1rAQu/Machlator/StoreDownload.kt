@@ -120,6 +120,13 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
          * (The Long Dark from Steam: the game and WINTERMUTE, 2026-12-12).
          */
         @Volatile var launchApps: List<Pair<String, String>> = emptyList()
+        /**
+         * The store's ids of the add-ons whose files this plan holds (Steam: the app ids of the DLC whose depots are
+         * part of it); empty when the store has no such notion. Kept when the installation is done: a game asks its
+         * store whether an add-on is installed, and the store's client on the phone installed nothing (The Long Dark
+         * offered to download WINTERMUTE, which was on the disk, 2026-12-13).
+         */
+        @Volatile var addOnIds: List<String> = emptyList()
         /** The wrapper of a Windows game (eON, Cider, Wine) the file list shows; null for none. Read once. */
         val wrapper: WrapperCheck.Found? by lazy { WrapperCheck.check(files.map { it.path } + folders) }
     }

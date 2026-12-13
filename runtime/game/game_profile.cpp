@@ -45,7 +45,19 @@ std::vector<EngineModule*>& engines() {
     static std::vector<EngineModule*> list;
     return list;
 }
+std::vector<ImageHook>& image_hooks() {
+    static std::vector<ImageHook> list;
+    return list;
+}
 }  // namespace
+
+void register_image_hook(ImageHook hook) {
+    if (hook) image_hooks().push_back(hook);
+}
+
+void run_image_hooks(loader::LoadedImage& img, const RunnerConfig& cfg) {
+    for (ImageHook h : image_hooks()) h(img, cfg);
+}
 
 void register_engine(EngineModule* engine) {
     if (engine) engines().push_back(engine);

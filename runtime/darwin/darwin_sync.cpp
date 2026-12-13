@@ -4,6 +4,7 @@
 #include "../core/thread_annotations.hpp"
 
 #include <linux/futex.h>
+#include <sys/auxv.h>
 #include <pthread.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -14,11 +15,13 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 namespace machlator::darwin {
 
 namespace detail {
 std::atomic<bool> g_legacy_sync{false};
+std::atomic<bool> g_wake_chain{true};
 }  // namespace detail
 
 namespace {
@@ -32,9 +35,23 @@ constexpr const char* kTag = "MLR_THR";
 // A futex sleep + wake costs the waker a system call (~1-3 us) and the sleeper a scheduler round trip (tens of us
 // when its core went idle). A waiter that spins a little catches counts and unlocks that come right after.
 constexpr uint64_t kSemSpinNs = 2000;                // semaphore waiter, before it sleeps
+constexpr uint64_t kSemShortWaitNs = 60'000;         // ... where waits last less than this on average: it stays awake
+constexpr uint64_t kSemSpinCapNs = 60'000;           //     for twice the average, at most this long
+constexpr uint64_t kSemWaitClipNs = 400'000;         // a wait counts as this long at most in the average (weight 1/8)
+constexpr uint64_t kSemInPlaceNs = 100'000;          // waiting in place (wait_for_write) where enough waits end within it:
+constexpr int64_t kSleepCostNs = 55'000;             //     CPU time of one sleep + wake on both threads (0.3.73: 30-44 us
+                                                     //     of the sleeper's and 8-15 us of the waker's kernel time)
+constexpr int64_t kInPlacePercent = 30;              //     what a nanosecond in place counts against one of those
 constexpr uint64_t kLockSpinFloorNs = 200;           // os_unfair_lock: adaptive budget = min(cap, 2 * average + floor)
 constexpr uint64_t kLockSpinCapPlainNs = 1000;       // ... without OS_UNFAIR_LOCK_ADAPTIVE_SPIN
 constexpr uint64_t kLockSpinCapAdaptiveNs = 5000;    // ... with it
+
+// Waking a sleeper (FutexSemaphore::signal): how many threads may be on the way at once before a signal leaves the rest
+// to them, how many each of them wakes, and after how long one that has not arrived is not waited for.
+constexpr uint32_t kOnTheWaySignal = 2;
+constexpr uint32_t kOnTheWayChain = 4;
+constexpr int kChainWakes = 2;
+constexpr uint64_t kWakeOverdueNs = 200'000;
 
 constexpr uint32_t kUnfairDataSync = 0x00010000;     // OS_UNFAIR_LOCK_DATA_SYNCHRONIZATION
 constexpr uint32_t kUnfairAdaptiveSpin = 0x00040000; // OS_UNFAIR_LOCK_ADAPTIVE_SPIN
@@ -46,6 +63,47 @@ inline void cpu_relax() {
     __builtin_ia32_pause();
 #else
     std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
+
+// Waiting in place (0.3.75): the thread keeps its core, but the core stands still until somebody writes the word it
+// watches. No system call on either side, next to no power, and the waiter goes on well under a microsecond after the
+// write. LDAXR arms the monitor of the word's cache line and WFE stops the core until the monitor is lost, an interrupt
+// comes or the deadline passes: WFET's own, or the kernel's event stream, which ends every WFE after 100 us at most.
+enum class InPlace : uint8_t { No, EventStream, Deadline };
+
+InPlace find_in_place() {
+#if defined(__aarch64__)
+    constexpr unsigned long kHwcapEvtstrm = 1ul << 2, kHwcap2Wfxt = 1ul << 31;
+    if (getauxval(AT_HWCAP2) & kHwcap2Wfxt) return InPlace::Deadline;
+    if (getauxval(AT_HWCAP) & kHwcapEvtstrm) return InPlace::EventStream;
+    return InPlace::No;  // nothing would end a WFE whose write never comes
+#else
+    return InPlace::Deadline;  // PC tests: a pause of the spin loop
+#endif
+}
+
+InPlace in_place() {
+    static const InPlace how = find_in_place();
+    return how;
+}
+
+// Returns when `word` is no longer `seen`, at `deadline` (spin clock, see InPlace) or for no reason at all.
+inline void wait_for_write(const std::atomic<uint64_t>& word, uint64_t seen, uint64_t deadline) {
+#if defined(__aarch64__)
+    uint64_t v;
+    // SEVL + WFE first use up an event left from before, or the second WFE would not wait.
+    if (in_place() == InPlace::Deadline) {
+        asm volatile("sevl\n\twfe\n\tldaxr %0, %1\n\teor %0, %0, %2\n\tcbnz %0, 1f\n\t"
+                     "msr s0_3_c1_c0_0, %3\n1:"  // wfet %3
+                     : "=&r"(v) : "Q"(word), "r"(seen), "r"(deadline) : "memory");
+    } else {
+        asm volatile("sevl\n\twfe\n\tldaxr %0, %1\n\teor %0, %0, %2\n\tcbnz %0, 1f\n\twfe\n1:"
+                     : "=&r"(v) : "Q"(word), "r"(seen) : "memory");
+    }
+#else
+    (void)word, (void)seen, (void)deadline;
+    cpu_relax();
 #endif
 }
 
@@ -93,14 +151,16 @@ long futex_wait(uint32_t* word, uint32_t expected, const timespec* abs_monotonic
     return syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
 }
 
-void futex_wake(uint32_t* word, int count) {
-    syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, count, nullptr, nullptr, 0);
+// Returns how many threads were woken.
+long futex_wake(uint32_t* word, int count) {
+    return syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, count, nullptr, nullptr, 0);
 }
 
 // --- Statistics (slow paths only) ------------------------------------------------------------------------------------
 struct alignas(64) SemCounters {
     std::atomic<uint64_t> slow_waits{0}, spin_hits{0}, sleeps{0}, timeouts{0}, late_handoffs{0}, handoffs{0},
-        wake_calls{0};
+        wake_calls{0}, chain_wakes{0}, wakes_left{0}, long_spins{0}, long_spin_ns{0}, long_spin_hits{0};
+    std::atomic<uint64_t> length[SemStats::kLengths] = {};
 };
 SemCounters g_sem_counters[3];
 
@@ -130,9 +190,19 @@ void log_mode(bool legacy) {
                  "Mach semaphores = bionic sem_t, os_unfair_lock without spin");
     } else {
         MLR_LOGI(kTag, "Darwin sync: futex mode: dispatch_semaphore and Mach semaphores on one futex word (wake-one "
-                 "handoff, %llu ns spin before sleeping), os_unfair_lock adaptive spin up to %llu ns (no flag) / %llu "
-                 "ns (OS_UNFAIR_LOCK_ADAPTIVE_SPIN); spin clock %llu Hz",
-                 static_cast<unsigned long long>(kSemSpinNs), static_cast<unsigned long long>(kLockSpinCapPlainNs),
+                 "handoff, %llu ns spin before sleeping, up to %llu ns where waits are short%s, sleepers woken %s), "
+                 "os_unfair_lock adaptive spin up to %llu ns "
+                 "(no flag) / %llu ns (OS_UNFAIR_LOCK_ADAPTIVE_SPIN); spin clock %llu Hz",
+                 static_cast<unsigned long long>(kSemSpinNs),
+                 static_cast<unsigned long long>(!detail::g_wake_chain.load(std::memory_order_relaxed) ? kSemSpinNs
+                                                 : in_place() == InPlace::No                          ? kSemSpinCapNs
+                                                                                                      : kSemInPlaceNs),
+                 !detail::g_wake_chain.load(std::memory_order_relaxed) || in_place() == InPlace::No ? ""
+                 : in_place() == InPlace::Deadline ? " with the core standing still (WFET)"
+                                                   : " with the core standing still (WFE, kernel event stream)",
+                 detail::g_wake_chain.load(std::memory_order_relaxed) ? "by one another after the first two"
+                                                                      : "by each signal (launcher Debug switch)",
+                 static_cast<unsigned long long>(kLockSpinCapPlainNs),
                  static_cast<unsigned long long>(kLockSpinCapAdaptiveNs),
                  static_cast<unsigned long long>(spin_hz()));
     }
@@ -145,6 +215,8 @@ void set_legacy_sync(bool legacy) {
     g_mode_logged.store(true, std::memory_order_relaxed);
     log_mode(legacy);
 }
+
+void set_wake_chain(bool on) { detail::g_wake_chain.store(on, std::memory_order_relaxed); }
 
 void log_sync_mode_once() {
     if (g_mode_logged.load(std::memory_order_relaxed) || g_mode_logged.exchange(true, std::memory_order_relaxed)) {
@@ -170,6 +242,34 @@ void log_sync_mode_once() {
 // The sleeper's sleepers_ increment and state load and the signaller's state CAS and sleepers_ load are all seq_cst
 // (Dekker): either the signaller sees the sleeper and wakes it, or the sleeper sees the handoff and does not sleep;
 // FUTEX_WAIT re-checks the word in the kernel for the window between the load and the sleep.
+//
+// Who wakes the sleepers (0.3.72). Unity wakes its whole pool for every batch of jobs: seven signals in a row, each with
+// its own FUTEX_WAKE of an idle core, made by the main thread. In Death Must Die that was 90-235 system calls a frame at
+// 15.5 us each, 2-5 ms of the main thread's frame (log 20261213_190353, 11 windows: kernel time = 1.0 ms + 15.5 us per
+// wake, r = 0.97). The counts must be handed over, but the signaller need not make every call: it wakes a sleeper only
+// while fewer than kOnTheWaySignal woken threads are still on the way; each of those, once it runs and has taken its
+// count, wakes the next ones while counts are left. A worker that finds its job done and waits again takes a left count
+// in its spin, so a small batch no longer wakes the whole pool at all.
+//   waking_ = threads woken and not running yet. A signal that makes no call relies on one of them: that thread first
+//   takes itself off waking_, then looks at the state; the signal first changes the state, then reads waking_. Both
+//   seq_cst: the thread sees the handed count, or the signal sees one thread fewer and wakes one itself.
+//   FUTEX_WAKE that finds nobody (the sleeper had not entered the kernel yet) is taken back, and the state is looked at
+//   again for a signal that counted on it meanwhile. A thread woken by signal_all was never counted: waking_ stops at 0,
+//   and too low a value only costs a call. One that is overdue (preempted on a busy core) is not waited for.
+//
+// How long a waiter stays awake (0.3.73). Unity's newer job system has a semaphore per worker, so there is nobody to pass
+// a wake-up on to: 320 waits a frame in Valheim (log 202103), each a sleep and a system call of the thread that signals,
+// for jobs of some 20 us. A wait that is over before a sleeping thread would even run again is cheaper awake. So every
+// semaphore keeps an average of how long its waits last; while that is short (kSemShortWaitNs) a waiter spins for up to
+// twice the average before it sleeps, and the signal that comes meanwhile is one atomic operation. Where waits are long
+// the average says so after a few of them, and the waiter sleeps after kSemSpinNs as before.
+//
+// Waiting in place (0.3.75). The average misses the common case: a worker's waits are 20-100 us between the jobs of a
+// frame and milliseconds between frames, and the few long ones decide it. 12 000-14 000 sleeps a second were left in
+// Silksong and Valheim (0.3.73), each 30-44 us of the worker's own kernel time for some 13 us of work. So every semaphore
+// also keeps account of what staying would have gained: a wait that ends within kSemInPlaceNs saves a sleep and a wake
+// (kSleepCostNs) less its length, a longer one has cost kSemInPlaceNs, a nanosecond in place counted as kInPlacePercent
+// of one at work. While the account (weight 1/16) is in the black, waiters stay for kSemInPlaceNs.
 // ---------------------------------------------------------------------------------------------------------------------
 
 FutexSemaphore::FutexSemaphore(int32_t initial, SemKind kind) noexcept
@@ -178,6 +278,8 @@ FutexSemaphore::FutexSemaphore(int32_t initial, SemKind kind) noexcept
 void FutexSemaphore::reset(int32_t initial) noexcept {
     state_.store(make_state(std::max<int32_t>(initial, 0), 0), std::memory_order_relaxed);
     sleepers_.store(0, std::memory_order_relaxed);
+    avg_wait_ns_.store(kAvgWaitStart, std::memory_order_relaxed);
+    in_place_gain_ns_.store(kInPlaceGainStart, std::memory_order_relaxed);
 }
 
 uint32_t* FutexSemaphore::futex_word() noexcept {
@@ -200,16 +302,57 @@ bool FutexSemaphore::signal() noexcept {
         const uint64_t next = s + kCountOne + (c < 0 ? 1u : 0u);  // count wraps from -1 to 0 inside the high half
         if (state_.compare_exchange_weak(s, next, std::memory_order_seq_cst, std::memory_order_relaxed)) {
             if (c >= 0) return false;
-            SemCounters& st = g_sem_counters[static_cast<unsigned>(kind_)];
+            SemCounters& st = g_sem_counters[kind()];
             bump(st.handoffs);
             if (sleepers_.load(std::memory_order_seq_cst) != 0) {
-                bump(st.wake_calls);
                 const int saved = errno;
-                futex_wake(futex_word(), 1);
+                if (detail::g_wake_chain.load(std::memory_order_relaxed)) {
+                    wake_sleepers(kOnTheWaySignal, 1, false);
+                } else {
+                    bump(st.wake_calls);
+                    futex_wake(futex_word(), 1);
+                }
                 errno = saved;
             }
             return true;
         }
+    }
+}
+
+// Wakes up to `count` sleepers while counts are handed over and not taken, and fewer than `on_the_way` woken threads
+// have not arrived yet.
+void FutexSemaphore::wake_sleepers(uint32_t on_the_way, int count, bool by_woken) noexcept {
+    SemCounters& st = g_sem_counters[kind()];
+    std::atomic<uint64_t>& calls = by_woken ? st.chain_wakes : st.wake_calls;
+    auto needed = [this] {
+        return handoffs_of(state_.load(std::memory_order_seq_cst)) != 0 && sleepers_.load(std::memory_order_seq_cst) != 0;
+    };
+    for (; count > 0 && needed(); --count) {
+        const uint64_t now = spin_clock();
+        if (waking_.load(std::memory_order_seq_cst) >= on_the_way &&
+            now - wake_clock_.load(std::memory_order_relaxed) < ns_to_ticks(kWakeOverdueNs)) {
+            if (!by_woken) bump(st.wakes_left);
+            return;
+        }
+        waking_.fetch_add(1, std::memory_order_seq_cst);
+        wake_clock_.store(now, std::memory_order_relaxed);
+        bump(calls);
+        if (futex_wake(futex_word(), 1) > 0) continue;
+        // Nobody was asleep: every sleeper counted is on its way into or out of the kernel and will see the counts. But
+        // a signal may have relied on the thread announced above, after which the counts ran out and somebody did fall
+        // asleep. This call is not announced, so nobody relies on it.
+        woken_arrived();
+        if (needed()) {
+            bump(calls);
+            futex_wake(futex_word(), 1);
+        }
+        return;
+    }
+}
+
+void FutexSemaphore::woken_arrived() noexcept {
+    uint32_t n = waking_.load(std::memory_order_seq_cst);
+    while (n != 0 && !waking_.compare_exchange_weak(n, n - 1, std::memory_order_seq_cst, std::memory_order_seq_cst)) {
     }
 }
 
@@ -221,7 +364,7 @@ uint32_t FutexSemaphore::signal_all() noexcept {
         const uint32_t n = static_cast<uint32_t>(-static_cast<int64_t>(c));
         if (state_.compare_exchange_weak(s, make_state(0, handoffs_of(s) + n), std::memory_order_seq_cst,
                                          std::memory_order_relaxed)) {
-            SemCounters& st = g_sem_counters[static_cast<unsigned>(kind_)];
+            SemCounters& st = g_sem_counters[kind()];
             bump(st.handoffs, n);
             if (sleepers_.load(std::memory_order_seq_cst) != 0) {
                 bump(st.wake_calls);
@@ -287,21 +430,60 @@ bool FutexSemaphore::wait_for_ns(int64_t ns) noexcept {
     return wait_until(d);
 }
 
+uint64_t FutexSemaphore::spin_budget_ns() const noexcept {
+    const uint64_t avg = avg_wait_ns_.load(std::memory_order_relaxed);
+    if (!detail::g_wake_chain.load(std::memory_order_relaxed)) return kSemSpinNs;
+    if (in_place() != InPlace::No && in_place_gain_ns_.load(std::memory_order_relaxed) > 0) return kSemInPlaceNs;
+    if (avg >= kSemShortWaitNs) return kSemSpinNs;
+    return std::clamp(2 * avg, kSemSpinNs, kSemSpinCapNs);
+}
+
+// A wait of `ns` is over. Waiters may race here: the average is a guess, a lost update does not matter.
+void FutexSemaphore::note_wait(uint64_t ns) noexcept {
+    const int64_t avg = avg_wait_ns_.load(std::memory_order_relaxed);
+    const int64_t clipped = static_cast<int64_t>(std::min(ns, kSemWaitClipNs));
+    avg_wait_ns_.store(static_cast<uint32_t>(avg + (clipped - avg) / 8), std::memory_order_relaxed);
+    const int64_t stay = static_cast<int64_t>(std::min(ns, kSemInPlaceNs)) * kInPlacePercent / 100;
+    const int64_t won = (ns < kSemInPlaceNs ? kSleepCostNs : 0) - stay;
+    const int64_t gain = in_place_gain_ns_.load(std::memory_order_relaxed);
+    in_place_gain_ns_.store(static_cast<int32_t>(gain + (won - gain) / 16), std::memory_order_relaxed);
+    static constexpr uint64_t kEdges[SemStats::kLengths - 1] = {5'000, 15'000, 40'000, 100'000, 300'000, 1'000'000};
+    int k = 0;
+    while (k < SemStats::kLengths - 1 && ns >= kEdges[k]) ++k;
+    bump(g_sem_counters[kind()].length[k]);
+}
+
 bool FutexSemaphore::wait_registered(const timespec* deadline) noexcept {
-    SemCounters& st = g_sem_counters[static_cast<unsigned>(kind_)];
+    SemCounters& st = g_sem_counters[kind()];
     bump(st.slow_waits);
 
     // 1. Spin: a handoff that comes within the budget is taken without sleeping, and its signal makes no system call
     //    (sleepers_ is still 0).
     const uint64_t t0 = spin_clock();
-    const uint64_t budget = ns_to_ticks(kSemSpinNs);
-    for (;;) {
-        if (take_handoff()) {
-            bump(st.spin_hits);
-            return true;
+    const uint64_t budget_ns = spin_budget_ns();
+    const uint64_t budget = ns_to_ticks(budget_ns);
+    const bool stand_still = budget_ns > kSemSpinNs && in_place() != InPlace::No;
+    bool caught = false;
+    uint64_t spent = 0;
+    while (!(caught = take_handoff())) {
+        spent = spin_clock() - t0;
+        if (spent >= budget) break;
+        const uint64_t seen = stand_still ? state_.load(std::memory_order_relaxed) : 0;
+        if (!stand_still) {
+            cpu_relax();
+        } else if (handoffs_of(seen) == 0) {
+            wait_for_write(state_, seen, t0 + budget);
         }
-        if (spin_clock() - t0 >= budget) break;
-        cpu_relax();
+    }
+    if (budget_ns > kSemSpinNs) {
+        bump(st.long_spins);
+        bump(st.long_spin_ns, ticks_to_ns(spent));
+        if (caught) bump(st.long_spin_hits);
+    }
+    if (caught) {
+        bump(st.spin_hits);
+        note_wait(ticks_to_ns(spent));
+        return true;
     }
 
     // 2. Sleep on the handoff half while it is 0.
@@ -309,10 +491,11 @@ bool FutexSemaphore::wait_registered(const timespec* deadline) noexcept {
     sleepers_.fetch_add(1, std::memory_order_seq_cst);
     bool got = false;
     bool expired = false;
+    bool woken = false;  // by a FUTEX_WAKE: signals may rely on this thread to wake the next ones
     for (;;) {
         uint64_t s = state_.load(std::memory_order_seq_cst);
         if (handoffs_of(s) != 0) {
-            if (state_.compare_exchange_strong(s, s - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+            if (state_.compare_exchange_strong(s, s - 1, std::memory_order_seq_cst, std::memory_order_relaxed)) {
                 got = true;
                 break;
             }
@@ -321,10 +504,17 @@ bool FutexSemaphore::wait_registered(const timespec* deadline) noexcept {
         if (expired) break;
         bump(st.sleeps);
         // Returns 0 when woken, -1 with EAGAIN when the word changed, EINTR on a signal, ETIMEDOUT at the deadline.
-        if (futex_wait(futex_word(), 0, deadline) != 0 && errno == ETIMEDOUT) expired = true;
+        if (futex_wait(futex_word(), 0, deadline) == 0) {
+            woken = true;
+            woken_arrived();
+        } else if (errno == ETIMEDOUT) {
+            expired = true;
+        }
     }
-    sleepers_.fetch_sub(1, std::memory_order_relaxed);
+    sleepers_.fetch_sub(1, std::memory_order_seq_cst);
+    if (woken && detail::g_wake_chain.load(std::memory_order_relaxed)) wake_sleepers(kOnTheWayChain, kChainWakes, true);
     errno = saved_errno;
+    note_wait(ticks_to_ns(spin_clock() - t0));
     if (got) {
         if (expired) bump(st.late_handoffs);  // the kernel timed out, but a handoff was there when it looked again
         return true;
@@ -350,6 +540,36 @@ bool FutexSemaphore::wait_registered(const timespec* deadline) noexcept {
             return false;
         }
     }
+}
+
+namespace {
+std::mutex g_sem_pool_mtx;
+std::vector<FutexSemaphore*>& sem_pool() {
+    static auto* pool = new std::vector<FutexSemaphore*>();  // never destroyed: threads outlive the exit handlers
+    return *pool;
+}
+}  // namespace
+
+FutexSemaphore* FutexSemaphore::take(int32_t initial, SemKind kind) {
+    {
+        std::lock_guard lock(g_sem_pool_mtx);
+        std::vector<FutexSemaphore*>& pool = sem_pool();
+        for (size_t i = pool.size(); i-- > 0;) {
+            FutexSemaphore* s = pool[i];
+            if (!s->idle()) continue;  // a waiter of its last use has not left yet
+            pool.erase(pool.begin() + static_cast<std::ptrdiff_t>(i));
+            s->kind_.store(kind, std::memory_order_relaxed);
+            s->reset(initial);
+            return s;
+        }
+    }
+    return new FutexSemaphore(initial, kind);
+}
+
+void FutexSemaphore::give_back(FutexSemaphore* sem) {
+    if (!sem) return;
+    std::lock_guard lock(g_sem_pool_mtx);
+    sem_pool().push_back(sem);
 }
 
 int32_t FutexSemaphore::count() const noexcept { return count_of(state_.load(std::memory_order_relaxed)); }
@@ -490,6 +710,12 @@ SyncStats sync_stats() noexcept {
         out.sem[k].late_handoffs = c.late_handoffs.load(std::memory_order_relaxed);
         out.sem[k].handoffs = c.handoffs.load(std::memory_order_relaxed);
         out.sem[k].wake_calls = c.wake_calls.load(std::memory_order_relaxed);
+        out.sem[k].chain_wakes = c.chain_wakes.load(std::memory_order_relaxed);
+        out.sem[k].wakes_left = c.wakes_left.load(std::memory_order_relaxed);
+        out.sem[k].long_spins = c.long_spins.load(std::memory_order_relaxed);
+        out.sem[k].long_spin_ns = c.long_spin_ns.load(std::memory_order_relaxed);
+        out.sem[k].long_spin_hits = c.long_spin_hits.load(std::memory_order_relaxed);
+        for (int i = 0; i < SemStats::kLengths; ++i) out.sem[k].length[i] = c.length[i].load(std::memory_order_relaxed);
     }
     out.lock_contended = g_lock_counters.contended.load(std::memory_order_relaxed);
     out.lock_spin_hits = g_lock_counters.spin_hits.load(std::memory_order_relaxed);
@@ -521,16 +747,26 @@ void log_sync_stats() {
         const SemStats& mn = n.sem[1];
         const SemStats& mp = p.sem[1];
         MLR_LOGI(kTag, "Darwin sync %.1fs: dispatch_semaphore %llu blocked waits (%llu caught by the spin, %llu futex "
-                 "sleeps, %llu timed out, %llu got a count at the timeout), %llu handoffs, %llu wake syscalls | Mach "
-                 "semaphore %llu blocked waits (%llu spin, %llu sleeps, %llu timed out), %llu handoffs, %llu wakes | "
-                 "os_unfair_lock %llu contended (%llu taken in the spin, %llu futex sleeps)",
+                 "sleeps, %llu timed out, %llu got a count at the timeout), %llu handoffs, %llu wake syscalls (+ %llu by "
+                 "woken threads; %llu signals left it to them) | Mach "
+                 "semaphore %llu blocked waits (%llu spin, %llu sleeps, %llu timed out), %llu handoffs, %llu wakes (+ "
+                 "%llu by woken threads) | os_unfair_lock %llu contended (%llu taken in the spin, %llu futex sleeps)",
                  secs, d(dn.slow_waits, dp.slow_waits), d(dn.spin_hits, dp.spin_hits), d(dn.sleeps, dp.sleeps),
                  d(dn.timeouts, dp.timeouts), d(dn.late_handoffs, dp.late_handoffs), d(dn.handoffs, dp.handoffs),
-                 d(dn.wake_calls, dp.wake_calls),
+                 d(dn.wake_calls, dp.wake_calls), d(dn.chain_wakes, dp.chain_wakes), d(dn.wakes_left, dp.wakes_left),
                  d(mn.slow_waits, mp.slow_waits), d(mn.spin_hits, mp.spin_hits), d(mn.sleeps, mp.sleeps),
                  d(mn.timeouts, mp.timeouts), d(mn.handoffs, mp.handoffs), d(mn.wake_calls, mp.wake_calls),
+                 d(mn.chain_wakes, mp.chain_wakes),
                  d(n.lock_contended, p.lock_contended), d(n.lock_spin_hits, p.lock_spin_hits),
                  d(n.lock_sleeps, p.lock_sleeps));
+        MLR_LOGI(kTag, "Semaphore waits %.1fs by length: < 5 us %llu, < 15 us %llu, < 40 us %llu, < 100 us %llu, < 300 us "
+                 "%llu, < 1 ms %llu, longer %llu | did not sleep for a short wait: %llu x, in time %llu x, %.1f ms in all%s",
+                 secs,
+                 d(dn.length[0], dp.length[0]), d(dn.length[1], dp.length[1]), d(dn.length[2], dp.length[2]),
+                 d(dn.length[3], dp.length[3]), d(dn.length[4], dp.length[4]), d(dn.length[5], dp.length[5]),
+                 d(dn.length[6], dp.length[6]), d(dn.long_spins, dp.long_spins), d(dn.long_spin_hits, dp.long_spin_hits),
+                 static_cast<double>(dn.long_spin_ns - dp.long_spin_ns) * 1e-6,
+                 in_place() == InPlace::No ? "" : " (the core stood still)");
     }
     g_stats_prev = n;
     g_stats_prev_ns = now_ns;

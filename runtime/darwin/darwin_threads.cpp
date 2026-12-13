@@ -1,6 +1,7 @@
 #include "darwin_abi.hpp"
 #include "darwin_sync.hpp"
 #include "guest_pthread.hpp"
+#include "thread_placement.hpp"
 #include "thread_policy.hpp"
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
@@ -469,16 +470,16 @@ extern "C" int darwin_pthread_attr_getschedparam(const DarwinPthreadAttr* attr, 
 }
 
 // --- Thread policy (runtime audit D4 / D2, thread_policy.hpp) -------------------------------------------------------
-// QoS classes -> Linux nice (darwin_pthread_set_qos_class_self_np, below), the runtime threads' policy (D4a), the
-// big-core affinity experiment (D4b), the CPU count the game is told (D4c) and the staged sched_yield (D2). Kept in
-// this file so it has no link dependency beyond darwin_sync.cpp and the logger (tests/test_darwin builds it so).
+// QoS classes -> Linux nice (darwin_pthread_set_qos_class_self_np, below), the runtime threads' policy (D4a), the CPU
+// count the game is told (D4c) and the staged sched_yield (D2). Links against darwin_sync.cpp, thread_placement.cpp
+// (which cores the game's threads get; it replaced the big-core affinity experiment D4b) and the logger only:
+// tests/test_darwin builds it so.
 namespace {
 
 std::atomic<uint64_t> g_qos_calls{0}, g_qos_applied{0}, g_qos_failed{0};
 std::atomic<bool> g_qos_enabled{true};
 
 constexpr int kQosUserInteractive = 0x21;
-constexpr int kQosUserInitiated = 0x19;
 
 int qos_to_nice(int qos, bool* known) {
     *known = true;
@@ -495,7 +496,6 @@ int qos_to_nice(int qos, bool* known) {
 
 // A/B switches (thread_policy.hpp). Written once at start, before the game's threads run; read relaxed.
 std::atomic<bool> g_rt_policy{true};        // D4a, new default
-std::atomic<bool> g_big_affinity{false};    // D4b, experiment
 std::atomic<int> g_cpu_count_override{0};   // D4c, experiment (0 = system)
 std::atomic<bool> g_staged_yield{false};    // D2, experiment
 
@@ -505,24 +505,19 @@ constexpr long kRuntimeTimerSlackNs = 10'000;
 constexpr uint32_t kPolicyLogLimit = 32;
 
 std::atomic<uint64_t> g_rt_threads{0}, g_rt_refused{0};
-std::atomic<uint64_t> g_binds{0}, g_bind_failed{0}, g_unbinds{0}, g_children_unbound{0}, g_inherit_resets{0};
-std::atomic<uint32_t> g_bind_logs{0}, g_rt_logs{0}, g_inherit_logs{0};
-std::atomic<bool> g_main_thread_bound{false};
+std::atomic<uint32_t> g_rt_logs{0};
 std::atomic<bool> g_policy_logged{false};
-thread_local bool t_big_bound = false;  // this thread carries a big-core binding of ours
 
-// --- CPU layout (D4b): core classes from sysfs, read once -----------------------------------------------------------
+// --- CPU layout: core classes from sysfs, read once -----------------------------------------------------------
 struct CpuLayout {
     int cpus = 0;             // cpuN directories present (cpu0 .. cpu(N-1))
-    cpu_set_t big{};          // every core of a faster class than the slowest one (empty with a single class)
-    int big_count = 0;
+    std::vector<placement::CoreClass> by_speed;  // slowest first; cores whose speed cannot be read are left out
     cpu_set_t mid{};          // every core of a class between the slowest and the fastest (empty with < 3 classes)
     int mid_count = 0;
     cpu_set_t top{};          // every core of the fastest class (empty with a single class)
     int top_count = 0;
     bool by_khz = true;     // classes by cpuinfo_max_freq; false = by cpu_capacity (the clock files are closed)
     char classes[256] = "";  // "0-1 2.02 GHz, 5-6 2.80 GHz, 2-4 3.01 GHz, 7 3.21 GHz" (slowest first)
-    char big_list[64] = "";  // "2-7"
 };
 
 uint64_t read_sys_u64(const char* path) {
@@ -567,8 +562,8 @@ const CpuLayout& cpu_layout() {
     static std::once_flag s_once;
     std::call_once(s_once, [] {
         CpuLayout& l = s_layout;
-        CPU_ZERO(&l.big);
         CPU_ZERO(&l.mid);
+        CPU_ZERO(&l.top);
         std::vector<std::pair<int, uint64_t>> cpus;  // (cpu, key)
         char path[96];
         for (int c = 0; c < 64; ++c) {
@@ -593,7 +588,7 @@ const CpuLayout& cpu_layout() {
         keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
         size_t off = 0;
         const size_t cap = sizeof(l.classes);
-        // Unreadable cores (key 0) come first as "unknown": they are never counted as big.
+        // Unreadable cores (key 0) come first as "unknown".
         for (size_t k = 0; k <= keys.size(); ++k) {
             const uint64_t key = (k == 0) ? 0 : keys[k - 1];
             std::vector<int> members;
@@ -614,8 +609,10 @@ const CpuLayout& cpu_layout() {
                                   static_cast<unsigned long long>(key));
             }
             if (n > 0 && static_cast<size_t>(n) < cap - off) off += static_cast<size_t>(n);
-            if (key != 0 && key != keys.front()) {
-                for (int c : members) CPU_SET(c, &l.big);
+            if (key != 0) {
+                placement::CoreClass cls{key, 0};
+                for (int c : members) cls.cores |= placement::CoreMask{1} << c;
+                l.by_speed.push_back(cls);
             }
             if (key != 0 && key != keys.front() && key != keys.back()) {
                 for (int c : members) CPU_SET(c, &l.mid);
@@ -626,105 +623,18 @@ const CpuLayout& cpu_layout() {
         }
         l.mid_count = CPU_COUNT(&l.mid);
         l.top_count = CPU_COUNT(&l.top);
-        l.big_count = CPU_COUNT(&l.big);
-        cpu_set_text(l.big, l.big_list, sizeof(l.big_list));
     });
     return s_layout;
 }
 
-// The cores the process may use: the mask of its main thread (the Java UI thread). That is the app's cpuset, or the
-// launcher's "CPU cores" mask, which jni_bridge applies to every thread. The UI thread asks for no QoS class, so it
-// never carries a big-core binding of ours; if it ever did, every core the layout saw stands in.
+// The cores the process may use: the app's cpuset, or the launcher's "CPU cores" mask, which jni_bridge applies to
+// every thread (device::cpu_mask_reference: a thread nothing of ours binds).
 void base_mask(cpu_set_t* out) {
     CPU_ZERO(out);
-    if (!g_main_thread_bound.load(std::memory_order_relaxed) &&
-        sched_getaffinity(getpid(), sizeof(*out), out) == 0 && CPU_COUNT(out) > 0) {
-        return;
-    }
+    if (sched_getaffinity(device::cpu_mask_reference(), sizeof(*out), out) == 0 && CPU_COUNT(out) > 0) return;
     CPU_ZERO(out);
     const int n = std::max(1, cpu_layout().cpus);
     for (int c = 0; c < n; ++c) CPU_SET(c, out);
-}
-
-// D4b: binds the calling thread to the big cores it may use. `why` names the request in the log. Own threads may be
-// rebound without any permission; a core outside the app's cpuset is refused by the kernel (EINVAL), which is logged.
-void bind_self_to_big(const char* why) {
-    const CpuLayout& l = cpu_layout();
-    char name[32];
-    current_thread_name(name, sizeof(name));
-    const pid_t tid = gettid();
-    if (l.big_count == 0) {
-        static std::atomic<bool> s_logged{false};
-        if (!s_logged.exchange(true, std::memory_order_relaxed)) {
-            MLR_LOGW("MLR_THR", "Big-core affinity (experiment): sysfs shows no faster core class (%d cores: %s); '%s' "
-                     "(tid %d, %s) and every other thread stay unbound (logged once)", l.cpus,
-                     l.classes[0] ? l.classes : "nothing readable", name, static_cast<int>(tid), why);
-        }
-        return;
-    }
-    cpu_set_t base, want;
-    base_mask(&base);
-    CPU_AND(&want, &base, &l.big);
-    if (CPU_COUNT(&want) == 0) {
-        static std::atomic<bool> s_logged{false};
-        if (!s_logged.exchange(true, std::memory_order_relaxed)) {
-            char base_txt[64];
-            cpu_set_text(base, base_txt, sizeof(base_txt));
-            MLR_LOGW("MLR_THR", "Big-core affinity (experiment): the process may only use cores %s, none of the big "
-                     "cores %s (launcher CPU mask?); '%s' (tid %d, %s) stays unbound (logged once)", base_txt,
-                     l.big_list, name, static_cast<int>(tid), why);
-        }
-        return;
-    }
-    const int rc = sched_setaffinity(0, sizeof(want), &want);
-    const int err = rc != 0 ? errno : 0;
-    if (rc == 0) {
-        t_big_bound = true;
-        g_binds.fetch_add(1, std::memory_order_relaxed);
-        if (tid == getpid()) g_main_thread_bound.store(true, std::memory_order_relaxed);
-    } else {
-        g_bind_failed.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (g_bind_logs.fetch_add(1, std::memory_order_relaxed) < kPolicyLogLimit) {
-        char want_txt[64];
-        cpu_set_text(want, want_txt, sizeof(want_txt));
-        if (rc == 0) {
-            MLR_LOGI("MLR_THR", "Big-core affinity (experiment): '%s' (tid %d, %s) bound to cores %s (first %u logged)",
-                     name, static_cast<int>(tid), why, want_txt, kPolicyLogLimit);
-        } else {
-            MLR_LOGW("MLR_THR", "Big-core affinity (experiment): '%s' (tid %d, %s): sched_setaffinity(cores %s) "
-                     "FAILED: errno %d %s; the thread stays where it was (first %u logged)", name,
-                     static_cast<int>(tid), why, want_txt, err, std::strerror(err), kPolicyLogLimit);
-        }
-    }
-}
-
-// D4b: undoes bind_self_to_big (the thread asked for a lower QoS class).
-void unbind_self(const char* why) {
-    if (!t_big_bound) return;
-    cpu_set_t base;
-    base_mask(&base);
-    const int rc = sched_setaffinity(0, sizeof(base), &base);
-    const int err = rc != 0 ? errno : 0;
-    if (rc == 0) {
-        t_big_bound = false;
-        g_unbinds.fetch_add(1, std::memory_order_relaxed);
-    } else {
-        g_bind_failed.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (g_bind_logs.fetch_add(1, std::memory_order_relaxed) < kPolicyLogLimit) {
-        char name[32], base_txt[64];
-        current_thread_name(name, sizeof(name));
-        cpu_set_text(base, base_txt, sizeof(base_txt));
-        if (rc == 0) {
-            MLR_LOGI("MLR_THR", "Big-core affinity (experiment): '%s' (tid %d, %s) unbound, cores %s again (first %u "
-                     "logged)", name, static_cast<int>(gettid()), why, base_txt, kPolicyLogLimit);
-        } else {
-            MLR_LOGW("MLR_THR", "Big-core affinity (experiment): '%s' (tid %d, %s): unbinding to cores %s FAILED: "
-                     "errno %d %s (first %u logged)", name, static_cast<int>(gettid()), why, base_txt, err,
-                     std::strerror(err), kPolicyLogLimit);
-        }
-    }
 }
 
 // One line with every switch, and the CPU layout, once the log file is open (the launcher sets the switches before).
@@ -750,16 +660,14 @@ void log_thread_policy_once() {
         std::snprintf(cpus, sizeof(cpus), "%d usable by the process (%ld online; no override)",
                       device::usable_cpu_count(), sys);
     }
-    MLR_LOGI("MLR_THR", "Thread policy (runtime A/B, audit D4/D2): runtime threads %s | big-core affinity of QoS "
-             "user-interactive/initiated threads: %s | CPU count told to the game: %s | sched_yield: %s | QoS classes "
-             "-> nice: %s", rt, g_big_affinity.load(std::memory_order_relaxed) ? "ON (experiment)" : "off", cpus,
+    MLR_LOGI("MLR_THR", "Thread policy (runtime A/B, audit D4/D2): runtime threads %s | CPU count told to the game: %s "
+             "| sched_yield: %s | QoS classes -> nice: %s", rt, cpus,
              g_staged_yield.load(std::memory_order_relaxed)
                  ? "STAGED (experiment): ~300 ns pause x4, then sched_yield to the 64th call in a row, then 50 us sleeps"
                  : "plain (each call is sched_yield)",
              qos ? "on" : "off (machlator_no_qos)");
-    MLR_LOGI("MLR_THR", "CPU layout (%s): %s | big cores (all but the slowest class): %s (%d of %d)",
-             l.by_khz ? "cpuinfo_max_freq" : "cpu_capacity", l.classes[0] ? l.classes : "nothing readable",
-             l.big_count ? l.big_list : "none", l.big_count, l.cpus);
+    MLR_LOGI("MLR_THR", "CPU layout (%s): %s (%d cores)", l.by_khz ? "cpuinfo_max_freq" : "cpu_capacity",
+             l.classes[0] ? l.classes : "nothing readable", l.cpus);
 }
 
 }  // namespace
@@ -771,11 +679,11 @@ void set_runtime_thread_policy(bool enabled) {
     log_thread_policy_once();
 }
 
-void set_big_core_affinity(bool enabled) {
-    g_big_affinity.store(enabled, std::memory_order_relaxed);
-    MLR_LOGI("MLR_THR", "Thread policy: big-core affinity of interactive QoS threads %s",
-             enabled ? "ON (experiment)" : "off");
-    log_thread_policy_once();
+const std::vector<placement::CoreClass>& core_classes() { return cpu_layout().by_speed; }
+
+const char* cpu_classes_text() {
+    const CpuLayout& l = cpu_layout();
+    return l.classes[0] ? l.classes : "unreadable";
 }
 
 void set_reported_cpu_count(int count) {
@@ -902,9 +810,7 @@ void apply_runtime_thread_policy(const char* role) {
     const bool prev_nice_known = errno == 0;
     const int prev_slack = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
     if (!g_rt_policy.load(std::memory_order_relaxed)) {
-        // Old path: nothing changes. Under the affinity experiment the thread must still not keep a big-core binding
-        // inherited from a bound creator: without the policy it is not one of the interactive threads.
-        reset_inherited_affinity();
+        // Old path: nothing changes.
         if (g_rt_logs.fetch_add(1, std::memory_order_relaxed) < kPolicyLogLimit) {
             MLR_LOGI("MLR_THR", "Runtime thread '%s' (tid %d, %s): thread policy off (old path), keeps the inherited "
                      "nice %d%s and timer slack %d ns (first %u logged)", name, static_cast<int>(tid), r, prev_nice,
@@ -936,34 +842,9 @@ void apply_runtime_thread_policy(const char* role) {
                      src ? std::strerror(serr) : "", src ? ")" : "", kPolicyLogLimit);
         }
     }
-    if (g_big_affinity.load(std::memory_order_relaxed)) bind_self_to_big(r);  // logs its own line
 }
 
-void reset_inherited_affinity() {
-    if (!g_big_affinity.load(std::memory_order_relaxed)) return;
-    cpu_set_t cur, base, big_part;
-    if (sched_getaffinity(0, sizeof(cur), &cur) != 0) return;
-    base_mask(&base);
-    if (CPU_EQUAL(&cur, &base)) return;
-    // Only a binding of ours is dropped: a mask with a core outside the big cores was set by someone else.
-    const CpuLayout& l = cpu_layout();
-    CPU_AND(&big_part, &cur, &l.big);
-    if (l.big_count == 0 || !CPU_EQUAL(&big_part, &cur)) return;
-    const int rc = sched_setaffinity(0, sizeof(base), &base);
-    const int err = rc != 0 ? errno : 0;
-    if (rc == 0) {
-        t_big_bound = false;
-        g_inherit_resets.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (g_inherit_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
-        char name[32], base_txt[64];
-        current_thread_name(name, sizeof(name));
-        cpu_set_text(base, base_txt, sizeof(base_txt));
-        MLR_LOGI("MLR_THR", "Big-core affinity (experiment): '%s' (tid %d) inherited a big-core binding from its "
-                 "creator; %s cores %s%s%s (first 8 logged)", name, static_cast<int>(gettid()),
-                 rc == 0 ? "back on" : "FAILED to set", base_txt, rc ? ": " : "", rc ? std::strerror(err) : "");
-    }
-}
+void reset_inherited_affinity() { placement::reset_new_thread(); }
 
 // --- QoS on thread attributes and per thread (Control rl.dylib: pthread_attr_set_qos_class_np, pthread_get_qos_class_np)
 // Darwin keeps the class in pthread_attr_t's own bytes; here the 56 bytes after the signature hold Bionic's attribute
@@ -1179,10 +1060,12 @@ struct GuestStart {
     GuestThread* handle;
     void* (*fn)(void*);
     void* arg;
+    bool from_frame_thread;  // Linux hands the creator's cores and clock floor down (thread_placement.hpp)
 };
 void* guest_start(void* p) {
     const GuestStart s = *static_cast<GuestStart*>(p);
     delete static_cast<GuestStart*>(p);
+    if (s.from_frame_thread) placement::reset_new_thread();
     const pthread_t me = pthread_self();
     {
         std::lock_guard lock(g_handle_mtx);
@@ -1304,7 +1187,7 @@ extern "C" int darwin_pthread_create(
             handle->detached = ds == PTHREAD_CREATE_DETACHED;
         }
         start_routine = &guest_start;
-        arg = new GuestStart{handle, start_routine_in, arg_in};
+        arg = new GuestStart{handle, start_routine_in, arg_in, placement::is_frame_thread(gettid())};
     }
     pthread_t host_thread = 0;
     const int rc_out = pthread_create_host(&host_thread, attr, start_routine, arg,
@@ -1337,24 +1220,6 @@ int pthread_create_host(
     void* shown_start) {
     const pthread_attr_t* nattr =
         (attr && attr->sig == kReadySig) ? reinterpret_cast<const pthread_attr_t*>(attr->opaque) : nullptr;
-    // D4b: a new thread inherits its creator's CPU mask. GameThread asks for QoS user-interactive before it starts
-    // most of the game's threads, so under the experiment it would pass its big-core binding on to all of them: the
-    // creator is unbound around the call (two sched_setaffinity calls per created thread, a rare event).
-    cpu_set_t bound;
-    bool rebind = false;
-    if (t_big_bound && sched_getaffinity(0, sizeof(bound), &bound) == 0) {
-        cpu_set_t base;
-        base_mask(&base);
-        rebind = sched_setaffinity(0, sizeof(base), &base) == 0;
-        if (!rebind) {
-            const int err = errno;
-            static std::atomic<bool> s_logged{false};
-            if (!s_logged.exchange(true, std::memory_order_relaxed)) {
-                MLR_LOGW("MLR_THR", "Big-core affinity (experiment): unbinding the creator before pthread_create failed "
-                         "(errno %d %s): the new thread inherits the binding (logged once)", err, std::strerror(err));
-            }
-        }
-    }
     // A QoS class set on the attributes (pthread_attr_set_qos_class_np) is applied by the new thread itself before its
     // start routine runs, as Darwin's libpthread does in _pthread_start.
     int attr_qos = 0, attr_rel = 0;
@@ -1372,13 +1237,6 @@ int pthread_create_host(
         if (rc != 0) delete start;
     } else {
         rc = pthread_create(thread, nattr, start_routine, arg);
-    }
-    if (rebind) {
-        if (sched_setaffinity(0, sizeof(bound), &bound) != 0) {
-            t_big_bound = false;  // left on the base mask
-            g_bind_failed.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (rc == 0) g_children_unbound.fetch_add(1, std::memory_order_relaxed);
     }
     // The creator's FPCR: Linux gives the new thread a copy of it (rounding mode, flush-to-zero, default NaN), as Darwin
     // does; a guest thread that set FZ / DN / a rounding mode shows here (2026-12-07, Palworld physics check).
@@ -1408,8 +1266,7 @@ extern "C" int darwin_pthread_setname_np(const char* name) {
 //   QOS_CLASS_UTILITY 0x11 -> +4            BACKGROUND 0x09 -> +10
 // relative_priority (0..-15 inside a class) is ignored. Marker file machlator_no_qos (next to the game folder, read
 // by the runner) keeps every thread at nice 0 for an A/B run. (g_qos_* and qos_to_nice are defined with the thread
-// policy above.) Under the big-core affinity experiment (D4b) the interactive classes also bind the thread to the
-// big cores, and a lower class unbinds it.
+// policy above.) The lower classes (nice 4 and 10) also go to the cores no frame thread runs on (thread_placement.cpp).
 
 extern "C" void darwin_set_qos_mapping_enabled(bool enabled) {
     g_qos_enabled.store(enabled, std::memory_order_relaxed);
@@ -1441,15 +1298,6 @@ extern "C" int darwin_pthread_set_qos_class_self_np(int qos_class, int relative_
                  relative_priority, name, static_cast<int>(tid),
                  !known ? "UNKNOWN class, kept at" : disabled ? "mapping off, kept at" : rc == 0 ? "set" : "FAILED to set",
                  known && !disabled ? nice_val : 0, err == EACCES || err == EPERM ? " (not permitted)" : "");
-    }
-    if (known && g_big_affinity.load(std::memory_order_relaxed)) {
-        if (qos_class == kQosUserInteractive || qos_class == kQosUserInitiated) {
-            if (!t_big_bound) {
-                bind_self_to_big(qos_class == kQosUserInteractive ? "QoS user-interactive" : "QoS user-initiated");
-            }
-        } else {
-            unbind_self("QoS below user-initiated");
-        }
     }
     return 0;
 }
@@ -1750,8 +1598,7 @@ YieldTotals yield_totals() {
     return t;
 }
 
-// One "Darwin yield" line per statistics interval (called with the "Darwin threads" line), plus the affinity counters
-// while that experiment is on.
+// One "Darwin yield" line per statistics interval (called with the "Darwin threads" line).
 void log_yield_stats() {
     static std::mutex s_mtx;
     static YieldTotals s_prev;
@@ -1792,29 +1639,19 @@ void log_yield_stats() {
         off += static_cast<size_t>(k);
     }
     const unsigned long long full = static_cast<unsigned long long>(g_yield_sites_full.load(std::memory_order_relaxed));
-    char aff[256] = "";
-    if (g_big_affinity.load(std::memory_order_relaxed)) {
-        std::snprintf(aff, sizeof(aff), " | big-core affinity (run): %llu bound, %llu unbound, %llu failed, %llu "
-                      "threads started unbound by a bound creator, %llu inherited bindings dropped",
-                      static_cast<unsigned long long>(g_binds.load(std::memory_order_relaxed)),
-                      static_cast<unsigned long long>(g_unbinds.load(std::memory_order_relaxed)),
-                      static_cast<unsigned long long>(g_bind_failed.load(std::memory_order_relaxed)),
-                      static_cast<unsigned long long>(g_children_unbound.load(std::memory_order_relaxed)),
-                      static_cast<unsigned long long>(g_inherit_resets.load(std::memory_order_relaxed)));
-    }
     if (g_staged_yield.load(std::memory_order_relaxed)) {
         MLR_LOGI("MLR_THR", "Darwin yield %.1fs: %llu sched_yield calls, STAGED: %llu paused ~%llu ns in user space, %llu "
                  "sched_yield, %llu slept %ld us; %llu runs went past %u calls in a row | call sites of long runs "
-                 "(whole run, vm address runs/sleeps): %s%s%s",
+                 "(whole run, vm address runs/sleeps): %s%s",
                  secs, d(n.calls, p.calls), d(n.pauses, p.pauses), static_cast<unsigned long long>(kYieldPauseNs),
                  d(n.syscalls, p.syscalls), d(n.sleeps, p.sleeps), kYieldSleepNs / 1000, d(n.long_runs, p.long_runs),
-                 kYieldSyscallCalls, sites.empty() ? "none" : sites_txt, full ? " (+ sites not tracked)" : "", aff);
+                 kYieldSyscallCalls, sites.empty() ? "none" : sites_txt, full ? " (+ sites not tracked)" : "");
     } else {
         MLR_LOGI("MLR_THR", "Darwin yield %.1fs: %llu sched_yield calls (plain, staged mode off); %llu runs went past %u "
                  "calls in a row (staged mode would sleep there) | call sites of long runs (whole run, vm address "
-                 "runs): %s%s%s",
+                 "runs): %s%s",
                  secs, d(n.calls, p.calls), d(n.long_runs, p.long_runs), kYieldSyscallCalls,
-                 sites.empty() ? "none" : sites_txt, full ? " (+ sites not tracked)" : "", aff);
+                 sites.empty() ? "none" : sites_txt, full ? " (+ sites not tracked)" : "");
     }
 }
 

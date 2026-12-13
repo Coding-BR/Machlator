@@ -72,6 +72,14 @@ void set_spawn_handler(SpawnFn spawn);
 // or 0, with *pid set to a number of its own then.
 int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller);
 
+// fork(): the child's part of the calling code runs first, in the same thread, up to its exec (taken as spawn_program)
+// or _exit; then fork returns again in the parent (fork_in_place.hpp), with -1 when no program was started.
+// in_fork_child(): the calling thread is in that
+// child's part now - what a real child would do to its own copy of the process (chdir, close, dup2) must not reach
+// this one. end_fork_child_on_exit: called first thing by exit / _exit; in the child's part it does not return.
+bool in_fork_child();
+void end_fork_child_on_exit(const char* what, int code);
+
 }  // namespace machlator::darwin
 
 // Darwin ucontext functions (arm64 assembly and their C parts), exported for tests. The game's makecontext is

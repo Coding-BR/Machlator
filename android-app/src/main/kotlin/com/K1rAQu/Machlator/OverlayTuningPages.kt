@@ -43,6 +43,7 @@ internal object FsrFgHint {
 internal object PicturePage {
     val builders: Map<String, OverlayBuilder> = mapOf(
         "upscaler" to ::upscaler, "frame_gen" to ::frameGen, "game_fg" to ::gameFg, "fps_limit" to ::fpsLimit,
+        "screen_rate" to ::screenRate,
         "widescreen" to ::widescreen, "hdr" to ::hdr)
 
     /**
@@ -358,6 +359,19 @@ internal object PicturePage {
                 MachlatorJni.nativeSetFpsLimit(live.fpsLimit)
             },
             onDone = { h.save() })
+    }
+
+    /** The screen rate the game is told, next to the limit (user, 2026-12-13: not found in the launcher alone). */
+    private fun screenRate(h: OverlayHost, item: OverlayItem) {
+        val live = h.live
+        h.selectRow(tr("Screen rate for the game", "Частота экрана для игры", "Частота екрана для гри"),
+            tr("What the game takes for its screen's refresh rate. 60 Hz: less heat. With frame generation it is always 60 Hz.",
+                "Какую частоту экрана видит игра. 60 Гц: меньше нагрев. С генерацией кадров всегда 60 Гц.",
+                "Яку частоту екрана бачить гра. 60 Гц: менше нагріву. З генерацією кадрів завжди 60 Гц."),
+            LiveSettings.SCREEN_RATE_LABELS, live.screenRate, tag = h.tagOf(item)) { i ->
+            live.screenRate = i
+            h.save()
+        }
     }
 
     private fun widescreen(h: OverlayHost, item: OverlayItem) {

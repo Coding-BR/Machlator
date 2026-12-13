@@ -13,8 +13,12 @@
 // CPU-count keys through reported_cpu_count(); darwin_crt.cpp binds the game's _sched_yield to darwin_sched_yield.
 
 #include <cstdint>
+#include <vector>
 
 namespace machlator::darwin {
+namespace placement {
+struct CoreClass;  // thread_placement_logic.hpp
+}
 
 // D4a - NEW DEFAULT (true). The runtime's own frame threads (Metal completion, present / frame-generation pacer,
 // AudioQueue worker) call apply_runtime_thread_policy() at their start and get the priority of
@@ -23,13 +27,6 @@ namespace machlator::darwin {
 // overshoots by up to that much). false = old path: those threads keep the nice value and timer slack they inherited
 // from whichever thread created them.
 void set_runtime_thread_policy(bool enabled);
-
-// D4b - EXPERIMENT (default false). Threads that ask for QoS USER_INTERACTIVE (0x21) or USER_INITIATED (0x19) - in
-// this game GameThread and redDispatcher1-7 - and the runtime threads under D4a are bound to the big cores: every
-// core except the slowest class, found at run time from /sys/devices/system/cpu/cpuN/cpufreq/cpuinfo_max_freq (or
-// cpu_capacity), intersected with the cores the process may use (its cpuset / the launcher's CPU mask). A thread that
-// later asks for a lower class is unbound again. Threads the game creates from a bound thread start unbound.
-void set_big_core_affinity(bool enabled);
 
 // D4c - EXPERIMENT (default 0 = the cores the process may use: its cpuset and the launcher's "CPU cores" mask, which
 // jni_bridge applies to every thread before the game starts). The number of CPUs the game is told, everywhere it can
@@ -49,9 +46,14 @@ void set_staged_yield(bool enabled);
 // (and any refusal by the kernel with its errno).
 void apply_runtime_thread_policy(const char* role);
 
-// Threads that run the game's work without asking for a QoS class of their own (the GCD queue workers): under the
-// affinity experiment, drops a big-core binding inherited from the thread that created them. No-op otherwise.
+// A new thread of the runtime that is not frame work of its own (the GCD queue workers, helpers): drops the cores and
+// the clock it inherited from a frame thread that created it (thread_placement.hpp).
 void reset_inherited_affinity();
+
+// The phone's cores by speed, slowest class first (cores whose speed cannot be read are left out), and as text
+// ("0-1 2.02 GHz, 5-6 2.80 GHz, 2-4 3.01 GHz, 7 3.21 GHz"). Read from sysfs once.
+const std::vector<placement::CoreClass>& core_classes();
+const char* cpu_classes_text();
 
 // Pipeline / shader compile threads (the runtime's own background work) call this at their start: they are bound to
 // the middle core classes - every class except the slowest and the fastest one (8s Gen 4: cores 2-6, 2.8 and 3.0 GHz;

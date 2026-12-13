@@ -13,6 +13,7 @@
 
 #include "core/device_info.hpp"
 #include "core/logger.hpp"
+#include "darwin/thread_placement.hpp"
 #include "frameworks/frameworks_core.hpp"
 #include "frameworks/host_net.hpp"
 #include "game/game_profile.hpp"
@@ -628,6 +629,23 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeMouseMoveTo(JNIEnv* /*env*/, jclass
     machlator::frameworks::push_mouse_move_absolute(nx, ny);
 }
 
+// The mouse mode's pointer: its place and the mouse's own motion, in parts of the game view.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeMousePointer(
+    JNIEnv* /*env*/, jclass /*clazz*/, jfloat nx, jfloat ny, jfloat dnx, jfloat dny) {
+    machlator::frameworks::push_mouse_pointer(nx, ny, dnx, dny);
+}
+
+// Where the game put the free cursor since the last call: x in the high 32 bits, y in the low ones (floats), -1 = nowhere.
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeTakeCursorWarp(JNIEnv* /*env*/, jclass /*clazz*/) {
+    float p[2];
+    if (!machlator::frameworks::take_cursor_warp(p[0], p[1])) return -1;
+    uint32_t b[2];
+    std::memcpy(b, p, sizeof(b));
+    return static_cast<jlong>((static_cast<uint64_t>(b[0]) << 32) | b[1]);
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeMouseButton(JNIEnv* /*env*/, jclass /*clazz*/, jint button, jboolean down) {
     machlator::frameworks::push_mouse_button(static_cast<int>(button), down == JNI_TRUE);
@@ -676,6 +694,12 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeText(JNIEnv* env, jclass /*clazz*/,
 extern "C" JNIEXPORT jint JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetCursorMode(JNIEnv* /*env*/, jclass /*clazz*/) {
     return static_cast<jint>(machlator::frameworks::cursor_mode());
+}
+
+// The game hid the system pointer: the arrow of the controls' mouse mode fades (ControlsView.syncPointer).
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeIsCursorHidden(JNIEnv* /*env*/, jclass /*clazz*/) {
+    return machlator::frameworks::cursor_hidden() ? JNI_TRUE : JNI_FALSE;
 }
 
 // The game's swapchain is HDR10 now: GameActivity switches its window to the HDR color mode while it is.
@@ -822,6 +846,12 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetDisplaySize(JNIEnv* /*env*/, jcl
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFpsLimit(JNIEnv* /*env*/, jclass /*clazz*/, jint fps) {
     machlator::gfx::metal::set_fps_limit(fps > 0 ? static_cast<uint32_t>(fps) : 0);
+}
+
+// The refresh rate the game is told its screen has (game settings, "Screen rate for the game"); before nativeRunGame.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetGameScreenRate(JNIEnv* /*env*/, jclass /*clazz*/, jfloat hz) {
+    machlator::frameworks::set_screen_rate(hz);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1078,6 +1108,8 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetCpuAffinity(JNIEnv* /*env*/, jcl
         MLR_LOGI("MLR_JNI", "CPU affinity mask 0x%llx (%d cores) set for %d threads", static_cast<unsigned long long>(mask),
                  cores, threads);
     }
+    // The frame threads and the background work go back to their share of these cores (thread_placement.cpp).
+    machlator::darwin::placement::cores_changed();
     return failed;
 }
 

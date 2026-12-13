@@ -25,6 +25,12 @@ class AppRelease(
         private const val MAX_SIZE = 512L shl 20
         private const val NOTES_MAX = 280
 
+        /**
+         * The packages a release has an APK for, with what its file name carries after the version: the app itself and
+         * the same build under the package names of VARIANTS in tools/build_apk.py.
+         */
+        val VARIANTS = mapOf("com.K1rAQu.Machlator" to "", "com.ludashi.benchmark" to "-ludashi", "com.tencent.ig" to "-pubg")
+
         /** "v0.3.10" or "0.3.10" as numbers, null for anything else. */
         fun numbers(version: String): List<Int>? {
             val parts = version.removePrefix("v").split('.')
@@ -45,12 +51,14 @@ class AppRelease(
 
         /**
          * The release with tag [tag], or null when it cannot be installed from here: no version in the tag, no file
-         * "Machlator-<version>.apk" of this repository, or no SHA-256 from GitHub to check the download against.
+         * "Machlator-<version><variant>.apk" of this repository ([variant]: a value of [VARIANTS]), or no SHA-256 from
+         * GitHub to check the download against.
          */
-        fun of(tag: String, assets: List<Asset>, prerelease: Boolean = false, published: String = "", body: String = ""): AppRelease? {
+        fun of(tag: String, assets: List<Asset>, prerelease: Boolean = false, published: String = "", body: String = "",
+               variant: String = ""): AppRelease? {
             if (numbers(tag) == null) return null
             val version = tag.removePrefix("v")
-            val a = assets.firstOrNull { it.name == "Machlator-$version.apk" } ?: return null
+            val a = assets.firstOrNull { it.name == "Machlator-$version$variant.apk" } ?: return null
             val sha = a.digest.lowercase().removePrefix("sha256:")
             if (!Regex("[0-9a-f]{64}").matches(sha) || a.size !in 1..MAX_SIZE || !a.url.startsWith(DOWNLOADS)) return null
             return AppRelease(version, "https://github.com/$REPO/releases/tag/$tag", a.url, a.size, sha, prerelease, published, summary(body))
@@ -60,12 +68,13 @@ class AppRelease(
          * The release a channel offers out of GitHub's list: the highest version that can be installed ([of]), never a
          * draft, and a test build only when [prerelease] is on. Null when none can be installed. The order of the list
          * does not matter (GitHub sorts by the date a release was made, which is not always the version order).
+         * [variant]: which of its APKs is this app's ([of]).
          */
-        fun pick(list: List<Listed>, prerelease: Boolean): AppRelease? {
+        fun pick(list: List<Listed>, prerelease: Boolean, variant: String = ""): AppRelease? {
             var best: AppRelease? = null
             for (l in list) {
                 if (l.draft || (l.prerelease && !prerelease)) continue
-                val r = of(l.tag, l.assets, l.prerelease, l.published, l.body) ?: continue
+                val r = of(l.tag, l.assets, l.prerelease, l.published, l.body, variant) ?: continue
                 if (best == null || newer(r.version, best.version)) best = r
             }
             return best

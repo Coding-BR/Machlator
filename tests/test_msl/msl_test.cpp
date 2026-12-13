@@ -1137,6 +1137,82 @@ TEST(MslUnity6, FramebufferFetchIsAnInputAttachment) {
     EXPECT_EQ(spirv_fetch_attachment_mask(words), 0u);  // the texture read instead, no input attachment
 }
 
+// HLSLcc's Interlocked* on a structured buffer. The buffer is a struct of uint words and the call takes the word's
+// address under a pointer cast: `reinterpret_cast<device atomic_uint *>(&buf[i].value[k >> 2u])`, atomic_int for an
+// int. Saleblazers 0.3.63 (log 163115): "'reinterpret_cast<...>' is not supported", and Unity could not make the two
+// compute libraries of an instancing package (bounds and visibility kernels).
+TEST(MslUnity6, InterlockedOnStructuredBufferWords) {
+    const std::string src = std::string(kPrelude) + R"(
+struct Bounds_Type
+{
+    uint value[2];
+};
+struct Count_Type
+{
+    uint value[1];
+};
+struct Scratch_Type
+{
+    uint value[3];
+};
+kernel void k(
+    device Bounds_Type *bounds [[ buffer(0) ]],
+    device Count_Type *counts [[ buffer(1) ]],
+    device uint *out [[ buffer(2) ]],
+    uint3 tid [[ thread_position_in_grid ]],
+    uint3 lid [[ thread_position_in_threadgroup ]])
+{
+    uint2 at;
+    int3 slot;
+    int4 wide;
+    threadgroup Scratch_Type scratch[64];
+    scratch[lid.x].value[(0x0 >> 2) + 1] = tid.x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if((lid.x)==uint(0)){
+        at.x = tid.y;
+        at.y = 0x4u;
+        atomic_fetch_min_explicit(reinterpret_cast<device atomic_uint *>(&bounds[at.x].value[at.y >> 2u]), tid.x, memory_order::memory_order_relaxed);
+        atomic_fetch_max_explicit(reinterpret_cast<device atomic_uint *>(&bounds[at.x].value[(0x0 >> 2)]), scratch[0x0].value[(0x0 >> 2) + 1], memory_order::memory_order_relaxed);
+    }
+    slot.x = int(tid.z);
+    slot.y = 0x0;
+    slot.z = atomic_fetch_add_explicit(reinterpret_cast<device atomic_int *>(&counts[slot.x].value[slot.y >> 2]), 0x1, memory_order::memory_order_relaxed);
+    wide = int4(atomic_fetch_add_explicit((device atomic_int *)(&counts[slot.x].value[0]), 2, memory_order_relaxed));
+    out[tid.x] = uint(slot.z + wide.x);
+}
+)";
+    std::vector<uint32_t> words;
+    ASSERT_EQ(spirv("unity_interlocked_words", src, &words), "");
+    int adds = 0, umins = 0, umaxs = 0;
+    for (size_t i = 5; i < words.size();) {
+        const uint32_t op = words[i] & 0xFFFFu, len = words[i] >> 16;
+        ASSERT_NE(len, 0u);
+        adds += op == 234;   // OpAtomicIAdd
+        umins += op == 237;  // OpAtomicUMin
+        umaxs += op == 239;  // OpAtomicUMax
+        i += len;
+    }
+    EXPECT_EQ(adds, 2);
+    EXPECT_EQ(umins, 1);
+    EXPECT_EQ(umaxs, 1);
+
+    // What stays an error: the address of a function-local variable, a cast that is no pointer cast, an atomic on a
+    // word that is not an integer.
+    const std::string head = std::string(kPrelude) + "struct F_Type { float value[1]; };\n"
+                             "kernel void k(device uint *b [[ buffer(0) ]], device F_Type *f [[ buffer(1) ]]) {\n";
+    air::AirModule m;
+    EXPECT_NE(compile_air(head + "uint x = 1u; atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>(&x), 1u, "
+                                 "memory_order_relaxed); b[0] = x; }\n", m).find("another address space"),
+              std::string::npos);
+    EXPECT_NE(compile_air(head + "uint x = 1u; atomic_fetch_add_explicit(&x, 1u, memory_order_relaxed); b[0] = x; }\n", m)
+                  .find("device or threadgroup memory"),
+              std::string::npos);
+    EXPECT_NE(compile_air(head + "b[0] = uint(reinterpret_cast<float>(b[1])); }\n", m).find("pointer types only"),
+              std::string::npos);
+    EXPECT_NE(compile_air(head + "atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>(&f[0].value[0]), 1u, "
+                                 "memory_order_relaxed); }\n", m), "");
+}
+
 TEST(MslUnity6, ShortsPopcountAtomicsAndFragmentWrites) {
     const std::string src = std::string(kPrelude) + R"(
 kernel void k(device atomic_uint* counter [[ buffer(0) ]], device uint* out [[ buffer(1) ]],

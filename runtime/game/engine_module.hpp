@@ -12,9 +12,12 @@
 namespace machlator::loader {
 class SymbolResolver;
 class DyldRuntime;
+struct LoadedImage;
 }
 
 namespace machlator::game {
+
+struct RunnerConfig;
 
 class EngineModule {
 public:
@@ -40,5 +43,16 @@ struct EngineRegistration {
 
 // The registered module that recognises the bundle; null when none does.
 EngineModule* find_engine_for(const std::string& app_bundle_dir);
+
+// What an engine family needs done to one of its own libraries, whatever the bundle looks like (Unity's player): called
+// for every dylib and bundle of the game once it is mapped and bound, before its initializers. The hook recognises its
+// library by itself. Registered like a module, so the core builds without any.
+using ImageHook = void (*)(loader::LoadedImage& img, const RunnerConfig& cfg);
+void register_image_hook(ImageHook hook);
+void run_image_hooks(loader::LoadedImage& img, const RunnerConfig& cfg);
+
+struct ImageHookRegistration {
+    explicit ImageHookRegistration(ImageHook hook) { register_image_hook(hook); }
+};
 
 }  // namespace machlator::game

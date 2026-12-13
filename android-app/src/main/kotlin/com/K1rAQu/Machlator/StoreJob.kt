@@ -638,9 +638,14 @@ object StoreJob {
                     }
                     // Marked as installed by the store into a folder of its own: removing it offers to delete that folder.
                     // Named as the store names it ("Doki Doki Literature Club Plus!", not the bundle's "DDLC").
+                    // Each bundle stays, also two with one bundle id (The Long Dark and its Episode 5 build): up to 0.3.58
+                    // the second took the first one's tile (issue 13).
                     for (b in found) GameLibrary.add(app, b, job.store, plan.dest.absolutePath, if (found.size == 1) job.name else "",
-                        storeAppId = job.id)
+                        storeAppId = job.id, beside = found.map { it.appDir })
                     GameLibrary.applyStoreTitles(app)
+                    // What a game started with Steam is told about its add-ons (GameActivity.setSteamEnv).
+                    if (job.store == "steam") runCatching { SteamStore.noteInstalledAddOns(app, job.id, plan.addOnIds) }
+                        .onFailure { log("download: the add-ons of ${job.id} were not kept: $it") }
                     log("download: done, ${found.size} bundle(s) added to the library from ${plan.dest}")
                     notice = if (found.isEmpty()) tr("${plan.name}: downloaded, but no .app was found in ${plan.dest}; nothing was added to Games.",
                         "${plan.name}: загружено, но в ${plan.dest} не нашлось .app; в «Игры» ничего не добавлено.",

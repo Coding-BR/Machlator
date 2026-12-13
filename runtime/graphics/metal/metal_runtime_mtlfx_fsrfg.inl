@@ -884,16 +884,20 @@ void maybe_capture_hudless(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex) {
         const VkImageLayout home = layout_now(tex->vk_img);
         if (home == VK_IMAGE_LAYOUT_UNDEFINED) return;
         VkCommandBuffer cmd = cb->cmd;
-        cmd_transition_image(cmd, tex->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, tex->vk_img.mip_levels,
-                             tex->vk_img.array_layers, home, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        cmd_transition_image(cmd, pr.hudless.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED,
-                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        {
+            ScopedBarrierBatch both(cmd);
+            cmd_transition_image(cmd, tex->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, tex->vk_img.mip_levels,
+                                 tex->vk_img.array_layers, home, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            cmd_transition_image(cmd, pr.hudless.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        }
         VkImageCopy ic{};
         ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, tex->view_base_mip, tex->view_base_layer, 1};
         ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         ic.extent = {w, h, 1};
         vkCmdCopyImage(cmd, tex->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pr.hudless.image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+        ScopedBarrierBatch both(cmd);
         cmd_transition_image(cmd, pr.hudless.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         pr.hudless.current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;

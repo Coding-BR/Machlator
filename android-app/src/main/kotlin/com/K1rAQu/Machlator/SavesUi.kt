@@ -42,7 +42,7 @@ class SavesUi(
 
     private fun archiveInfo(): SaveArchive.Info {
         val app = runCatching { activity.packageManager.getPackageInfo(activity.packageName, 0).versionName }.getOrNull() ?: "?"
-        return SaveArchive.Info(game.id, game.name, game.version, app)
+        return SaveArchive.Info(game.bundleId, game.name, game.version, app)
     }
 
     fun build(number: String): LinearLayout {
@@ -144,7 +144,7 @@ class SavesUi(
                 Thread({ SaveArchive.deleteTree(staging) }, "mlr-saves-drop").start()
                 return@runOnUiThread
             }
-            val other = m.bundleId != game.id
+            val other = m.bundleId != game.bundleId
             val msg = StringBuilder()
             if (other) {
                 msg.append(tr("These saves are from another game: ${m.gameTitle} (${m.bundleId}).\n\n",

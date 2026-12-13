@@ -101,6 +101,8 @@ object OverlayModel {
         // The generator of the game's MetalFX frame generation: only a game that has it.
         OverlayItem("game_fg", P, shown = { it.mfxFrameGen }),
         OverlayItem("fps_limit", P),
+        // The refresh rate the game is told: read by the game once, at its start.
+        OverlayItem("screen_rate", P, OverlayApply.NEXT_START),
         // The screen's shape (16:9, the screen's own, 21:9, 16:10, 4:3; the id stays from the widescreen switch).
         OverlayItem("widescreen", P, OverlayApply.MAYBE_NEXT_START),
         // HDR output (off by default, user 2026-12-12): live; the game may need its own HDR menu or a restart to use it.

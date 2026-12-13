@@ -334,11 +334,14 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
     const VkImageLayout src_home = tex_home_layout(src), dst_home = tex_home_layout(dst);
     VkCommandBuffer cmd = cb->cmd;
     if (dst->is_swapchain_image) cb->swapchain_transitioned = true;
-    g_stat_layout_site[kLaySiteTexCopy].fetch_add(4, std::memory_order_relaxed);
-    cmd_transition_image(cmd, si.image, saspect, si.mip_levels, si.array_layers, layout_now(si),
-                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    cmd_transition_image(cmd, di.image, daspect, di.mip_levels, di.array_layers, layout_now(di),
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    g_stat_layout_site[kLaySiteTexCopy].fetch_add(2, std::memory_order_relaxed);
+    {
+        ScopedBarrierBatch both(cmd);
+        cmd_transition_image(cmd, si.image, saspect, si.mip_levels, si.array_layers, layout_now(si),
+                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        cmd_transition_image(cmd, di.image, daspect, di.mip_levels, di.array_layers, layout_now(di),
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    }
     tex_hist::note(di.image, r.dst_mip, tex_hist::kTexCopy, static_cast<uint32_t>(src->gpu_id), r.src_mip, si.image);
     if (copy_ok) {
         VkImageCopy ic{};
@@ -356,10 +359,13 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
         vkCmdBlitImage(cmd, si.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        1, &ib, VK_FILTER_LINEAR);
     }
-    cmd_transition_image(cmd, si.image, saspect, si.mip_levels, si.array_layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         src_home);
-    cmd_transition_image(cmd, di.image, daspect, di.mip_levels, di.array_layers, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         dst_home);
+    {
+        ScopedBarrierBatch both(cmd);
+        cmd_transition_image(cmd, si.image, saspect, si.mip_levels, si.array_layers,
+                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src_home);
+        cmd_transition_image(cmd, di.image, daspect, di.mip_levels, di.array_layers,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst_home);
+    }
     set_layout(si, src_home);
     set_layout(di, dst_home);
     fsr_note_copy_write(dst);

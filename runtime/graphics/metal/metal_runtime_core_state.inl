@@ -69,6 +69,13 @@ std::string sites_text(uint32_t sites) {
 }
 }  // namespace sync_test
 
+// The command buffers released objects wait for (RetireTicket below): each counts from the first thing recorded into it.
+extern std::atomic<uint64_t> g_present_count;
+extern OpenCmdBufs g_open_cbs;
+inline void note_recording(MlrMTLCommandBuffer* rec) {
+    g_open_cbs.touch(rec->open, g_present_count.load(std::memory_order_relaxed));
+}
+
 // For the thread-safety analysis RecGuard holds g_vk_cmd_mtx shared (the target's rec_mtx is not modelled, see
 // RecordingLock); the bodies are not analysed (the sync-test lock is conditional).
 class MLR_SCOPED_CAPABILITY RecGuard {
@@ -78,6 +85,7 @@ public:
         if (serial_) sync_test::g_serial_mtx.lock();
         g_vk_cmd_mtx.lock_shared();
         rec_->rec_mtx.lock();
+        note_recording(rec_);
     }
     ~RecGuard() MLR_RELEASE() MLR_NO_THREAD_SAFETY_ANALYSIS {
         rec_->rec_mtx.unlock();
@@ -102,12 +110,14 @@ public:
         MLR_NO_THREAD_SAFETY_ANALYSIS : rec_(rec), exclusive_(exclusive), serial_(false) {
         if (exclusive_) {
             g_vk_cmd_mtx.lock(site);
+            note_recording(rec_);
             return;
         }
         serial_ = sync_test::g_serial.load(std::memory_order_relaxed);
         if (serial_) sync_test::g_serial_mtx.lock();
         g_vk_cmd_mtx.lock_shared();
         rec_->rec_mtx.lock();
+        note_recording(rec_);
     }
     ~RecOrExclusive() MLR_RELEASE() MLR_NO_THREAD_SAFETY_ANALYSIS {
         if (exclusive_) {
@@ -191,6 +201,7 @@ std::atomic<uint64_t> g_stat_new_buffers{0}, g_stat_new_buffer_bytes{0};
 // Evidence for the memory type choice (every MTLBuffer is HOST_VISIBLE|HOST_COHERENT, uncached on Turnip).
 std::atomic<uint64_t> g_stat_buf_opt_n[4][2]{}, g_stat_buf_opt_bytes[4][2]{};
 std::atomic<uint64_t> g_stat_buf_gpu_zeroed{0};  // Private buffers zeroed by vkCmdFillBuffer instead of memset
+std::atomic<uint64_t> g_stat_buf_heap_stale{0};  // MTLHeap buffers in memory the heap gave out before: not zeroed
 // Textures in a range of the GPU allocator, zeroed in the init batch at creation (phase 3 M1).
 std::atomic<uint64_t> g_stat_tex_gpu_zeroed{0}, g_stat_tex_gpu_zeroed_bytes{0};
 // Memory queries of the game, for the "Memory queries" line (docs/runtime-audit.md, M2 / M5 / M8): whether it polls the
@@ -268,27 +279,10 @@ std::atomic<uint64_t> g_stat_late_store[3][2]{};
 //
 // Since 0.3.8 also by the command buffers themselves: a command buffer still open when the ticket was made may hold the
 // object however many frames later it is committed (a game's async upload buffer), so the ticket waits until each of
-// those was committed or dropped. `open_mark`: the serial the next created command buffer gets.
-std::mutex g_open_cb_mtx;
-std::set<uint64_t> g_open_cbs MLR_GUARDED_BY(g_open_cb_mtx);  // serials of command buffers not committed yet
-std::atomic<uint64_t> g_next_cb_serial{1};                    // written under g_open_cb_mtx
-std::atomic<uint64_t> g_oldest_open_cb{UINT64_MAX};           // smallest of g_open_cbs
-uint64_t cb_open_register() {
-    std::lock_guard lock(g_open_cb_mtx);
-    const uint64_t serial = g_next_cb_serial.fetch_add(1, std::memory_order_acq_rel);
-    g_open_cbs.insert(serial);
-    g_oldest_open_cb.store(*g_open_cbs.begin(), std::memory_order_release);
-    return serial;
-}
-// After the command buffer got its submission number (g_last_submitted_seq covers it), or when it dies uncommitted.
-void cb_open_unregister(uint64_t& serial) {
-    if (serial == 0) return;
-    std::lock_guard lock(g_open_cb_mtx);
-    g_open_cbs.erase(serial);
-    serial = 0;
-    g_oldest_open_cb.store(g_open_cbs.empty() ? UINT64_MAX : *g_open_cbs.begin(), std::memory_order_release);
-}
-// A command buffer nobody commits (leaked by the game) must not keep every later released object for ever.
+// those was committed or dropped (open_cmdbufs.hpp says which count). `open_mark`: the serial the next one to start
+// recording gets; 0 = waits for none.
+OpenCmdBufs g_open_cbs;
+// One the game keeps recording into without ever committing it must not keep every later released object for ever.
 constexpr uint64_t kOpenCbGiveUpPresents = 1800;
 
 struct RetireTicket {
@@ -299,7 +293,7 @@ struct RetireTicket {
 };
 RetireTicket make_retire_ticket() {
     return {g_present_count.load(std::memory_order_relaxed), g_last_submitted_seq.load(std::memory_order_relaxed), 0,
-            g_next_cb_serial.load(std::memory_order_acquire)};
+            g_open_cbs.mark()};
 }
 // Step 1: once the ticket is old enough (3 presents or 256 submissions after it was made), it takes the number of the
 // last submitted command buffer. False: not old enough yet.
@@ -307,7 +301,17 @@ bool retire_ticket_arm(RetireTicket& t) {
     if (t.seq_target != 0) return true;
     const uint64_t presents = g_present_count.load(std::memory_order_relaxed);
     if (presents < t.present + 3 && g_last_submitted_seq.load(std::memory_order_relaxed) < t.submits + 256) return false;
-    if (g_oldest_open_cb.load(std::memory_order_acquire) < t.open_mark) {
+    uint32_t dropped = 0;
+    const bool waits = g_open_cbs.waits_for(t.open_mark, presents, &dropped);
+    if (dropped != 0) {
+        static std::atomic<uint32_t> s_log{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGW(kTag, "%u command buffer(s) with recorded work not committed and not touched for %llu frames: "
+                     "released resources no longer wait for them", dropped,
+                     static_cast<unsigned long long>(OpenCmdBufs::kIdlePresents));
+        }
+    }
+    if (waits) {
         if (presents < t.present + kOpenCbGiveUpPresents) return false;
         static std::atomic<uint32_t> s_log{0};
         if (s_log.fetch_add(1, std::memory_order_relaxed) < 3) {
@@ -326,6 +330,7 @@ bool retire_ticket_ready(RetireTicket& t) {
 }
 std::mutex g_bindless_mtx;
 std::atomic<uint64_t> g_present_count{0};
+std::atomic<void (*)(uint64_t)> g_present_observers[4]{};  // add_present_observer, filled in order
 std::atomic<int64_t> g_last_present_ns{0};       // steady_clock ns of the last present (stall sampler)
 std::atomic<int32_t> g_pipeline_compile_depth{0};  // threads currently inside vkCreate*Pipelines
 
@@ -512,9 +517,6 @@ std::atomic<uint64_t> g_last_logged_shader_total{0};
 // air_lower.hpp.
 constexpr uint32_t kMaxBindlessTextures = 65536;
 constexpr uint32_t kMaxBindlessSamplers = 1024;
-// Launcher Debug switches of the texture garbage hunt (0.1.76, MetalDebugOptions::top_mip_only / black_cubes).
-std::atomic<bool> g_dbg_top_mip_only{false};
-std::atomic<bool> g_dbg_black_cubes{false};
 constexpr VkDeviceSize kArgsRingBytes = 16ULL * 1024 * 1024;
 
 // Null-page guard: translated shaders redirect buffer addresses below kNullGuardLimit (nil Metal buffer

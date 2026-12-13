@@ -214,7 +214,6 @@ class MainActivity : Activity() {
     private lateinit var driversBox: LinearLayout
     private lateinit var tuDebugValue: TextView
     private lateinit var tuDebugExtra: EditText
-    private val tuChecks = mutableMapOf<String, android.widget.CheckBox>()
     private lateinit var turboSelect: (Int) -> Unit
     private lateinit var lsfgStatusText: TextView
     private lateinit var debugBody: LinearLayout
@@ -544,6 +543,29 @@ class MainActivity : Activity() {
     /** The game's folder: the library entry's (another folder = add the game again in the library). */
     private fun gameRootPath(): String = game.dataRoot.trim()
 
+    /** The TU_DEBUG flags as check boxes in a window of their own. A tick counts at once; the button only closes. */
+    private fun chooseTuDebugDialog() {
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        TuDebugFlags.GROUPS.forEachIndexed { i, group ->
+            list.addView(ui.label(group.title, Ui.ACCENT, top = if (i == 0) 0 else 14))
+            for (flag in group.flags) {
+                list.addView(ui.check(flag.name, flag.hint, flag.name in tuFlags) { on ->
+                    if (on) tuFlags += flag.name else tuFlags -= flag.name
+                    refreshTuDebug()
+                    savePrefs()
+                }, ui.full(View(this), 0))
+            }
+        }
+        val box = ui.panel()
+        box.addView(ui.header("", "TU_DEBUG"))
+        // The list gives way to the header and the button when the window is as tall as the screen.
+        box.addView(ScrollView(this).apply { addView(list) },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        val dialog = ui.dialog(this, box)
+        box.addView(ui.primary(tr("Done", "Готово", "Готово")) { dialog.dismiss() }, ui.full(View(this), 12))
+        dialog.show()
+    }
+
     private fun autotuneButtonLabel(): String = "TU_AUTOTUNE_ALGO: ${TuDebugFlags.autotuneLabel(tuAutotune)}"
 
     private fun chooseAutotuneDialog() {
@@ -819,6 +841,22 @@ class MainActivity : Activity() {
             syncBar(fpsBar, ui.sliderProgress(LiveSettings.fpsToSlider(live.fpsLimit), LiveSettings.FPS_SLIDER_OFF,
                 LiveSettings.FPS_LIMIT_MAX, LiveSettings.FPS_STEP))
         }
+        pic.addView(ui.label(tr("Screen rate for the game", "Частота экрана для игры", "Частота екрана для гри")))
+        val (rateSeg, setRate) = ui.segmented(LiveSettings.SCREEN_RATE_LABELS, live.screenRate) { i ->
+            live.screenRate = i
+            live.save(this)
+        }
+        pic.addView(rateSeg)
+        pic.addView(ui.body(tr("What the game takes for its screen's refresh rate. With vertical sync on it draws no more frames " +
+            "than this, and a late frame waits less at a high rate. 60 Hz: cooler, longer on battery. With frame generation on " +
+            "the game always gets 60 Hz. Applies at the next start of the game.",
+            "Какую частоту экрана видит игра. С вертикальной синхронизацией она не рисует больше кадров, чем эта частота, а " +
+            "опоздавший кадр при высокой частоте ждёт меньше. 60 Гц: меньше нагрев и расход батареи. С генерацией кадров игра " +
+            "всегда получает 60 Гц. Действует со следующего запуска игры.",
+            "Яку частоту екрана бачить гра. З вертикальною синхронізацією вона не малює більше кадрів, ніж ця частота, а " +
+            "запізнілий кадр за високої частоти чекає менше. 60 Гц: менше нагрів і витрата батареї. З генерацією кадрів гра " +
+            "завжди отримує 60 Гц. Діє з наступного запуску гри."), Ui.DIM, 11f))
+        liveSync += { setRate(live.screenRate) }
         val (thermalRow, thermalSw) = ui.toggle(tr("Thermal guard", "Тепловая защита", "Тепловий захист"),
             tr("When the phone is about to overheat, the game is held to 30 fps until it cools down a little.",
                 "Когда телефон близок к перегреву, игра держится на 30 fps, пока он немного не остынет.",
@@ -1493,6 +1531,27 @@ class MainActivity : Activity() {
             step = 10,
         )
         ingame.addView(sens)
+        ingame.addView(ui.label(tr("Cursor in keyboard-and-mouse layouts", "Курсор в раскладках «клавиатура и мышь»",
+            "Курсор у розкладках «клавіатура і миша»"), top = 4))
+        val (pointerSpeed, pointerSpeedBar) = ui.slider(tr("Pointer speed", "Скорость стрелки", "Швидкість стрілки"),
+            LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, live.pointerSpeed, { "$it %" },
+            onChange = { live.pointerSpeed = it },
+            onDone = { live.save(this) },
+            step = 10,
+        )
+        pointerSpeed.visibility = if (live.pointerMouse) View.VISIBLE else View.GONE
+        val (pointer, setPointer) = ui.segmented(LiveSettings.POINTER_LABELS, if (live.pointerMouse) 1 else 0) { i ->
+            live.pointerMouse = i == 1
+            live.save(this)
+            pointerSpeed.visibility = if (live.pointerMouse) View.VISIBLE else View.GONE
+        }
+        ingame.addView(pointer)
+        ingame.addView(pointerSpeed)
+        ingame.addView(ui.body(tr("Touch: the cursor is under the finger. Mouse: the finger steers a pointer on the screen, as on a " +
+            "laptop's trackpad; handy in strategy games.",
+            "Тач: курсор под пальцем. Мышь: палец ведёт стрелку по экрану, как на тачпаде ноутбука; удобно в стратегиях.",
+            "Тач: курсор під пальцем. Миша: палець веде стрілку екраном, як на тачпаді ноутбука; зручно в стратегіях."),
+            Ui.DIM, 11f))
         ingame.addView(ui.label(tr("Auto-hide when not touched", "Автоскрытие без касаний", "Автоприховування без дотиків"), top = 4))
         val (hide, setHide) = ui.segmented(LiveSettings.AUTO_HIDE_LABELS,
             LiveSettings.AUTO_HIDE_SECONDS.indexOf(live.padAutoHideSec).coerceAtLeast(0)) { i ->
@@ -1521,6 +1580,9 @@ class MainActivity : Activity() {
             controlProfiles = ControlStore.load(this)
             padBlock.refresh()
             syncBar(sensBar, ui.sliderProgress(live.lookSens, LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, 10))
+            setPointer(if (live.pointerMouse) 1 else 0)
+            pointerSpeed.visibility = if (live.pointerMouse) View.VISIBLE else View.GONE
+            syncBar(pointerSpeedBar, ui.sliderProgress(live.pointerSpeed, LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, 10))
             setHide(LiveSettings.AUTO_HIDE_SECONDS.indexOf(live.padAutoHideSec).coerceAtLeast(0))
             syncBar(opacityBar, ui.sliderProgress(live.padOpacity, 20, 100, 5))
         }
@@ -1784,61 +1846,28 @@ class MainActivity : Activity() {
             "незнайомі прапорці пропускають."), Ui.MUTED, 11.5f))
         tuDebugValue = TextView(this).apply {
             setTextColor(Ui.ACCENT2)
-            textSize = 11.5f
+            textSize = 13f
             typeface = Ui.MEDIUM
+        }
+        val tuField = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
             background = RoundDrawable(Ui.BG_DEEP, Ui.LINE, dp(1).toFloat(), dp(12).toFloat())
             setPadding(dp(12), dp(10), dp(12), dp(10))
+            addView(tuDebugValue, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(TextView(this@MainActivity).apply {
+                text = "▾"
+                setTextColor(Ui.MUTED)
+                textSize = 15f
+                setPadding(dp(10), 0, 0, 0)
+            })
+            ui.tappable(this, 12f)
+            ui.once(this) { chooseTuDebugDialog() }
         }
-        tu.addView(tuDebugValue, ui.full(View(this), 10))
-        tu.addView(ui.row(
-            ui.ghost(tr("Bannerlator preset", "Пресет Bannerlator", "Пресет Bannerlator"), Ui.ACCENT) {
-                tuFlags.clear()
-                tuFlags += TuDebugFlags.BANNERLATOR_PRESET
-                tuChecks.forEach { (name, cb) -> cb.isChecked = name in tuFlags }
-                refreshTuDebug()
-                savePrefs()
-            },
-            ui.ghost(tr("Reset", "Сбросить", "Скинути"), Ui.DANGER) {
-                tuFlags.clear()
-                tuChecks.values.forEach { it.isChecked = false }
-                tuDebugExtra.setText("")
-                refreshTuDebug()
-                savePrefs()
-            },
-        ))
-        tu.addView(ui.body(tr("Bannerlator preset = noconform,sysmem.", "Пресет Bannerlator = noconform,sysmem.",
-            "Пресет Bannerlator = noconform,sysmem."), Ui.DIM, 11f))
-        tu.addView(ui.label(tr("TU_AUTOTUNE_ALGO: sysmem / GMEM per render pass", "TU_AUTOTUNE_ALGO — sysmem / GMEM по рендер-пассам",
-            "TU_AUTOTUNE_ALGO — sysmem / GMEM за рендер-пасами"), Ui.ACCENT, 11f, top = 14))
-        tuAutotuneBtn = ui.ghost(autotuneButtonLabel(), Ui.ACCENT) { chooseAutotuneDialog() }
-        tu.addView(tuAutotuneBtn, ui.full(View(this), 0))
-        tu.addView(ui.body(tr("profiled times every pass on the GPU in both modes and keeps the faster one. The sysmem / gmem " +
-            "flags below override this choice.",
-            "profiled меряет время GPU каждого пасса в обоих режимах и оставляет быстрый. Флаги " +
-            "sysmem / gmem ниже перекрывают этот выбор.",
-            "profiled вимірює час GPU кожного пасу в обох режимах і залишає швидший. Прапорці sysmem / gmem нижче " +
-            "перекривають цей вибір."), Ui.DIM, 11f))
-        tu.addView(ui.label(tr("IR3_SHADER_DEBUG: the ir3 shader compiler", "IR3_SHADER_DEBUG — компилятор шейдеров ir3",
-            "IR3_SHADER_DEBUG — компілятор шейдерів ir3"), Ui.ACCENT, 11f, top = 14))
-        ir3DebugBtn = ui.ghost(ir3DebugButtonLabel(), Ui.ACCENT) { chooseIr3DebugDialog() }
-        tu.addView(ir3DebugBtn, ui.full(View(this), 0))
-        tu.addView(ui.body(tr("With a value set, a separate pipeline cache file is used: the first start compiles the shaders " +
-            "again.",
-            "Со значением используется свой файл кэша пайплайнов: первый запуск компилирует шейдеры " +
-            "заново.",
-            "Зі значенням використовується свій файл кешу пайплайнів: перший запуск компілює шейдери заново."), Ui.DIM, 11f))
-        for (group in TuDebugFlags.GROUPS) {
-            tu.addView(ui.label(group.title, Ui.ACCENT, 11f, top = 14))
-            for (flag in group.flags) {
-                val cb = ui.check(flag.name, flag.hint, flag.name in tuFlags) { on ->
-                    if (on) tuFlags += flag.name else tuFlags -= flag.name
-                    refreshTuDebug()
-                    savePrefs()
-                }
-                tuChecks[flag.name] = cb
-                tu.addView(cb)
-            }
-        }
+        tu.addView(tuField, ui.full(View(this), 10))
+        tu.addView(ui.body(tr("Tap the field to choose the flags.", "Нажмите на поле, чтобы выбрать флаги.",
+            "Натисніть на поле, щоб вибрати прапорці."), Ui.DIM, 11f))
         tu.addView(ui.label(tr("Extra TU_DEBUG flags (comma-separated)", "Дополнительные флаги TU_DEBUG (через запятую)",
             "Додаткові прапорці TU_DEBUG (через кому)"), top = 14))
         tuDebugExtra = ui.input(prefs().getString(LogStorage.KEY_TU_DEBUG_EXTRA, "") ?: "")
@@ -1849,6 +1878,31 @@ class MainActivity : Activity() {
             override fun afterTextChanged(s: Editable?) { refreshTuDebug() }
         })
         tu.addView(tuDebugExtra)
+        tu.addView(ui.ghost(tr("Reset", "Сбросить", "Скинути"), Ui.DANGER) {
+            tuFlags.clear()
+            tuDebugExtra.setText("")
+            refreshTuDebug()
+            savePrefs()
+        }, ui.full(View(this), 8))
+        tu.addView(ui.label(tr("TU_AUTOTUNE_ALGO: sysmem / GMEM per render pass", "TU_AUTOTUNE_ALGO — sysmem / GMEM по рендер-пассам",
+            "TU_AUTOTUNE_ALGO — sysmem / GMEM за рендер-пасами"), Ui.ACCENT, 11f, top = 14))
+        tuAutotuneBtn = ui.ghost(autotuneButtonLabel(), Ui.ACCENT) { chooseAutotuneDialog() }
+        tu.addView(tuAutotuneBtn, ui.full(View(this), 0))
+        tu.addView(ui.body(tr("profiled times every pass on the GPU in both modes and keeps the faster one. The sysmem / gmem " +
+            "flags of TU_DEBUG override this choice.",
+            "profiled меряет время GPU каждого пасса в обоих режимах и оставляет быстрый. Флаги " +
+            "sysmem / gmem в TU_DEBUG перекрывают этот выбор.",
+            "profiled вимірює час GPU кожного пасу в обох режимах і залишає швидший. Прапорці sysmem / gmem у TU_DEBUG " +
+            "перекривають цей вибір."), Ui.DIM, 11f))
+        tu.addView(ui.label(tr("IR3_SHADER_DEBUG: the ir3 shader compiler", "IR3_SHADER_DEBUG — компилятор шейдеров ir3",
+            "IR3_SHADER_DEBUG — компілятор шейдерів ir3"), Ui.ACCENT, 11f, top = 14))
+        ir3DebugBtn = ui.ghost(ir3DebugButtonLabel(), Ui.ACCENT) { chooseIr3DebugDialog() }
+        tu.addView(ir3DebugBtn, ui.full(View(this), 0))
+        tu.addView(ui.body(tr("With a value set, a separate pipeline cache file is used: the first start compiles the shaders " +
+            "again.",
+            "Со значением используется свой файл кэша пайплайнов: первый запуск компилирует шейдеры " +
+            "заново.",
+            "Зі значенням використовується свій файл кешу пайплайнів: перший запуск компілює шейдери заново."), Ui.DIM, 11f))
         refreshTuDebug()
         debugBody.addView(tu, ui.panelLp())
 
@@ -1914,6 +1968,34 @@ class MainActivity : Activity() {
 
         val ab = ui.panel(Ui.ACCENT)
         ab.addView(ui.header("06", tr("Experiments", "Опыты", "Досліди"), "EXP"))
+        flagToggle(ab, MachlatorJni.EXP_RELAXED_MATH, tr("16-bit maths in shaders", "16-битные вычисления в шейдерах",
+            "16-бітні обчислення в шейдерах"),
+            tr("Pixel shaders count colours in 16 bits instead of 32, which the GPU does up to twice as fast. May help " +
+                "a game held back by the GPU; may also spoil the picture: banding, flicker, wrong brightness. Compare one " +
+                "place with this ON and OFF. The first start after switching compiles the shaders again.",
+                "Пиксельные шейдеры считают цвета в 16 битах вместо 32: GPU умеет это до двух раз быстрее. Может помочь " +
+                "игре, которой не хватает GPU, но может и испортить картинку: полосы, мерцание, неверная яркость. " +
+                "Сравните одно место с ВКЛ и ВЫКЛ. Первый запуск после переключения заново собирает шейдеры.",
+                "Піксельні шейдери рахують кольори в 16 бітах замість 32: GPU вміє це до двох разів швидше. Може " +
+                "допомогти грі, якій бракує GPU, але може й зіпсувати картинку: смуги, мерехтіння, хибна яскравість. " +
+                "Порівняйте одне місце з УВІМК і ВИМК. Перший запуск після перемикання заново збирає шейдери."))
+        flagToggle(ab, MachlatorJni.EXP_CPU_PROFILE, tr("CPU function profiler", "Замер функций процессора",
+            "Замір функцій процесора"),
+            tr("Writes to the log every 10 s which functions of the game, the driver and Machlator take the CPU's time, " +
+                "thread by thread. Play one place for about a minute and send the log. Costs a few percent of the CPU.",
+                "Каждые 10 секунд пишет в лог, какие функции игры, драйвера и Machlator занимают процессор, по потокам. " +
+                "Поиграйте в одном месте около минуты и пришлите лог. Отнимает несколько процентов процессора.",
+                "Кожні 10 секунд пише в лог, які функції гри, драйвера і Machlator займають процесор, по потоках. " +
+                "Пограйте в одному місці близько хвилини і надішліть лог. Забирає кілька відсотків процесора."))
+        flagToggle(ab, MachlatorJni.EXP_APPLE_DRAW_ORDER, tr("Old draw order in Unity games (as before 0.3.75)",
+            "Старый порядок рисования в играх на Unity (как до 0.3.75)",
+            "Старий порядок малювання в іграх на Unity (як до 0.3.75)"),
+            tr("Leave OFF for normal play: near objects are then drawn first, and the GPU skips what they hide. ON: the " +
+                "order Unity uses on an Apple GPU, which sorts nothing; only for comparing.",
+                "Для обычной игры оставьте ВЫКЛЮЧЕННЫМ: сначала рисуется близкое, и GPU не тратит силы на то, что за ним " +
+                "спрятано. ВКЛЮЧЕНО — порядок, который Unity берёт для GPU Apple, без сортировки; только для сравнения.",
+                "Для звичайної гри залиште ВИМКНЕНИМ: спершу малюється близьке, і GPU не витрачає сили на те, що за ним " +
+                "сховане. УВІМКНЕНО — порядок, який Unity бере для GPU Apple, без сортування; лише для порівняння."))
         flagToggle(ab, MachlatorJni.EXP_RT_GPU_FAMILY, tr("Report a ray tracing GPU (Apple M3)", "Сообщать GPU с трассировкой лучей (Apple M3)",
             "Повідомляти GPU з трасуванням променів (Apple M3)"),
             tr("MTLDevice answers yes for GPU families Apple8 / Apple9 while ray query is on, so games that check " +
@@ -1922,6 +2004,46 @@ class MainActivity : Activity() {
                 "проверяют (Control), предлагают трассировку лучей. Раньше — файл-маркер machlator_rt_family.",
                 "MTLDevice відповідає «так» на сімейства GPU Apple8 / Apple9, коли увімкнено ray query: ігри, які їх " +
                 "перевіряють (Control), пропонують трасування променів. Раніше — файл-маркер machlator_rt_family."))
+        flagToggle(ab, MachlatorJni.EXP_FREE_DISPLAY_LINK, tr("Old frame timer (as before 0.3.69)",
+            "Старый таймер кадров (как до 0.3.69)", "Старий таймер кадрів (як до 0.3.69)"),
+            tr("Leave OFF for normal play: frame ticks then follow the screen's refreshes. ON brings back the old " +
+                "timer that runs on its own (games paced by the Mac's display link: Unity, Unreal); only for comparing.",
+                "Для обычной игры оставьте ВЫКЛЮЧЕННЫМ: такты кадров тогда идут по обновлениям экрана. ВКЛЮЧЕНО — " +
+                "прежний отдельный таймер (игры, которые рисуют по тактам дисплея Mac: Unity, Unreal); только для " +
+                "сравнения.",
+                "Для звичайної гри залиште ВИМКНЕНИМ: такти кадрів тоді йдуть за оновленнями екрана. УВІМКНЕНО — " +
+                "попередній окремий таймер (ігри, які малюють за тактами дисплея Mac: Unity, Unreal); лише для " +
+                "порівняння."))
+        flagToggle(ab, MachlatorJni.EXP_OLD_THREAD_PLACEMENT, tr("Old thread placement (as before 0.3.72)",
+            "Старое размещение потоков (как до 0.3.72)", "Старе розміщення потоків (як до 0.3.72)"),
+            tr("Leave OFF for normal play: the game's main and render threads then get the fastest cores and a higher " +
+                "clock, its background work the others. ON brings back the old way; only for comparing.",
+                "Для обычной игры оставьте ВЫКЛЮЧЕННЫМ: главный поток и поток рисования получают самые быстрые ядра и " +
+                "частоту повыше, фоновая работа — остальные. ВКЛЮЧЕНО — как раньше; только для сравнения.",
+                "Для звичайної гри залиште ВИМКНЕНИМ: головний потік і потік малювання отримують найшвидші ядра і вищу " +
+                "частоту, фонова робота — решту. УВІМКНЕНО — як раніше; лише для порівняння."))
+        flagToggle(ab, MachlatorJni.EXP_OLD_WAKES, tr("Old wake-up of worker threads (as before 0.3.72)",
+            "Старое пробуждение рабочих потоков (как до 0.3.72)", "Старе пробудження робочих потоків (як до 0.3.72)"),
+            tr("Leave OFF for normal play: worker threads then wake one another and do not fall asleep for a very short " +
+                "wait, so the game's main thread spends less time on them. ON: the main thread wakes each of them itself; " +
+                "only for comparing.",
+                "Для обычной игры оставьте ВЫКЛЮЧЕННЫМ: рабочие потоки будят друг друга и не засыпают ради совсем " +
+                "короткого ожидания, и главный поток игры тратит на них меньше времени. ВКЛЮЧЕНО — главный поток будит " +
+                "каждого сам; только для сравнения.",
+                "Для звичайної гри залиште ВИМКНЕНИМ: робочі потоки будять один одного і не засинають заради зовсім " +
+                "короткого очікування, і головний потік гри витрачає на них менше часу. УВІМКНЕНО — головний потік будить " +
+                "кожного сам; лише для порівняння."))
+        flagToggle(ab, MachlatorJni.EXP_UNCACHED_BUFFERS, tr("Game buffers in uncached memory (test)",
+            "Буферы игры в некэшируемой памяти (тест)", "Буфери гри в некешованій пам'яті (тест)"),
+            tr("A test for games whose frame rate is held back by geometry (Unity): the GPU then reads meshes past the CPU's " +
+                "caches. Compare the frame rate of one place with this ON and OFF and send both logs. A game that reads its " +
+                "buffers back on the CPU may get slower.",
+                "Тест для игр, где кадры ограничивает геометрия (Unity): GPU тогда читает модели мимо кэшей процессора. " +
+                "Сравните частоту кадров в одном месте с ВКЛ и ВЫКЛ и пришлите оба лога. Игра, которая сама читает свои " +
+                "буферы процессором, может стать медленнее.",
+                "Тест для ігор, де кадри обмежує геометрія (Unity): GPU тоді читає моделі повз кеші процесора. Порівняйте " +
+                "частоту кадрів в одному місці з УВІМК і ВИМК і надішліть обидва логи. Гра, яка сама читає свої буфери " +
+                "процесором, може стати повільнішою."))
         flagToggle(ab, MachlatorJni.EXP_RAM_8GB, tr("Simulate an 8 GB phone", "Эмуляция телефона 8 ГБ", "Емуляція телефона 8 ГБ"),
             tr("At start the game process takes the RAM above an 8 GB phone's as GPU memory and keeps it; the game " +
                 "gets the 8 GB budgets. For memory tests on a phone with more RAM.",

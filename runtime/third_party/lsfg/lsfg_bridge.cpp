@@ -1,5 +1,5 @@
 // See lsfg_bridge.h. The glue between the host's present path (runtime/graphics/framegen/lsfg_host.cpp, through
-// dlopen) and Bannerlator's native LSFG engine (lsfg_engine.h). Adapted from the bridge of the nx2android port.
+// dlopen) and the native LSFG engine (lsfg_engine.h). Adapted from the bridge of the nx2android port.
 #define MLR_LSFG_LOG_IMPL 1  // this file implements mlr_lsfg_log: it needs the real __android_log_print
 #include "lsfg_bridge.h"
 #include "lsfg_dll.h"
@@ -23,7 +23,7 @@
 
 // The build force-includes lsfg_log_redirect.h before the first line of this file, so the MLR_LSFG_LOG_IMPL define
 // above comes too late to keep the redirect out: undone here, or the logcat fallback below would call mlr_lsfg_log
-// itself, forever (latent: the host always sets a sink first; found 2026-11-28 with the same scheme in flowfg).
+// itself, forever (latent: the host always sets a sink first; found 2026-11-28).
 #undef __android_log_print
 
 namespace {

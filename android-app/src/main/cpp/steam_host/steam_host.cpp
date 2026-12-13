@@ -39,6 +39,8 @@
 #include <thread>
 #include <vector>
 
+#include "../../../../../runtime/frameworks/steam_sem_compat.hpp"
+
 namespace {
 
 constexpr const char* kTag = "MLR_STEAMHOST";
@@ -283,12 +285,16 @@ int run_host(const std::string& lib_dir, const std::string& home, const std::str
           s_free ? "free" : "BUSY");
     if (!m_free || !s_free) { status("failed", "ports busy"); return 3; }
 
-    // 3. The libraries, dependencies first, all global (the client finds its siblings by name).
+    // 3. The libraries, dependencies first, all global (the client finds its siblings by name). Each one gets working
+    // named semaphores as soon as it is loaded, before anything of it runs (steam_sem_compat.hpp: Android has no
+    // sem_open, and every semaphore of the client is made with it).
+    int sem_slots = 0;
     for (const char* dep : {"libtier0_s.so", "libvstdlib_s.so", "libsteamnetworkingsockets.so", "steamservice.so"}) {
         const std::string p = lib_dir + "/" + dep;
         void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_GLOBAL);
         check(h != nullptr, "PRELOAD", "%s%s%s", dep, h ? "" : ": ", h ? "" : dlerror());
         if (!h) { status("failed", std::string("cannot load ") + dep); return 4; }
+        sem_slots += std::max(0, mlr_sem_compat::patch_library(dep));
         if (strcmp(dep, "steamservice.so") == 0) {
             auto start = reinterpret_cast<StartThreadFn>(dlsym(h, "SteamService_StartThread"));
             // The name must be exactly SteamClientService_<pid>: the client looks its service up by it.
@@ -301,6 +307,10 @@ int run_host(const std::string& lib_dir, const std::string& home, const std::str
     void* client = dlopen(g_client_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
     check(client != nullptr, "STEAMCLIENT", "%s", client ? "libsteamclient.so loaded" : dlerror());
     if (!client) { status("failed", "cannot load libsteamclient.so"); return 4; }
+    sem_slots += std::max(0, mlr_sem_compat::patch_library("libsteamclient.so"));
+    // Not a reason to stop: the sign-in itself never needed a semaphore.
+    check(sem_slots > 0, "SEMAPHORES", "%d import slots of sem_open / sem_close answered here%s", sem_slots,
+          sem_slots > 0 ? "" : " - none found: a wait on a client semaphore will not return");
 
     auto create_interface = reinterpret_cast<CreateInterfaceFn>(dlsym(client, "CreateInterface"));
     auto create_global_user = reinterpret_cast<CreateGlobalUserFn>(dlsym(client, "Steam_CreateGlobalUser"));

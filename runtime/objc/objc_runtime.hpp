@@ -58,6 +58,10 @@ struct ObjcClass {
     // false: autorelease is a counted no-op, as before 0.1.96 -- the object keeps that reference for ever. Only
     // classes whose host code holds its references correctly (retains what it stores) are switched to true.
     std::atomic<bool> pool_managed{false};
+    // For a class that is not pool-managed: an instance the game autoreleases becomes owed to the pool, as one a
+    // convenience constructor made (autorelease_owed): released with the pool once a use that keeps no pointer vouched
+    // for it, left as before otherwise. NSString and NSMutableString (set_owed_on_autorelease).
+    std::atomic<bool> owed_on_autorelease{false};
     // Classes of the game's images (register_macho_objc_metadata): their own .cxx_construct / .cxx_destruct and
     // -dealloc (the compiler's C++ / ARC ivar constructors and destructors, the class's own clean-up), and whether
     // this class or one above it has any of them. Set once at registration, before any instance exists.
@@ -144,6 +148,28 @@ T* make_object(ObjcClass* cls, Args&&... args) {
 void* autorelease_pool_push();
 void autorelease_pool_pop(void* token);
 ObjcObject* autorelease_object(ObjcObject* obj);  // returns obj
+// objc_retainAutorelease of the game: the pool gives back the very reference this call takes, so the pair changes
+// nothing for whoever else holds the object, also where an autorelease alone is not honoured. Clang writes it in front
+// of every use of an inner pointer (-UTF8String): Unity 6 did 4400 of them a second on its debug group names, and each
+// left one reference for good (0.3.75). On a thread with no pool open it is as before. `ra`: see autorelease_object.
+ObjcObject* retain_autorelease(ObjcObject* obj, const void* ra);
+// An object of a class that is not pool-managed, handed to the game at +0 by a convenience constructor: its one
+// reference is released when the pool that is innermost now closes, but only if a use that keeps no pointer to it
+// vouched for it in the meantime (vouch_unkept). Otherwise it stays, as every such object did before 0.3.65. Nothing
+// happens on a thread with no pool open, with autorelease off or on the legacy paths. Returns obj.
+ObjcObject* autorelease_owed(ObjcObject* obj);
+// Called by a host method that reads `obj` and keeps no pointer to it (-setLabel: on a Metal object). Any pointer.
+void vouch_unkept(void* obj);
+// Called where host code stores `obj` by plain pointer, without a reference of its own: it is not released by its pool.
+void keep_owed(void* obj);
+// For a getter of ours that builds its answer with such a constructor: on macOS that answer lives as long as the
+// object it was asked of, so it is not for a pool to release.
+inline void* kept(void* obj) {
+    keep_owed(obj);
+    return obj;
+}
+// A method body for -setX:(id) methods that do nothing but may be given such an object: vouch_unkept(arg).
+void unkept_arg_method(void* self, SEL op, void* arg);
 class AutoreleasePoolScope {
 public:
     AutoreleasePoolScope() : token_(autorelease_pool_push()) {}
@@ -203,6 +229,7 @@ bool legacy_paths();
 void set_autorelease_enabled(bool enabled);
 bool autorelease_enabled();
 void set_pool_managed(ObjcClass* cls, bool managed);
+void set_owed_on_autorelease(ObjcClass* cls, bool on);  // see ObjcClass::owed_on_autorelease
 // Marks every registered class whose name starts with one of `prefixes`; returns how many were marked.
 size_t set_pool_managed_by_prefix(std::initializer_list<const char*> prefixes);
 // One "ObjC objects" log line: live / created-per-frame counts of the busiest classes, autorelease pool activity,

@@ -680,12 +680,12 @@ std::string device_name_text(bool rt) {
 }
 
 void* dev_name(MlrMTLDevice*, objc::SEL) {
-    auto* cls = objc::lookup_class("NSString");
+    // One object per answer for the whole run, as the property of a real device. Until 0.3.64 every call made a new
+    // string, and nothing releases what a getter returns.
     const bool rt = dev_supports_raytracing(nullptr, nullptr);
-    static const std::string s_plain = device_name_text(false);
-    static const std::string s_rt = device_name_text(true);
-    return objc::mlr_objc_msgSend(cls, objc::register_selector("stringWithUTF8String:"),
-                                  rt ? s_rt.c_str() : s_plain.c_str());
+    static void* const s_plain = frameworks::cf_make_string(device_name_text(false));
+    static void* const s_rt = frameworks::cf_make_string(device_name_text(true));
+    return rt ? s_rt : s_plain;
 }
 // A stable id from the GPU model (0x1000825 for the Adreno 825, as before).
 uint64_t dev_registry_id(MlrMTLDevice*, objc::SEL) { return 0x1000000ULL | device::gpu_model_code(); }
@@ -848,7 +848,8 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
         // cached type asked for here is also coherent (no flush / invalidate calls); a driver without one gets the
         // old type back (create_buffer's fallback). "Memory types" in the log says which types exist. An A/B run of
         // 0.1.128 showed no measurable difference in frame time either way (docs/optimization-audit-3.md); the cached
-        // type stays because it is what the game asked for.
+        // type stays because it is what the game asked for. That game draws from Private buffers; Unity draws all its
+        // meshes from these, and the question is open again for it (uncached_buffers, launcher Debug).
         //
         // Private (phase 3 M2): device-local memory without a host mapping. The game never reads or writes Private
         // contents from the CPU (-contents of a Private buffer: 0 calls in log 010740), Metal returns nil for it, and
@@ -859,7 +860,7 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
         VkMemoryPropertyFlags mem = host_access
                                         ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                                         : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        if (storage <= 1 && wc == 0) mem |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        if (storage <= 1 && wc == 0 && !g_uncached_buffers.load(std::memory_order_relaxed)) mem |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         // From -[MTLHeap newBuffer...]: placed in the heap's memory (heapmem).
         const vk::MemoryPlacer placer{&heapmem::place, &heapmem::cancel, const_cast<void*>(heapmem::t_heap)};
         heapmem::t_over_alias = false;
@@ -874,7 +875,9 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
                 VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
             mem,
             buf->vk_buf,
-            heapmem::t_heap ? &placer : nullptr);
+            heapmem::t_heap ? &placer : nullptr,
+            // Zeroed below whatever it held, or an MTLHeap's working memory.
+            heapmem::t_heap ? vk::VkContext::kReuseShortLived : vk::VkContext::kReuse);
         };
         if (!create() && !retry_after_freeing("buffer", len, create)) {
             objc::release_object(buf);
@@ -882,11 +885,15 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
         }
         // Metal: "newBufferWithLength:options: ... contents initialized to zero". Games rely on it for
         // counters / light lists; a reused Vulkan allocation may hold stale data. Not over a heap resource made
-        // aliasable but still alive: the clear would land before GPU work that still uses it (heapmem).
+        // aliasable but still alive: the clear would land before GPU work that still uses it (heapmem). And not for a
+        // heap's buffer once the heap has given out all its memory before: Metal hands such memory over as it is. Unity
+        // makes its tessellation buffers from heaps every frame, and zeroing them was 60 MiB of GPU writes a frame.
         // An unmapped (Private, M2) buffer is zeroed on the GPU whatever its size.
         const bool gpu_zero = zero_from == 0 && buf->vk_buf.buffer != VK_NULL_HANDLE &&
                               (!buf->vk_buf.mapped || (storage == 2 && len >= kGpuZeroMinBytes));
-        if ((buf->vk_buf.mapped || gpu_zero) && len > zero_from && !heapmem::t_over_alias) {
+        const bool heap_stale = gpu_zero && heapmem::t_heap != nullptr && heapmem::t_stale_ok;
+        if (heap_stale) g_stat_buf_heap_stale.fetch_add(1, std::memory_order_relaxed);
+        if ((buf->vk_buf.mapped || gpu_zero) && len > zero_from && !heapmem::t_over_alias && !heap_stale) {
             if (gpu_zero) {
                 // Ordered before every later submission by the init batch (see flush_init_locked). The buffer is not
                 // published yet: the init batch's own lock is all it needs (g_vk_cmd_mtx exclusively until 2026-11-30).
@@ -1903,6 +1910,11 @@ uint64_t tex_allocated_size(MlrMTLTexture* t, objc::SEL) {
 // that buffer, after waiting for the last committed copy into it (0.2.15, host_read_*: UE reads without waiting for
 // the command buffer, which a Mac's GPU has long finished by then; ours runs a frame behind). What reaches the
 // texture other ways (render passes, compute writes) is not in the copy: getBytes: of a texture without one logs it.
+// 0.3.71: the copy is made at the texture's first getBytes: and filled then with the whole of level 0 read back from
+// the GPU; until 0.3.70 it was made at the first blit copy into ANY Shared / Managed texture, read or not. Hollow
+// Knight Silksong (Unity) copies its 2360x1080 frame into three Shared textures 4-7 times a frame for its full-screen
+// effects and never calls getBytes:: every one of those copies was followed by 10 MB written to a host buffer nothing
+// read, 45-66 MB a frame (log 0.3.69 183918: CmdCopyImageToBuffer 6.7 a frame = CmdCopyImage 6.7, 0 getBytes:).
 std::mutex g_cpu_shadow_mtx;  // a leaf: creation of cpu_shadow
 std::atomic<uint64_t> g_stat_cpu_shadow_copies{0}, g_stat_get_bytes_ok{0}, g_stat_get_bytes_miss{0};
 MlrMTLBuffer* tex_cpu_shadow(MlrMTLTexture* t) {
@@ -1929,12 +1941,19 @@ MlrMTLBuffer* tex_cpu_shadow(MlrMTLTexture* t) {
     t->cpu_shadow = b;
     static std::atomic<uint32_t> s_log{0};
     if (s_log.fetch_add(1, std::memory_order_relaxed) < 16) {
-        MLR_LOGI(kTag, "CPU copy for getBytes: of %s texture id=0x%llx %s %ux%u (%llu KiB): blit copies into it also fill "
-                 "a host buffer", ((t->resource_options >> 4) & 0xF) == 0 ? "Shared" : "Managed",
+        MLR_LOGI(kTag, "CPU copy for getBytes: of %s texture id=0x%llx %s %ux%u (%llu KiB), made at its first getBytes:: "
+                 "from now on blit copies into it also fill a host buffer", ((t->resource_options >> 4) & 0xF) == 0 ? "Shared" : "Managed",
                  static_cast<unsigned long long>(t->gpu_id), mtl_pixel_format_name(t->mtl_pixel_format),
                  t->vk_img.width, t->vk_img.height, static_cast<unsigned long long>(bytes >> 10));
     }
     return b;
+}
+// The texture's CPU copy when the game has read the texture with getBytes: before, nullptr otherwise (never makes
+// one): what a blit copy into the texture fills.
+MlrMTLBuffer* tex_cpu_shadow_wanted(MlrMTLTexture* t) {
+    if (!t) return nullptr;
+    std::lock_guard lock(g_cpu_shadow_mtx);
+    return t->cpu_shadow;
 }
 // getBytes: where no CPU copy has the texels (0.3.8; until then the caller's memory stayed unchanged): the region is copied
 // into a host buffer by a command buffer of its own, after everything committed so far, and the call waits for it. False:
@@ -1991,6 +2010,16 @@ void tex_get_bytes_image(MlrMTLTexture* t, void* out, uint64_t bpr, MTLRegion r,
         std::lock_guard lock(g_cpu_shadow_mtx);
         sh = t ? t->cpu_shadow : nullptr;
     }
+    if (!sh && t && out && level == 0 && slice == 0) {
+        // The first getBytes: of this texture: its CPU copy is made now and filled with the whole level as the GPU
+        // has it (after everything committed so far); blit copies into the texture keep it current from here on.
+        if (MlrMTLBuffer* made = tex_cpu_shadow(t)) {
+            const MTLRegion whole{{0, 0, 0}, {t->vk_img.width, t->vk_img.height, 1}};
+            if (tex_read_back(t, made->vk_buf.mapped, static_cast<uint64_t>(t->vk_img.width) * t->cpu_shadow_bpp, whole, 0, 0)) {
+                sh = made;
+            }
+        }
+    }
     const uint32_t bpp = t ? t->cpu_shadow_bpp : 0;
     if (!sh || !out || !bpp || level != 0 || slice != 0 || r.origin.x + r.size.width > t->vk_img.width ||
         r.origin.y + r.size.height > t->vk_img.height) {
@@ -2013,7 +2042,7 @@ void tex_get_bytes_image(MlrMTLTexture* t, void* out, uint64_t bpr, MTLRegion r,
                      static_cast<unsigned long long>(level), static_cast<unsigned long long>(slice),
                      static_cast<unsigned long long>(r.origin.x), static_cast<unsigned long long>(r.origin.y),
                      static_cast<unsigned long long>(r.size.width), static_cast<unsigned long long>(r.size.height),
-                     !sh ? "no CPU copy (only blit copies into level 0 / layer 0 of a Shared or Managed texture make one)"
+                     !sh ? "no CPU copy could be made (level 0 / layer 0 of a Shared or Managed colour texture only)"
                          : "outside the CPU copy (level 0 / layer 0 only)");
         }
         return;

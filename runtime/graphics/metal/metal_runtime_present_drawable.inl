@@ -120,6 +120,7 @@ void pace_next_drawable() {
     static std::mutex s_mtx;      // nextDrawable comes from one thread; the lock only keeps the statics honest
     static int64_t s_target_ns = 0;
     static int64_t s_period_seen = 0;
+    static frameworks::vsync::ShownGrid s_shown;
     const uint32_t limit = g_fps_limit.load(std::memory_order_relaxed);
     const int64_t now0 = mono_now_ns();
     // Two drawables per game frame: the game's MetalFX frame interpolation (seen in this layer) or its FSR 3 frame
@@ -159,27 +160,50 @@ void pace_next_drawable() {
                 s_fg_kind = kind;
             }
         }
-        if (limit == 0 && eco_period == 0) {
+        // The battery saver's or the thermal guard's period, when longer, wins.
+        const int64_t game_period = std::max<int64_t>(limit ? 1'000'000'000LL / limit : 0, eco_period);
+        // A game that only shows its frames here, from the display link's callback (Unity's player): waiting here would
+        // hold back the picture and not the game. The timer that starts its frames is held instead, and here the frames
+        // are only spread evenly.
+        const bool by_timer = frameworks::on_display_link_thread() && frameworks::hold_frame_timer(game_period);
+        if (!by_timer) s_shown.reset();
+        if (game_period == 0) {
             s_target_ns = 0;
             s_period_seen = 0;
+            s_shown.reset();
             g_paced_period_ns.store(0, std::memory_order_relaxed);
             return;
         }
         const int64_t now = mono_now_ns();
-        // The game's own frame generation takes two drawables per game frame: the limit is about game frames. The
-        // battery saver's or the thermal guard's period, when longer, wins.
-        const int64_t game_period = std::max<int64_t>(limit ? 1'000'000'000LL / limit : 0, eco_period);
-        const int64_t period = game_period / (fg ? 2 : 1);
+        // The game's own frame generation takes two drawables per game frame: the limit is about game frames.
+        // Whole refreshes of the panel where the limit is nearly that: a game paced by its display link runs at the
+        // panel's beat (60 fps = 2 x 8.279 ms), and a limit of 16.667 ms next to it loses a tick again and again.
+        const int64_t panel = frameworks::panel_refresh_period_ns();
+        const int64_t period = frameworks::vsync::limit_period(game_period / (fg ? 2 : 1), panel);
         g_paced_period_ns.store(period, std::memory_order_relaxed);
-        // A new limit, the first frame or a long gap (loading, pause): start the grid at "now" rather than racing to
-        // catch up with frames that never happened.
-        if (period != s_period_seen || s_target_ns == 0 || now - s_target_ns > 4 * period) {
-            s_period_seen = period;
-            s_target_ns = now;
-            return;
+        if (by_timer) {
+            static bool s_said = false;
+            if (!std::exchange(s_said, true)) {
+                MLR_LOGI(kTag, "Frame rate limit: the game starts its frames from a timer of its run loop and shows them "
+                         "from the display link: the timer is held (%.2f ms now), not only the picture",
+                         static_cast<double>(period) / 1e6);
+            }
+            s_target_ns = 0;
+            s_period_seen = 0;
+            sleep_ns = s_shown.slot(now, period, panel) - now;
+        } else {
+            // A new limit, the first frame or a long gap (loading, pause): start the grid at "now" rather than racing
+            // to catch up with frames that never happened.
+            // The panel's period is an estimate that moves by some ns from frame to frame: not a new limit.
+            const bool changed = std::abs(period - s_period_seen) * 50 > period;
+            if (changed || s_target_ns == 0 || now - s_target_ns > 4 * period) {
+                s_period_seen = period;
+                s_target_ns = now;
+                return;
+            }
+            s_target_ns = frameworks::vsync::limit_slot(s_target_ns, period, now, fg ? 0 : period);
+            sleep_ns = s_target_ns - now;
         }
-        s_target_ns = std::max(s_target_ns + period, now);
-        sleep_ns = s_target_ns - now;
     }
     if (sleep_ns > 0) {
         const int64_t t0 = mono_now_ns();

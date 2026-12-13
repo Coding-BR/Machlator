@@ -67,6 +67,9 @@ class SavesDocumentsProvider : DocumentsProvider() {
 
     private fun auth() = authority(appCtx)
 
+    /** The launcher's label: "Machlator", or the one of a variant installed beside it ("Machlator LD"). */
+    private fun appName(): String = appCtx.applicationInfo.loadLabel(appCtx.packageManager).toString()
+
     override fun queryRoots(projection: Array<out String>?): Cursor {
         val c = MatrixCursor(projection ?: ROOT_COLS)
         val (free, total) = volumeSpace(gamesDir)
@@ -75,7 +78,7 @@ class SavesDocumentsProvider : DocumentsProvider() {
             .add(Root.COLUMN_ROOT_ID, SavesTree.ROOT_ID)
             .add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE or Root.FLAG_SUPPORTS_IS_CHILD or Root.FLAG_LOCAL_ONLY)
             .add(Root.COLUMN_ICON, appCtx.applicationInfo.icon)
-            .add(Root.COLUMN_TITLE, "Machlator")
+            .add(Root.COLUMN_TITLE, appName())
             .add(Root.COLUMN_DOCUMENT_ID, SavesTree.ROOT_ID)
             .add(Root.COLUMN_AVAILABLE_BYTES, free)
             .add(Root.COLUMN_CAPACITY_BYTES, total)
@@ -101,7 +104,7 @@ class SavesDocumentsProvider : DocumentsProvider() {
     private fun addRoot(c: MatrixCursor) {
         c.newRow()
             .add(Document.COLUMN_DOCUMENT_ID, SavesTree.ROOT_ID)
-            .add(Document.COLUMN_DISPLAY_NAME, "Machlator")
+            .add(Document.COLUMN_DISPLAY_NAME, appName())
             .add(Document.COLUMN_MIME_TYPE, Document.MIME_TYPE_DIR)
             .add(Document.COLUMN_FLAGS, 0)
             .add(Document.COLUMN_SIZE, null)

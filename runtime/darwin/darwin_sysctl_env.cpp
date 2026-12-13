@@ -536,6 +536,13 @@ struct DlsymOverride {
     DlsymOverrideFn fn = nullptr;
 };
 std::vector<DlsymOverride> g_dlsym_overrides;
+// Libraries whose own dlsym answers pass through a function of the runtime (set_dlsym_hook). Written before the game
+// starts, read without a lock.
+struct DlsymHook {
+    std::string image_basename;
+    DlsymHookFn fn = nullptr;
+};
+std::vector<DlsymHook> g_dlsym_hooks;
 
 // --- Epic sign-in for EOS SDK games that call the SDK through dlsym (Unity: PlayEveryWare's EOS plugin) ---
 // A game the Epic store tab installed is started with Epic's launcher arguments: -AUTH_TYPE=exchangecode and a fresh
@@ -635,6 +642,16 @@ void set_dlsym_override(const std::string& image_basename, DlsymOverrideFn fn) {
     g_dlsym_overrides.push_back({image_basename, fn});
 }
 
+void set_dlsym_hook(const std::string& image_basename, DlsymHookFn fn) {
+    for (auto& h : g_dlsym_hooks) {
+        if (h.image_basename == image_basename) {
+            h.fn = fn;
+            return;
+        }
+    }
+    g_dlsym_hooks.push_back({image_basename, fn});
+}
+
 namespace {
 // /usr/lib/<name> for the libraries whose exports the runtime registers as libSystem / libobjc / libc++ / iconv / zlib
 // shims. Only these exact system paths: a game's own copy of a library (in its bundle) is loaded as a Mach-O.
@@ -653,21 +670,33 @@ bool is_system_libc_dylib(const char* path) {
 }
 
 // "/System/Library/Frameworks/<N>.framework/<N>" or ".../<N>.framework/Versions/<v>/<N>": a macOS framework binary.
+// Also a framework inside an umbrella framework, ".../<U>.framework/[Versions/<v>/]Frameworks/<N>.framework/...":
+// The Long Dark 2.61 (Unity IL2CPP + Rewired, issue 13, 0.3.51 log 20261213_105355) imports from
+// "/System/Library/Frameworks/ApplicationServices.framework/Frameworks/CoreText.framework/CoreText" as it reads a HID
+// device's properties; refused ("Cannot open Mach-O file"), it was a DllNotFoundException and Rewired gave the game
+// pad up ("An exception was thrown while trying to communicate with HID devices"). Carbon's HIToolbox and
+// ApplicationServices' CoreGraphics have such paths too.
 bool is_system_framework_binary(const char* path) {
     constexpr const char kDir[] = "/System/Library/Frameworks/";
+    constexpr const char kSub[] = "Frameworks/";
     if (std::strncmp(path, kDir, sizeof(kDir) - 1) != 0) return false;
-    const std::string rest = path + sizeof(kDir) - 1;
-    const size_t fw = rest.find(".framework/");
-    if (fw == std::string::npos || fw == 0) return false;
-    const std::string name = rest.substr(0, fw);
-    if (name.find('/') != std::string::npos) return false;
-    std::string tail = rest.substr(fw + sizeof(".framework/") - 1);
-    if (tail.rfind("Versions/", 0) == 0) {
-        const size_t s = tail.find('/', sizeof("Versions/") - 1);
-        if (s == std::string::npos) return false;
-        tail = tail.substr(s + 1);
+    std::string rest = path + sizeof(kDir) - 1;
+    for (int depth = 0; depth < 4; ++depth) {
+        const size_t fw = rest.find(".framework/");
+        if (fw == std::string::npos || fw == 0) return false;
+        const std::string name = rest.substr(0, fw);
+        if (name.find('/') != std::string::npos) return false;
+        std::string tail = rest.substr(fw + sizeof(".framework/") - 1);
+        if (tail.rfind("Versions/", 0) == 0) {
+            const size_t s = tail.find('/', sizeof("Versions/") - 1);
+            if (s == std::string::npos) return false;
+            tail = tail.substr(s + 1);
+        }
+        if (tail == name) return true;
+        if (tail.rfind(kSub, 0) != 0) return false;
+        rest = tail.substr(sizeof(kSub) - 1);
     }
-    return tail == name;
+    return false;
 }
 }  // namespace
 
@@ -852,6 +881,21 @@ extern "C" void* darwin_dlsym(void* handle, const char* symbol) {
             }
         }
         res = g_dyld->lookup_symbol(img, symbol);
+        if (img && !g_dlsym_hooks.empty()) {
+            const std::string& p = img->parsed.path;
+            const size_t slash = p.rfind('/');
+            const char* base = p.c_str() + (slash == std::string::npos ? 0 : slash + 1);
+            for (const auto& h : g_dlsym_hooks) {
+                if (!h.fn || h.image_basename != base) continue;
+                void* const through = h.fn(symbol[0] == '_' ? symbol + 1 : symbol, res);
+                if (through != res) {
+                    MLR_LOGI(kTag, "dlsym(handle=%p, '%s') -> %p (the runtime's function in front of %s's own %p)", handle,
+                             symbol, through, h.image_basename.c_str(), res);
+                    return through;
+                }
+                break;
+            }
+        }
     }
     res = eos_login::wrap(symbol, res);
     MLR_LOGI(kTag, "dlsym(handle=%p, '%s') -> %p", handle, symbol, res);

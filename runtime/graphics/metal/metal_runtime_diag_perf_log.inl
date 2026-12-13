@@ -781,7 +781,8 @@ void log_gpu_allocator(double secs) {
              "thread %llu (%.1f ms; %llu waited for another thread's block), freed %llu | dedicated instead: %llu too "
              "large, %llu no fit, %llu unpooled type, "
              "%llu images the driver wants alone | dedicated memory freed on the allocator's thread: %llu (%.1f MiB, "
-             "%.1f ms) | textures zeroed at creation %llu (%.1f MiB) | pools: %s",
+             "%.1f ms) | large buffers in a released one's memory %llu (%.1f MiB), kept for the next ones %llu (%.1f MiB) | "
+             "textures zeroed at creation %llu (%.1f MiB) | pools: %s",
              secs, s.pools, static_cast<unsigned long long>(s.blocks), mib(s.block_bytes), mib(s.mapped_block_bytes),
              mib(s.used_bytes), static_cast<unsigned long long>(s.live), mib(s.free_bytes), mib(s.largest_free),
              static_cast<unsigned long long>(s.allocs), static_cast<unsigned long long>(s.frees),
@@ -791,7 +792,9 @@ void log_gpu_allocator(double secs) {
              static_cast<unsigned long long>(s.oversize), static_cast<unsigned long long>(s.no_fit),
              static_cast<unsigned long long>(s.unpooled), static_cast<unsigned long long>(pref),
              static_cast<unsigned long long>(s.queued_frees), mib(s.queued_free_bytes),
-             static_cast<double>(s.queued_free_ns) * 1e-6, static_cast<unsigned long long>(tex - s_prev_tex),
+             static_cast<double>(s.queued_free_ns) * 1e-6, static_cast<unsigned long long>(s.reused),
+             mib(s.reused_bytes), static_cast<unsigned long long>(s.kept), mib(s.kept_bytes),
+             static_cast<unsigned long long>(tex - s_prev_tex),
              mib(tex_bytes - s_prev_tex_bytes), s.per_pool.c_str());
     s_prev_tex = tex;
     s_prev_tex_bytes = tex_bytes;
@@ -1066,8 +1069,10 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         opt(2, 0, pd, sizeof(pd));
         opt(2, 1, pw, sizeof(pw));
         MLR_LOGI(kTag, "MTLBuffer options (run): Shared default-cache %s, Shared write-combined %s, Managed %s, "
-                 "Private %s (+%s write-combined), Private zeroed on the GPU %llu", sd, sw, md, pd, pw,
-                 static_cast<unsigned long long>(g_stat_buf_gpu_zeroed.load(std::memory_order_relaxed)));
+                 "Private %s (+%s write-combined), Private zeroed on the GPU %llu, from MTLHeaps used over and over "
+                 "(not zeroed) %llu", sd, sw, md, pd, pw,
+                 static_cast<unsigned long long>(g_stat_buf_gpu_zeroed.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_buf_heap_stale.load(std::memory_order_relaxed)));
         // Run totals of the game's memory queries (docs/runtime-audit.md, M2 / M5 / M8).
         auto pst = [](uint32_t k, char* out, size_t n) {
             auto q = [k](uint32_t s) {

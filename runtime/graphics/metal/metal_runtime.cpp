@@ -5,6 +5,7 @@
 #include "indexed_draw_split.hpp"
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
+#include "open_cmdbufs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -43,9 +44,11 @@
 #include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
 #include "../../core/thread_annotations.hpp"
+#include "../../darwin/thread_placement.hpp"
 #include "../../darwin/thread_policy.hpp"
 #include "../../objc/objc_runtime.hpp"
 #include "../../frameworks/frameworks_core.hpp"
+#include "../../frameworks/vsync_pacer.hpp"
 #include "../framegen/lsfg_host.hpp"
 #include "../nn/nn_vk.hpp"
 #include "../../vfs/net_vfs.hpp"
@@ -223,6 +226,14 @@ void set_present_unlocked(bool on) {
 }
 
 bool present_unlocked_requested() { return g_present_unlocked.load(std::memory_order_relaxed); }
+
+void add_present_observer(void (*fn)(uint64_t frame)) {
+    for (std::atomic<void (*)(uint64_t)>& slot : g_present_observers) {
+        void (*expected)(uint64_t) = nullptr;
+        if (slot.compare_exchange_strong(expected, fn, std::memory_order_acq_rel)) return;
+    }
+    MLR_LOGE(kTag, "add_present_observer: every place is taken, the new one is not called");
+}
 
 void set_present_upscaler(uint32_t mode, float sharpness) {
     if (mode > 2) {
@@ -465,11 +476,9 @@ void set_debug_options(const MetalDebugOptions& opts) {
                  "reads are checked against the buffer sizes; \"DRAW BOUNDS\" lines)" : "off");
     }
     g_slot_quarantine_frames.store(opts.slot_quarantine, std::memory_order_relaxed);
-    g_dbg_top_mip_only.store(opts.top_mip_only, std::memory_order_relaxed);
-    g_dbg_black_cubes.store(opts.black_cubes, std::memory_order_relaxed);
-    if (opts.top_mip_only || opts.black_cubes) {
-        MLR_LOGW(kTag, "Debug (launcher): top mip only %s, black cube maps %s (texture garbage hunt; samplers and cube "
-                 "textures made from now on)", opts.top_mip_only ? "ON" : "off", opts.black_cubes ? "ON" : "off");
+    if (g_uncached_buffers.exchange(opts.uncached_buffers, std::memory_order_relaxed) != opts.uncached_buffers) {
+        MLR_LOGW(kTag, "Debug (launcher): Shared / Managed buffers in %s memory from now on",
+                 opts.uncached_buffers ? "UNCACHED (write-combined)" : "cached, IO-coherent");
     }
     if (opts.slot_quarantine) {
         MLR_LOGW(kTag, "Texture slot quarantine: a freed bindless slot is reused only %u presents later (diagnostic)",
