@@ -865,17 +865,7 @@ bool call_failed(R r) {
 template <auto Fn, Fails M>
 struct ErrnoSync;
 
-template <typename R, typename... A, R (*Fn)(A...), Fails M>
-struct ErrnoSync<Fn, M> {
-    static R call(A... args) {
-        errno = 0;
-        R r = Fn(args...);
-        if (errno != 0 && call_failed<M>(r)) sync_darwin_errno_from_host();
-        return r;
-    }
-};
-
-template <typename R, typename... A, R (*Fn)(A...) noexcept, Fails M>
+template <typename R, typename... A, bool NE, R (*Fn)(A...) noexcept(NE), Fails M>
 struct ErrnoSync<Fn, M> {
     static R call(A... args) {
         errno = 0;

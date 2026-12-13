@@ -46,8 +46,33 @@ static_assert(sizeof(pthread_cond_t*) <= sizeof(DarwinPthreadCond::opaque),
               "Pointer must fit in DarwinPthreadCond::opaque");
 static_assert(sizeof(pthread_rwlock_t) <= sizeof(DarwinPthreadRwlock::opaque),
               "Bionic pthread_rwlock_t must fit inside DarwinPthreadRwlock::opaque");
+#ifdef __ANDROID__
 static_assert(sizeof(pthread_attr_t) <= sizeof(DarwinPthreadAttr::opaque),
               "Bionic pthread_attr_t must fit inside DarwinPthreadAttr::opaque");
+
+pthread_attr_t* native_attr(DarwinPthreadAttr* attr) { return reinterpret_cast<pthread_attr_t*>(attr->opaque); }
+const pthread_attr_t* native_attr(const DarwinPthreadAttr* attr) {
+    return reinterpret_cast<const pthread_attr_t*>(attr->opaque);
+}
+#else
+// glibc's pthread_attr_t is 64 bytes and pthread_attr_init clears all of them: 8 more than Darwin's opaque part. The
+// attribute object lives on the heap and the opaque part holds its address (darwin_pthread_attr_init makes it,
+// darwin_pthread_attr_destroy frees it).
+pthread_attr_t* native_attr(DarwinPthreadAttr* attr) {
+    auto** slot = reinterpret_cast<pthread_attr_t**>(attr->opaque);
+    if (!*slot) *slot = new pthread_attr_t();
+    return *slot;
+}
+const pthread_attr_t* native_attr(const DarwinPthreadAttr* attr) {
+    static const pthread_attr_t kDefault = [] {
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        return a;
+    }();
+    const auto* p = *reinterpret_cast<pthread_attr_t* const*>(attr->opaque);
+    return p ? p : &kDefault;
+}
+#endif
 
 std::mutex g_lazy_init_mutex;
 
@@ -288,7 +313,11 @@ extern "C" int darwin_pthread_cond_timedwait_relative_np(
         now.tv_sec += now.tv_nsec / 1000000000L;
         now.tv_nsec %= 1000000000L;
     }
+#ifdef __ANDROID__
     return linux_errno_to_darwin(pthread_cond_timedwait_monotonic_np(ensure_cond(c), ensure_mutex(m), &now));
+#else
+    return linux_errno_to_darwin(pthread_cond_clockwait(ensure_cond(c), ensure_mutex(m), CLOCK_MONOTONIC, &now));
+#endif
 }
 
 extern "C" int darwin_pthread_cond_signal(DarwinPthreadCond* c) {
@@ -373,35 +402,41 @@ extern "C" int darwin_pthread_once(DarwinPthreadOnce* once, void (*init_routine)
 extern "C" int darwin_pthread_attr_init(DarwinPthreadAttr* attr) {
     std::memset(attr, 0, sizeof(*attr));
     attr->sig = kReadySig;
-    return linux_errno_to_darwin(pthread_attr_init(reinterpret_cast<pthread_attr_t*>(attr->opaque)));
+    return linux_errno_to_darwin(pthread_attr_init(native_attr(attr)));
 }
 
 extern "C" void darwin_qos_forget_attr(const DarwinPthreadAttr* attr);
 extern "C" int darwin_pthread_attr_destroy(DarwinPthreadAttr* attr) {
     darwin_qos_forget_attr(attr);
-    return linux_errno_to_darwin(pthread_attr_destroy(reinterpret_cast<pthread_attr_t*>(attr->opaque)));
+    const int rc = pthread_attr_destroy(native_attr(attr));
+#ifndef __ANDROID__
+    auto** slot = reinterpret_cast<pthread_attr_t**>(attr->opaque);
+    delete *slot;
+    *slot = nullptr;
+#endif
+    return linux_errno_to_darwin(rc);
 }
 
 extern "C" int darwin_pthread_attr_setstacksize(DarwinPthreadAttr* attr, size_t sz) {
-    return linux_errno_to_darwin(pthread_attr_setstacksize(reinterpret_cast<pthread_attr_t*>(attr->opaque), sz));
+    return linux_errno_to_darwin(pthread_attr_setstacksize(native_attr(attr), sz));
 }
 
 extern "C" int darwin_pthread_attr_setdetachstate(DarwinPthreadAttr* attr, int state) {
     // Darwin: PTHREAD_CREATE_JOINABLE=1, PTHREAD_CREATE_DETACHED=2
     // Bionic: PTHREAD_CREATE_JOINABLE=0, PTHREAD_CREATE_DETACHED=1
     int bstate = (state == 2) ? PTHREAD_CREATE_DETACHED : PTHREAD_CREATE_JOINABLE;
-    return linux_errno_to_darwin(pthread_attr_setdetachstate(reinterpret_cast<pthread_attr_t*>(attr->opaque), bstate));
+    return linux_errno_to_darwin(pthread_attr_setdetachstate(native_attr(attr), bstate));
 }
 
 extern "C" int darwin_pthread_attr_getstacksize(const DarwinPthreadAttr* attr, size_t* sz) {
     if (!attr || !sz) return kDarwinEINVAL;
-    return linux_errno_to_darwin(pthread_attr_getstacksize(reinterpret_cast<const pthread_attr_t*>(attr->opaque), sz));
+    return linux_errno_to_darwin(pthread_attr_getstacksize(native_attr(attr), sz));
 }
 
 extern "C" int darwin_pthread_attr_getdetachstate(const DarwinPthreadAttr* attr, int* state) {
     if (!attr || !state) return kDarwinEINVAL;
     int bstate = PTHREAD_CREATE_JOINABLE;
-    const int r = pthread_attr_getdetachstate(reinterpret_cast<const pthread_attr_t*>(attr->opaque), &bstate);
+    const int r = pthread_attr_getdetachstate(native_attr(attr), &bstate);
     if (r != 0) return linux_errno_to_darwin(r);
     *state = bstate == PTHREAD_CREATE_DETACHED ? 2 : 1;  // Darwin: JOINABLE 1, DETACHED 2
     return 0;
@@ -1123,7 +1158,7 @@ extern "C" int darwin_pthread_create(
         handle->created_here = true;
         if (attr && attr->sig == kReadySig) {
             int ds = PTHREAD_CREATE_JOINABLE;
-            pthread_attr_getdetachstate(reinterpret_cast<const pthread_attr_t*>(attr->opaque), &ds);
+            pthread_attr_getdetachstate(native_attr(attr), &ds);
             handle->detached = ds == PTHREAD_CREATE_DETACHED;
         }
         start_routine = &guest_start;
@@ -1159,7 +1194,7 @@ int pthread_create_host(
     void* arg,
     void* shown_start) {
     const pthread_attr_t* nattr =
-        (attr && attr->sig == kReadySig) ? reinterpret_cast<const pthread_attr_t*>(attr->opaque) : nullptr;
+        (attr && attr->sig == kReadySig) ? native_attr(attr) : nullptr;
     // A QoS class set on the attributes (pthread_attr_set_qos_class_np) is applied by the new thread itself before its
     // start routine runs, as Darwin's libpthread does in _pthread_start.
     int attr_qos = 0, attr_rel = 0;

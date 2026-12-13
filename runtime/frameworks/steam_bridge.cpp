@@ -78,6 +78,7 @@ void restore_signals(const char* where) {
 void load_client() {
     std::call_once(g_load_once, [] {
         save_signals();
+#ifdef __ANDROID__
         // Each library gets working named semaphores as soon as it is loaded (steam_sem_compat.hpp: Android has no
         // sem_open, and the client's semaphores are all made with it).
         int sem_slots = 0;
@@ -88,11 +89,18 @@ void load_client() {
             else sem_slots += std::max(0, mlr_sem_compat::patch_library(dep));
         }
         const std::string path = g_lib_dir + "/libsteamclient.so";
+#else
+        // The Linux host: the running Steam client's own arm64 library (<Steam>/linuxarm64), the one a native Linux
+        // game's libsteam_api.so loads; it reaches that client like any game on the machine.
+        const std::string path = g_lib_dir + "/steamclient.so";
+#endif
         g_client = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+#ifdef __ANDROID__
         if (g_client) sem_slots += std::max(0, mlr_sem_compat::patch_library("libsteamclient.so"));
         MLR_LOGI(kTag, "Steam: named semaphores for Valve's client come from the runtime (Android's C library has "
                  "none): %d import slots of sem_open / sem_close set%s", sem_slots,
                  sem_slots == 0 ? " - NONE found, a wait on a client semaphore will not return" : "");
+#endif
         restore_signals("dlopen");
         if (!g_client) {
             MLR_LOGE(kTag, "Steam: cannot load %s: %s - the game finds no Steam client", path.c_str(), dlerror());

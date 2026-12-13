@@ -1,0 +1,214 @@
+// Machlator on Linux: runs a macOS arm64 game bundle as a Steam game would run, in an X11 window.
+//
+//   machlator [--data DIR] [--log FILE] [--width W --height H] <Game.app | folder with a .app | executable> [args...]
+//
+// Started by the Steam compatibility tool (linux/steam/machlator-tool) for games whose macOS depot Steam downloaded,
+// or by hand. It is the Linux counterpart of android-app/src/main/cpp/jni_bridge.cpp: it finds the bundle, makes the
+// window, turns X11 and controller input into the runtime's input calls and runs the game on the main thread.
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <xcb/xcb.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/host_window.hpp"
+#include "frameworks/frameworks_core.hpp"
+#include "game/game_profile.hpp"
+#include "game/game_runner.hpp"
+#include "host_input.hpp"
+#include "host_plist.hpp"
+
+namespace fs = std::filesystem;
+
+namespace machlator::linux_host {
+bool tls_slot_app_ok();
+}
+
+namespace {
+
+using namespace machlator::linux_host;
+
+struct Options {
+    std::string target;
+    std::string data_dir;
+    std::string log_file;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool debug_log = false;
+    std::vector<std::string> game_args;
+};
+
+void usage() {
+    std::fprintf(stderr,
+                 "usage: machlator [--data DIR] [--log FILE] [--width W --height H] [--debug] "
+                 "<Game.app | folder | executable> [game args...]\n");
+}
+
+bool parse_args(int argc, char** argv, Options& o) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&](std::string& out) {
+            if (i + 1 >= argc) return false;
+            out = argv[++i];
+            return true;
+        };
+        std::string v;
+        if (!o.target.empty()) {
+            o.game_args.push_back(a);
+        } else if (a == "--data") {
+            if (!next(o.data_dir)) return false;
+        } else if (a == "--log") {
+            if (!next(o.log_file)) return false;
+        } else if (a == "--width") {
+            if (!next(v)) return false;
+            o.width = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10));
+        } else if (a == "--height") {
+            if (!next(v)) return false;
+            o.height = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10));
+        } else if (a == "--debug") {
+            o.debug_log = true;
+        } else if (a == "--help" || a == "-h") {
+            return false;
+        } else {
+            o.target = a;
+        }
+    }
+    return !o.target.empty();
+}
+
+// The .app bundle the target names: the bundle itself, a file inside it, or the only .app in a folder.
+std::string find_bundle(const std::string& target) {
+    std::error_code ec;
+    fs::path p = fs::absolute(target, ec);
+    for (fs::path q = p; !q.empty() && q != q.root_path(); q = q.parent_path()) {
+        if (q.extension() == ".app" && fs::is_directory(q, ec)) return q.string();
+    }
+    if (fs::is_directory(p, ec)) {
+        std::string found;
+        for (const auto& e : fs::directory_iterator(p, ec)) {
+            if (e.path().extension() == ".app" && e.is_directory(ec)) {
+                if (!found.empty()) return {};  // more than one: the target must name it
+                found = e.path().string();
+            }
+        }
+        return found;
+    }
+    return {};
+}
+
+std::string env_or(const char* name, const std::string& fallback) {
+    const char* v = std::getenv(name);
+    return v && *v ? std::string(v) : fallback;
+}
+
+std::string default_data_root() {
+    const std::string home = env_or("HOME", "/tmp");
+    return env_or("XDG_DATA_HOME", home + "/.local/share") + "/machlator";
+}
+
+std::string safe_name(std::string s) {
+    for (char& c : s) {
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_')) c = '_';
+    }
+    return s.empty() ? std::string("game") : s;
+}
+
+std::atomic<int> g_quit_signals{0};
+
+void on_quit_signal(int) {
+    // Steam's Stop (SIGTERM through the reaper) and Ctrl+C: the game is asked to quit like Cmd+Q would. A second
+    // signal, or a game that has not quit 10 s after the first, ends the process.
+    if (g_quit_signals.fetch_add(1) == 0) {
+        machlator::frameworks::request_app_quit();
+        std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(10));
+            _exit(0);
+        }).detach();
+    } else {
+        _exit(0);
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Options opt;
+    if (!parse_args(argc, argv, opt)) {
+        usage();
+        return 2;
+    }
+    if (!tls_slot_app_ok()) return 1;
+
+    const std::string bundle = find_bundle(opt.target);
+    if (bundle.empty()) {
+        std::fprintf(stderr, "machlator: no .app bundle found at %s\n", opt.target.c_str());
+        return 1;
+    }
+    const BundleInfo info = read_bundle_info(bundle);
+    if (info.executable.empty()) {
+        std::fprintf(stderr, "machlator: %s/Contents/Info.plist names no CFBundleExecutable\n", bundle.c_str());
+        return 1;
+    }
+    const std::string exe = bundle + "/Contents/MacOS/" + info.executable;
+    if (access(exe.c_str(), R_OK) != 0) {
+        std::fprintf(stderr, "machlator: executable %s is missing\n", exe.c_str());
+        return 1;
+    }
+
+    const std::string id = info.identifier.empty() ? fs::path(bundle).stem().string() : info.identifier;
+    std::string data_dir = opt.data_dir.empty() ? default_data_root() + "/" + safe_name(id) : opt.data_dir;
+    std::error_code ec;
+    fs::create_directories(data_dir + "/logs", ec);
+    std::string log_file = opt.log_file;
+    if (log_file.empty()) {
+        char stamp[32];
+        const std::time_t now = std::time(nullptr);
+        std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", std::localtime(&now));
+        log_file = data_dir + "/logs/machlator_" + stamp + ".log";
+    }
+
+    HostWindow window;
+    if (!window.open(info.name.empty() ? id : info.name, opt.width, opt.height)) return 1;
+
+    machlator::game::RunnerConfig cfg;
+    cfg.app_bundle_dir = bundle;
+    cfg.exe_path = exe;
+    cfg.bundle_id = id;
+    cfg.game_root = fs::path(bundle).parent_path().string();
+    cfg.data_dir = data_dir;
+    cfg.log_file_path = log_file;
+    cfg.window = window.native();
+    cfg.width = window.width();
+    cfg.height = window.height();
+    cfg.min_log_level = opt.debug_log ? machlator::LogLevel::Debug : machlator::LogLevel::Info;
+    cfg.display_hz = window.refresh_hz();
+    if (machlator::game::GameProfile* p = machlator::game::find_profile(id)) cfg.profile_id = p->id();
+    if (!opt.game_args.empty()) machlator::game::set_store_args(opt.game_args);
+
+    std::fprintf(stderr, "machlator: %s (%s) %ux%u, data %s, log %s\n", bundle.c_str(), id.c_str(), cfg.width,
+                 cfg.height, data_dir.c_str(), log_file.c_str());
+
+    struct sigaction sa{};
+    sa.sa_handler = on_quit_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
+
+    window.start_input_thread();
+    start_gamepad_thread();
+    const int rc = machlator::game::run_game(cfg);
+    std::fprintf(stderr, "machlator: game returned %d\n", rc);
+    // The runtime's threads (and the game's) are not unwound: leave without running static destructors under them.
+    std::fflush(nullptr);
+    _exit(rc);
+}

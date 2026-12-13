@@ -1,0 +1,30 @@
+# Cross toolchain for the Linux (glibc, aarch64) build of the Machlator runtime, run as a Steam compatibility tool.
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+COPY ports.sources /etc/apt/sources.list.d/ports.sources
+RUN sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources && \
+    dpkg --add-architecture arm64 && apt-get update && \
+    apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 cmake ninja-build python3 ca-certificates curl xz-utils file \
+      libc6-dev:arm64 libgcc-13-dev:arm64 linux-libc-dev:arm64 \
+      libxcb1-dev:arm64 libx11-dev:arm64 libx11-xcb-dev:arm64 libpulse-dev:arm64 libvulkan-dev:arm64 && \
+    rm -rf /var/lib/apt/lists/*
+RUN ln -sf /usr/bin/clang-18 /usr/local/bin/clang && ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++ && \
+    ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld && ln -sf /usr/bin/llvm-ar-18 /usr/local/bin/llvm-ar && \
+    ln -sf /usr/bin/llvm-ranlib-18 /usr/local/bin/llvm-ranlib && ln -sf /usr/bin/llvm-strip-18 /usr/local/bin/llvm-strip && \
+    ln -sf /usr/bin/llvm-nm-18 /usr/local/bin/llvm-nm && ln -sf /usr/bin/llvm-readelf-18 /usr/local/bin/llvm-readelf
+# libc++ in the NDK's namespace (std::__ndk1): runtime/darwin/libcxx_bridge.cpp binds to it by mangled name.
+RUN curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/llvm-project-18.1.8.src.tar.xz \
+      | tar -xJ -C /tmp && \
+    cmake -G Ninja -S /tmp/llvm-project-18.1.8.src/runtimes -B /tmp/rt \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/ndkcxx \
+      -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+      -DCMAKE_C_COMPILER_TARGET=aarch64-linux-gnu -DCMAKE_CXX_COMPILER_TARGET=aarch64-linux-gnu \
+      -DCMAKE_ASM_COMPILER_TARGET=aarch64-linux-gnu -DCMAKE_AR=/usr/local/bin/llvm-ar -DCMAKE_RANLIB=/usr/local/bin/llvm-ranlib \
+      -DCMAKE_C_FLAGS="-march=armv8.2-a+lse+rcpc -fPIC" -DCMAKE_CXX_FLAGS="-march=armv8.2-a+lse+rcpc -fPIC" \
+      -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+      -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi;libunwind" \
+      -DLIBCXX_ABI_NAMESPACE=__ndk1 -DLIBCXX_ENABLE_SHARED=OFF -DLIBCXX_ENABLE_STATIC=ON \
+      -DLIBCXX_INCLUDE_BENCHMARKS=OFF -DLIBCXX_INCLUDE_TESTS=OFF \
+      -DLIBCXXABI_ENABLE_SHARED=OFF -DLIBCXXABI_USE_LLVM_UNWINDER=ON -DLIBCXXABI_ENABLE_STATIC_UNWINDER=ON \
+      -DLIBUNWIND_ENABLE_SHARED=OFF -DLIBUNWIND_INCLUDE_TESTS=OFF -DLIBCXXABI_INCLUDE_TESTS=OFF && \
+    ninja -C /tmp/rt install && rm -rf /tmp/rt /tmp/llvm-project-18.1.8.src

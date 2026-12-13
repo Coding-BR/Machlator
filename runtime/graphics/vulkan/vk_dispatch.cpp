@@ -72,10 +72,16 @@ void load_vulkan_device_functions(VkDevice device) {
 }
 
 void* open_system_vulkan_loader() {
-    void* h = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+#ifdef __ANDROID__
+    constexpr const char* kLoader = "libvulkan.so";
+#else
+    // glibc systems ship the Khronos loader under its soname only; libvulkan.so is the -dev package's link.
+    constexpr const char* kLoader = "libvulkan.so.1";
+#endif
+    void* h = dlopen(kLoader, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
         const char* err = dlerror();
-        MLR_LOGE(kTag, "dlopen(libvulkan.so) failed: %s", err ? err : "?");
+        MLR_LOGE(kTag, "dlopen(%s) failed: %s", kLoader, err ? err : "?");
     }
     return h;
 }
