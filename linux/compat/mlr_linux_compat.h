@@ -3,7 +3,6 @@
 #pragma once
 
 #ifndef __ANDROID__
-#include <android/api-level.h>
 #include <pthread.h>
 #include <sys/types.h>
 
