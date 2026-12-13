@@ -555,7 +555,8 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     std::vector<MlrMTLBuffer*> host_read_writes;
     std::atomic<uint32_t> status{0};
     uint64_t open_serial = 0;     // cb_open_register, 0 once committed
-    uint64_t enqueue_serial = 0;  // -enqueue (note_enqueue), 0 = not called
+    uint64_t enqueue_serial = 0;  // its place in the queue's order: set by -enqueue, else by -commit (enqueue_order)
+    const void* queue = nullptr;  // the MTLCommandQueue that made it (an address only: for the order above)
     std::atomic<int64_t> gpu_start_ns{0};  // when the GPU began it, as far as the CPU can tell (completion thread)
     int64_t submit_ns = 0;
     // When the last vkQueueSubmit of this command buffer returned (0 = not submitted): the earliest the GPU can have

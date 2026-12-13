@@ -221,7 +221,15 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
      * Chunks known to be on disk (file index shl 32 or chunk index) and files whose whole checksum was checked.
      * [valid]: the file is of this plan and folder. [adopted]: what the folder held before was already looked at.
      */
-    class Journal(val chunks: MutableSet<Long>, val verified: MutableSet<Int>, var valid: Boolean = false, var adopted: Boolean = false)
+    class Journal(val chunks: MutableSet<Long>, val verified: MutableSet<Int>, var valid: Boolean = false, var adopted: Boolean = false) {
+        /**
+         * CRC-32 of what was written for a chunk the store gives no digest of (Epic: a slice of a shared chunk, which
+         * the source checked whole before it was cut). The check at the end compares the file with it, so that it can
+         * tell a chunk the drive does not give back as written from one that was fetched wrong, and name the chunks
+         * to fetch again; without it a file of 465 such pieces could only be fetched whole.
+         */
+        val written: MutableMap<Long, Int> = ConcurrentHashMap()
+    }
 
     private fun journalFile(plan: Plan) = File(plan.journalDir, "journal.txt")
     private fun header(plan: Plan) = "$MAGIC\t${plan.content}\t${plan.dest.absolutePath}"
@@ -241,8 +249,14 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             // A torn last line (the app was killed while writing it) is simply not counted.
             when {
                 p.size == 3 && p[0] == "c" -> { val a = p[1].toIntOrNull(); val b = p[2].toIntOrNull(); if (a != null && b != null) j.chunks += key(a, b) }
+                // With the CRC-32 of what was written (since 0.3.57; an older version of this app does not count such
+                // a line and fetches the chunk again).
+                p.size == 4 && p[0] == "c" -> {
+                    val a = p[1].toIntOrNull(); val b = p[2].toIntOrNull(); val crc = p[3].toLongOrNull(16)
+                    if (a != null && b != null && crc != null) { j.chunks += key(a, b); j.written[key(a, b)] = crc.toInt() }
+                }
                 p.size == 2 && p[0] == "v" -> p[1].toIntOrNull()?.let { j.verified += it }
-                p.size == 3 && p[0] == "x" -> { val a = p[1].toIntOrNull(); val b = p[2].toIntOrNull(); if (a != null && b != null) j.chunks -= key(a, b) }
+                p.size == 3 && p[0] == "x" -> { val a = p[1].toIntOrNull(); val b = p[2].toIntOrNull(); if (a != null && b != null) { j.chunks -= key(a, b); j.written.remove(key(a, b)) } }
                 p.size == 2 && p[0] == "u" -> p[1].toIntOrNull()?.let { j.verified -= it }
                 p.size == 1 && p[0] == "a" -> j.adopted = true
             }
@@ -281,7 +295,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         val jf = journalFile(plan)
         if (!journal.valid) {
             jf.writeText(header(plan) + "\n")
-            journal.chunks.clear(); journal.verified.clear(); journal.adopted = false
+            journal.chunks.clear(); journal.verified.clear(); journal.written.clear(); journal.adopted = false
             journal.valid = true
         } else if (jf.length() > 0 && RandomAccessFile(jf, "r").use { it.seek(it.length() - 1); it.read() } != '\n'.code) {
             // A last line torn by a kill: closed here, so that the next record does not run into it and get lost with it.
@@ -312,7 +326,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             val lost = recorded.filter { f.chunks[it].offset + f.chunks[it].size > length }
             if (lost.isEmpty() && !checked) continue
             files++
-            for (ci in lost) { lines.append("x\t$fi\t$ci\n"); journal.chunks -= key(fi, ci) }
+            for (ci in lost) { lines.append("x\t$fi\t$ci\n"); journal.chunks -= key(fi, ci); journal.written.remove(key(fi, ci)) }
             if (checked) { lines.append("u\t$fi\n"); journal.verified -= fi }
         }
         if (files == 0) return
@@ -365,6 +379,21 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
     /** On a removable drive: how many bytes may be written and not yet forced to it before the workers wait. */
     @Volatile var unsyncedMax: Long = UNSYNCED_MAX
 
+    /** Chunks written by the [run] under way: what the check at its end knows the drive was given moments ago. */
+    private val writtenThisRun: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * How the system mounted the volume of [path] (device, mount point, file system and the start of its options, from
+     * /proc/mounts), for the log: which driver writes a USB drive (NTFS on a phone may be one of several) is not
+     * known otherwise. "unknown" where it cannot be read (the PC test).
+     */
+    private fun mountsOf(path: String): String = runCatching {
+        val id = StoragePaths.volumeRoot(path)?.substringAfterLast('/') ?: return@runCatching "unknown"
+        File("/proc/mounts").readLines().filter { line -> line.split(' ').getOrNull(1)?.endsWith("/$id") == true }
+            .take(4).joinToString(" | ") { line -> line.split(' ').let { p -> "${p[0]} ${p[1]} ${p.getOrNull(2)} ${p.getOrNull(3)?.take(120)}" } }
+            .ifEmpty { "not listed" }
+    }.getOrDefault("unknown")
+
     fun run(plan: Plan, threads: Int, progress: (Long, Long, Int) -> Unit, stop: () -> Boolean): Outcome {
         if (source.servers < 1) throw IllegalStateException("no content server")
         // An unplugged drive looks like a folder whose files are all gone: what the journal knows of them must stay.
@@ -381,7 +410,12 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         val need = roomNeeded(plan, journal)
         plan.dest.mkdirs()
         val free = plan.dest.usableSpace
-        if (remaining(plan, journal) > 0 && free < need) throw IllegalStateException("not enough room: $need bytes needed, $free free")
+        if (remaining(plan, journal) > 0 && free < need) {
+            // A drive taken out since the look above answers 0 free bytes (user's log, 2026-12-13: "not enough room:
+            // 25926165955 bytes needed, 0 free" for a drive that had been unplugged): said as what it is.
+            StoragePaths.missingVolume(plan.dest.path)?.let { throw IllegalStateException(StoragePaths.NOT_CONNECTED + it) }
+            throw IllegalStateException("not enough room: $need bytes needed, $free free (the folder is there: ${plan.dest.isDirectory})")
+        }
         for (d in plan.folders) {
             if (stop()) return Outcome.PAUSED
             File(plan.dest, d).mkdirs()
@@ -389,6 +423,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
 
         val total = plan.bytes
         val remade = HashSet<String>()
+        writtenThisRun.clear()
         for (round in 1..2) {
             var outcome: Outcome
             while (true) {
@@ -413,10 +448,22 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 Outcome.UNREACHABLE -> return Outcome.UNREACHABLE
                 Outcome.DONE -> {}
             }
-            val bad = verifyFiles(plan, journal, jf, total, progress, stop) ?: return Outcome.PAUSED
-            if (bad == 0) break
-            if (round == 2) throw IllegalStateException("$bad files do not match the store's list after a second download")
-            log("download: $bad files did not match; their bad chunks are downloaded again")
+            val v = verifyFiles(plan, journal, jf, total, progress, stop) ?: return Outcome.PAUSED
+            if (v.bad == 0) break
+            // Chunks that were checked, written in this very run, and now read back different: the drive (its file
+            // system, its cable, the drive itself) does not hold what is written to it. Fetching them again helps
+            // when it happened to a few; when it happened to a large share of what was written, a second download of
+            // the same size ends the same way (user's log, 2026-12-13: 12018 of 12447 chunks of Disco Elysium on a
+            // USB SSD, then 11788 again after 10 GB more), so the run ends after the first one and says why.
+            val hopeless = v.driveNow >= DRIVE_FAIL_MIN && v.driveNow * 4L >= v.writtenNow
+            if (round == 2 || hopeless) {
+                if (v.driveNow > 0) {
+                    throw IllegalStateException("$DRIVE_UNRELIABLE${v.driveNow} of ${v.writtenNow} chunks written in this run read back " +
+                        "different, in ${v.driveFiles} files (check ${round} of 2); ${v.bad} files do not match in all")
+                }
+                throw IllegalStateException("${v.bad} files do not match the store's list after a second download")
+            }
+            log("download: ${v.bad} files did not match; their bad chunks are downloaded again")
         }
         val unmade = BundleLinks.materialize(plan.dest, plan.links)
         if (unmade.isNotEmpty()) throw IllegalStateException("links that could not be made as copies: ${unmade.take(5)}")
@@ -571,7 +618,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         val aheadMax = unsyncedMax
         val commitMs = if (slowDrive) COMMIT_SLOW_MS else COMMIT_MS
         val unsynced = AtomicLong(0L)
-        if (slowDrive) log("download: ${plan.dest} is on a removable drive: at most ${aheadMax shr 20} MiB written ahead of the force to disk")
+        if (slowDrive) log("download: ${plan.dest} is on a removable drive: at most ${aheadMax shr 20} MiB written ahead of the force to disk; mounted as: ${mountsOf(plan.dest.path)}")
+        val crcs = ConcurrentHashMap<Long, Int>()  // of chunks without a digest of their own, until they are recorded
 
         fun channel(fi: Int): FileChannel = channels.computeIfAbsent(fi) {
             val file = File(plan.dest, plan.files[fi].path)
@@ -591,9 +639,13 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             for (fi in batch.map { (it ushr 32).toInt() }.toSet()) channels[fi]?.force(false)
             if (batch.isNotEmpty()) {
                 java.io.FileOutputStream(jf, true).use { out ->
-                    out.write(batch.joinToString("") { "c\t${(it ushr 32).toInt()}\t${(it and 0xFFFFFFFFL).toInt()}\n" }.toByteArray())
+                    out.write(batch.joinToString("") {
+                        val crc = crcs[it]
+                        "c\t${(it ushr 32).toInt()}\t${(it and 0xFFFFFFFFL).toInt()}" + (if (crc != null) "\t%08x".format(crc) else "") + "\n"
+                    }.toByteArray())
                     out.fd.sync()
                 }
+                for (k in batch) crcs.remove(k)?.let { journal.written[k] = it }
                 journal.chunks += batch
                 val bytes = batch.sumOf { plan.files[(it ushr 32).toInt()].chunks[(it and 0xFFFFFFFFL).toInt()].size.toLong() }
                 unsynced.addAndGet(-bytes)
@@ -730,6 +782,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                     ?: if (e.toString().contains("EIO")) Unwritable(t.fi, f.path, e) else IllegalStateException("${f.path} could not be written: $e", e))
                 return
             }
+            if (c.id.isEmpty()) crcs[key(t.fi, t.ci)] = java.util.zip.CRC32().apply { update(buf) }.value.toInt()
+            writtenThisRun += key(t.fi, t.ci)
             onDisk.addAndGet(buf.size.toLong())
             unsynced.addAndGet(buf.size.toLong())
             written.incrementAndGet()
@@ -957,36 +1011,104 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         pending.delete()
     }
 
-    /** Checks every file not yet checked against its checksum. Returns the number of files that failed, null when stopped. */
-    private fun verifyFiles(plan: Plan, journal: Journal, jf: File, total: Long, progress: (Long, Long, Int) -> Unit, stop: () -> Boolean): Int? {
+    /**
+     * What the check of the files found. [bad]: files that do not match. [driveChunks] in [driveFiles] files: chunks
+     * that are not what was written (their own digest, or the CRC-32 the journal kept), of which [driveNow] were
+     * written in this very run, out of [writtenNow] such chunks looked at. [storeFiles]: files whose every chunk reads
+     * back as written and whose whole checksum still differs from the store's.
+     */
+    class Verdict(val bad: Int, val driveChunks: Int, val driveFiles: Int, val driveNow: Int, val writtenNow: Int, val storeFiles: Int)
+
+    /**
+     * For the log, about a chunk the drive does not give back as written: whether a second read gives the same bytes
+     * (a drive that keeps wrong data) or others (a drive, cable or port that reads unreliably), and how much of it is
+     * zeros (data that never arrived looks like that; another file's data or damaged data does not).
+     */
+    private fun describeChunk(file: File, c: Chunk, first: Int?, written: Int?): String = runCatching {
+        val bytes = ByteArray(c.size)
+        RandomAccessFile(file, "r").use { it.seek(c.offset); it.readFully(bytes) }
+        val again = java.util.zip.CRC32().apply { update(bytes) }.value.toInt()
+        val second = when {
+            written != null && again == written -> "a second read gives what was written (the first read was wrong)"
+            c.id.isNotEmpty() && MessageDigest.getInstance(source.hashAlgorithm).digest(bytes).contentEquals(c.id) ->
+                "a second read gives the right data (the first read was wrong)"
+            first == null -> "a second read is wrong too"
+            again == first -> "a second read gives the same wrong bytes"
+            else -> "a second read gives other wrong bytes"
+        }
+        var zeroBlocks = 0
+        var blocks = 0
+        var at = 0
+        while (at < bytes.size) {
+            val end = minOf(at + 4096, bytes.size)
+            var zero = true
+            for (i in at until end) if (bytes[i] != 0.toByte()) { zero = false; break }
+            if (zero) zeroBlocks++
+            blocks++
+            at = end
+        }
+        "$second; $zeroBlocks of its $blocks blocks of 4 KiB are all zeros"
+    }.getOrElse { "a second read failed: $it" }
+
+    /**
+     * Checks every file not yet checked against its checksum, and names the chunks to fetch again: those that are not
+     * what was written (the drive's doing: each chunk was checked before it was written), or the whole file when every
+     * chunk is as written and the file still differs. Returns what it found, null when stopped.
+     */
+    private fun verifyFiles(plan: Plan, journal: Journal, jf: File, total: Long, progress: (Long, Long, Int) -> Unit, stop: () -> Boolean): Verdict? {
         // A stop during the download leaves chunks missing: then there is nothing to verify yet.
         if (remaining(plan, journal) > 0) return null
         var checked = plan.files.withIndex().filter { it.index in journal.verified }.sumOf { it.value.size }
         var bad = 0
+        var driveChunks = 0
+        var driveFiles = 0
+        var driveNow = 0
+        var writtenNow = 0
+        var storeFiles = 0
+        var described = 0
         val buf = ByteArray(1 shl 20)
         val sha = MessageDigest.getInstance(source.hashAlgorithm)
+        val chunkSha = MessageDigest.getInstance(source.hashAlgorithm)
+        val crc = java.util.zip.CRC32()
         plan.files.forEachIndexed { fi, f ->
             if (fi in journal.verified) return@forEachIndexed
             if (stop()) return null
             val file = File(plan.dest, f.path)
-            var ok = file.isFile && file.length() == f.size
-            val wrong = ArrayList<Int>()
+            val there = file.isFile && file.length() == f.size
+            var ok = there
+            val wrong = ArrayList<Int>()        // not what was written
+            val firstRead = HashMap<Int, Int>() // of those without a digest of their own: the CRC-32 that was read
+            val unknown = ArrayList<Int>()      // no digest of their own and no record of what was written
             if (ok) {
-                // One pass gives the checksum of the file and of each chunk, so a mismatch names the chunks to fetch again.
+                // One pass gives the checksum of the file and a check of each chunk, so a mismatch names the chunks to
+                // fetch again: a chunk with a digest of its own (Steam, GOG) against that, one without (Epic) against
+                // the CRC-32 of what was written.
                 sha.reset()
-                val chunkSha = MessageDigest.getInstance(source.hashAlgorithm)
                 file.inputStream().use { input ->
                     for ((ci, c) in f.chunks.withIndex()) {
+                        val own = c.id.isNotEmpty()
+                        if (own) chunkSha.reset() else crc.reset()
                         var left = c.size
                         while (left > 0) {
                             val n = input.read(buf, 0, minOf(buf.size, left))
                             if (n <= 0) break
                             sha.update(buf, 0, n)
-                            chunkSha.update(buf, 0, n)
+                            if (own) chunkSha.update(buf, 0, n) else crc.update(buf, 0, n)
                             left -= n
                         }
-                        val digest = chunkSha.digest()
-                        if (left != 0 || c.id.isNotEmpty() && !digest.contentEquals(c.id)) wrong += ci
+                        val k = key(fi, ci)
+                        val was = journal.written[k]
+                        val differs = when {
+                            left != 0 -> true
+                            own -> !chunkSha.digest().contentEquals(c.id)
+                            was == null -> { unknown += ci; false }
+                            else -> (was != crc.value.toInt()).also { if (it) firstRead[ci] = crc.value.toInt() }
+                        }
+                        if (k in writtenThisRun && (own || was != null)) writtenNow++
+                        if (differs) {
+                            wrong += ci
+                            if (k in writtenThisRun) driveNow++
+                        }
                     }
                 }
                 val whole = sha.digest()
@@ -998,18 +1120,47 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 journal.verified += fi
             } else {
                 bad++
-                val redo = if (wrong.isEmpty()) f.chunks.indices.toList() else wrong
-                log("download: ${f.path} does not match (${redo.size} of ${f.chunks.size} chunks to fetch again)")
+                val redo: List<Int>
+                val why: String
+                when {
+                    !there -> { redo = f.chunks.indices.toList(); why = "it is not there at its length" }
+                    wrong.isNotEmpty() -> {
+                        // What reads back as written is right (it was checked before it was written): only the rest.
+                        redo = (wrong + unknown).sorted()
+                        driveChunks += wrong.size
+                        driveFiles++
+                        why = "${wrong.size} are not what was written to the drive"
+                    }
+                    unknown.isNotEmpty() -> { redo = unknown; why = "the others read back as written" }
+                    else -> {
+                        redo = f.chunks.indices.toList()
+                        storeFiles++
+                        why = "every chunk reads back as written, the whole file differs from the store's checksum"
+                    }
+                }
+                log("download: ${f.path} does not match (${redo.size} of ${f.chunks.size} chunks to fetch again: $why)")
+                for (ci in wrong) {
+                    if (described >= DESCRIBED_CHUNKS) break
+                    described++
+                    val c = f.chunks[ci]
+                    log("download: ${f.path}: chunk $ci (${c.size} bytes at ${c.offset}) is not what was written: " +
+                        describeChunk(file, c, firstRead[ci], journal.written[key(fi, ci)]))
+                }
                 java.io.FileOutputStream(jf, true).use { out ->
                     out.write(redo.joinToString("") { "x\t$fi\t$it\n" }.toByteArray())
                     out.fd.sync()
                 }
-                for (ci in redo) journal.chunks -= key(fi, ci)
+                for (ci in redo) { journal.chunks -= key(fi, ci); journal.written.remove(key(fi, ci)) }
             }
             checked += f.size
             progress(checked, total, PHASE_VERIFY)
         }
-        return bad
+        if (bad > 0) {
+            log("download: the check found $bad files that do not match: $driveChunks chunks in $driveFiles files are not what was " +
+                "written to the drive ($driveNow of the $writtenNow chunks written in this run), $storeFiles files read back as " +
+                "written and differ from the store's checksum")
+        }
+        return Verdict(bad, driveChunks, driveFiles, driveNow, writtenNow, storeFiles)
     }
 
     companion object {
@@ -1027,6 +1178,15 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         const val SLOW_FORCE_MS = 3000L
         /** Files of one run that may be made anew because the drive would not open them ([remake]). */
         const val REMADE_LIMIT = 8
+        /**
+         * Starts the message of a download that ends because the drive gives back other data than was written to it
+         * in the same run (put in words by [StoreJob]): fetching again cannot mend that.
+         */
+        const val DRIVE_UNRELIABLE = "the drive does not hold what was written to it: "
+        /** This many chunks written in a run and read back different, when they are a quarter of those written: no second download. */
+        const val DRIVE_FAIL_MIN = 16
+        /** Chunks that read back different whose look is written to the log, per check. */
+        const val DESCRIBED_CHUNKS = 8
         /** At the top of a download's folder: what the drive would neither open nor remove, moved out of the game's way. */
         const val ASIDE_DIR = ".machlator-damaged"
         /** Beside a folder that is being set aside: the new folder its other files move into, until it takes the name. */

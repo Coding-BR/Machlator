@@ -575,6 +575,25 @@ std::string msl_error_line(const std::string& source, const std::string& err, si
     return out;
 }
 
+// MTLDataType of an MSL scalar / vector type name ("float3" -> MTLDataTypeFloat3 5); 0 for any other type.
+uint8_t mtl_data_type_of_msl(const std::string& type_name) {
+    std::string t = type_name;
+    if (t.rfind("packed_", 0) == 0) t.erase(0, 7);
+    uint32_t width = 1;
+    if (!t.empty() && t.back() >= '2' && t.back() <= '4') {
+        width = static_cast<uint32_t>(t.back() - '0');
+        t.pop_back();
+    }
+    static const std::pair<const char*, uint8_t> kBase[] = {
+        {"float", 3}, {"half", 16}, {"int", 29}, {"uint", 33}, {"short", 37},
+        {"ushort", 41}, {"char", 45}, {"uchar", 49}, {"bool", 53},
+    };
+    for (const auto& [name, first] : kBase) {
+        if (t == name) return static_cast<uint8_t>(first + width - 1);
+    }
+    return 0;
+}
+
 // A library made from MSL source: every entry point is compiled once here (an error gives nil and an NSError, as
 // Metal does), and the library keeps one packed function per entry point (msl::make_msl_function), compiled to SPIR-V
 // by newFunctionWithName: through the shader disk cache.
@@ -593,12 +612,26 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
         ok = false;
         err = "1:1: the source has no vertex / fragment / kernel function";
     }
+    std::vector<std::vector<StageInAttr>> stage_in_attrs(entries.size());
     for (size_t i = 0; ok && i < entries.size(); ++i) {
         air::AirModule mod;
         MetallibFunction tmp;
         if (!msl::compile_msl_to_air(source, entries[i].name, opts, mod, tmp, err)) {
             ok = false;
             failed_entry = entries[i].name;
+        }
+        // A post-tessellation vertex function: its control-point fields with their MSL types, in the struct's order.
+        for (const auto& ci : mod.patch_cp_inputs) {
+            StageInAttr a;
+            a.location = static_cast<uint8_t>(std::min<uint32_t>(ci.location, 255));
+            a.data_type = mtl_data_type_of_msl(ci.type_name);
+            a.role = 1;
+            if (a.data_type == 0) {
+                MLR_LOGW(kTag, "newLibraryWithSource: control-point field attribute(%u) of %s has type '%s', which has no "
+                         "MTLDataType here: stageInputAttributes reports it as none", ci.location,
+                         entries[i].name.c_str(), ci.type_name.c_str());
+            }
+            stage_in_attrs[i].push_back(a);
         }
     }
     if (!ok) {
@@ -645,9 +678,10 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
         }
         return lib;
     }
-    for (const auto& e : entries) {
+    for (size_t i = 0; i < entries.size(); ++i) {
         MetallibFunction fn;
-        msl::make_msl_function(source, opts, e, fn);
+        msl::make_msl_function(source, opts, entries[i], fn);
+        fn.stage_in_attrs = std::move(stage_in_attrs[i]);
         lib->parsed.functions.push_back(std::move(fn));
     }
     g_msl_functions.fetch_add(entries.size(), std::memory_order_relaxed);

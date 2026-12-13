@@ -242,6 +242,10 @@ enum TexCopyStat : size_t {
     kTcCount
 };
 std::atomic<uint64_t> g_stat_tex_copy[kTcCount]{};
+// Texture -> texture copies by size ("Texture copy sizes" line): pixels of one level and slice copied in all, and the
+// copies by area (under 16 K pixels, under 147 K, under 461 K, larger).
+std::atomic<uint64_t> g_stat_tex_copy_px{0};
+std::atomic<uint64_t> g_stat_tex_copy_area[4]{};
 // Commits waiting for the queue mutex (audit 3, B1; until 2026-11-30 always with the recording lock held
 // exclusively): the present holds that mutex for as long as vkQueuePresentKHR waits for the GPU. Waits above 50 us
 // are counted.
@@ -252,6 +256,10 @@ std::atomic<uint64_t> g_stat_rp_created{0}, g_stat_fb_created{0}, g_stat_rp_cach
 // encoder in between) - with no CLEAR such a pair could continue one VkRenderPass instead of a GMEM store+load.
 std::atomic<uint64_t> g_stat_rp_begun{0}, g_stat_rp_atts{0}, g_stat_rp_att_load{0}, g_stat_rp_att_clear{0},
     g_stat_rp_att_store{0}, g_stat_rp_b2b_same{0}, g_stat_rp_b2b_mergeable{0};
+// Store actions a game sets after its pass began (note_late_store_action): [colour, depth, stencil] x [0 = the game
+// drops the attachment (MTLStoreActionDontCare), 1 = it keeps or resolves it]. Every one of them is stored today, so
+// the first column is what is written to memory for nothing ("Late store actions" line).
+std::atomic<uint64_t> g_stat_late_store[3][2]{};
 
 // "Has the GPU finished everything that could still reference X?" for objects the CPU stops using
 // at an arbitrary moment (released MTLBuffers/MTLTextures, args-ring chunks). Command buffers being

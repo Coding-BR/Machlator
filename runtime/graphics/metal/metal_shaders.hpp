@@ -22,11 +22,20 @@ enum class ShaderStage : uint8_t {
     Unknown = 255,
 };
 
+// A field of a post-tessellation vertex function's [[stage_in]], in declaration order: what
+// -[MTLFunction stageInputAttributes] lists (Unity lays out its control-point buffer from the types, in this order).
+struct StageInAttr {
+    uint8_t location = 0;   // [[attribute(n)]]
+    uint8_t data_type = 0;  // MTLDataType (Float4 6, Float3 5, ...); 0 = a type with no MTLDataType known here
+    uint8_t role = 0;       // 1 = a field of patch_control_point<T>
+};
+
 struct MetallibFunction {
     std::string name;
     ShaderStage stage = ShaderStage::Unknown;
     std::array<uint8_t, 32> hash{};
     std::vector<uint8_t> bitcode;  // raw LLVM bitcode (0x0B17C0DE wrapper or BC\xc0\xde)
+    std::vector<StageInAttr> stage_in_attrs;  // libraries from MSL source only (msl_library_from_source)
 };
 
 struct ParsedMetallib {
@@ -413,11 +422,15 @@ bool translate_air_to_spirv(
 //      negative base, rint; constant-expression operators; popcount / reverse_bits of 8 / 16 / 64-bit values; negative
 //      32-bit GEP indices; threads_per_grid of dispatchThreads; threads outside the grid no longer write threadgroup
 //      memory; fragment [[primitive_id]]; [[point_size]]; 16-bit [[vertex_id]] / [[instance_id]].
-constexpr uint32_t kShaderCacheVersion = 66;
+// v67 (2026-12-13): a kernel's [[stage_in]] reads 8- and 16-bit attribute formats (normalized, integer, half): Unity's
+//      hull kernels fetch the mesh's own vertex streams.
+constexpr uint32_t kShaderCacheVersion = 67;
 
-// Compute [[stage_in]] (a kernel fetching through the MTLStageInputOutputDescriptor of its pipeline: UE4's hull
-// kernels). The descriptor is pipeline state: specialization constants SpecId kStageInSpecBase + location * 4 + k:
-//   k = 0: format (bits 0..2 component count, 0 = attribute not described; bits 4..5: 0 float, 1 uint, 2 sint),
+// Compute [[stage_in]] (a kernel fetching through the MTLStageInputOutputDescriptor of its pipeline: UE4's and
+// Unity's hull kernels). The descriptor is pipeline state: specialization constants SpecId kStageInSpecBase +
+// location * 4 + k:
+//   k = 0: format (bits 0..2 component count, 0 = attribute not described; bits 4..7 the encoding: 0 float, 1 uint,
+//          2 sint (32-bit); 3 unorm, 4 snorm, 5 uint, 6 sint (8-bit); 7 unorm, 8 snorm, 9 uint, 10 sint, 11 half (16-bit)),
 //   k = 1: byte offset, k = 2: buffer index | step function << 8 | step rate << 16, k = 3: stride;
 // SpecId kStageInIndexSpec: index buffer index | (MTLIndexType + 1) << 8 (0 = none). Locations 0..15.
 constexpr uint32_t kStageInSpecBase = 64;

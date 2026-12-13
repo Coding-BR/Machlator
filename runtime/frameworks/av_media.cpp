@@ -1242,6 +1242,16 @@ void make_i420(VideoFrame& f) {
 }
 
 // --- TrackDecoder (AVAssetReaderTrackOutput) -----------------------------------------------------------------------
+// Frames of sound in one block of next_audio, i.e. in one CMSampleBuffer of a sound output (the last block of a track
+// is shorter). A decoder buffer is one packet (AAC: 1024 frames, 21 ms at 48000 Hz), and handing those out one by one
+// starves Unity 6's movie player: AVFoundationVideoMedia takes what is left in its own ring and then at most ONE
+// sample buffer per sound track each time it is asked (UnityPlayer 6000.3.19f1, 0x130f910), and it is asked once per
+// picture (the decode jobs 0xe6f1e4 / 0xe6fc88). A 24 fps movie with a 48000 Hz track so got 24 x 1024 frames a
+// second, half of what plays in that second: Valheim's intro crackled and came in jerks (log 20261213_121609).
+// 8192 frames is the size of that ring (channels << 13 samples, 0x130b024); the part of a sample buffer that does not
+// fit into it is dropped, so a block is never longer than this.
+constexpr size_t kSoundBlockFrames = 8192;
+
 struct TrackDecoder::Impl {
     MediaLocation where;
     MediaInfo info;
@@ -1266,6 +1276,8 @@ struct TrackDecoder::Impl {
     int want_rate = 0, want_channels = 0;
     std::vector<float> last_frame;  // the last input frame (resampling across buffers), want_channels wide
     double resample_at = 1.0;
+    std::vector<float> pending;     // sound converted and not handed out yet, want_channels wide
+    int64_t pending_pts_us = 0;     // media time of pending's first frame
     uint32_t blocks_out = 0;
 
     ~Impl() { close_codec(); if (fmt) AMediaFormat_delete(fmt); }
@@ -1468,10 +1480,14 @@ struct TrackDecoder::Impl {
         }
     }
 
+    // One block of sound: kSoundBlockFrames frames, less only at the end of the track. Decoder buffers are converted
+    // into `pending` until a block is there; what is over stays for the next call.
     int next_audio(std::vector<float>* samples, int64_t* pts_out) {
         auto quiet_since = std::chrono::steady_clock::now();
+        const size_t oc = static_cast<size_t>(std::max(1, want_channels));
+        const size_t full = kSoundBlockFrames * oc;
         std::vector<float> block;
-        while (!done) {
+        while (!done && pending.size() < full) {
             if (stop->load(std::memory_order_acquire)) return -1;
             feed_decoder(codec, src.ex, &input_eos);
             AMediaCodecBufferInfo bi{};
@@ -1512,36 +1528,42 @@ struct TrackDecoder::Impl {
             AMediaCodec_releaseOutputBuffer(codec, static_cast<size_t>(oi), false);
             if (eos || pts >= end_us) done = true;
             if (!wanted) continue;
-            const int oc = want_channels;
+            if (pending.empty()) pending_pts_us = pts;
             if (in_rate != want_rate && in_rate > 0) {
                 // Linear interpolation across the edges of the decoder's buffers.
                 const double step = static_cast<double>(in_rate) / want_rate;
-                if (last_frame.size() != static_cast<size_t>(oc)) {
-                    last_frame.assign(block.begin(), block.begin() + oc);
+                if (last_frame.size() != oc) {
+                    last_frame.assign(block.begin(), block.begin() + static_cast<ptrdiff_t>(oc));
                     resample_at = 1.0;
                 }
-                samples->clear();
                 auto at = [&](size_t f) { return f == 0 ? last_frame.data() : block.data() + (f - 1) * oc; };
                 while (resample_at < static_cast<double>(frames)) {
                     const auto f = static_cast<size_t>(resample_at);
                     const float t = static_cast<float>(resample_at - static_cast<double>(f));
                     const float *p0 = at(f), *p1 = at(f + 1);
-                    for (int c = 0; c < oc; ++c) samples->push_back(p0[c] + (p1[c] - p0[c]) * t);
+                    for (size_t c = 0; c < oc; ++c) pending.push_back(p0[c] + (p1[c] - p0[c]) * t);
                     resample_at += step;
                 }
                 resample_at -= static_cast<double>(frames);
-                last_frame.assign(block.end() - oc, block.end());
+                last_frame.assign(block.end() - static_cast<ptrdiff_t>(oc), block.end());
             } else {
-                *samples = std::move(block);
-                block.clear();
+                pending.insert(pending.end(), block.begin(), block.end());
             }
-            if (samples->empty()) continue;
-            *pts_out = pts;
-            if (blocks_out++ == 0) MLR_LOGI(kTag, "asset reader: first sound (%.3f s)", pts / 1e6);
-            return 1;
         }
-        MLR_LOGI(kTag, "asset reader: sound track read to its end (%u blocks)", blocks_out);
-        return 0;
+        if (pending.empty()) {
+            MLR_LOGI(kTag, "asset reader: sound track read to its end (%u blocks)", blocks_out);
+            return 0;
+        }
+        const size_t n = std::min(pending.size(), full);
+        samples->assign(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(n));
+        pending.erase(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(n));
+        *pts_out = pending_pts_us;
+        if (blocks_out++ == 0) {
+            MLR_LOGI(kTag, "asset reader: first sound (%.3f s), %zu frames in the block (blocks of %zu frames, the last one shorter)",
+                     pending_pts_us / 1e6, n / oc, kSoundBlockFrames);
+        }
+        if (want_rate > 0) pending_pts_us += static_cast<int64_t>(n / oc) * 1000000 / want_rate;
+        return 1;
     }
 };
 

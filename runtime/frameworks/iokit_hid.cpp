@@ -382,8 +382,14 @@ DeviceObj* device_locked() {
     d->props["UniqueID"] = num(0x100000A01);
     d->props["PrimaryUsagePage"] = num(kUsagePageDesktop);
     d->props["PrimaryUsage"] = num(kUsageGamePad);
-    d->props["DeviceUsagePage"] = num(kUsagePageDesktop);
-    d->props["DeviceUsage"] = num(kUsageGamePad);
+    // No "DeviceUsagePage" / "DeviceUsage" of the device itself: IOKit publishes that pair only inside
+    // DeviceUsagePairs (IOHIDDevice::publishProperties), and IOHIDDeviceGetProperty answers NULL for them. Up to 0.3.55
+    // the virtual pad had both, and Unity crashed on the first pad button (Hollow Knight: Silksong, logs of 2026-12-13):
+    // its IOHIDDevice_GetUsage reads "DeviceUsage" with CFNumberGetValue(kCFNumberLongType) into a 4-byte variable (seen
+    // in UnityPlayer 2020.3.12: `str wzr, [sp, #0xc]` ... `add x2, sp, #0xc; mov w1, #0xa`), and the upper half of the
+    // 8 bytes lands on the saved x20 next to it: the caller's "joystick %d button %d" came back as 0x7900000000 and went
+    // to sprintf as the format. With no such property the function writes nothing and Unity asks for PrimaryUsage,
+    // whose variable is 8 bytes.
     d->props["MaxInputReportSize"] = num(kReportSize);
     d->props["MaxOutputReportSize"] = num(8);
     d->props["MaxFeatureReportSize"] = num(0);

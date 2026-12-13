@@ -230,6 +230,14 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
 void cb_commit(MlrMTLCommandBuffer* cb, objc::SEL) {
     if (!cb || !g_vk || cb->committed.exchange(true, std::memory_order_acq_rel)) return;
     cb->commit_call_ns = mono_now_ns();
+    // Behind a buffer the game enqueued earlier and has not committed yet: submitted when that one is (enqueue_order).
+    if (!enqueue_order::hold(cb)) cb_commit_now(cb);
+    enqueue_order::release_ready();
+}
+
+// The commit itself, for a buffer whose turn it is. Runs on the thread that called -commit, or, for a buffer that
+// was held, on the thread that committed the buffer it waited for.
+void cb_commit_now(MlrMTLCommandBuffer* cb) {
     cb->commit_tid = static_cast<int32_t>(gettid());
     cb->lock_wait_at_commit_ns = stage0::rec_lock_wait_ns();
     cb->presents = cb->pending_present != nullptr;

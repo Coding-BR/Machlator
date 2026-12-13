@@ -5,9 +5,10 @@
 // phase 5: split without changing the compiled code).
 
 // --- CommandQueue -> CommandBuffer -> RenderCommandEncoder ---
-void* queue_command_buffer(MlrMTLCommandQueue*, objc::SEL) {
+void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
     auto* cb = static_cast<MlrMTLCommandBuffer*>(objc::alloc_object(g_cls_cmd_buf, sizeof(MlrMTLCommandBuffer)));
     cb->created_ns = mono_now_ns();
+    cb->queue = queue;
     // +0 like -[MTLCommandQueue commandBuffer]: the caller's pool owns the creation reference; from commit to
     // completion the completion queue holds one of its own (enqueue_completion).
     objc::set_object_dtor(cb, &cmd_buffer_dtor);
@@ -328,6 +329,11 @@ VkAttachmentStoreOp ds_store_op(uint64_t sa) {
 // game relies on them. A resolve action (2 / 3) of a colour attachment is carried out when the pass ends
 // (msaa_resolve::, "MSAA resolve" lines).
 void note_late_store_action(const char* aspect, uint64_t action, uint64_t index) {
+    // Counted by aspect and by what the game asked (g_stat_late_store): Valheim's log of 2026-12-13 had about 62 of
+    // these calls a frame (Unity begins every pass with MTLStoreActionUnknown and names the action at the end), and
+    // only one in thousands is written out below, so the share that asks to drop the attachment was not known.
+    const int a = aspect[0] == 'c' ? 0 : (aspect[0] == 'd' ? 1 : 2);
+    g_stat_late_store[a][action == 0 ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
     static std::atomic<uint64_t> s_calls{0};
     const uint64_t n = s_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 8 || (n & (n - 1)) == 0) {

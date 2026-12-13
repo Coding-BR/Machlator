@@ -4949,8 +4949,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         // with AVPlayer: a reader per asset, -setTimeRange: from the seek position to +infinity, a video output asking for
         // BGRA (or 'y420' planar) pictures that it copies on the CPU (CVPixelBufferLockBaseAddress, the planes row by
         // row), and a sound output asking for 32-bit float interleaved PCM at the track's rate and channel count, read
-        // through CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer. -status 1 while reading, 2 once every output
-        // has given its last sample, 3 failed (-error says why), 4 cancelled.
+        // through CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer: at most one sound sample buffer per picture
+        // (0x130f910), what the player does not need of it kept in a ring of 8192 frames, hence the size of the blocks
+        // av::TrackDecoder hands out. -status 1 while reading, 2 once every output has given its last sample, 3 failed
+        // (-error says why), 4 cancelled.
         struct ReaderObj;
         struct ReaderOutputObj : objc::ObjcObject {
             objc::ObjcObject* track = nullptr;     // AVAssetTrack, retained
@@ -4963,6 +4965,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             std::shared_ptr<av::TrackDecoder> dec;
             std::atomic<bool> ended{false};
             std::atomic<uint32_t> served{0};
+            // Sound, for the log: frames handed out, when the first buffer went out, when the next supply line is due.
+            std::atomic<int64_t> sound_frames{0}, sound_first_ms{0}, sound_report_ms{0};
+            std::atomic<uint32_t> sound_reports{0};
             ~ReaderOutputObj() {
                 for (objc::ObjcObject* o : {track, settings}) {
                     if (o) objc::release_object(o);
@@ -5169,14 +5174,46 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 setting(settings, "AVLinearPCMIsBigEndianKey", &big);
                 if (setting(settings, "AVSampleRateKey", &v)) o->rate = static_cast<int>(std::lround(v));
                 if (setting(settings, "AVNumberOfChannelsKey", &v)) o->channels = static_cast<int>(v);
-                if (static_cast<uint32_t>(id) != 0x6c70636du /* 'lpcm' */ || bits != 32.0 || is_float == 0.0 || non_interleaved != 0.0 || big != 0.0) {
+                if (!settings) {
+                    MLR_LOGE(kTag, "AVAssetReaderTrackOutput (sound): no output settings (the track's packets as they are stored "
+                             "asked for); 32-bit float interleaved PCM at the track's rate and channel count is made here");
+                } else if (static_cast<uint32_t>(id) != 0x6c70636du /* 'lpcm' */ || bits != 32.0 || is_float == 0.0 || non_interleaved != 0.0 || big != 0.0) {
                     MLR_LOGE(kTag, "AVAssetReaderTrackOutput (sound): format 0x%08x, %g bits, float %g, non-interleaved %g, big-endian %g "
                              "asked for; only 32-bit float interleaved little-endian PCM is made here",
                              static_cast<uint32_t>(id), bits, is_float, non_interleaved, big);
                 }
-                MLR_LOGI(kTag, "AVAssetReaderTrackOutput (sound): float PCM, %d Hz, %d channel(s) asked for", o->rate, o->channels);
+                if (settings) {
+                    MLR_LOGI(kTag, "AVAssetReaderTrackOutput (sound): asked for format 0x%08x, %g bits, float %g, non-interleaved %g, "
+                             "big-endian %g, %d Hz, %d channel(s) (0: the track's own)",
+                             static_cast<uint32_t>(id), bits, is_float, non_interleaved, big, o->rate, o->channels);
+                }
             }
             return o;
+        };
+        // What a sound output hands out, for the log: the first three sample buffers (their frames and format against
+        // what was asked for), then for the first minute one line every 10 s with how much sound went out in how much
+        // time. Unity's movie player takes one sample buffer per picture, so a reader that hands out less sound than
+        // plays in that time shows here (Valheim's intro, log 20261213_121609: blocks of 1024 frames, one per picture).
+        static auto sound_served = +[](ReaderOutputObj* o, const void* sample, uint32_t index) {
+            av::SampleView v;
+            if (!av::sample_view(sample, &v) || v.rate <= 0) return;
+            const int64_t frames = o->sound_frames.fetch_add(v.num_samples, std::memory_order_relaxed) + v.num_samples;
+            const int64_t now = now_steady_ms();
+            if (index < 3) {
+                MLR_LOGI(kTag, "AVAssetReaderTrackOutput (sound): sample buffer %u: %lld frames at %.3f s, %d Hz, %d channel(s), "
+                         "32-bit float interleaved (asked for %d Hz, %d channel(s); 0: the track's own)",
+                         index + 1, static_cast<long long>(v.num_samples), v.pts_us / 1e6, v.rate, v.channels, o->rate, o->channels);
+            }
+            if (index == 0) {
+                o->sound_first_ms.store(now, std::memory_order_relaxed);
+                o->sound_report_ms.store(now + 10000, std::memory_order_relaxed);
+            } else if (now >= o->sound_report_ms.load(std::memory_order_relaxed) && o->sound_reports.load(std::memory_order_relaxed) < 6) {
+                o->sound_reports.fetch_add(1, std::memory_order_relaxed);
+                o->sound_report_ms.store(now + 10000, std::memory_order_relaxed);
+                MLR_LOGI(kTag, "AVAssetReaderTrackOutput (sound): %u sample buffers, %.1f s of sound handed out in %.1f s",
+                         index + 1, static_cast<double>(frames) / v.rate,
+                         (now - o->sound_first_ms.load(std::memory_order_relaxed)) / 1e3);
+            }
         };
         objc::register_method(track_output_cls, "initWithTrack:outputSettings:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* t, objc::ObjcObject* s) -> void* {
             return output_init(self, t, s);
@@ -5214,9 +5251,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 if (got == 1) sample = av::make_audio_sample(std::move(pcm), o->dec->out_channels(), o->dec->out_rate(), pts);
             }
             if (got == 1 && sample) {
-                if (o->served.fetch_add(1, std::memory_order_relaxed) == 0) {
-                    MLR_LOGI(kTag, "AVAssetReaderTrackOutput (%s): first sample buffer", o->video ? "video" : "sound");
-                }
+                const uint32_t index = o->served.fetch_add(1, std::memory_order_relaxed);
+                if (index == 0) MLR_LOGI(kTag, "AVAssetReaderTrackOutput (%s): first sample buffer", o->video ? "video" : "sound");
+                if (!o->video) sound_served(o, sample, index);
                 return sample;
             }
             if (got < 0 && r->status.load() == 1) {

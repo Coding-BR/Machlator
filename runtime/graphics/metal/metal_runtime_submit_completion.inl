@@ -102,14 +102,53 @@ void vis_stats_line(double secs);                                  // same
 // thread already.)
 void cb_drop_unsubmitted(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_cmd_pools.inl
 
-// -[MTLCommandBuffer enqueue] fixes the buffer's place in its queue before it is committed. Here the order of -commit
-// is the order of execution, which is the same thing unless a game commits out of its enqueued order: that is
-// checked and logged (no game seen so far does it), not reordered.
+// -[MTLCommandBuffer enqueue] fixes the buffer's place in its queue before it is committed; a buffer that was never
+// enqueued takes its place when it is committed. Metal runs the buffers in that order, so one that is committed while
+// an earlier-enqueued buffer is still being encoded does not start before that one was committed too.
+//
+// Up to 0.3.56 the order of -commit was the order of execution here, and a commit out of the enqueued order was only
+// logged ("no game seen so far does it"). Valheim (Unity 6000.0.85, log 20261213_121609) does it all the time: ten
+// such lines in the first seconds, the log's limit. Unity needs the order: work a draw of the frame depends on, which
+// it cannot encode into the frame's own buffer while a render pass is open there (the compute kernel of a
+// tessellated draw, which writes the control points and factors that draw reads), goes into a buffer enqueued
+// ahead of the frame's; with the commit order that work ran after the draws that read its results.
+//
+// Now a buffer committed too early is held (retained, its recording untouched) and submitted right after the buffer
+// it waits for, on the thread that commits that one. What cannot be waited for is not: a buffer the game waits on
+// (-waitUntilCompleted / -waitUntilScheduled) is submitted at once; so is every held buffer when the game asks for
+// its next drawable (a Mac has three drawables to hand out before a present must have happened, a swapchain here
+// may have one: a held present must not be what the acquire waits for); and so is one held for kHoldLimitNs (a game
+// that never commits or releases an enqueued buffer would hang a Mac; here it costs a late frame and a log line). The
+// order among buffers that were never enqueued and are committed from different threads at the same moment stays what
+// it was: whoever reaches the submission lock first.
+void cb_commit_now(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_commit.inl
 namespace enqueue_order {
+constexpr int64_t kHoldLimitNs = 100'000'000;
+struct Held {
+    MlrMTLCommandBuffer* cb;
+    const void* queue;    // the order is that of one MTLCommandQueue
+    int64_t since;
+    bool forced = false;  // no longer waits: the game waits for it, or it was held too long
+};
 std::mutex g_mtx;
+std::condition_variable g_cv;  // g_held changed
 uint64_t g_next MLR_GUARDED_BY(g_mtx) = 1;
-std::map<uint64_t, const MlrMTLCommandBuffer*> g_waiting MLR_GUARDED_BY(g_mtx);  // enqueued, not committed
+// Enqueued by the game and not numbered for submission yet (still being encoded, held, or in its commit).
+std::map<uint64_t, const MlrMTLCommandBuffer*> g_waiting MLR_GUARDED_BY(g_mtx);
+std::map<uint64_t, Held> g_held;  // committed, waiting for an earlier one; retained (all four under g_mtx)
+bool g_draining = false;          // a thread is submitting held buffers
+bool g_watchdog = false;
+// Whether a buffer of `queue` enqueued before `serial` is still not numbered for submission (g_mtx held).
+const MlrMTLCommandBuffer* waiting_before(const void* queue, uint64_t serial) MLR_REQUIRES(g_mtx) {
+    for (const auto& [s, w] : g_waiting) {
+        if (s >= serial) break;
+        if (w->queue == queue) return w;
+    }
+    return nullptr;
+}
 std::atomic<uint32_t> g_used{0};
+std::atomic<uint64_t> g_stat_held{0}, g_stat_forced{0}, g_stat_hold_max_ns{0};
+
 void note(MlrMTLCommandBuffer* cb) {
     if (!cb || cb->committed.load(std::memory_order_acquire)) return;
     std::lock_guard lock(g_mtx);
@@ -121,20 +160,157 @@ void note(MlrMTLCommandBuffer* cb) {
 void forget(MlrMTLCommandBuffer* cb) {
     if (g_used.load(std::memory_order_acquire) == 0) return;
     std::lock_guard lock(g_mtx);
+    // A buffer that dies without a commit frees those behind it: they go at the next commit, or with the watchdog.
     if (cb->enqueue_serial != 0) g_waiting.erase(cb->enqueue_serial);
 }
+// At the buffer's submission number (g_submit_mtx held): it no longer holds anything back.
 void on_commit(MlrMTLCommandBuffer* cb) {
     if (g_used.load(std::memory_order_acquire) == 0) return;
     std::lock_guard lock(g_mtx);
-    const uint64_t serial = cb->enqueue_serial ? cb->enqueue_serial : g_next;
-    if (!g_waiting.empty() && g_waiting.begin()->first < serial) {
-        static std::atomic<uint32_t> s_log{0};
-        if (s_log.fetch_add(1, std::memory_order_relaxed) < 10) {
-            MLR_LOGW(kTag, "Command buffer %p committed before %p, which was enqueued earlier: it runs first here, last "
-                     "on a Mac", static_cast<void*>(cb), static_cast<const void*>(g_waiting.begin()->second));
+    if (cb->enqueue_serial != 0) g_waiting.erase(cb->enqueue_serial);
+}
+
+// Submits the held buffers that wait for nothing any more, in their order. One thread at a time; another caller
+// leaves at once, and the one at work looks again after every buffer.
+void release_ready() {
+    if (g_used.load(std::memory_order_acquire) == 0) return;
+    {
+        std::lock_guard lock(g_mtx);
+        if (g_draining || g_held.empty()) return;
+        g_draining = true;
+    }
+    for (;;) {
+        MlrMTLCommandBuffer* cb = nullptr;
+        uint64_t serial = 0;
+        int64_t since = 0;
+        bool forced = false;
+        {
+            std::lock_guard lock(g_mtx);
+            // The first of each queue's held buffers may go once nothing enqueued before it is left; it stays in
+            // g_held while it is submitted, so that a commit behind it is held until it has its number.
+            const void* blocked[8];
+            uint32_t n_blocked = 0;
+            for (const auto& [s, h] : g_held) {
+                if (std::find(blocked, blocked + n_blocked, h.queue) != blocked + n_blocked) continue;
+                if (h.forced || !waiting_before(h.queue, s)) {
+                    cb = h.cb;
+                    serial = s;
+                    since = h.since;
+                    forced = h.forced;
+                    break;
+                }
+                if (n_blocked == 8) break;
+                blocked[n_blocked++] = h.queue;
+            }
+            if (!cb) {
+                g_draining = false;
+                return;
+            }
+        }
+        const uint64_t waited = static_cast<uint64_t>(mono_now_ns() - since);
+        uint64_t mx = g_stat_hold_max_ns.load(std::memory_order_relaxed);
+        while (waited > mx && !g_stat_hold_max_ns.compare_exchange_weak(mx, waited, std::memory_order_relaxed)) {
+        }
+        if (forced) {
+            const uint64_t n = g_stat_forced.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 8 || (n & (n - 1)) == 0) {
+                MLR_LOGW(kTag, "Command buffer %p submitted ahead of a buffer enqueued before it (#%llu): it was waited "
+                         "for, or held %.0f ms; it runs first here, last on a Mac", static_cast<void*>(cb),
+                         static_cast<unsigned long long>(n), static_cast<double>(waited) / 1e6);
+            }
+        }
+        cb_commit_now(cb);
+        {
+            std::lock_guard lock(g_mtx);
+            g_held.erase(serial);
+        }
+        g_cv.notify_all();
+        objc::release_object(cb);
+    }
+}
+
+// Held buffers that have waited kHoldLimitNs are submitted from here.
+void watchdog_main() {
+    pthread_setname_np(pthread_self(), "mlr-cb-order");
+    for (;;) {
+        {
+            std::unique_lock lock(g_mtx);
+            g_cv.wait(lock, [] { return !g_held.empty(); });
+            const uint64_t oldest = g_held.begin()->first;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(kHoldLimitNs);
+            if (g_cv.wait_until(lock, until, [oldest] { return g_held.empty() || g_held.begin()->first != oldest; })) {
+                continue;
+            }
+            for (auto& [s, h] : g_held) h.forced = true;
+        }
+        release_ready();
+        // When another thread is submitting them, it sees the marks before it leaves.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+
+// -commit: true when the buffer has to wait for an earlier one (it is retained and submitted later, see above).
+bool hold(MlrMTLCommandBuffer* cb) {
+    if (g_used.load(std::memory_order_acquire) == 0) return false;
+    const MlrMTLCommandBuffer* earlier = nullptr;
+    uint64_t n = 0;
+    {
+        std::lock_guard lock(g_mtx);
+        if (cb->enqueue_serial == 0) cb->enqueue_serial = g_next++;  // not enqueued: its place is behind all that are
+        const uint64_t serial = cb->enqueue_serial;
+        earlier = waiting_before(cb->queue, serial);
+        for (auto it = g_held.begin(); !earlier && it != g_held.end() && it->first < serial; ++it) {
+            if (it->second.queue == cb->queue) earlier = it->second.cb;
+        }
+        if (!earlier) return false;
+        objc::retain_object(cb);  // the game may drop its reference right after -commit
+        g_held.emplace(serial, Held{cb, cb->queue, mono_now_ns()});
+        n = g_stat_held.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (!g_watchdog) {
+            g_watchdog = true;
+            std::thread(watchdog_main).detach();
         }
     }
-    if (cb->enqueue_serial != 0) g_waiting.erase(cb->enqueue_serial);
+    g_cv.notify_all();
+    if (n <= 6 || (n & (n - 1)) == 0) {
+        MLR_LOGI(kTag, "Command buffer %p committed while %p, enqueued before it, is not submitted yet: held until that "
+                 "one is (Metal runs them in the enqueued order); #%llu, longest wait so far %.1f ms, %llu not waited "
+                 "out", static_cast<void*>(cb), static_cast<const void*>(earlier), static_cast<unsigned long long>(n),
+                 static_cast<double>(g_stat_hold_max_ns.load(std::memory_order_relaxed)) / 1e6,
+                 static_cast<unsigned long long>(g_stat_forced.load(std::memory_order_relaxed)));
+    }
+    return true;
+}
+
+// -nextDrawable: nothing stays held (see above).
+void release_all() {
+    if (g_used.load(std::memory_order_acquire) == 0) return;
+    {
+        std::lock_guard lock(g_mtx);
+        if (g_held.empty()) return;
+        for (auto& [s, h] : g_held) h.forced = true;
+    }
+    release_ready();  // when another thread is submitting them, it sees the marks before it leaves
+}
+
+// The game waits for this buffer: if it is held, it and those in front of it are submitted now.
+void release_for(MlrMTLCommandBuffer* cb) {
+    if (!cb || g_used.load(std::memory_order_acquire) == 0) return;
+    for (;;) {
+        {
+            std::unique_lock lock(g_mtx);
+            const auto it = cb->enqueue_serial ? g_held.find(cb->enqueue_serial) : g_held.end();
+            if (it == g_held.end() || it->second.cb != cb) return;
+            for (auto& [s, h] : g_held) {
+                if (s <= cb->enqueue_serial && h.queue == cb->queue) h.forced = true;
+            }
+            if (g_draining) {  // another thread submits them: until this one is out of the list
+                g_cv.wait_for(lock, std::chrono::milliseconds(5));
+                continue;
+            }
+        }
+        release_ready();
+    }
 }
 }  // namespace enqueue_order
 void cmd_buffer_dtor(objc::ObjcObject* o) {
@@ -981,6 +1157,7 @@ bool host_read_wait_gpu(uint64_t seq, int64_t max_ns) {
 // Blocks until the command buffer's GPU work finished (no-op for never-committed buffers, which Metal
 // would wait on forever).
 void cb_wait_completed(MlrMTLCommandBuffer* cb, objc::SEL) {
+    enqueue_order::release_for(cb);  // a buffer held for an earlier one cannot be waited for: it goes now
     if (!cb || cb->submit_seq == 0) return;
     if (g_handled_seq.load(std::memory_order_acquire) >= cb->submit_seq) return;
     const int64_t t0 = mono_now_ns();

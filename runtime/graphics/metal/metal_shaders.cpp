@@ -505,6 +505,10 @@ void make_specialized_function(const MetallibFunction& inner, const std::vector<
     MetallibFunction r;
     r.name = inner.name;
     r.stage = inner.stage;
+    // The control-point fields of a post-tessellation function do not depend on the constants. Up to 0.3.56 they were
+    // dropped here, and Unity, which makes every function through newFunctionWithName:constantValues:, was told
+    // four-lane types for all of them (Valheim, log 20261213_121609: "no field types kept").
+    r.stage_in_attrs = inner.stage_in_attrs;
     r.bitcode.assign(kFcMagic, kFcMagic + sizeof(kFcMagic));
     fc_put_u32(r.bitcode, static_cast<uint32_t>(values.size()));
     for (const auto& v : values) {
@@ -554,6 +558,7 @@ bool split_specialized_function(const MetallibFunction& fn, std::vector<Function
         inner->name = fn.name;
         inner->stage = fn.stage;
         inner->hash = fn.hash;
+        inner->stage_in_attrs = fn.stage_in_attrs;
         inner->bitcode.assign(b.begin() + static_cast<std::ptrdiff_t>(p), b.end());
     }
     return true;

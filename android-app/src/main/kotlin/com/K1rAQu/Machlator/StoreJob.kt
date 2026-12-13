@@ -324,9 +324,18 @@ object StoreJob {
                     // time), counted so that the card's bar moves.
                     val files = dest.walkBottomUp().filter { it.isFile }.toList()
                     cleanup.total = files.size
-                    for (f in files) { f.delete(); cleanup.done++; tick() }
+                    var kept = 0
+                    for (f in files) { if (!f.delete()) kept++; cleanup.done++; tick() }
                     dest.deleteRecursively()
-                    log("download: removed ${job.dest}")
+                    // What the drive did not let go is said: the next download into this folder finds it there (user's
+                    // log, 2026-12-13: "removed", and 428 files of 6 GB were in the folder at the next download).
+                    val away = StoragePaths.missingVolume(job.dest)
+                    log(when {
+                        away != null -> "download: ${job.dest} was not removed: ${StoragePaths.NOT_CONNECTED}$away"
+                        kept > 0 || dest.exists() -> "download: removed ${files.size - kept} of ${files.size} files of ${job.dest}; $kept files " +
+                            "could not be removed, the folder is ${if (dest.exists()) "still there" else "gone"}"
+                        else -> "download: removed ${job.dest} (${files.size} files)"
+                    })
                 } else {
                     cleanup.total = which.size
                     var n = 0
@@ -431,6 +440,19 @@ object StoreJob {
                     "накопитель на компьютере и продолжите: скачанное останется.",
                 "Накопичувач відкрито лише для читання: телефон підключає його так, коли файлову систему треба перевірити. Перевірте " +
                     "накопичувач на комп'ютері й продовжіть: завантажене залишиться.")
+            // What was written in this run reads back different (StoreDownload.verifyFiles; every chunk is checked
+            // before it is written, so the data was right when it went to the drive). User's log, 2026-12-13: Disco
+            // Elysium on a USB SSD whose file system had already refused a file, 12018 of 12447 chunks, and the same
+            // again after a second download of 10 GB: "try again later" sent the player round in circles.
+            m.contains(StoreDownload.DRIVE_UNRELIABLE) -> tr("The drive gives back other data than was written to it, so downloading " +
+                "again will not help. Its file system is damaged, or the drive or its cable is faulty. Check the drive on a computer " +
+                "(in Windows: chkdsk with /f) or format it, then continue; or download the game to the phone's memory.",
+                "Накопитель возвращает не те данные, что на него записаны, поэтому повторная загрузка не поможет. Повреждена его " +
+                    "файловая система либо неисправен сам накопитель или кабель. Проверьте накопитель на компьютере (в Windows: " +
+                    "chkdsk с ключом /f) или отформатируйте его и продолжите; либо скачайте игру в память телефона.",
+                "Накопичувач повертає не ті дані, що на нього записано, тому повторне завантаження не допоможе. Пошкоджено його " +
+                    "файлову систему або несправний сам накопичувач чи кабель. Перевірте накопичувач на комп'ютері (у Windows: " +
+                    "chkdsk із ключем /f) або відформатуйте його та продовжіть; або завантажте гру в пам'ять телефона.")
             m.contains("could not be written") -> tr("The game's folder could not be written to${fileOf(m)}.", "Не удалось записать в папку игры${fileOf(m)}.",
                 "Не вдалося записати в папку гри${fileOf(m)}.")
             m.contains("refuse") -> tr("$shop's servers refuse part of the game's files, also after asking for them again. Try later or sign in again.",

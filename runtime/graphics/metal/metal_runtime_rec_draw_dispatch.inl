@@ -433,12 +433,64 @@ void enc_draw_patches_impl(MlrMTLRenderCommandEncoder* enc, uint64_t ncp, uint64
     }
     ++enc->prof_draws;
     enc->prof_verts += static_cast<uint64_t>(n) * inst;
-    static std::atomic<uint32_t> s_log{0};
-    if (s_log.fetch_add(1, std::memory_order_relaxed) < 5) {
-        MLR_LOGI(kTag, "drawPatches: vs=%s ncp=%llu start=%llu patches=%llu inst=%u indexed=%d factors=0x%08x%08x "
-                 "stride=%u", fn_name_or(pso->vertex_fn, "none"), static_cast<unsigned long long>(ncp),
+    // The first draws, and a few much later ones: what the draw is given. The factors are what the CPU sees in the
+    // buffer while the draw is encoded, i.e. what an earlier frame's kernel left there (this frame's kernel has not
+    // run yet): zeros in the later lines mean the kernel's results never reach the buffers the draws read, sane
+    // numbers that they do. Zero or NaN edge factors cull a patch.
+    static std::atomic<uint64_t> s_log{0};
+    const uint64_t nth = s_log.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (nth <= 4 || nth == 300 || nth == 301 || nth == 3000 || nth == 3001 || nth == 30000) {
+        auto half = [](uint16_t h) {
+            const int e = (h >> 10) & 31, m = h & 1023;
+            const float v = e == 0 ? std::ldexp(static_cast<float>(m), -24)
+                                   : e == 31 ? (m ? std::nanf("") : HUGE_VALF)
+                                             : std::ldexp(static_cast<float>(m | 1024), e - 25);
+            return static_cast<double>((h & 0x8000) ? -v : v);
+        };
+        const bool quad = pso->tess_cfg.domain == 2;
+        const uint32_t fsize = quad ? 12u : 8u, nf = quad ? 6u : 4u;
+        std::string factors = enc->tess_factor_host ? "" : " not readable by the CPU";
+        uint32_t zero = 0, looked = 0;
+        if (enc->tess_factor_host && (pso->tess_cfg.factor_step & 1u)) {
+            const uint64_t avail = enc->tess_factor_host_bytes / fsize;
+            const uint64_t end = std::min<uint64_t>(start + count, avail);
+            for (uint64_t p = start; p < end && p < start + 256; ++p, ++looked) {
+                uint16_t h[6]{};
+                std::memcpy(h, enc->tess_factor_host + p * fsize, nf * 2);
+                bool z = false;
+                for (uint32_t i = 0; i < (quad ? 4u : 3u); ++i) z |= !(half(h[i]) > 0.0);
+                zero += z ? 1 : 0;
+                if (p < start + 2 || p + 1 == end) {
+                    char b[96];
+                    int n = std::snprintf(b, sizeof(b), " [patch %llu:", static_cast<unsigned long long>(p));
+                    for (uint32_t i = 0; i < nf && n < static_cast<int>(sizeof(b)); ++i) {
+                        n += std::snprintf(b + n, sizeof(b) - static_cast<size_t>(n), " %.2f", half(h[i]));
+                    }
+                    factors += b;
+                    factors += "]";
+                }
+            }
+        }
+        std::string layout;
+        if (const VertexInputState* vi = pso->vertex_input) {
+            for (const auto& a : vi->attrs) {
+                char b[48];
+                std::snprintf(b, sizeof(b), " %u:b%u+%u/vk%d", a.location, a.binding, a.offset, static_cast<int>(a.format));
+                layout += b;
+            }
+            for (const auto& bd : vi->bindings) {
+                char b[40];
+                std::snprintf(b, sizeof(b), " b%u stride %u", bd.binding, bd.stride);
+                layout += b;
+            }
+        }
+        MLR_LOGI(kTag, "drawPatches #%llu: vs=%s ncp=%llu start=%llu patches=%llu inst=%u indexed=%d factors=0x%08x%08x "
+                 "stride=%u cull=%u frontFace=%u | factors%s, %u of the first %u patches culled (an edge factor <= 0 or "
+                 "NaN) | control points (location:buffer+offset/VkFormat):%s", static_cast<unsigned long long>(nth),
+                 fn_name_or(pso->vertex_fn, "none"), static_cast<unsigned long long>(ncp),
                  static_cast<unsigned long long>(start), static_cast<unsigned long long>(count), inst,
-                 cp_idx_buf ? 1 : 0, enc->vs_args.grid_size[1], enc->vs_args.grid_size[0], enc->vs_args.grid_size[3]);
+                 cp_idx_buf ? 1 : 0, enc->vs_args.grid_size[1], enc->vs_args.grid_size[0], enc->vs_args.grid_size[3],
+                 enc->raster.cull, enc->raster.winding, factors.c_str(), zero, looked, layout.c_str());
     }
 }
 // Mesa issue 17166 (indexed_draw_split.hpp): a direct indexed draw above g_split_threshold indices, recorded as chunks
@@ -1488,8 +1540,15 @@ void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
     uint32_t gz = static_cast<uint32_t>(std::max<uint64_t>(1, groups.depth));
     if (!dispatch_guard_allows(enc)) return;
     static const uint32_t no_grid[3] = {0, 0, 0};
+    // A kernel with [[stage_in]] (a hull kernel) is given its vertices for the threads of the stage-in region only;
+    // whole threadgroups are dispatched over it (Unity: ceil(patches / G) groups of G * N threads for patches * N
+    // vertices). The threads past the region would fetch through index-buffer entries that are not this draw's, so
+    // they are clipped like the threads outside a dispatchThreads grid. Unity's kernel does nothing in them anyway
+    // (its patchValid test); the region's origin is not applied (Unity's is (0, base instance, 0), with per-vertex
+    // step functions only), a non-zero x origin is logged by setStageInRegion:.
+    const bool region = enc && enc->active_pso && enc->active_pso->has_stage_in && enc->stage_in_grid[0] != 0;
     PushConstantsData pc{};
-    const VkPipeline pipe = cenc_prepare_dispatch_args(enc, tg, no_grid, pc);
+    const VkPipeline pipe = cenc_prepare_dispatch_args(enc, tg, region ? enc->stage_in_grid : no_grid, pc);
     if (pipe == VK_NULL_HANDLE) return;
     const bool legacy = legacy_record_paths();
     if (legacy) {  // legacy_record_paths: the prologue under a recording lock of its own, as up to 0.1.224

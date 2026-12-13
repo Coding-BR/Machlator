@@ -12,6 +12,7 @@ extern "C" void* ue4_fw_str_with_format(void*, const char*, void*, ...);
 extern "C" void* ue4_fw_str_init_with_format(void*, const char*, void*, ...);
 extern "C" void* ue4_fw_str_append_format(void*, const char*, void*, ...);
 extern "C" void* ue4_fw_dict_with_objects_and_keys(void*, const char*, void*, ...);
+extern "C" void* ue4_fw_dict_init_with_objects_and_keys(void*, const char*, void*, ...);
 extern "C" void* ue4_fw_arr_with_objects(void*, const char*, void*, ...);
 extern "C" void* ue4_fw_predicate_with_format(void*, const char*, void*, ...);
 extern "C" void ue4_fw_exc_raise_format(void*, const char*, void*, void*, ...);
@@ -28,6 +29,7 @@ __asm__(".text\n"
         UE4_FW_VA_STUB(ue4_fw_str_init_with_format, x3)
         UE4_FW_VA_STUB(ue4_fw_str_append_format, x3)
         UE4_FW_VA_STUB(ue4_fw_dict_with_objects_and_keys, x3)
+        UE4_FW_VA_STUB(ue4_fw_dict_init_with_objects_and_keys, x3)
         UE4_FW_VA_STUB(ue4_fw_arr_with_objects, x3)
         UE4_FW_VA_STUB(ue4_fw_predicate_with_format, x3)
         UE4_FW_VA_STUB(ue4_fw_exc_raise_format, x4)
@@ -913,8 +915,10 @@ extern "C" void* ue4_fw_str_init_with_format_impl(void* self, objc::SEL, void* f
 extern "C" void* ue4_fw_str_append_format_impl(void* self, objc::SEL, void* fmt, const uint64_t* va) {
     return make_nsstring(cf_string_utf8(self) + ns_format(cf_string_utf8(fmt).c_str(), va));
 }
-extern "C" void* ue4_fw_dict_with_objects_and_keys_impl(void* cls, objc::SEL, void* first, const uint64_t* va) {
-    auto* d = new_dict(static_cast<objc::ObjcClass*>(cls));
+namespace {
+// The pairs of ...WithObjectsAndKeys: (object, key, object, key, ..., nil): `first` is the first object, `va` the
+// anonymous arguments from its key on.
+void dict_fill_objects_and_keys(CFDictObj* d, void* first, const uint64_t* va) {
     void* obj = first;
     for (size_t i = 0; obj && i < 4096; i += 2) {
         void* key = reinterpret_cast<void*>(va[i]);
@@ -922,6 +926,25 @@ extern "C" void* ue4_fw_dict_with_objects_and_keys_impl(void* cls, objc::SEL, vo
         d->kv[cf_dictionary_key(key)] = obj;
         obj = reinterpret_cast<void*>(va[i + 1]);
     }
+}
+}  // namespace
+
+extern "C" void* ue4_fw_dict_with_objects_and_keys_impl(void* cls, objc::SEL, void* first, const uint64_t* va) {
+    auto* d = new_dict(static_cast<objc::ObjcClass*>(cls));
+    dict_fill_objects_and_keys(d, first, va);
+    return own_if_mutable(d);
+}
+// -[NSDictionary / NSMutableDictionary initWithObjectsAndKeys:] on a fresh object from +alloc. Unity 6's movie reader
+// builds the output settings of a sound track with it: [[NSMutableDictionary alloc] initWithObjectsAndKeys:
+// @('lpcm'), AVFormatIDKey, @32, AVLinearPCMBitDepthKey, @NO, AVLinearPCMIsBigEndianKey, @YES, AVLinearPCMIsFloatKey,
+// @NO, AVLinearPCMIsNonInterleaved, @(channels), AVNumberOfChannelsKey, @(rate), AVSampleRateKey, nil] (UnityPlayer
+// 6000.3.19f1 0x130e55c). Up to and including 0.3.56 the selector was missing, the settings arrived as nil (Valheim's
+// log 20261213_121609, line 10811) and AVAssetReaderTrackOutput could not tell what had been asked for.
+extern "C" void* ue4_fw_dict_init_with_objects_and_keys_impl(void* self, objc::SEL, void* first, const uint64_t* va) {
+    auto* d = static_cast<CFDictObj*>(self);
+    if (!d) return nullptr;
+    nsdict_init(d, nullptr);
+    dict_fill_objects_and_keys(d, first, va);
     return own_if_mutable(d);
 }
 extern "C" void* ue4_fw_arr_with_objects_impl(void* cls, objc::SEL, void* first, const uint64_t* va) {
@@ -1799,6 +1822,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         if (o && cf_kind_of(o) == CfKind::kDictionary) r->kv = o->kv;
         return own_if_mutable(r);
     });
+    M(d, "initWithObjectsAndKeys:", &ue4_fw_dict_init_with_objects_and_keys);
     M(d, "initWithObjects:forKeys:", +[](CFDictObj* self, SEL, CFArrayObj* vals, CFArrayObj* keys) -> void* {
         nsdict_init(self, nullptr);
         for (size_t i = 0; self && vals && keys && i < vals->items.size() && i < keys->items.size(); ++i) {

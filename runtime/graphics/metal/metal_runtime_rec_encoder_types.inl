@@ -123,6 +123,9 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     VkBuffer vb_buf[32]{};
     VkDeviceSize vb_off[32]{};
     VkDeviceSize vb_base_off[32]{};  // offset of the bound MTLBuffer inside vb_buf (setVertexBufferOffset: adds to it)
+    // The tessellation factor buffer as the CPU sees it (null: not mapped), for the log of the first drawPatches only.
+    const uint8_t* tess_factor_host = nullptr;
+    uint64_t tess_factor_host_bytes = 0;
     uint64_t vb_stride[32]{};        // attributeStride of the *:attributeStride: setters (0 = not given)
     // Draw bounds check (g_draw_bounds_check): where the bytes a binding may read end inside vb_buf (the buffer's
     // size, or the end of a setVertexBytes copy in the args ring; bit set in vb_bytes_mask).
@@ -248,6 +251,9 @@ struct MlrMTLComputeCommandEncoder : objc::ObjcObject {
     // table slot the shaders read changed since (see stage_args_slot_in_table).
     uint64_t cs_args_bda = 0;
     bool cs_args_dirty = false;
+    // setStageInRegion: the size of the region (0 = never set). A dispatchThreadgroups of a pipeline with a stage-in
+    // descriptor runs only the threads inside it (cenc_dispatch).
+    uint32_t stage_in_grid[3]{};
     uint64_t cs_buf_base[32]{};
     UboSlot cs_ubo[kPcInlineBufs]{};  // EXP kExpQcomUboCbuffers (UboSlot)
     // Frame probe: shader tags of the dispatches recorded by this encoder in a probed frame.

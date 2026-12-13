@@ -6,6 +6,7 @@
 #include "thread_policy.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <algorithm>
 #include <atomic>
 #include <string>
@@ -479,10 +480,14 @@ static va_list make_stack_va(void* darwin_sp) {
 // and shifted every one after it. The format with L turned into l for those conversions (%lf: a double in both families);
 // a format without them is used as it is.
 // Whether a format pointer the game handed over is mapped memory. Hollow Knight: Silksong (log 2026-12-13 014530):
-// UnityPlayer called sprintf with the format 0x7900000000 a moment after its own HID joystick code took the virtual pad
-// (a pointer read past the end of a table, by the look of it: two 32-bit numbers, 0 and 0x79), and the walk over the
-// format faulted in here. Such a call is logged with its caller and treated as an empty format: the game goes on, and
-// the log names the place. The pages seen last are remembered per thread, so a format literal costs no system call.
+// UnityPlayer called sprintf with the format 0x7900000000 a moment after its own HID joystick code took the virtual pad,
+// and the walk over the format faulted in here. The cause was found on 2026-12-13 and is removed at its source
+// (iokit_hid.cpp, the virtual pad's properties): Unity's joystick poll keeps "joystick %d button %d" in x20, and its
+// IOHIDDevice_GetUsage wrote 8 bytes into a 4-byte variable next to the saved x20. This check stays as a net for the
+// next such pointer: the call is logged with its caller and treated as an empty format, so the game goes on and the log
+// names the place. It does not help once the address is mapped (log 100510: a video frame buffer landed at
+// 0x7900000000 and 3 MB of it were copied as the format). The pages seen last are remembered per thread, so a format
+// literal costs no system call.
 static bool format_readable(const void* p) {
     static const uintptr_t page_size = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
     static thread_local uintptr_t seen[4] = {};
@@ -492,11 +497,25 @@ static bool format_readable(const void* p) {
     for (const uintptr_t s : seen) {
         if (s == page) return true;
     }
+    // Readable, not merely mapped: the second Silksong log (0.3.54, 2026-12-13 024714) had the same call with
+    // 0x7b00000000, a page that is mapped with no access (SEGV_ACCERR), which mincore() takes for present. The kernel
+    // itself is asked to read one byte from the address (a write into a pipe of our own): it answers EFAULT instead of
+    // faulting. The byte is taken out again at once; a full pipe (EAGAIN) or no pipe at all counts as readable.
+    static int probe[2] = {-1, -1};
+    static std::once_flag probe_once;
+    std::call_once(probe_once, [] {
+        if (::pipe2(probe, O_NONBLOCK | O_CLOEXEC) != 0) probe[0] = probe[1] = -1;
+    });
+    if (probe[1] < 0) return true;
     const int saved = errno;
-    unsigned char in_core = 0;
-    const bool unmapped = ::mincore(reinterpret_cast<void*>(page), 1, &in_core) != 0 && errno == ENOMEM;
+    const ssize_t wrote = ::write(probe[1], p, 1);
+    const bool unreadable = wrote < 0 && errno == EFAULT;
+    if (wrote == 1) {
+        char byte = 0;
+        (void)!::read(probe[0], &byte, 1);
+    }
     errno = saved;
-    if (unmapped) return false;
+    if (unreadable) return false;
     seen[next++ & 3u] = page;
     return true;
 }

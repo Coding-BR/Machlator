@@ -96,6 +96,7 @@ public:
     TrackDecoder& operator=(const TrackDecoder&) = delete;
     bool open(std::string* err);
     // 1: a picture / a block of sound; 0: the end of the range; -1: the decoder failed (error() says why).
+    // A block of sound is 8192 frames (the last one of the range: what is left), whatever the decoder's buffers are.
     int next_video(std::shared_ptr<VideoFrame>* out);
     int next_audio(std::vector<float>* samples, int64_t* pts_us);
     int out_rate() const;

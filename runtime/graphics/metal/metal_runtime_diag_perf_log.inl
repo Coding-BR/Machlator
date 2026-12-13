@@ -453,6 +453,26 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
              d[2], d[3], d[4], d[5], d[6]);
     s_sw = sw;
     s_sns = sns;
+    // Store actions named after the pass began: what the game asked against what was done (all stored).
+    {
+        static uint64_t s_ls[3][2]{};
+        double ls[3][2];
+        double all = 0.0;
+        for (int a = 0; a < 3; ++a) {
+            for (int k = 0; k < 2; ++k) {
+                const uint64_t v = g_stat_late_store[a][k].load(std::memory_order_relaxed);
+                ls[a][k] = static_cast<double>(v - s_ls[a][k]) / f;
+                s_ls[a][k] = v;
+                all += ls[a][k];
+            }
+        }
+        if (all > 0.0) {
+            MLR_LOGI(kTag, "Late store actions %.1fs per frame: colour drop %.1f / keep %.1f, depth drop %.1f / keep %.1f, "
+                     "stencil drop %.1f / keep %.1f | every one is stored (the pass's store operation is fixed when it "
+                     "begins): the drops are attachments written to memory for nothing",
+                     secs, ls[0][0], ls[0][1], ls[1][0], ls[1][1], ls[2][0], ls[2][1]);
+        }
+    }
     vis_stats_line(secs);  // the game's occlusion queries (metal_runtime_rec_draw_dispatch.inl)
 
     // Runtime pipeline barriers by reason (the "Vulkan calls" line counts all CmdPipelineBarrier calls).
@@ -591,6 +611,27 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
              tc[kTcUploadMipN]);
 
     // CPU read-backs of GPU copies (0.2.15, host_read_*): getBytes: of texture CPU copies, how many found the last copy
+    // How large the texture copies are: a copy of a whole screen-sized target costs like a pass, a small one next to
+    // nothing. Valheim's log of 2026-12-13 had 18 to 59 region copies a frame and nothing said which kind.
+    {
+        static uint64_t s_px = 0, s_area[4]{};
+        const uint64_t px = g_stat_tex_copy_px.load(std::memory_order_relaxed);
+        double a[4];
+        double n = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            const uint64_t v = g_stat_tex_copy_area[i].load(std::memory_order_relaxed);
+            a[i] = static_cast<double>(v - s_area[i]) / f;
+            s_area[i] = v;
+            n += a[i];
+        }
+        if (n > 0.0) {
+            MLR_LOGI(kTag, "Texture copy sizes %.1fs per frame: %.2f megapixels copied in %.1f copies | by area: under 16 K "
+                     "pixels %.1f, under 147 K %.1f, under 461 K %.1f, larger (half of 1280x720 and up) %.1f",
+                     secs, static_cast<double>(px - s_px) / 1e6 / f, n, a[0], a[1], a[2], a[3]);
+        }
+        s_px = px;
+    }
+
     // unfinished and waited for it (how long, how many frames after its commit), timed out, or found one uncommitted;
     // contents of copyFromTexture:toBuffer: targets while a copy into them was unfinished (counted only).
     {

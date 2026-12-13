@@ -209,6 +209,67 @@ fun main(args: Array<String>) {
         check("... and its folder is as it was", othersW && stuckW.length() == 10L * CHUNK && !File(w.dest, "d" + StoreDownload.NEW_SUFFIX).exists())
     }
 
+    // A store that gives no digest of a file's pieces (Epic: slices of shared chunks, only the whole file has a checksum)
+    // and a drive that does not give back what was written to it (user's log, 2026-12-13: a USB SSD, nearly every
+    // megabyte of a 10 GB game, twice). The journal keeps the CRC-32 of what was written, so the check names the pieces
+    // that differ: a few are fetched again, alone; many end the run after the first check, saying it is the drive.
+    run {
+        fun noIds(work: File): StoreDownload.Plan {
+            val files = plan(work).files.map { f ->
+                StoreDownload.Item(f.path, f.size, f.hash, f.group, f.chunks.map { c -> StoreDownload.Chunk(ByteArray(0), c.offset, c.size, c.ref) }, false)
+            }
+            return StoreDownload.layOut("Test", File(work, "game"), File(work, "journal"), files, listOf("empty"), emptyList(), emptyList(), "v1")
+        }
+        // What a drive that changes data does to chunk ci of file fi: its first byte is another one (the same each time).
+        fun spoil(p: StoreDownload.Plan, fi: Int, ci: Int) {
+            val c = p.files[fi].chunks[ci]
+            RandomAccessFile(File(p.dest, p.files[fi].path), "rw").use { it.seek(c.offset); it.write(data(fi, ci, c.size)[0].toInt() xor 0x5A) }
+        }
+        fun written(done: Long, total: Long, phase: Int) = phase == StoreDownload.PHASE_DOWNLOAD && done == total
+
+        val e = noIds(File(root, "e")); val shopE = Shop()
+        val all = e.files.sumOf { it.chunks.size }
+        check("a download without digests of the pieces ends well", StoreDownload(shopE).run(e, 8, quiet, { false }) == StoreDownload.Outcome.DONE && complete(e))
+        val withCrc = File(File(root, "e"), "journal/journal.txt").readLines().count { it.startsWith("c\t") && it.split('\t').size == 4 }
+        check("... and the journal keeps what was written of every piece", withCrc == all, "$withCrc of $all")
+        check("... which a later look at the journal reads", StoreDownload(Shop()).readJournal(e).let { it.written.size == all && it.chunks.size == all })
+
+        val g = noIds(File(root, "g")); val shopG = Shop()
+        val linesG = ArrayList<String>()
+        var spoiledG = false
+        val outG = runCatching {
+            StoreDownload(shopG) { synchronized(linesG) { linesG += it } }.run(g, 8, { d, t, ph -> if (written(d, t, ph) && !spoiledG) { spoiledG = true; spoil(g, 3, 20) } }, { false })
+        }
+        check("a piece the drive gives back changed is fetched again, alone", outG.getOrNull() == StoreDownload.Outcome.DONE && complete(g) && shopG.fetched.get() == all + 1,
+            outG.exceptionOrNull() ?: "${shopG.fetched.get()} fetched for $all pieces")
+        check("... and the log says what was found", linesG.any { it.contains("chunk 20") && it.contains("is not what was written") && it.contains("the same wrong bytes") } &&
+            linesG.any { it.contains("1 chunks in 1 files are not what was written") }, linesG.lastOrNull())
+
+        val h = noIds(File(root, "h")); val shopH = Shop()
+        val outH = runCatching {
+            StoreDownload(shopH).run(h, 8, { d, t, ph -> if (written(d, t, ph)) for (fi in listOf(0, 3)) for (ci in h.files[fi].chunks.indices) spoil(h, fi, ci) }, { false })
+        }
+        check("a drive that changes most of what is written ends the run after the first check",
+            outH.exceptionOrNull()?.message?.let { it.contains(StoreDownload.DRIVE_UNRELIABLE) && it.contains("check 1 of 2") } == true && shopH.fetched.get() == all,
+            outH.exceptionOrNull() ?: outH.getOrNull())
+
+        val k = noIds(File(root, "k")); val shopK = Shop()
+        val outK = runCatching { StoreDownload(shopK).run(k, 8, { d, t, ph -> if (written(d, t, ph)) { spoil(k, 0, 5); spoil(k, 3, 7) } }, { false }) }
+        check("one that changes the same pieces again ends it after the second, as the drive's fault",
+            outK.exceptionOrNull()?.message?.let { it.contains(StoreDownload.DRIVE_UNRELIABLE) && it.contains("check 2 of 2") } == true && shopK.fetched.get() == all + 2,
+            outK.exceptionOrNull() ?: "${outK.getOrNull()}, ${shopK.fetched.get()} fetched")
+        // Continued once the drive is sound: only those pieces are fetched.
+        val shopK2 = Shop()
+        check("... and after that a continue fetches only those pieces", StoreDownload(shopK2).run(k, 8, quiet, { false }) == StoreDownload.Outcome.DONE && complete(k) && shopK2.fetched.get() == 2,
+            shopK2.fetched.get())
+
+        // A store with digests of its chunks (Steam): the same drive, the same answer.
+        val s = plan(File(root, "s")); val shopS = Shop()
+        val outS = runCatching { StoreDownload(shopS).run(s, 8, { d, t, ph -> if (written(d, t, ph)) for (ci in s.files[3].chunks.indices) spoil(s, 3, ci) }, { false }) }
+        check("with digests of the chunks the same drive ends the run the same way",
+            outS.exceptionOrNull()?.message?.contains(StoreDownload.DRIVE_UNRELIABLE) == true && shopS.fetched.get() == all, outS.exceptionOrNull() ?: outS.getOrNull())
+    }
+
     // Another version of the game in the folder, no journal (an installed game repaired): what is the same stays, also in
     // a file that is longer there; the room asked for is not that of data written over old data.
     File(work, "journal").deleteRecursively()

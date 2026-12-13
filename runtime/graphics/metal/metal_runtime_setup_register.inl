@@ -676,7 +676,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             return s;
         }
         // MTLStageInputOutputDescriptor -> the stage-in specialization words (metal_shaders.hpp kStageInSpecBase).
-        // 32-bit float / int / uint formats only; others are logged and read (0, 0, 0, 1).
+        // Every MTLAttributeFormat of 8-, 16- and 32-bit components (Unity's hull kernels fetch the mesh's own vertex
+        // streams: Half, UChar4Normalized and the like, UnityPlayer 6000.3.19 table at 0x18fdcf0); the packed
+        // 10-10-10-2 and BGRA formats are logged and read (0, 0, 0, 1). Until 0.3.55 only the 32-bit ones were read.
         static bool stage_in_spec_of(objc::ObjcObject* o, MlrMTLFunction* fn, uint32_t* out) {
             auto* d = static_cast<StageIODesc*>(o);
             if (!d->attributes || !d->layouts) return false;
@@ -684,10 +686,22 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             for (uint32_t loc = 0; loc < kStageInLocations; ++loc) {
                 auto* a = static_cast<StageAttrDesc*>(d->attributes->items[loc]);
                 if (!a || a->format == 0) continue;
+                // (first format of a run, its component count, encoding): metal_shaders.hpp kStageInSpecBase.
+                struct Run { uint32_t first, last, n0, kind; };
+                static constexpr Run kRuns[] = {
+                    {1, 3, 2, 5},    {4, 6, 2, 6},    {7, 9, 2, 3},    {10, 12, 2, 4},  // UChar / Char / normalized
+                    {13, 15, 2, 9},  {16, 18, 2, 10}, {19, 21, 2, 7},  {22, 24, 2, 8},  // UShort / Short / normalized
+                    {25, 27, 2, 11}, {28, 31, 1, 0},  {32, 35, 1, 2},  {36, 39, 1, 1},  // Half, Float, Int, UInt
+                    {45, 45, 1, 5},  {46, 46, 1, 6},  {47, 47, 1, 3},  {48, 48, 1, 4},  // one component
+                    {49, 49, 1, 9},  {50, 50, 1, 10}, {51, 51, 1, 7},  {52, 52, 1, 8},  {53, 53, 1, 11},
+                };
                 uint32_t n = 0, kind = 0;
-                if (a->format >= 28 && a->format <= 31) n = static_cast<uint32_t>(a->format - 27), kind = 0;       // Float..Float4
-                else if (a->format >= 32 && a->format <= 35) n = static_cast<uint32_t>(a->format - 31), kind = 2;  // Int..Int4
-                else if (a->format >= 36 && a->format <= 39) n = static_cast<uint32_t>(a->format - 35), kind = 1;  // UInt..UInt4
+                for (const Run& r : kRuns) {
+                    if (a->format >= r.first && a->format <= r.last) {
+                        n = r.n0 + static_cast<uint32_t>(a->format - r.first);
+                        kind = r.kind;
+                    }
+                }
                 if (n == 0) {
                     MLR_LOGW(kTag, "compute stage-in attribute %u of %s: MTLAttributeFormat %llu not translated (reads "
                              "0,0,0,1)", loc, fn_name_or(fn, "?"), static_cast<unsigned long long>(a->format));
@@ -702,6 +716,12 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                              "(thread position x used)", loc, fn_name_or(fn, "?"), step);
                 }
                 indexed |= step == 7 || step == 8;
+                if ((a->offset & 3) != 0 || (l && (l->stride & 3) != 0)) {
+                    MLR_LOGW(kTag, "compute stage-in attribute %u of %s: offset %llu / stride %llu not a multiple of 4: "
+                             "read from the 4-byte boundary below", loc, fn_name_or(fn, "?"),
+                             static_cast<unsigned long long>(a->offset),
+                             static_cast<unsigned long long>(l ? l->stride : 0));
+                }
                 out[loc * 4 + 0] = n | kind << 4;
                 out[loc * 4 + 1] = static_cast<uint32_t>(a->offset);
                 out[loc * 4 + 2] = b | step << 8 | rate << 16;
@@ -1364,9 +1384,18 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         auto* ns_cls = objc::lookup_class("NSString");
         return ns_cls ? objc::mlr_objc_msgSend(ns_cls, objc::register_selector("stringWithUTF8String:"), f->meta.name.c_str()) : nullptr;
     }));
-    // MTLPatchTypeNone: no function of this runtime is a post-tessellation vertex function declared with [[patch]]
-    // (Unity asks every vertex function).
-    objc::register_method(g_cls_function, "patchType", reinterpret_cast<objc::IMP>(+[](MlrMTLFunction*, objc::SEL) -> uint64_t { return 0; }));
+    // -patchType / -patchControlPointCount of a post-tessellation vertex function ([[patch(triangle|quad, N)]]):
+    // MTLPatchTypeTriangle 1 / Quad 2 and N; MTLPatchTypeNone 0 and -1 for every other function. Unity asks every vertex
+    // function and takes its tessellation path only for a non-zero type (UnityPlayer 6000.3.19 + 0x11effb0: patchType,
+    // patchControlPointCount, then newFunctionWithName:@"patchKernel"). Up to 0.3.55 patchType answered 0 for all:
+    // Valheim with tessellation on (log 2026-12-13 100626) made its post-tessellation pipeline states and then drew the
+    // terrain with them as plain indexed triangles, without its hull kernel and without drawPatches: no ground.
+    objc::register_method(g_cls_function, "patchType", reinterpret_cast<objc::IMP>(+[](MlrMTLFunction* f, objc::SEL) -> uint64_t {
+        return f ? f->tess_domain : 0u;
+    }));
+    objc::register_method(g_cls_function, "patchControlPointCount", reinterpret_cast<objc::IMP>(+[](MlrMTLFunction* f, objc::SEL) -> int64_t {
+        return (f && f->tess_domain != 0) ? static_cast<int64_t>(f->tess_cps) : -1;
+    }));
     objc::register_method(g_cls_function, "functionType", reinterpret_cast<objc::IMP>(+[](MlrMTLFunction* f, objc::SEL) -> uint64_t {
         if (!f) return 1;
         if (f->meta.stage == ShaderStage::Vertex) return 1;
@@ -1384,6 +1413,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     struct VertexAttribute : objc::ObjcObject {
         uint32_t index = 0;
         uint32_t data_type = 0;
+        bool patch_cp = false;  // a control-point field of a post-tessellation vertex function (stageInputAttributes)
     };
     static objc::ObjcClass* cls_vattr = objc::register_class("MlrMTLVertexAttribute", nsobj, sizeof(VertexAttribute));
     objc::register_method(cls_vattr, "name", reinterpret_cast<objc::IMP>(+[](VertexAttribute* a, objc::SEL) -> void* {
@@ -1397,7 +1427,52 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(cls_vattr, "attributeType", reinterpret_cast<objc::IMP>(+[](VertexAttribute* a, objc::SEL) -> uint64_t { return a ? a->data_type : 0; }));
     objc::register_method(cls_vattr, "isActive", reinterpret_cast<objc::IMP>(+[](VertexAttribute*, objc::SEL) -> bool { return true; }));
     objc::register_method(cls_vattr, "isPatchData", reinterpret_cast<objc::IMP>(+[](VertexAttribute*, objc::SEL) -> bool { return false; }));
-    objc::register_method(cls_vattr, "isPatchControlPointData", reinterpret_cast<objc::IMP>(+[](VertexAttribute*, objc::SEL) -> bool { return false; }));
+    objc::register_method(cls_vattr, "isPatchControlPointData", reinterpret_cast<objc::IMP>(+[](VertexAttribute* a, objc::SEL) -> bool { return a && a->patch_cp; }));
+    // -stageInputAttributes of a post-tessellation vertex function: its control-point fields in the struct's order,
+    // each with its own MTLDataType and isPatchControlPointData. Unity (UnityPlayer 6000.3.19 + 0x11f2740) builds the
+    // pipeline's vertex descriptor from this list alone: format from the type, offset = the running offset aligned to
+    // the type's size rounded up to a power of two, step function per patch control point -- the layout of the
+    // struct its hull kernel writes. The types come from the MSL source (MetallibFunction::stage_in_attrs); a function
+    // from a compiled metallib has only its Location mask and reports Float4 / Int4 / UInt4 (logged). Per-patch
+    // fields (isPatchData) are not listed: the MSL compiler takes no post-tessellation function that has them.
+    // A plain vertex function answers as vertexAttributes does; the other stages answer nil.
+    objc::register_method(g_cls_function, "stageInputAttributes", reinterpret_cast<objc::IMP>(+[](MlrMTLFunction* f, objc::SEL) -> void* {
+        if (!f || f->meta.stage != ShaderStage::Vertex) return nullptr;
+        auto* arr_cls = objc::lookup_class("NSMutableArray");
+        if (!arr_cls) return nullptr;
+        void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("array"));
+        if (!arr) return nullptr;
+        auto add = [&](uint32_t loc, uint32_t type, bool cp) {
+            auto* a = static_cast<VertexAttribute*>(objc::alloc_object(cls_vattr, sizeof(VertexAttribute)));
+            a->index = loc;
+            a->data_type = type;
+            a->patch_cp = cp;
+            objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), a);
+        };
+        const bool tess = f->tess_domain != 0;
+        const bool typed = tess && !f->meta.stage_in_attrs.empty();
+        if (typed) {
+            for (const StageInAttr& s : f->meta.stage_in_attrs) add(s.location, s.data_type, s.role == 1);
+        } else {
+            for (uint32_t loc = 0; loc < 32; ++loc) {
+                const uint32_t bit = 1u << loc;
+                if (!(f->vertex_input_mask & bit)) continue;
+                add(loc, !(f->vertex_input_int_mask & bit) ? 6u : (f->vertex_input_sint_mask & bit) ? 32u : 36u, tess);
+            }
+        }
+        static std::atomic<uint32_t> s_logged{0};
+        if (tess && s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::string list;
+            for (const StageInAttr& s : f->meta.stage_in_attrs) {
+                list += " " + std::to_string(s.location) + ":" + std::to_string(s.data_type);
+            }
+            MLR_LOGI(kTag, "MTLFunction stageInputAttributes of %s (post-tessellation, %s): %s%s", f->meta.name.c_str(),
+                     f->tess_domain == 2 ? "quad" : "triangle",
+                     typed ? "control-point fields attribute:MTLDataType" : "no field types kept, 4-lane types by mask",
+                     typed ? list.c_str() : "");
+        }
+        return arr;
+    }));
     objc::register_method(g_cls_function, "vertexAttributes", reinterpret_cast<objc::IMP>(+[](MlrMTLFunction* f, objc::SEL) -> void* {
         if (!f || f->meta.stage != ShaderStage::Vertex) return nullptr;
         auto* arr_cls = objc::lookup_class("NSMutableArray");
@@ -1904,7 +1979,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_cmd_buf, "enqueue", reinterpret_cast<objc::IMP>(+[](MlrMTLCommandBuffer* cb, objc::SEL) { enqueue_order::note(cb); }));
     objc::register_method(g_cls_cmd_buf, "commit", reinterpret_cast<objc::IMP>(&cb_commit));
     // -commit submits before it returns, so a committed buffer is scheduled already.
-    objc::register_method(g_cls_cmd_buf, "waitUntilScheduled", reinterpret_cast<objc::IMP>(+[](MlrMTLCommandBuffer*, objc::SEL) {}));
+    objc::register_method(g_cls_cmd_buf, "waitUntilScheduled", reinterpret_cast<objc::IMP>(+[](MlrMTLCommandBuffer* cb, objc::SEL) { enqueue_order::release_for(cb); }));
     objc::register_method(g_cls_cmd_buf, "waitUntilCompleted", reinterpret_cast<objc::IMP>(&cb_wait_completed));
     objc::register_method(g_cls_cmd_buf, "addCompletedHandler:", reinterpret_cast<objc::IMP>(&cb_add_completed_handler));
     objc::register_method(g_cls_cmd_buf, "addScheduledHandler:", reinterpret_cast<objc::IMP>(&cb_add_scheduled_handler));
@@ -2492,6 +2567,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         uint64_t slice_cnt, uint64_t level_cnt) {
         static constexpr const char* kKindName[] = {"region", "surfaces", "whole"};
         g_stat_tex_copy[kind].fetch_add(1, std::memory_order_relaxed);
+        if (src) {
+            // The area of one level and slice of this copy: the given region, else the source level's own size.
+            const uint64_t cw = ssz.width ? ssz.width : std::max<uint64_t>(1, static_cast<uint64_t>(src->width) >> slevel);
+            const uint64_t ch = ssz.height ? ssz.height : std::max<uint64_t>(1, static_cast<uint64_t>(src->height) >> slevel);
+            const uint64_t px = cw * ch;
+            g_stat_tex_copy_px.fetch_add(px, std::memory_order_relaxed);
+            g_stat_tex_copy_area[px < 16384 ? 0 : (px < 147456 ? 1 : (px < 460800 ? 2 : 3))].fetch_add(1, std::memory_order_relaxed);
+        }
         if (src && dst && src->tbuf_vk != VK_NULL_HANDLE && dst->tbuf_vk != VK_NULL_HANDLE) {
             const uint64_t bpp = src->tbuf_bpp ? src->tbuf_bpp : 1;
             const uint64_t elems = ssz.width ? ssz.width : std::min(src->width, dst->width);
@@ -3391,6 +3474,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             const uint64_t base = buf ? buf->vk_buf.device_address : 0;
             const uint64_t a = base ? base + off : 0;
             const uint32_t lo = static_cast<uint32_t>(a), hi = static_cast<uint32_t>(a >> 32);
+            const bool host = buf && buf->vk_buf.mapped && off < buf->vk_buf.size;
+            enc->tess_factor_host = host ? static_cast<const uint8_t*>(buf->vk_buf.mapped) + off : nullptr;
+            enc->tess_factor_host_bytes = host ? buf->vk_buf.size - off : 0;
             if (enc->vs_args.grid_size[0] != lo || enc->vs_args.grid_size[1] != hi ||
                 enc->vs_args.grid_size[3] != static_cast<uint32_t>(stride)) {
                 enc->vs_args.grid_size[0] = lo;
@@ -3512,6 +3598,33 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_compute_enc, "memoryBarrierWithScope:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, uint64_t) {}));
     objc::register_method(g_cls_compute_enc, "memoryBarrierWithResources:count:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, const void*, uint64_t) {}));
     objc::register_method(g_cls_compute_enc, "dispatchThreadgroups:threadsPerThreadgroup:", reinterpret_cast<objc::IMP>(&cenc_dispatch));
+    // setStageInRegion: -- the vertices (x) and instances (y) a kernel with [[stage_in]] is run for. Unity sends it
+    // before every hull-kernel dispatch (UnityPlayer 6000.3.19 + 0x11d706c: origin (0, base instance, 0), size
+    // (patches * control points, instances, 1)). Not implemented up to 0.3.55. The size clips the dispatch
+    // (cenc_dispatch); the origin is kept out: a non-zero x origin would shift every fetch and is logged.
+    objc::register_method(g_cls_compute_enc, "setStageInRegion:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLRegion r) {
+        if (!enc) return;
+        enc->stage_in_grid[0] = static_cast<uint32_t>(std::min<uint64_t>(r.size.width, UINT32_MAX));
+        enc->stage_in_grid[1] = static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(r.size.height, 1), UINT32_MAX));
+        enc->stage_in_grid[2] = static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(r.size.depth, 1), UINT32_MAX));
+        static std::atomic<uint32_t> s_log{0}, s_warn{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGI(kTag, "setStageInRegion: origin (%llu, %llu, %llu) size %llu x %llu x %llu (first 4 logged)",
+                     static_cast<unsigned long long>(r.origin.x), static_cast<unsigned long long>(r.origin.y),
+                     static_cast<unsigned long long>(r.origin.z), static_cast<unsigned long long>(r.size.width),
+                     static_cast<unsigned long long>(r.size.height), static_cast<unsigned long long>(r.size.depth));
+        }
+        if (r.origin.x != 0 && s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "setStageInRegion: x origin %llu is not applied: the kernel fetches its vertices from 0",
+                     static_cast<unsigned long long>(r.origin.x));
+        }
+    }));
+    objc::register_method(g_cls_compute_enc, "setStageInRegionWithIndirectBuffer:indirectBufferOffset:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, void*, uint64_t) {
+        static std::atomic<uint32_t> s_warn{0};
+        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "setStageInRegionWithIndirectBuffer: not implemented: the stage-in region stays as it was");
+        }
+    }));
     objc::register_method(g_cls_compute_enc, "dispatchThreads:threadsPerThreadgroup:", reinterpret_cast<objc::IMP>(&cenc_dispatch_threads));
     objc::register_method(g_cls_compute_enc, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLBuffer* ibuf, uint64_t ioff, MTLSize tg) {

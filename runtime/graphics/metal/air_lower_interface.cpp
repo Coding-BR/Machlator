@@ -1227,19 +1227,77 @@ uint32_t AirLowering::fetch_stage_in(uint32_t loc, uint32_t air_t) {
     const uint32_t et = (at && at->kind == AirType::Vector && !at->elems.empty()) ? at->elems[0] : air_t;
     const bool air_float = et < mod.types.size() &&
                            (mod.types[et].kind == AirType::Float || mod.types[et].kind == AirType::Half);
-    std::vector<uint32_t> words;
+    // The format's encoding (metal_shaders.hpp kStageInSpecBase, bits 4..7): 0..2 32-bit float / uint / sint, 3..6
+    // 8-bit unorm / snorm / uint / sint, 7..11 16-bit unorm / snorm / uint / sint / half. The element takes n words,
+    // one word, or (n + 1) / 2 words; words past it read word 0 again (never past the element), and components the
+    // format does not have are (0, 0, 0, 1). The attribute's address is taken as 4-byte aligned.
+    const uint32_t kind = bits(fmt, 4, 0xF);
+    auto kin = [&](uint32_t lo, uint32_t hi) {
+        return op(167 /* OpLogicalAnd */, t_bool,
+                  {op(174 /* OpUGreaterThanEqual */, t_bool, {kind, spv.const_u32(lo)}),
+                   op(178 /* OpULessThanEqual */, t_bool, {kind, spv.const_u32(hi)})});
+    };
+    const uint32_t is8 = kin(3, 6), is16 = kin(7, 11);
+    const uint32_t half_n = op(194 /* OpShiftRightLogical */, t_u32,
+                               {op(128 /* OpIAdd */, t_u32, {n, spv.const_u32(1)}), spv.const_u32(1)});
+    const uint32_t nwords = sel(t_u32, is8, spv.const_u32(1), sel(t_u32, is16, half_n, n));
+    uint32_t w[4];
     for (uint32_t k = 0; k < 4; ++k) {
-        const uint32_t valid = op(176 /* OpULessThan */, t_bool, {spv.const_u32(k), n});
-        // Words past the format's components read word 0 again (never past the element) and become (0, 0, 0, 1).
-        const uint32_t a = sel(t_u64, valid, op(128 /* OpIAdd */, t_u64, {addr, spv.const_u64(4ULL * k)}), addr);
-        const uint32_t def = spv.const_u32(k == 3 ? (air_float ? 0x3F800000u : 1u) : 0u);
-        words.push_back(sel(t_u32, valid, load_word(a), def));
+        const uint32_t valid = op(176 /* OpULessThan */, t_bool, {spv.const_u32(k), nwords});
+        w[k] = load_word(sel(t_u64, valid, op(128 /* OpIAdd */, t_u64, {addr, spv.const_u64(4ULL * k)}), addr));
     }
-    const uint32_t v4u = op(80 /* OpCompositeConstruct */, t_v4u32, words);
+    auto field = [&](uint32_t word, uint32_t shift, uint32_t width, bool sign) {  // an 8- / 16-bit lane of a word
+        uint32_t v = bits(word, shift, (1u << width) - 1u);
+        if (sign) {
+            v = op(196 /* OpShiftLeftLogical */, t_u32, {v, spv.const_u32(32 - width)});
+            v = op(195 /* OpShiftRightArithmetic */, t_u32, {v, spv.const_u32(32 - width)});
+        }
+        return v;
+    };
     VertexInputVar vin;
     vin.is_int = !air_float;
     vin.type = air_float ? t_v4f32 : t_v4u32;
-    const uint32_t raw = air_float ? op(124 /* OpBitcast */, t_v4f32, {v4u}) : v4u;
+    std::vector<uint32_t> lanes;
+    if (air_float) {
+        const uint32_t t_v2f32 = spv.type_vector(t_f32, 2);
+        auto ext = [&](uint32_t type, uint32_t inst, uint32_t arg) { return op(12 /* OpExtInst */, type, {glsl_ext, inst, arg}); };
+        auto lane = [&](uint32_t vec, uint32_t i) { return op(81 /* OpCompositeExtract */, t_f32, {vec, i}); };
+        const uint32_t un8 = ext(t_v4f32, 64 /* UnpackUnorm4x8 */, w[0]);
+        const uint32_t sn8 = ext(t_v4f32, 63 /* UnpackSnorm4x8 */, w[0]);
+        uint32_t un16[2], sn16[2], hf16[2];
+        for (uint32_t h = 0; h < 2; ++h) {
+            un16[h] = ext(t_v2f32, 61 /* UnpackUnorm2x16 */, w[h]);
+            sn16[h] = ext(t_v2f32, 60 /* UnpackSnorm2x16 */, w[h]);
+            hf16[h] = ext(t_v2f32, 62 /* UnpackHalf2x16 */, w[h]);
+        }
+        for (uint32_t k = 0; k < 4; ++k) {
+            // 32-bit formats keep their bits (an integer format read by a float field is not converted, as before).
+            uint32_t v = op(124 /* OpBitcast */, t_f32, {w[k]});
+            v = sel(t_f32, ieq(kind, 3), lane(un8, k), v);
+            v = sel(t_f32, ieq(kind, 4), lane(sn8, k), v);
+            v = sel(t_f32, ieq(kind, 5), op(112 /* OpConvertUToF */, t_f32, {field(w[0], 8 * k, 8, false)}), v);
+            v = sel(t_f32, ieq(kind, 6), op(111 /* OpConvertSToF */, t_f32, {field(w[0], 8 * k, 8, true)}), v);
+            v = sel(t_f32, ieq(kind, 7), lane(un16[k / 2], k % 2), v);
+            v = sel(t_f32, ieq(kind, 8), lane(sn16[k / 2], k % 2), v);
+            v = sel(t_f32, ieq(kind, 9), op(112 /* OpConvertUToF */, t_f32, {field(w[k / 2], 16 * (k % 2), 16, false)}), v);
+            v = sel(t_f32, ieq(kind, 10), op(111 /* OpConvertSToF */, t_f32, {field(w[k / 2], 16 * (k % 2), 16, true)}), v);
+            v = sel(t_f32, ieq(kind, 11), lane(hf16[k / 2], k % 2), v);
+            const uint32_t present = op(176 /* OpULessThan */, t_bool, {spv.const_u32(k), n});
+            lanes.push_back(sel(t_f32, present, v, spv.const_f32(k == 3 ? 1.0f : 0.0f)));
+        }
+    } else {
+        for (uint32_t k = 0; k < 4; ++k) {
+            uint32_t v = w[k];
+            v = sel(t_u32, is8, field(w[0], 8 * k, 8, false), v);
+            v = sel(t_u32, op(166 /* OpLogicalOr */, t_bool, {ieq(kind, 4), ieq(kind, 6)}), field(w[0], 8 * k, 8, true), v);
+            v = sel(t_u32, is16, field(w[k / 2], 16 * (k % 2), 16, false), v);
+            v = sel(t_u32, op(166 /* OpLogicalOr */, t_bool, {ieq(kind, 8), ieq(kind, 10)}),
+                    field(w[k / 2], 16 * (k % 2), 16, true), v);
+            const uint32_t present = op(176 /* OpULessThan */, t_bool, {spv.const_u32(k), n});
+            lanes.push_back(sel(t_u32, present, v, spv.const_u32(k == 3 ? 1u : 0u)));
+        }
+    }
+    const uint32_t raw = op(80 /* OpCompositeConstruct */, vin.type, lanes);
     return shape_stage_input(raw, vin, air_t);
 }
 
