@@ -49,6 +49,7 @@
 #include "../core/trampoline_pool.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/gog_services.hpp"
+#include "../darwin/playfab_party_stub.hpp"
 #include "../darwin/darwin_crt.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "../darwin/darwin_sync.hpp"
@@ -2393,6 +2394,8 @@ int run_game(const RunnerConfig& cfg) {
     const MarkerSettings markers = read_marker_settings(cfg.game_root, log_dir);
     apply_marker_switches(markers);
     if (!markers.raw_galaxy) darwin::install_offline_gog_services(cfg.game_root, paths.bundle_dir);
+    // A game that bundles Microsoft's PlayFab Party (crossplay) is kept offline: its PartyInitialize crashed the runtime.
+    darwin::install_offline_playfab_party();
     // 8 GB phone simulation: the game is told an 8 GB phone's RAM (when the setting is Auto) before anything sizes
     // itself from it (configure_metal's low-memory defaults, the memory budget); the balloon comes after Vulkan.
     if ((cfg.ab_flags & RunnerConfig::kExpRam8Gb) && darwin_reported_memory_override() == 0) {

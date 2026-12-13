@@ -529,13 +529,13 @@ extern "C" bool darwin_availability_version_check(uint32_t count, const void* ve
 thread_local std::string t_dl_error;      // pending message ("" = none)
 thread_local std::string t_dl_error_out;  // keeps the string the last dlerror() returned alive
 
-// A library whose dlsym answers come from a stand-in of the runtime (set_dlsym_override): GOG's services library,
-// gog_services.cpp. Written before the game starts, read without a lock.
+// Libraries whose dlsym answers come from a stand-in of the runtime (set_dlsym_override): GOG's services library
+// (gog_services.cpp), PlayFab Party (playfab_party_stub.cpp). Written before the game starts, read without a lock.
 struct DlsymOverride {
     std::string image_basename;
     DlsymOverrideFn fn = nullptr;
 };
-DlsymOverride g_dlsym_override;
+std::vector<DlsymOverride> g_dlsym_overrides;
 
 // --- Epic sign-in for EOS SDK games that call the SDK through dlsym (Unity: PlayEveryWare's EOS plugin) ---
 // A game the Epic store tab installed is started with Epic's launcher arguments: -AUTH_TYPE=exchangecode and a fresh
@@ -626,7 +626,13 @@ extern "C" void darwin_set_epic_exchange_code(const char* code) {
 }
 
 void set_dlsym_override(const std::string& image_basename, DlsymOverrideFn fn) {
-    g_dlsym_override = {image_basename, fn};
+    for (auto& o : g_dlsym_overrides) {
+        if (o.image_basename == image_basename) {
+            o.fn = fn;
+            return;
+        }
+    }
+    g_dlsym_overrides.push_back({image_basename, fn});
 }
 
 namespace {
@@ -827,20 +833,21 @@ extern "C" void* darwin_dlsym(void* handle, const char* symbol) {
         }
     } else {
         auto* img = static_cast<loader::LoadedImage*>(handle);
-        if (g_dlsym_override.fn && img) {
+        if (img && !g_dlsym_overrides.empty()) {
             const std::string& p = img->parsed.path;
             const size_t slash = p.rfind('/');
-            if (p.compare(slash == std::string::npos ? 0 : slash + 1, std::string::npos,
-                          g_dlsym_override.image_basename) == 0) {
-                res = g_dlsym_override.fn(symbol[0] == '_' ? symbol + 1 : symbol);
+            const char* base = p.c_str() + (slash == std::string::npos ? 0 : slash + 1);
+            for (const auto& ov : g_dlsym_overrides) {
+                if (!ov.fn || ov.image_basename != base) continue;
+                res = ov.fn(symbol[0] == '_' ? symbol + 1 : symbol);
                 if (!res) {
                     MLR_LOGW(kTag, "dlsym('%s'): not in the offline stand-in for %s", symbol,
-                             g_dlsym_override.image_basename.c_str());
+                             ov.image_basename.c_str());
                     t_dl_error = std::string("dlsym(") + symbol + "): symbol not found";
                     return nullptr;
                 }
                 MLR_LOGI(kTag, "dlsym(handle=%p, '%s') -> %p (offline stand-in for %s)", handle, symbol, res,
-                         g_dlsym_override.image_basename.c_str());
+                         ov.image_basename.c_str());
                 return res;
             }
         }

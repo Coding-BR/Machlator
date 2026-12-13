@@ -2889,6 +2889,12 @@ void* ue4_steam_drm_iface2(int32_t, const char*) { return g_steam_drm_free ? (vo
 void* ue4_steam_drm_client_iface(void*, int32_t, int32_t, const char*) {
     return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr;
 }
+// GetAuthSessionTicket(self, pTicket, cbMaxTicket, pcbTicket, ...): offline, no ticket -> zero the out length and
+// return k_HAuthTicketInvalid (0), so the caller gets an empty, invalid ticket instead of reading uninitialized memory.
+uint32_t ue4_steam_drm_auth_ticket(void*, void*, int32_t, uint32_t* pcb) {
+    if (pcb) *pcb = 0;
+    return 0;
+}
 // Flat-API stubs for the functions Steamworks.NET P/Invokes after a successful init.
 bool ue4_steam_drm_true_v(void*) { return g_steam_drm_free; }
 uint64_t ue4_steam_drm_steamid(void*) { return g_steam_drm_free ? 76561198000000001ULL : 0; }
@@ -4615,10 +4621,12 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ISteamClient_GetISteamParties", &ue4_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamRemotePlay", &ue4_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamGameSearch", &ue4_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_SetWarningMessageHook", &ue4_steam_drm_void_v);  // debug hook: ignored
     // DRM-free: Steamworks.NET flat API stubs (the first functions called after successful init).
     reg(st, "_SteamAPI_ISteamUserStats_RequestCurrentStats", &ue4_steam_drm_true_v);
     reg(st, "_SteamAPI_ISteamUser_GetSteamID", &ue4_steam_drm_steamid);
     reg(st, "_SteamAPI_ISteamUser_BLoggedOn", &ue4_steam_drm_true_v);
+    reg(st, "_SteamAPI_ISteamUser_GetAuthSessionTicket", &ue4_steam_drm_auth_ticket);
     reg(st, "_SteamAPI_ISteamFriends_GetPersonaName", &ue4_steam_drm_name);
     reg(st, "_SteamAPI_ISteamFriends_SetRichPresence", &ue4_steam_drm_set_rich);
     reg(st, "_SteamAPI_ISteamFriends_GetFriendCount", &ue4_steam_drm_zero_v);
@@ -4640,6 +4648,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     // in PlatformInitializer.InitializeSaveDataStorage(); an unresolved accessor there aborted platform init (black screen).
     reg(st, "_SteamAPI_ISteamRemoteStorage_IsCloudEnabledForAccount", &ue4_steam_drm_false_v);
     reg(st, "_SteamAPI_ISteamRemoteStorage_IsCloudEnabledForApp", &ue4_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_BeginFileWriteBatch", &ue4_steam_drm_true_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_EndFileWriteBatch", &ue4_steam_drm_true_v);
     // SteamManager.Awake() calls this right after init; offline -> availability "unknown" (0), no auth attempted.
     reg(st, "_SteamAPI_ISteamNetworkingSockets_InitAuthentication", &ue4_steam_drm_zero_v);
     }

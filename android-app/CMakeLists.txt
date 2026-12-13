@@ -36,6 +36,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/darwin/darwin_dispatch.cpp"
     "${RUNTIME_DIR}/darwin/darwin_sysctl_env.cpp"
     "${RUNTIME_DIR}/darwin/gog_services.cpp"
+    "${RUNTIME_DIR}/darwin/playfab_party_stub.cpp"
     "${RUNTIME_DIR}/darwin/darwin_signals.cpp"
     "${RUNTIME_DIR}/darwin/darwin_crt.cpp"
     "${RUNTIME_DIR}/darwin/darwin_tsd.cpp"
