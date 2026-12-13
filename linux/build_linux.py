@@ -22,6 +22,41 @@ CXX_ROOT = Path("/opt/ndkcxx")
 TARGET = "--target=aarch64-linux-gnu"
 ARCH_FLAGS = ["-march=armv8.2-a+lse+rcpc"]
 ANDROID_ONLY = {"jni_bridge.cpp", "vk_driver_loader.cpp"}
+GRADLE_KTS = ROOT / "android-app" / "build.gradle.kts"
+STEAM_DIR = ROOT / "linux" / "steam"
+PACKAGE = "machlator-linux-arm64.tar.gz"
+
+
+def apk_version() -> str:
+    m = re.search(r'versionName = "([^"]+)"', GRADLE_KTS.read_text(encoding="utf-8"))
+    return m.group(1) if m else "linux-dev"
+
+
+def package(exe: Path, version: str) -> Path:
+    """The compatibility tool as one folder, machlator/, to extract into Steam's compatibilitytools.d."""
+    import shutil
+    import tarfile
+
+    stage = OUT_DIR / "package" / "machlator"
+    shutil.rmtree(stage.parent, ignore_errors=True)
+    stage.mkdir(parents=True)
+    subprocess.check_call(["llvm-strip", "-o", str(stage / "machlator"), str(exe)])
+    (stage / "version").write_text(version + "\n", encoding="utf-8")
+    for name in ("compatibilitytool.vdf", "toolmanifest.vdf", "machlator-tool"):
+        shutil.copy2(STEAM_DIR / name, stage / name)
+    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        shutil.copy2(ROOT / name, stage / name)
+
+    def normalize(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        info.mode = 0o755 if info.isdir() or info.name.endswith(("/machlator", "/machlator-tool")) else 0o644
+        return info
+
+    out = OUT_DIR / PACKAGE
+    with tarfile.open(out, "w:gz") as tar:
+        tar.add(stage, arcname="machlator", filter=normalize)
+    return out
 
 
 def cmake_sources(target: str, command: str = "add_library", keyword: str = "SHARED") -> list[Path]:
@@ -48,7 +83,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("-j", type=int, default=os.cpu_count() or 4)
     ap.add_argument("-k", type=int, default=1, help="ninja: keep going until this many jobs failed")
-    ap.add_argument("--version", default=os.environ.get("MLR_VERSION", "linux-dev"))
+    ap.add_argument("--version", default=os.environ.get("MLR_VERSION") or apk_version())
+    ap.add_argument("--package", action="store_true", help=f"also write linux/out/{PACKAGE}")
     args = ap.parse_args()
 
     core = cmake_sources("machlator")
@@ -109,6 +145,8 @@ def main() -> int:
     rc = subprocess.call(["ninja", "-f", str(OUT_DIR / "build.ninja"), f"-j{args.j}", f"-k{args.k}"], cwd=OUT_DIR)
     if rc == 0:
         print(f"built {exe}")
+        if args.package:
+            print(f"packaged {package(exe, args.version)}")
     return rc
 
 

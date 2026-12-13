@@ -151,12 +151,30 @@ To report a bug, open an [issue](../../issues/new/choose) and attach:
 
 Never attach game files.
 
+## Linux: Steam compatibility tool
+
+The same runtime also builds for arm64 Linux (glibc), where Steam starts it as a compatibility tool: choose
+**Machlator (macOS arm64)** under a game's **Properties → Compatibility**, and Steam downloads the game's macOS depot
+and runs it through Machlator from the Play button, like a native game. Each release carries it as
+`machlator-linux-arm64.tar.gz`; extract it into Steam's `compatibilitytools.d` and restart Steam.
+
+- Needs an arm64 Linux with glibc 2.38 or newer, an **Adreno 7xx or 8xx** with Mesa Turnip, X11 or Xwayland
+  (`libxcb`), and `libpulse` (PulseAudio or PipeWire's pulse server). SDL2, if present, is used for controllers.
+- The game's Steam API reaches the running Steam client through its native arm64 library (`linuxarm64/steamclient.so`).
+- Tested with DREDGE on an Adreno 830 under gamescope's Xwayland. Not done yet: touch input, movies (they are skipped)
+  and Steam Cloud paths of Mac saves. The log of the last start is in the game's `compatdata/<appid>/machlator/logs`.
+
 ## Building
 
 The APK is built with `python tools/build_apk.py` (or `build.bat` / `build.sh`). It needs Python 3.9+; the JDK, the
 Kotlin compiler and the Android SDK / NDK are found on the machine or downloaded into `.deps/`. Every build increases
 `versionCode` / `versionName`. The result is `work/Machlator.apk`; `--ludashi` and `--pubg` also build the two variants
 under other package names.
+
+The Linux tool is built in Docker with `linux/build.sh --package` (the image in `linux/docker` cross-compiles and
+carries libc++ in the NDK's namespace, which the runtime binds to). The result is `linux/out/machlator-linux-arm64.tar.gz`.
+The workflow `.github/workflows/linux-steam-tool.yml` builds it for every pull request and attaches it to every
+published release.
 
 ## Credits
 
