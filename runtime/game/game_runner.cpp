@@ -1257,7 +1257,10 @@ UnityLogCopy& unity_log_copy() {
 std::atomic<void (*)(const char*)> g_relaunch_sink{nullptr};
 std::atomic<bool> g_relaunch_requested{false};  // spawn_prepare wrote <log folder>/machlator_relaunch
 
+std::atomic<void (*)()> g_game_end_hook{nullptr};
+
 void on_process_end() {
+    if (auto* hook = g_game_end_hook.load()) hook();
     unity_log_copy().finish();
     gfx::vk::restore_gpu_power_signal_safe();
     if (g_relaunch_requested.load()) {
@@ -2383,6 +2386,7 @@ void enter_exec_program(const ExecRequest& request, const RunnerConfig& cfg, Gam
 }  // namespace
 
 void set_relaunch_sink(void (*sink)(const char* request_file)) { g_relaunch_sink = sink; }
+void set_game_end_hook(void (*hook)()) { g_game_end_hook = hook; }
 
 void set_store_args(std::vector<std::string> args) {
     std::lock_guard lk(g_store_args_mtx);

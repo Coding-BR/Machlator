@@ -6,31 +6,31 @@
 // Not here, because the layouts differ: anything with std::string / std::wstring, std::fpos or long double.
 
 MLR_CXX_FN("_ZNKSt12bad_any_cast4whatEv", "__ZNKSt12bad_any_cast4whatEv")
-MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb0EE10do_unshiftER9mbstate_tPcS4_RS4_",
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb0EE10do_unshiftER" MLR_MBSTATE "PcS4_RS4_",
             "__ZNKSt3__115__codecvt_utf16IwLb0EE10do_unshiftER11__mbstate_tPcS4_RS4_")
 MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb0EE11do_encodingEv", "__ZNKSt3__115__codecvt_utf16IwLb0EE11do_encodingEv")
 MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb0EE13do_max_lengthEv",
             "__ZNKSt3__115__codecvt_utf16IwLb0EE13do_max_lengthEv")
 MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb0EE16do_always_noconvEv",
             "__ZNKSt3__115__codecvt_utf16IwLb0EE16do_always_noconvEv")
-MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb0EE5do_inER9mbstate_tPKcS5_RS5_PwS7_RS7_",
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb0EE5do_inER" MLR_MBSTATE "PKcS5_RS5_PwS7_RS7_",
             "__ZNKSt3__115__codecvt_utf16IwLb0EE5do_inER11__mbstate_tPKcS5_RS5_PwS7_RS7_")
-MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb0EE6do_outER9mbstate_tPKwS5_RS5_PcS7_RS7_",
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb0EE6do_outER" MLR_MBSTATE "PKwS5_RS5_PcS7_RS7_",
             "__ZNKSt3__115__codecvt_utf16IwLb0EE6do_outER11__mbstate_tPKwS5_RS5_PcS7_RS7_")
-MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb0EE9do_lengthER9mbstate_tPKcS5_m",
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb0EE9do_lengthER" MLR_MBSTATE "PKcS5_m",
             "__ZNKSt3__115__codecvt_utf16IwLb0EE9do_lengthER11__mbstate_tPKcS5_m")
-MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb1EE10do_unshiftER9mbstate_tPcS4_RS4_",
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb1EE10do_unshiftER" MLR_MBSTATE "PcS4_RS4_",
             "__ZNKSt3__115__codecvt_utf16IwLb1EE10do_unshiftER11__mbstate_tPcS4_RS4_")
 MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb1EE11do_encodingEv", "__ZNKSt3__115__codecvt_utf16IwLb1EE11do_encodingEv")
 MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb1EE13do_max_lengthEv",
             "__ZNKSt3__115__codecvt_utf16IwLb1EE13do_max_lengthEv")
 MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb1EE16do_always_noconvEv",
             "__ZNKSt3__115__codecvt_utf16IwLb1EE16do_always_noconvEv")
-MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb1EE5do_inER9mbstate_tPKcS5_RS5_PwS7_RS7_",
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb1EE5do_inER" MLR_MBSTATE "PKcS5_RS5_PwS7_RS7_",
             "__ZNKSt3__115__codecvt_utf16IwLb1EE5do_inER11__mbstate_tPKcS5_RS5_PwS7_RS7_")
-MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb1EE6do_outER9mbstate_tPKwS5_RS5_PcS7_RS7_",
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb1EE6do_outER" MLR_MBSTATE "PKwS5_RS5_PcS7_RS7_",
             "__ZNKSt3__115__codecvt_utf16IwLb1EE6do_outER11__mbstate_tPKwS5_RS5_PcS7_RS7_")
-MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb1EE9do_lengthER9mbstate_tPKcS5_m",
+MLR_CXX_FN("_ZNKSt6__ndk115__codecvt_utf16IwLb1EE9do_lengthER" MLR_MBSTATE "PKcS5_m",
             "__ZNKSt3__115__codecvt_utf16IwLb1EE9do_lengthER11__mbstate_tPKcS5_m")
 MLR_CXX_FN("_ZNKSt6__ndk115basic_streambufIcNS_11char_traitsIcEEE6getlocEv",
             "__ZNKSt3__115basic_streambufIcNS_11char_traitsIcEEE6getlocEv")
@@ -390,8 +390,8 @@ MLR_CXX_DATA("_ZNSt6__ndk14wcinE", "__ZNSt3__14wcinE")
 MLR_CXX_DATA("_ZNSt6__ndk15wcerrE", "__ZNSt3__15wcerrE")
 MLR_CXX_DATA("_ZNSt6__ndk15wclogE", "__ZNSt3__15wclogE")
 MLR_CXX_DATA("_ZNSt6__ndk15wcoutE", "__ZNSt3__15wcoutE")
-MLR_CXX_DATA("_ZNSt6__ndk17codecvtIDic9mbstate_tE2idE", "__ZNSt3__17codecvtIDic11__mbstate_tE2idE")
-MLR_CXX_DATA("_ZNSt6__ndk17codecvtIDsc9mbstate_tE2idE", "__ZNSt3__17codecvtIDsc11__mbstate_tE2idE")
+MLR_CXX_DATA("_ZNSt6__ndk17codecvtIDic" MLR_MBSTATE "E2idE", "__ZNSt3__17codecvtIDic11__mbstate_tE2idE")
+MLR_CXX_DATA("_ZNSt6__ndk17codecvtIDsc" MLR_MBSTATE "E2idE", "__ZNSt3__17codecvtIDsc11__mbstate_tE2idE")
 MLR_CXX_DATA("_ZNSt6__ndk17collateIwE2idE", "__ZNSt3__17collateIwE2idE")
 MLR_CXX_DATA("_ZNSt6__ndk17num_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",
             "__ZNSt3__17num_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE")

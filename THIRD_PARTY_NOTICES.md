@@ -41,6 +41,8 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
 | CyPort (Thijs2004/CyPort) | MIT | reference and specification; see below | no code |
 | [libadrenotools](https://github.com/bylaws/libadrenotools), [liblinkernsbypass](https://github.com/bylaws/liblinkernsbypass) | BSD-2-Clause | the loader of custom Vulkan drivers (`runtime/graphics/vulkan/vk_driver_loader.cpp`) follows their method and takes their driver packages (a `.zip` with `meta.json`) | no code: an implementation of our own |
 | Mesa BPTC tables (BC6H / BC7 partitions, anchors, modes) | MIT | `runtime/graphics/metal/shaders/bcn_decode_tables.glsl` | yes, as SPIR-V inside `libmachlator.so` |
+| Android NDK interfaces (AAudio, media, native_window, log) | Apache-2.0 | `linux/compat/`: declarations of the part the runtime uses, with the NDK's values; implemented by `linux/host/android_*.cpp` | no; Linux build only |
+| LLVM libc++ / libc++abi / libunwind 18.1.8, built with the NDK's `__ndk1` namespace | Apache-2.0 WITH LLVM-exception | `linux/docker/Dockerfile`, statically linked | no; in the Linux `machlator` executable |
 
 ---
 

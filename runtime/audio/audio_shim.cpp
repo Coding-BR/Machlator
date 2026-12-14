@@ -1,6 +1,6 @@
 #include "audio_shim.hpp"
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
 #include <aaudio/AAudio.h>
 #endif
 
@@ -114,7 +114,7 @@ struct AUGraphInstance {
     float peak = 0.0f;
     std::chrono::steady_clock::time_point next_report{};
     std::vector<float> planar;  // kMaxRenderChannels * kMaxFramesPerSlice scratch
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     AAudioStream* stream = nullptr;
 #endif
     std::atomic<int> in_callback{0};  // the render callback is running (AudioOutputUnitStop waits for it)
@@ -152,7 +152,7 @@ void apply_output_gain(float* buf, size_t n) {
     }
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
 // Reads sample `f` of channel `c` from the guest-rendered buffers as float.
 float read_sample(const StreamDesc& fmt, const AudioBufferList* abl, uint32_t c, uint32_t f) {
     const bool non_interleaved = (fmt.mFormatFlags & kFmtFlagNonInterleaved) != 0;
@@ -334,7 +334,7 @@ int32_t new_au_graph(AUGraphInstance** out_graph) {
 }
 int32_t dispose_au_graph(AUGraphInstance* g) {
     if (!g) return 0;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     {
         std::lock_guard lock(g_au_streams_mtx);
         g_au_live.erase(g);  // a restart worker that has not run yet finds the instance gone
@@ -379,7 +379,7 @@ int32_t au_graph_start(AUGraphInstance* g) {
     g->running.store(true);
     if (g->format.mSampleRate >= 8000.0 && g->format.mSampleRate <= 192000.0) {
         const auto rate = static_cast<uint32_t>(g->format.mSampleRate);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
         if (rate != g->sample_rate && t_rendering != g) {
             // The stream of the last start plays at the old rate: the sound would be too high or too low.
             std::lock_guard lock(g_au_streams_mtx);
@@ -396,7 +396,7 @@ int32_t au_graph_start(AUGraphInstance* g) {
     MLR_LOGI(kTag, "AU start: client format %.0f Hz, %u ch, flags 0x%x, %u bits, callback %p",
              g->format.mSampleRate, g->format.mChannelsPerFrame, g->format.mFormatFlags, g->format.mBitsPerChannel,
              reinterpret_cast<void*>(g->callback));
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     {
         std::lock_guard lock(g_au_streams_mtx);
         g_au_live.insert(g);
@@ -646,7 +646,7 @@ struct AVAudioState {
     uint32_t sample_rate = 48000;
     std::atomic<uint64_t> sample_cursor{0};
     std::vector<float> scratch;  // kAvMaxChannels planes of kMaxChunk frames (also used interleaved)
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     AAudioStream* stream = nullptr;
 #endif
 };
@@ -732,7 +732,7 @@ struct AudioQueueObj {
     uint64_t underrun_frames = 0;
     uint64_t enqueued = 0;
     uint64_t returned = 0;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     AAudioStream* stream = nullptr;
 #endif
 };
@@ -761,7 +761,7 @@ float aq_sample(const AudioQueueObj& q, const uint8_t* frame, uint32_t ch) {
     }
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
 aaudio_data_callback_result_t aq_aaudio_callback(AAudioStream*, void* user, void* audio_data, int32_t num_frames) {
     auto* q = static_cast<AudioQueueObj*>(user);
     float* out = static_cast<float*>(audio_data);
@@ -927,7 +927,7 @@ int32_t aq_enqueue_buffer(void* aq, AQBuffer* b, uint32_t, const void*) {
 int32_t aq_start(void* aq, const void*) {
     auto* q = static_cast<AudioQueueObj*>(aq);
     if (!q) return -50;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     {
         std::lock_guard slock(g_aq_streams_mtx);
         g_aq_live.insert(q);
@@ -941,7 +941,7 @@ int32_t aq_start(void* aq, const void*) {
         std::lock_guard lock(q->mtx);
         q->started = true;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     {
         std::lock_guard slock(g_aq_streams_mtx);
         if (q->stream) {
@@ -977,7 +977,7 @@ int32_t aq_reset(void* aq) {
 int32_t aq_dispose(void* aq, bool /*immediate*/) {
     auto* q = static_cast<AudioQueueObj*>(aq);
     if (!q) return -50;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     {
         std::lock_guard slock(g_aq_streams_mtx);
         g_aq_live.erase(q);  // a restart worker that has not run yet finds the queue gone
@@ -1201,7 +1201,7 @@ bool source_live(const AVAudioState& st, const AVSourceEntry& e) {
     return e.connected && e.block && e.block->invoke && engine_running(st, e.engine);
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
 constexpr uint32_t kMaxChunk = 2048;
 
 aaudio_data_callback_result_t av_aaudio_callback(
@@ -1747,7 +1747,7 @@ void av_engine_start(void* engine) {
                  g_mode_note.load(std::memory_order_relaxed));
     }
     en.running = true;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     open_av_stream_locked(st);
 #endif
 }

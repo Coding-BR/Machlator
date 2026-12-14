@@ -6,6 +6,8 @@
 #include <unistd.h>
 
 #include "vk_driver_loader.hpp"
+#else
+#include "../../core/host_window.hpp"
 #endif
 
 #include <algorithm>
@@ -30,6 +32,20 @@
 namespace machlator::gfx::vk {
 namespace {
 constexpr const char* kTag = "MLR_VK";
+
+#ifndef __ANDROID__
+bool create_xcb_surface(VkInstance instance, ANativeWindow* window, VkSurfaceKHR* out) {
+    VkXcbSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR};
+    sci.connection = static_cast<xcb_connection_t*>(window->xcb_connection);
+    sci.window = window->xcb_window;
+    if (!vkCreateXcbSurfaceKHR || vkCreateXcbSurfaceKHR(instance, &sci, nullptr, out) != VK_SUCCESS) {
+        MLR_LOGE(kTag, "vkCreateXcbSurfaceKHR failed (window 0x%x)", window->xcb_window);
+        *out = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+#endif
 
 // GpuAllocator's reserve thread: its vkAllocateMemory / vkFreeMemory are background work (VkContext::note_alloc_call).
 thread_local bool t_background_alloc = false;
@@ -254,6 +270,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // and an instance made without these extensions could never show a picture.
     inst_exts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
     inst_exts.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
+#else
+    inst_exts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+    inst_exts.push_back(VK_KHR_XCB_SURFACE_EXTENSION_NAME);
 #endif
     if (!window) {
         has_headless_ = true;
@@ -326,6 +345,11 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
             return false;
         }
     }
+#else
+    if (window) {
+        window_ = window;
+        if (!create_xcb_surface(instance_, window, &surface_)) return false;
+    }
 #endif
 
     uint32_t qf_count = 0;
@@ -377,8 +401,15 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (!inst_exts.empty() && avail_set.count(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
         dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         // When each present reached the screen (Android's own swapchain offers it for every driver): the
-        // "Display timing" log line and the swapchain's refresh cycle (0.1.182).
+        // "Display timing" log line and the swapchain's refresh cycle (0.1.182). Android only: on Linux gamescope's
+        // WSI layer offers it, and its vkGetPastPresentationTimingGOOGLE dispatches the layer's Wayland queue on the
+        // caller's thread; with it, heap memory was overwritten within 10-80 s of DREDGE (a std::mutex of the GPU
+        // allocator turned invalid, Turnip crashed on the present thread), without it 5 minutes ran clean.
+#ifdef __ANDROID__
         if (avail_set.count(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+#else
+        if (false) {
+#endif
             dev_exts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
             has_display_timing_ = true;
         }
@@ -1533,8 +1564,16 @@ bool VkContext::replace_surface(ANativeWindow* window) {
     return create_swapchain(window, swapchain_extent_.width ? swapchain_extent_.width : 1920,
                             swapchain_extent_.height ? swapchain_extent_.height : 1080);
 #else
-    (void)window;
-    return false;
+    if (!window || instance_ == VK_NULL_HANDLE || device_ == VK_NULL_HANDLE) return false;
+    destroy_swapchain();
+    if (surface_ != VK_NULL_HANDLE) {
+        vkDestroySurfaceKHR(instance_, surface_, nullptr);
+        surface_ = VK_NULL_HANDLE;
+    }
+    window_ = window;
+    if (!create_xcb_surface(instance_, window, &surface_)) return false;
+    return create_swapchain(window, swapchain_extent_.width ? swapchain_extent_.width : 1920,
+                            swapchain_extent_.height ? swapchain_extent_.height : 1080);
 #endif
 }
 

@@ -9,6 +9,9 @@
 
 #ifdef __ANDROID__
 #define VK_USE_PLATFORM_ANDROID_KHR
+#else
+// Linux host (linux/host): an X11 window through xcb, which gamescope's Xwayland composes like any Steam game's.
+#define VK_USE_PLATFORM_XCB_KHR
 #endif
 // Entry points come from a run-time loaded libvulkan (vk_dispatch.hpp), not from -lvulkan.
 #define VK_NO_PROTOTYPES

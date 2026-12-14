@@ -14,6 +14,11 @@
 // Entry points dispatched on the loader, a VkInstance or a VkPhysicalDevice, plus the vkGetDeviceProcAddr resolver
 // itself: they keep the loader's address (dlsym, else vkGetInstanceProcAddr) for the whole run. vkGetDeviceProcAddr
 // must not be asked for them: it returns NULL (and Android's loader logs every such call as an error).
+#ifdef __ANDROID__
+#define MLR_VK_SURFACE_CREATE(X) X(vkCreateAndroidSurfaceKHR)
+#else
+#define MLR_VK_SURFACE_CREATE(X) X(vkCreateXcbSurfaceKHR)
+#endif
 #define MLR_VK_INSTANCE_FUNCTIONS(X)              \
     X(vkGetInstanceProcAddr)                      \
     X(vkCreateInstance)                           \
@@ -32,7 +37,7 @@
     X(vkGetPhysicalDeviceSurfaceFormatsKHR)       \
     X(vkGetPhysicalDeviceSurfacePresentModesKHR)  \
     X(vkGetPhysicalDeviceSurfaceSupportKHR)       \
-    X(vkCreateAndroidSurfaceKHR)                  \
+    MLR_VK_SURFACE_CREATE(X)                      \
     X(vkDestroySurfaceKHR)                        \
     X(vkCreateDevice)                             \
     X(vkGetDeviceProcAddr)

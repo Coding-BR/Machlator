@@ -1475,31 +1475,31 @@ void* d_vthunk_n24(void* self) {
 // bound straight to the NDK's symbols; everything that carries a std::string / std::wstring is written against
 // Apple's layout.
 extern "C" {
-void ndk_codecvt_w_c2() __asm__("_ZNSt6__ndk17codecvtIwc9mbstate_tEC2Em");
-void ndk_codecvt_w_d2() __asm__("_ZNSt6__ndk17codecvtIwc9mbstate_tED2Ev");
-void ndk_cu8w_unshift() __asm__("_ZNKSt6__ndk114__codecvt_utf8IwE10do_unshiftER9mbstate_tPcS4_RS4_");
+void ndk_codecvt_w_c2() __asm__("_ZNSt6__ndk17codecvtIwc" MLR_MBSTATE "EC2Em");
+void ndk_codecvt_w_d2() __asm__("_ZNSt6__ndk17codecvtIwc" MLR_MBSTATE "ED2Ev");
+void ndk_cu8w_unshift() __asm__("_ZNKSt6__ndk114__codecvt_utf8IwE10do_unshiftER" MLR_MBSTATE "PcS4_RS4_");
 void ndk_cu8w_encoding() __asm__("_ZNKSt6__ndk114__codecvt_utf8IwE11do_encodingEv");
 void ndk_cu8w_max_length() __asm__("_ZNKSt6__ndk114__codecvt_utf8IwE13do_max_lengthEv");
 void ndk_cu8w_noconv() __asm__("_ZNKSt6__ndk114__codecvt_utf8IwE16do_always_noconvEv");
-void ndk_cu8w_in() __asm__("_ZNKSt6__ndk114__codecvt_utf8IwE5do_inER9mbstate_tPKcS5_RS5_PwS7_RS7_");
-void ndk_cu8w_out() __asm__("_ZNKSt6__ndk114__codecvt_utf8IwE6do_outER9mbstate_tPKwS5_RS5_PcS7_RS7_");
-void ndk_cu8w_length() __asm__("_ZNKSt6__ndk114__codecvt_utf8IwE9do_lengthER9mbstate_tPKcS5_m");
+void ndk_cu8w_in() __asm__("_ZNKSt6__ndk114__codecvt_utf8IwE5do_inER" MLR_MBSTATE "PKcS5_RS5_PwS7_RS7_");
+void ndk_cu8w_out() __asm__("_ZNKSt6__ndk114__codecvt_utf8IwE6do_outER" MLR_MBSTATE "PKwS5_RS5_PcS7_RS7_");
+void ndk_cu8w_length() __asm__("_ZNKSt6__ndk114__codecvt_utf8IwE9do_lengthER" MLR_MBSTATE "PKcS5_m");
 void ndk_narrow_utf8_32_d1() __asm__("_ZNSt6__ndk116__narrow_to_utf8ILm32EED1Ev");
-extern void* ndk_codecvt_c_id[] __asm__("_ZNSt6__ndk17codecvtIcc9mbstate_tE2idE");
-extern void* ndk_codecvt_w_id[] __asm__("_ZNSt6__ndk17codecvtIwc9mbstate_tE2idE");
+extern void* ndk_codecvt_c_id[] __asm__("_ZNSt6__ndk17codecvtIcc" MLR_MBSTATE "E2idE");
+extern void* ndk_codecvt_w_id[] __asm__("_ZNSt6__ndk17codecvtIwc" MLR_MBSTATE "E2idE");
 extern void* ndk_messages_c_id[] __asm__("_ZNSt6__ndk18messagesIcE2idE");
-extern void* ndk_zti_codecvt_w[] __asm__("_ZTINSt6__ndk17codecvtIwc9mbstate_tEE");
+extern void* ndk_zti_codecvt_w[] __asm__("_ZTINSt6__ndk17codecvtIwc" MLR_MBSTATE "EE");
 extern void* ndk_zti_cu8w[] __asm__("_ZTINSt6__ndk114__codecvt_utf8IwEE");
 extern void* ndk_ztv_narrow_utf8_32[] __asm__("_ZTVNSt6__ndk116__narrow_to_utf8ILm32EEE");
 // More of libc++ that a UE 5 game imports (Palworld, log 20261206_122839): each is the NDK's own function or object under
 // its NDK name. Apple's and the NDK's libc++ agree on what these take: no std::mutex, std::string or long double.
-void ndk_cu8u16w_unshift() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE10do_unshiftER9mbstate_tPcS4_RS4_");
+void ndk_cu8u16w_unshift() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE10do_unshiftER" MLR_MBSTATE "PcS4_RS4_");
 void ndk_cu8u16w_encoding() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE11do_encodingEv");
 void ndk_cu8u16w_max_length() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE13do_max_lengthEv");
 void ndk_cu8u16w_noconv() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE16do_always_noconvEv");
-void ndk_cu8u16w_in() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE5do_inER9mbstate_tPKcS5_RS5_PwS7_RS7_");
-void ndk_cu8u16w_out() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE6do_outER9mbstate_tPKwS5_RS5_PcS7_RS7_");
-void ndk_cu8u16w_length() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE9do_lengthER9mbstate_tPKcS5_m");
+void ndk_cu8u16w_in() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE5do_inER" MLR_MBSTATE "PKcS5_RS5_PwS7_RS7_");
+void ndk_cu8u16w_out() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE6do_outER" MLR_MBSTATE "PKwS5_RS5_PcS7_RS7_");
+void ndk_cu8u16w_length() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE9do_lengthER" MLR_MBSTATE "PKcS5_m");
 extern void* ndk_time_put_c_id[] __asm__("_ZNSt6__ndk18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE");
 void ndk_time_put_c_put() __asm__("_ZNKSt6__ndk18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE3putES4_RNS_8ios_baseEcPK2tmPKcSC_");
 extern void* ndk_ztv_ostream[] __asm__("_ZTVNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEEE");

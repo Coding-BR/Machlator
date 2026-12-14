@@ -61,3 +61,6 @@ venv/
 *.bin
 *.metallib
 *.spv
+
+# Linux build (linux/build.sh)
+linux/out/

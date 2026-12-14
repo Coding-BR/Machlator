@@ -151,12 +151,43 @@ To report a bug, open an [issue](../../issues/new/choose) and attach:
 
 Never attach game files.
 
+## Linux: Steam compatibility tool
+
+The same runtime also builds for arm64 Linux (glibc), where Steam starts it as a compatibility tool: choose
+**Machlator (macOS arm64)** under a game's **Properties → Compatibility**, and Steam downloads the game's macOS depot
+and runs it through Machlator from the Play button, like a native game. The workflow builds it as
+`machlator-linux-arm64.tar.gz`; extract it into Steam's `compatibilitytools.d` and restart Steam.
+
+- Needs an arm64 Linux with glibc 2.38 or newer, an **Adreno 7xx or 8xx** with Mesa Turnip, X11 or Xwayland
+  (`libxcb`), and `libpulse` (PulseAudio or PipeWire's pulse server). Used when present: SDL2 for controllers,
+  `libxcb-xinput` for touch (a finger is the mouse, as in the APK), FFmpeg 8 (`libavformat62`, `libavcodec62`,
+  `libswresample6`) for movies, which are skipped without it.
+- The game's Steam API reaches the running Steam client through its native arm64 library (`linuxarm64/steamclient.so`).
+- Saves: Steam's Linux client cannot sync a Mac game's Auto-Cloud files when it runs through a tool, so the runtime keeps
+  the game's Mac home (saves, preferences) in the game's Steam Cloud itself, as one file (`machlator-home.mlrcloud`):
+  it is taken from the cloud before the game starts and kept there when it ends, so every device that runs the game
+  this way has the same saves, deletions included. A damaged cloud copy is found before anything is written and the
+  home stays as it is. On a game first played through Proton, the Windows build's saves that Steam holds go
+  into the Mac home once (Unity games keep the same files on both).
+- `MACHLATOR_GAME_MEMORY_MB=<MiB> %command%` in a game's launch options is the APK's "Memory for the game": what the
+  game is told it has (Cyberpunk 2077's profile sizes its texture and ray tracing budgets from it).
+- Cyberpunk 2077 from Steam (2.51) reaches its menus and character creation on an Adreno 830 with 8 GB; entering the
+  world needs more memory than such a device has beside Steam (about 3 GB of GPU memory and 3.5 GB for the process).
+- Tested with DREDGE on an Adreno 830 under gamescope: picture, sound, keyboard, controller, touch, its movies, and its
+  saves through Steam Cloud (the Windows save loads in the Mac build). The log of the last start is in the game's
+  `compatdata/<appid>/machlator/logs`.
+
 ## Building
 
 The APK is built with `python tools/build_apk.py` (or `build.bat` / `build.sh`). It needs Python 3.9+; the JDK, the
 Kotlin compiler and the Android SDK / NDK are found on the machine or downloaded into `.deps/`. Every build increases
 `versionCode` / `versionName`. The result is `work/Machlator.apk`; `--ludashi` and `--pubg` also build the two variants
 under other package names.
+
+The Linux tool is built in Docker with `linux/build.sh --package` (the image in `linux/docker` cross-compiles and
+carries libc++ in the NDK's namespace, which the runtime binds to). The result is `linux/out/machlator-linux-arm64.tar.gz`.
+The workflow `.github/workflows/linux-steam-tool.yml` builds it for every pull request and push to main and keeps it
+as the workflow artifact `machlator-linux-arm64`.
 
 ## Credits
 

@@ -179,6 +179,9 @@ void set_store_args(std::vector<std::string> args);
 // request file (<log folder>/machlator_relaunch) when the game process ends after the game asked for another app.
 // nullptr = none.
 void set_relaunch_sink(void (*sink)(const char* request_file));
+// Called when the game ends the process (exit() and the ways that lead to it), before the runtime's own end: the Linux
+// host keeps the game's home in Steam Cloud from here. Not called when run_game returns; the host handles that itself.
+void set_game_end_hook(void (*hook)());
 
 // What the bundle's launch script (launcher.sh / Launch.sh) asks for, read by the launcher as data (never run): its
 // arguments (before the store's), environment variables and working folder ("" = the game root). Next start only.
