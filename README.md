@@ -159,10 +159,13 @@ and runs it through Machlator from the Play button, like a native game. Each rel
 `machlator-linux-arm64.tar.gz`; extract it into Steam's `compatibilitytools.d` and restart Steam.
 
 - Needs an arm64 Linux with glibc 2.38 or newer, an **Adreno 7xx or 8xx** with Mesa Turnip, X11 or Xwayland
-  (`libxcb`), and `libpulse` (PulseAudio or PipeWire's pulse server). SDL2, if present, is used for controllers.
+  (`libxcb`), and `libpulse` (PulseAudio or PipeWire's pulse server). Used when present: SDL2 for controllers,
+  `libxcb-xinput` for touch (a finger is the mouse, as in the APK), FFmpeg 8 (`libavformat62`, `libavcodec62`,
+  `libswresample6`) for movies, which are skipped without it.
 - The game's Steam API reaches the running Steam client through its native arm64 library (`linuxarm64/steamclient.so`).
-- Tested with DREDGE on an Adreno 830 under gamescope's Xwayland. Not done yet: touch input, movies (they are skipped)
-  and Steam Cloud paths of Mac saves. The log of the last start is in the game's `compatdata/<appid>/machlator/logs`.
+- Tested with DREDGE on an Adreno 830 under gamescope: picture, sound, keyboard, controller, touch and its movies.
+  Steam Cloud does not sync a Mac game run this way: Steam's Linux client resolves only Linux rules and the Windows
+  rules of Windows tools. The log of the last start is in the game's `compatdata/<appid>/machlator/logs`.
 
 ## Building
 
