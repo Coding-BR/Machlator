@@ -2493,13 +2493,18 @@ void register_darwin_symbols(
     reg("_iconv", &darwin_iconv);
     reg("_iconv_close", &darwin_iconv_close);
     reg("_iconvctl", &darwin_iconvctl);  // Civilization VI 1.4.6 (unresolved until 0.2.89)
-    if (void* z = ::dlopen("libz.so", RTLD_NOW | RTLD_LOCAL)) {
+#ifdef __ANDROID__
+    constexpr const char* kZlib = "libz.so";
+#else
+    constexpr const char* kZlib = "libz.so.1";  // Linux systems ship the bare libz.so only with zlib's -dev package
+#endif
+    if (void* z = ::dlopen(kZlib, RTLD_NOW | RTLD_LOCAL)) {
         for (const char* name : kZlibFunctions) {
             if (void* fn = ::dlsym(z, name)) reg((std::string("_") + name).c_str(), fn);
-            else MLR_LOGW(kTag, "zlib: Android's libz.so has no %s", name);
+            else MLR_LOGW(kTag, "zlib: %s has no %s", kZlib, name);
         }
     } else {
-        MLR_LOGE(kTag, "zlib: Android's libz.so is not loadable (%s): the game's compression calls stay unresolved", ::dlerror());
+        MLR_LOGE(kTag, "zlib: %s is not loadable (%s): the game's compression calls stay unresolved", kZlib, ::dlerror());
     }
     // Math: the same IEEE functions and ABI.
     reg("_acoshf", static_cast<float (*)(float)>(&::acoshf));
