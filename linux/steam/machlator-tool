@@ -26,9 +26,6 @@ esac
 # pipeline creation into a jump through an invalid pointer (SIGBUS in libVkLayer_steam_fossilize.so, DREDGE on
 # Adreno 830), and the runtime keeps a pipeline cache of its own.
 export DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1
-# gamescope's WSI layer: presents from the runtime's present thread crashed inside Turnip through it (DREDGE on Adreno
-# 830, after 9 s and 56 s); without it the X11 swapchain goes through Xwayland and ran 10 000+ frames clean.
-export ENABLE_GAMESCOPE_WSI=0
 
 app=${SteamAppId:-${SteamGameId:-0}}
 data=${STEAM_COMPAT_DATA_PATH:-${XDG_DATA_HOME:-$HOME/.local/share}/machlator/$app}/machlator

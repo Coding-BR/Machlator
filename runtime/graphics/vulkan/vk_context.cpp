@@ -401,8 +401,15 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (!inst_exts.empty() && avail_set.count(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
         dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         // When each present reached the screen (Android's own swapchain offers it for every driver): the
-        // "Display timing" log line and the swapchain's refresh cycle (0.1.182).
+        // "Display timing" log line and the swapchain's refresh cycle (0.1.182). Android only: on Linux gamescope's
+        // WSI layer offers it, and its vkGetPastPresentationTimingGOOGLE dispatches the layer's Wayland queue on the
+        // caller's thread; with it, heap memory was overwritten within 10-80 s of DREDGE (a std::mutex of the GPU
+        // allocator turned invalid, Turnip crashed on the present thread), without it 5 minutes ran clean.
+#ifdef __ANDROID__
         if (avail_set.count(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+#else
+        if (false) {
+#endif
             dev_exts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
             has_display_timing_ = true;
         }
