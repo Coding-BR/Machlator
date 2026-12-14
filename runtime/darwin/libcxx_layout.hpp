@@ -7,6 +7,14 @@
 #include <cstdint>
 #include <cstring>
 
+// The host C library's mbstate_t as it appears in a mangled name: Bionic names the struct itself, glibc names it
+// through the typedef of an anonymous struct, __mbstate_t.
+#ifdef __ANDROID__
+#define MLR_MBSTATE "9mbstate_t"
+#else
+#define MLR_MBSTATE "11__mbstate_t"
+#endif
+
 namespace machlator::loader {
 class SymbolResolver;
 }

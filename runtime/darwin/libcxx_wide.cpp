@@ -390,7 +390,7 @@ extern void* ndk_vt_numpunct_byname_w[] __asm__("_ZTVNSt6__ndk115numpunct_byname
 // the end of the stream, and \d, \w, \s and [[:alpha:]] of std::regex matched nothing.
 struct MaskPair {
     uint32_t darwin;
-    unsigned long host;
+    std::ctype_base::mask host;
 };
 constexpr MaskPair kMasks[] = {
     {0x00000100u, std::ctype_base::alpha}, {0x00000200u, std::ctype_base::cntrl},
@@ -398,14 +398,18 @@ constexpr MaskPair kMasks[] = {
     {0x00002000u, std::ctype_base::punct}, {0x00004000u, std::ctype_base::space},
     {0x00008000u, std::ctype_base::upper}, {0x00010000u, std::ctype_base::xdigit},
     {0x00020000u, std::ctype_base::blank}, {0x00040000u, std::ctype_base::print},
+#ifdef __ANDROID__
     {0x00000080u, 0x8000ul},  // regex_traits::__regex_word, the "_" of \w
+#else
+    {0x00000080u, std::ctype_base::__regex_word},
+#endif
 };
-unsigned long mask_to_host(uint32_t m) {
-    unsigned long out = 0;
+std::ctype_base::mask mask_to_host(uint32_t m) {
+    std::ctype_base::mask out = 0;
     for (const MaskPair& p : kMasks) if (m & p.darwin) out |= p.host;
     return out;
 }
-uint32_t mask_to_darwin(unsigned long m) {
+uint32_t mask_to_darwin(std::ctype_base::mask m) {
     uint32_t out = 0;
     for (const MaskPair& p : kMasks) if (m & p.host) out |= p.darwin;
     return out;
@@ -446,7 +450,7 @@ struct CtypeWideView : FacetHead {
     virtual int do_is(uint32_t m, wchar_t c) const { return host->is(mask_to_host(m), c) ? 1 : 0; }
     virtual const wchar_t* do_is(const wchar_t* lo, const wchar_t* hi, uint32_t* vec) const {
         for (; lo != hi; ++lo, ++vec) {
-            unsigned long m = 0;
+            std::ctype_base::mask m = 0;
             host->is(lo, lo + 1, &m);
             *vec = mask_to_darwin(m);
         }

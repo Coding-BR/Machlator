@@ -1474,13 +1474,6 @@ void* d_vthunk_n24(void* self) {
 // Objects whose layout is the same in Apple's and the NDK's libc++ (facets, exception classes, exception_ptr) are
 // bound straight to the NDK's symbols; everything that carries a std::string / std::wstring is written against
 // Apple's layout.
-// The host C library's mbstate_t as it appears in a mangled name: Bionic names the struct itself, glibc names it
-// through the typedef of an anonymous struct, __mbstate_t.
-#ifdef __ANDROID__
-#define MLR_MBSTATE "9mbstate_t"
-#else
-#define MLR_MBSTATE "11__mbstate_t"
-#endif
 extern "C" {
 void ndk_codecvt_w_c2() __asm__("_ZNSt6__ndk17codecvtIwc" MLR_MBSTATE "EC2Em");
 void ndk_codecvt_w_d2() __asm__("_ZNSt6__ndk17codecvtIwc" MLR_MBSTATE "ED2Ev");
