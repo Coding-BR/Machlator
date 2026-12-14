@@ -13,8 +13,9 @@ RUN ln -sf /usr/bin/clang-18 /usr/local/bin/clang && ln -sf /usr/bin/clang++-18 
     ln -sf /usr/bin/llvm-ranlib-18 /usr/local/bin/llvm-ranlib && ln -sf /usr/bin/llvm-strip-18 /usr/local/bin/llvm-strip && \
     ln -sf /usr/bin/llvm-nm-18 /usr/local/bin/llvm-nm && ln -sf /usr/bin/llvm-readelf-18 /usr/local/bin/llvm-readelf
 # libc++ in the NDK's namespace (std::__ndk1): runtime/darwin/libcxx_bridge.cpp binds to it by mangled name.
-RUN curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/llvm-project-18.1.8.src.tar.xz \
-      | tar -xJ -C /tmp && \
+RUN curl -fsSL -o /tmp/llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/llvm-project-18.1.8.src.tar.xz && \
+    echo '0b58557a6d32ceee97c8d533a59b9212d87e0fc4d2833924eb6c611247db2f2a  /tmp/llvm.tar.xz' | sha256sum -c && \
+    tar -xJf /tmp/llvm.tar.xz -C /tmp && rm /tmp/llvm.tar.xz && \
     cmake -G Ninja -S /tmp/llvm-project-18.1.8.src/runtimes -B /tmp/rt \
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/ndkcxx \
       -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
