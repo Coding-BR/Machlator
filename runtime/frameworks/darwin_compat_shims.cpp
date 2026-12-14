@@ -49,6 +49,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "../core/controller_use.hpp"
 #include "../core/logger.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/guest_pthread.hpp"
@@ -3605,6 +3606,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("Foundation", "_NSClassFromString", +[](void* name) -> void* {
         if (!name) return nullptr;
         const std::string n = cf_string_utf8(name);
+        note_controller_api(n);
         objc::ObjcClass* cls = objc::lookup_class(n.c_str());
         if (!cls) {
             static std::mutex s_mtx;
@@ -3794,7 +3796,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg_str_named("CoreGraphics", "_kCGColorSpaceGenericGrayGamma2_2");
     reg_str_named("CoreGraphics", "_kCGColorSpaceSRGB");
     reg_str_named("ImageIO", "_kCGImageDestinationLossyCompressionQuality");
-    reg("CoreGraphics", "_CGEventSourceKeyState", +[](int32_t, uint16_t) -> uint8_t { return 0; });  // no key is held
+    reg("CoreGraphics", "_CGEventSourceKeyState", +[](int32_t, uint16_t key) -> uint8_t { return key_held(key) ? 1 : 0; });
     reg("CoreGraphics", "_CGBitmapContextCreate", +[](void*, size_t w, size_t h, size_t, size_t, void*, uint32_t) -> void* {
         UE4_ONCE("CGBitmapContextCreate", "bitmap contexts are not available: NULL");
         (void)w; (void)h;

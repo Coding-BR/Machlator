@@ -190,7 +190,8 @@ int64_t mono_ns() {
 // each other thread and adds the busiest ones: those that used at least kAutoShare of a core since the previous scan
 // (half of it to stay in, so a thread near the line does not come and go every scan), kAutoMax at most. Left out:
 // the runtime's own threads (mlr-*: compilers, audio, the allocator, logging are not frame work, and the committing
-// thread is in the list anyway) and ART's housekeeping threads.
+// thread is in the list anyway), ART's housekeeping threads, and threads of the game that only compile pipelines (Path
+// of Exile's two were the "busiest" of every frame: 32.5 ms of a 33.3 ms target, and the clocks stayed high at 30 fps).
 constexpr double kAutoShare = 0.10;
 constexpr size_t kAutoMax = 8;
 constexpr const char* kAutoSkip[] = {"mlr-", "binder:", "HwBinder", "Jit thread", "HeapTaskDaemon", "Signal Catcher",
@@ -244,7 +245,8 @@ std::vector<int32_t> scan_threads(int32_t self, uint32_t* workers, uint32_t* gam
             } else if (n.rfind("GameThread", 0) == 0) {
                 ++*game_threads;
                 out.push_back(tid);
-            } else if (auto_state && tid != self && tid != getpid() && !n.empty() && !auto_skipped(n)) {
+            } else if (auto_state && tid != self && tid != getpid() && !n.empty() && !auto_skipped(n) &&
+                       !machlator::darwin::placement::is_compile_thread(tid)) {
                 // (getpid(): the app's main thread, Android's UI looper, not the game's.)
                 int64_t cpu = 0;
                 if (!read_cpu_ns(thread_cpu_clock(tid), &cpu)) continue;
@@ -713,9 +715,15 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period
         // target the report said "in time" and the clocks stayed low (Death Must Die: target 25-29 ms, reported
         // 11.6 ms, main thread at 1.9 GHz). While the thread placement raises the clock, the target is the tick and
         // the report is the time the frame took; the placement ends this again when it does not shorten the frames.
+        // Under a frame limit a frame in time counts without the runtime's waits: with them a game that has its frames
+        // ready after half the time was reported as just in time, and the system kept the clock where it was. Each step
+        // the placement goes down takes the report nearer to the CPU time alone.
         if (machlator::darwin::placement::boosting() && machlator::darwin::placement::target_ns() > 0) {
             target = std::clamp<int64_t>(machlator::darwin::placement::target_ns(), kMinTargetNs, kMaxTargetNs);
-            actual = std::max(actual, std::min(period, 3 * target));  // one hitch must not look like a slow game
+            const bool held = paced_period_ns > 0 && period <= target + target / 32;
+            const int64_t own = std::min(held ? period - std::min(wait, period) : period, 3 * target);  // one hitch is no slow game
+            const int64_t level = machlator::darwin::placement::boost_level();
+            if (own > actual) actual += (own - actual) * level / machlator::darwin::placement::BoostController::kFull;
             ++g_win.boosted;
         }
     }

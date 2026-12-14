@@ -17,7 +17,8 @@
 //
 // The pad appears when the player first uses it (a hot-plug, as GCControllerDidConnectNotification is posted then),
 // only when the game has a HID manager looking for game pads, and not when the game already reads the pad through
-// GameController (UE4, Cyberpunk, Control: they would get every press twice). Callbacks run on the run loops the game
+// GameController (UE4, Cyberpunk, Control: they would get every press twice). An engine module can have it shown from the
+// start, for a library that reads controllers here and nowhere else (set_hid_game_hooks). Callbacks run on the run loops the game
 // scheduled the manager / device / queue on (version-0 run loop sources of darwin_compat_shims), as IOKit does;
 // IOHIDDeviceGetValue and the queues work from any thread.
 
@@ -269,6 +270,17 @@ bool g_attached = false;
 std::vector<ManagerObj*> g_managers;  // alive ones (unretained; removed by their dtor)
 std::vector<QueueObj*> g_queues;
 std::atomic<bool> g_gc_skip_logged{false};
+std::atomic<bool> g_pad_present{false};  // set_gamepad_present
+std::atomic<bool (*)(const void*)> g_pad_from_start{nullptr};
+std::atomic<void (*)(const void*)> g_values_taken{nullptr};
+// For the log: what became of the values since the last line about it. Under g_mtx.
+struct ValueCounts {
+    uint32_t queued = 0, taken = 0, lost = 0, to_callbacks = 0;
+    int64_t line_ns = 0;
+} g_counts;
+int64_t steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // --- The device's description -----------------------------------------------------------------------------------
 // Report bit 16 on: the XInput wButtons word, then LT, RT, LX, LY, RX, RY.
@@ -558,7 +570,9 @@ void queue_perform(void* info) {
         cb = q->cb;
         ctx = q->cb_ctx;
     }
-    if (cb) cb(ctx, kIOReturnSuccess, q);
+    if (!cb) return;
+    cb(ctx, kIOReturnSuccess, q);
+    if (auto* hook = g_values_taken.load(std::memory_order_acquire)) hook(reinterpret_cast<const void*>(cb));
 }
 
 template <typename T>
@@ -567,6 +581,7 @@ void push_capped(std::deque<T>& dq, T item, size_t cap) {
         while (dq.size() >= cap) {
             release(dq.front());
             dq.pop_front();
+            ++g_counts.lost;
         }
     } else {
         while (dq.size() >= cap) dq.pop_front();
@@ -639,12 +654,15 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
             e->value_obj_old = e->value_obj;
             e->value_obj = new_value(e, nv[i], ts);
             for (ManagerObj* m : g_managers) {
-                if (m->value_cb && m->announced && m->open) push_capped(m->values, new_value(e, nv[i], ts), kPendingCap);
+                if (!m->value_cb || !m->announced || !m->open) continue;
+                push_capped(m->values, new_value(e, nv[i], ts), kPendingCap);
+                ++g_counts.to_callbacks;
             }
             if (d->value_cb) push_capped(d->values, new_value(e, nv[i], ts), kPendingCap);
             for (QueueObj* q : g_queues) {
                 if (!q->started || std::find(q->elements.begin(), q->elements.end(), e) == q->elements.end()) continue;
                 push_capped(q->values, new_value(e, nv[i], ts), static_cast<size_t>(std::max<long>(q->depth, 1)));
+                ++g_counts.queued;
                 to_signal.push_back(&q->sched);
             }
         }
@@ -655,6 +673,17 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
             }
             if (d->report_cb || d->report_ts_cb) push_capped(d->reports, d->report, kPendingCap);
             if (d->value_cb || d->report_cb || d->report_ts_cb) to_signal.push_back(&d->sched);
+        }
+        // Every half minute of use, and first after five seconds of it: does the game take what it is offered?
+        if (changed) {
+            const int64_t now = steady_ns();
+            if (g_counts.line_ns == 0) g_counts.line_ns = now + 5'000'000'000LL;
+            if (now >= g_counts.line_ns) {
+                MLR_LOGI(kTag, "Virtual pad so far: %u values put into %zu queue(s) of the game, %u of them taken by it, %u "
+                         "pushed out by newer ones; %u to value callbacks", g_counts.queued, g_queues.size(), g_counts.taken,
+                         g_counts.lost, g_counts.to_callbacks);
+                g_counts.line_ns = now + 30'000'000'000LL;
+            }
         }
         // Signalled under the lock: the Scheduled entries live in objects the lock keeps in their tables.
         for (const Scheduled* s : to_signal) signal_sched(*s);
@@ -780,8 +809,20 @@ void manager_unschedule(void* mp, void* rl, void* mode) {
 int32_t manager_open(void* mp, uint32_t) {
     ManagerObj* m = as_manager(mp);
     if (!m) return kIOReturnBadArgument;
+    auto* from_start = g_pad_from_start.load(std::memory_order_acquire);
+    const bool now = from_start && g_pad_present.load(std::memory_order_acquire) && !gc_gamepad_read_by_game() &&
+                     from_start(__builtin_return_address(0));
     std::lock_guard lock(g_mtx);
     m->open = true;
+    if (now && !g_attached && manager_wants_pads(m)) {
+        device_locked();
+        g_attached = true;
+        MLR_LOGI(kTag, "Virtual pad attached as a HID game pad from the start: %s (VID 0x%04X PID 0x%04X), %zu manager(s)",
+                 kProductName, kVendorId, kProductId, g_managers.size());
+        for (ManagerObj* other : g_managers) {
+            if (other != m) kick_manager_locked(other);
+        }
+    }
     kick_manager_locked(m);
     return kIOReturnSuccess;
 }
@@ -1152,6 +1193,10 @@ void* queue_copy_next_timeout(void* qp, double timeout) {
     if (q->values.empty()) return nullptr;
     ValueObj* v = q->values.front();
     q->values.pop_front();
+    if (++g_counts.taken <= 24) {
+        MLR_LOGI(kTag, "Taken by the game from queue %p: %s %u = %lld", q, v->element->type == kTypeButton ? "button" : "axis usage",
+                 v->element->usage, static_cast<long long>(v->value));
+    }
     return v;  // +1 (Copy rule)
 }
 void* queue_copy_next(void* qp) { return queue_copy_next_timeout(qp, 0.0); }
@@ -1228,6 +1273,12 @@ bool set_contains(const void* s, const void* v) {
 const void* set_get_value(const void* s, const void* v) { return set_contains(s, v) ? v : nullptr; }
 
 }  // namespace
+
+void set_gamepad_present(bool present) { g_pad_present.store(present, std::memory_order_release); }
+void set_hid_game_hooks(bool (*pad_from_start)(const void*), void (*values_taken)(const void*)) {
+    g_pad_from_start.store(pad_from_start, std::memory_order_release);
+    g_values_taken.store(values_taken, std::memory_order_release);
+}
 
 void* hid_service_properties() {
     std::lock_guard lock(g_mtx);
@@ -1388,6 +1439,18 @@ void register_iokit_hid(loader::SymbolResolver& resolver) {
     reg(io, "_IOHIDQueueGetDepth", &queue_depth);
     reg(io, "_IOHIDQueueSetDepth", &queue_set_depth);
     reg(io, "_IOHIDQueueGetDevice", &queue_device);
+
+    // ForceFeedback.framework: no driver of this pad offers it (the rumble goes another way, above), which is what a Mac
+    // says for a controller without such a driver. Rewired asks of every controller; without the functions each one cost
+    // it an exception (The Long Dark, log 2026-12-13).
+    constexpr int32_t kFFErrNoInterface = static_cast<int32_t>(0x80000004);
+    const char* ff = "ForceFeedback";
+    reg(ff, "_FFIsForceFeedback", +[](uint32_t) -> int32_t { return kFFErrNoInterface; });
+    reg(ff, "_FFCreateDevice", +[](uint32_t, void** out) -> int32_t {
+        if (out) *out = nullptr;
+        return kFFErrNoInterface;
+    });
+    reg(ff, "_FFReleaseDevice", +[](void*) -> int32_t { return kFFErrNoInterface; });
 }
 
 }  // namespace machlator::frameworks

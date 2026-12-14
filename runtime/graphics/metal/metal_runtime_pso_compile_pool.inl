@@ -130,7 +130,9 @@ void gfx_build_discard(VkPipeline p) {
 
 PsoPool g_pso_pool{PsoPool::Hooks{&gfx_build_compile, &gfx_build_published, &gfx_build_discard, &pso_pool_start}};
 // Is a pipeline being built that the game has asked for?
-bool pso_pool_busy() { return g_pso_pool.busy() || g_cs_game_waits.load(std::memory_order_relaxed) > 0; }
+bool pso_pool_busy() {
+    return g_pso_pool.busy() || g_cs_game_waits.load(std::memory_order_relaxed) > 0 || mvk::late::busy();
+}
 
 // newRenderPipelineState with background builds on.
 void pso_create_in_background(MlrMTLRenderPipelineState* pso, GfxBuild&& b) {

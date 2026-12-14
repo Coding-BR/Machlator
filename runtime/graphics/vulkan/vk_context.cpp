@@ -20,6 +20,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 
 #include "../../core/device_info.hpp"
@@ -260,6 +261,95 @@ bool VkContext::create_instance(const std::vector<const char*>& requested_exts, 
     install_validation_messenger();
     return true;
 }
+
+namespace {
+
+// The device of a game that calls Vulkan itself (VkContext::set_game_vulkan). Such a game was written against
+// MoltenVK on an Apple GPU: it gets the features and extensions MoltenVK offers there, as far as this driver has them.
+// The runtime's own choices (`core`, en11 .. en13, dev_exts) are only added to.
+void widen_for_game_vulkan(const VkPhysicalDeviceFeatures& have, const VkPhysicalDeviceVulkan11Features& have11,
+                           const VkPhysicalDeviceVulkan12Features& have12, const VkPhysicalDeviceVulkan13Features& have13,
+                           const std::unordered_set<std::string>& offered, VkPhysicalDeviceFeatures& core,
+                           VkPhysicalDeviceVulkan11Features& en11, VkPhysicalDeviceVulkan12Features& en12,
+                           VkPhysicalDeviceVulkan13Features& en13, std::vector<const char*>& exts) {
+    static constexpr VkBool32 VkPhysicalDeviceFeatures::* kCore[] = {
+        &VkPhysicalDeviceFeatures::sampleRateShading,
+        &VkPhysicalDeviceFeatures::largePoints,
+        &VkPhysicalDeviceFeatures::alphaToOne,
+        &VkPhysicalDeviceFeatures::multiViewport,
+        &VkPhysicalDeviceFeatures::inheritedQueries,
+        &VkPhysicalDeviceFeatures::textureCompressionETC2,
+        &VkPhysicalDeviceFeatures::textureCompressionASTC_LDR,
+        &VkPhysicalDeviceFeatures::shaderTessellationAndGeometryPointSize,
+        &VkPhysicalDeviceFeatures::shaderUniformBufferArrayDynamicIndexing,
+        &VkPhysicalDeviceFeatures::shaderSampledImageArrayDynamicIndexing,
+        &VkPhysicalDeviceFeatures::shaderStorageBufferArrayDynamicIndexing,
+        &VkPhysicalDeviceFeatures::shaderStorageImageArrayDynamicIndexing,
+        &VkPhysicalDeviceFeatures::shaderResourceMinLod,
+    };
+    for (auto f : kCore) core.*f = have.*f;
+    // Everything of 1.1 - 1.3 but capture / replay, protected memory and several devices (each costs something, no game
+    // asks MoltenVK for them). robustImageAccess and subgroupSizeControl: subgroupSizeControl is on where offered, the
+    // image one stays what the runtime chose.
+    const VkBool32 robust_image = en13.robustImageAccess;
+    en11 = have11;
+    en11.protectedMemory = VK_FALSE;
+    en12 = have12;
+    en12.bufferDeviceAddressCaptureReplay = VK_FALSE;
+    en12.bufferDeviceAddressMultiDevice = VK_FALSE;
+    void* const next13 = en13.pNext;
+    en13 = have13;
+    en13.robustImageAccess = robust_image;
+    en13.pNext = next13;
+    en12.pNext = &en13;
+
+    // Extensions that need no feature structure of their own, or whose features are in the 1.1 - 1.3 structures above.
+    static constexpr const char* kExts[] = {
+        "VK_KHR_16bit_storage", "VK_KHR_8bit_storage", "VK_KHR_bind_memory2", "VK_KHR_buffer_device_address",
+        "VK_KHR_calibrated_timestamps", "VK_KHR_copy_commands2", "VK_KHR_create_renderpass2",
+        "VK_KHR_dedicated_allocation", "VK_KHR_depth_stencil_resolve", "VK_KHR_descriptor_update_template",
+        "VK_KHR_device_group", "VK_KHR_draw_indirect_count", "VK_KHR_driver_properties", "VK_KHR_dynamic_rendering",
+        "VK_KHR_external_fence", "VK_KHR_external_memory", "VK_KHR_external_semaphore", "VK_KHR_format_feature_flags2",
+        "VK_KHR_get_memory_requirements2", "VK_KHR_image_format_list", "VK_KHR_imageless_framebuffer",
+        "VK_KHR_incremental_present", "VK_KHR_maintenance1", "VK_KHR_maintenance2", "VK_KHR_maintenance3",
+        "VK_KHR_maintenance4", "VK_KHR_multiview", "VK_KHR_push_descriptor", "VK_KHR_relaxed_block_layout",
+        "VK_KHR_sampler_mirror_clamp_to_edge", "VK_KHR_sampler_ycbcr_conversion",
+        "VK_KHR_separate_depth_stencil_layouts", "VK_KHR_shader_draw_parameters", "VK_KHR_shader_float16_int8",
+        "VK_KHR_shader_float_controls", "VK_KHR_shader_integer_dot_product", "VK_KHR_shader_non_semantic_info",
+        "VK_KHR_shader_subgroup_extended_types", "VK_KHR_spirv_1_4", "VK_KHR_storage_buffer_storage_class",
+        "VK_KHR_swapchain_mutable_format", "VK_KHR_synchronization2", "VK_KHR_timeline_semaphore",
+        "VK_KHR_uniform_buffer_standard_layout", "VK_KHR_variable_pointers", "VK_KHR_vulkan_memory_model",
+        "VK_EXT_calibrated_timestamps", "VK_EXT_descriptor_indexing", "VK_EXT_host_query_reset",
+        "VK_EXT_inline_uniform_block", "VK_EXT_memory_budget", "VK_EXT_pipeline_creation_cache_control",
+        "VK_EXT_pipeline_creation_feedback", "VK_EXT_post_depth_coverage", "VK_EXT_private_data",
+        "VK_EXT_sampler_filter_minmax", "VK_EXT_separate_stencil_usage", "VK_EXT_shader_demote_to_helper_invocation",
+        "VK_EXT_shader_stencil_export", "VK_EXT_shader_subgroup_ballot", "VK_EXT_shader_subgroup_vote",
+        "VK_EXT_shader_viewport_index_layer", "VK_EXT_subgroup_size_control", "VK_EXT_texture_compression_astc_hdr",
+        "VK_EXT_tooling_info", "VK_GOOGLE_decorate_string", "VK_GOOGLE_hlsl_functionality1", "VK_GOOGLE_user_type",
+    };
+    // An extension with its feature in the 1.1 / 1.2 structure may be enabled only together with that feature.
+    const bool swapchain = std::any_of(exts.begin(), exts.end(), [](const char* x) { return std::strcmp(x, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0; });
+    auto refused = [&](const std::string_view n) {
+        return ((n == "VK_KHR_incremental_present" || n == "VK_KHR_swapchain_mutable_format") && !swapchain) ||
+               (n == "VK_KHR_draw_indirect_count" && !en12.drawIndirectCount) ||
+               (n == "VK_KHR_sampler_mirror_clamp_to_edge" && !en12.samplerMirrorClampToEdge) ||
+               (n == "VK_EXT_descriptor_indexing" && !en12.descriptorIndexing) ||
+               (n == "VK_EXT_sampler_filter_minmax" && !en12.samplerFilterMinmax) ||
+               (n == "VK_EXT_shader_viewport_index_layer" &&
+                (!en12.shaderOutputLayer || !en12.shaderOutputViewportIndex)) ||
+               (n == "VK_KHR_shader_draw_parameters" && !en11.shaderDrawParameters);
+    };
+    const size_t before = exts.size();
+    for (const char* e : kExts) {
+        if (!offered.count(e) || refused(e)) continue;
+        if (std::any_of(exts.begin(), exts.end(), [e](const char* x) { return std::strcmp(x, e) == 0; })) continue;
+        exts.push_back(e);
+    }
+    MLR_LOGI(kTag, "Device for a game that calls Vulkan itself: %zu more extensions, all Vulkan 1.1 - 1.3 features the "
+             "driver has (textureCompressionBC=%u)", exts.size() - before, core.textureCompressionBC);
+}
+
+}  // namespace
 
 bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, const VkDriverConfig* driver) {
     if (device_ != VK_NULL_HANDLE) return true;
@@ -965,6 +1055,11 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (!vk11.shaderDrawParameters) {
         MLR_LOGE(kTag, "shaderDrawParameters unsupported: vertex shaders reading [[base_vertex]] / [[base_instance]] will fail");
     }
+    if (game_vulkan_) {
+        // Before the chain is linked: the 1.1 / 1.2 / 1.3 structures are replaced whole, their links put back below.
+        widen_for_game_vulkan(feat2.features, vk11, vk12, vk13, avail_set, enable_feat2.features, en11, en12, en13,
+                              dev_exts);
+    }
     en11.pNext = &en12;
     enable_feat2.pNext = &en11;
 
@@ -990,6 +1085,14 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // One device per process (the game's), so the global pointers may belong to it.
     load_vulkan_device_functions(device_);
     vkGetDeviceQueue(device_, graphics_qf_, 0, &graphics_queue_);
+    if (game_vulkan_) {
+        game_vulkan_info_.core = enable_feat2.features;
+        game_vulkan_info_.v11 = en11;
+        game_vulkan_info_.v12 = en12;
+        game_vulkan_info_.v13 = en13;
+        game_vulkan_info_.v11.pNext = game_vulkan_info_.v12.pNext = game_vulkan_info_.v13.pNext = nullptr;
+        game_vulkan_info_.extensions.assign(dev_exts.begin(), dev_exts.end());
+    }
     // ARM Mali: GPU load and clock from the GPU's hardware counters into the log (sysfs is closed on MediaTek phones).
     if (props.vendorID == 0x13B5) mali::start();
     if (has_display_timing_) {

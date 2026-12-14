@@ -53,6 +53,9 @@
 #include "../../frameworks/frameworks_core.hpp"
 #include "../../frameworks/vsync_pacer.hpp"
 #include "../framegen/lsfg_host.hpp"
+#include "../mvk/late_pipelines.hpp"
+#include "../mvk/mvk_direct.hpp"
+#include "../mvk/pipeline_book.hpp"
 #include "../nn/nn_vk.hpp"
 #include "../../vfs/net_vfs.hpp"
 #include "../vulkan/perf_hint.hpp"
@@ -194,7 +197,20 @@ vk::VkContext* g_vk = nullptr;
 // presentDrawable:, commit and present pacing: metal_runtime_submit_commit.inl
 #include "metal_runtime_submit_commit.inl"
 
+// Surface, swapchain and present of a game that calls Vulkan itself: metal_runtime_vk_direct.inl
+#include "metal_runtime_vk_direct.inl"
+
 }  // namespace
+
+PFN_vkVoidFunction vk_direct_function(std::string_view name) { return vk_direct::function(name); }
+void note_direct_pipelines(uint32_t n, int64_t ns) {
+    g_pipelines_created.fetch_add(n, std::memory_order_relaxed);
+    (ns < kHudCachedNs * n ? g_hud_done_cached : g_hud_done_compiled).fetch_add(n, std::memory_order_relaxed);
+    maybe_save_pipeline_cache();
+}
+bool note_direct_pipeline(const std::string& name) { return !vk_direct::list_as_built(name); }
+bool direct_pipeline_noted(const std::string& name) { return vk_direct::is_listed(name); }
+std::string mtl_device_name() { return device_name_text(dev_supports_raytracing(nullptr, nullptr)); }
 
 void surface_lost() {
     ANativeWindow* stale = nullptr;
@@ -254,6 +270,15 @@ void set_present_upscaler(uint32_t mode, float sharpness) {
         MLR_LOGI(kTag, "Present upscaler: %s, sharpness %.0f%% (runs while the game's frame is smaller than the "
                  "swapchain)", kNames[mode], static_cast<double>(sharpness) * 100.0);
     }
+}
+
+PictureState picture_state() {
+    const uint64_t frame = present_up::g_shown_frame.load(std::memory_order_relaxed);
+    const uint64_t screen = present_up::g_shown_screen.load(std::memory_order_relaxed);
+    const mvk::late::Size scene = mvk::late::scene();
+    return {present_up::g_shown_by.load(std::memory_order_relaxed), static_cast<uint32_t>(frame >> 32),
+            static_cast<uint32_t>(frame), static_cast<uint32_t>(screen >> 32), static_cast<uint32_t>(screen), scene.width,
+            scene.height};
 }
 
 void surface_resized(uint32_t width, uint32_t height) {
@@ -391,6 +416,7 @@ void shutdown_flush() {
     }
     MLR_LOGI(kTag, "Shutdown requested: saving the pipeline cache and flushing the log");
     pso_pool_stop();  // no pool thread may be inside the driver once the device goes
+    mvk::late::stop(std::chrono::seconds(5));
     bg_stop();        // nor a background pipeline compile (metal_runtime_pso_gpl.inl)
     particles::stop();
     save_pipeline_cache_now(/*force=*/true, /*wait=*/true);
@@ -406,6 +432,10 @@ void get_perf_stats(MetalPerfStats& out) {
     out.draws_per_sec = g_draws_per_sec.load(std::memory_order_relaxed);
     out.last_present_ns = g_last_present_ns.load(std::memory_order_relaxed);
     out.surface_lost = g_surface_lost.load(std::memory_order_relaxed);
+    if (out.surface_lost) {
+        std::lock_guard lock(g_surface_mtx);
+        out.surface_back = g_pending_window != nullptr;
+    }
     out.compiling_pipeline = g_pipeline_compile_depth.load(std::memory_order_relaxed) > 0;
     out.gpu_busy_ns = g_gpu_busy_ns_total.load(std::memory_order_relaxed);
     out.gpu_queue_busy_ns = g_stat_gpu_busy_ns.load(std::memory_order_relaxed);
@@ -429,6 +459,15 @@ void get_pipeline_hud_stats(PipelineHudStats& out) {
     out.waits = pool.waits.load(r) + g_cs_dispatch_compiles.load(r);
     out.wait_ns = pool.wait_ns.load(r) + g_cs_dispatch_compile_ns.load(r);
     out.skips = g_gfx_skipped_draws.load(r);
+    if (mvk::late::on()) {  // a game that calls Vulkan itself
+        const mvk::late::Stats s = mvk::late::stats();
+        out.building_gfx += static_cast<int32_t>(s.running);
+        out.queue_urgent += s.wanted;
+        out.queue_background += s.queued - std::min(s.queued, s.wanted);
+        out.waits += s.waits;
+        out.wait_ns += s.wait_ns;
+        out.skips += s.draws_left_out;
+    }
     // The name slot the writer flipped to last; a copy torn by a writer in the same instant is retried once.
     for (int attempt = 0; attempt < 2; ++attempt) {
         const uint64_t gen = g_hud_last_gen.load(std::memory_order_acquire);
@@ -644,6 +683,7 @@ void set_hdr_output(bool allowed, float sdr_white_nits, float max_nits) {
 
 bool hdr_output_on() { return g_vk && g_vk->hdr_output_active(); }
 
+bool render_pipelines_no_wait() { return gfx_no_wait(); }
 void set_render_pipelines_no_wait(bool on) {
     const bool was = g_gfx_no_wait.exchange(on, std::memory_order_relaxed);
     if (was != on || on) {
@@ -686,6 +726,7 @@ PipelineWarmupResult build_before_start(const std::vector<std::string>& shader_f
                  ? "built in the background while the game runs" : "the game waits for each (background compiling is switched off)",
                  kHow[static_cast<size_t>(how)]);
     }
+    if (g_vk && g_vk->game_vulkan()) return vk_direct::build_before_start(how, game_follows);
     if (!shader_files.empty()) particles::open();
     return warm_up_pipelines_impl(shader_files, how, game_follows);
 }

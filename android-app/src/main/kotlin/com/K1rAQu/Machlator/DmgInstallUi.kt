@@ -14,6 +14,77 @@ import android.widget.Toast
 import java.io.File
 
 /**
+ * What installing from a disk image did, in the launcher's log (StoreLog). Up to 0.3.98 it wrote nothing of its own: a
+ * player's log of 2026-12-15 ended at "storage: ... ok", and the error in the window was known from the window alone.
+ */
+internal object DmgLog {
+    fun i(ctx: Context, line: String) {
+        StoreLog.init(ctx)
+        StoreLog.i("MLR_STORE", "dmg: $line")
+    }
+
+    /** An error with where it came from, and what the drives of [files] look like at that moment. */
+    fun failed(ctx: Context, what: String, e: Throwable, vararg files: File) {
+        val from = generateSequence(e) { it.cause }.take(4).joinToString("; caused by ") { c ->
+            c.toString() + c.stackTrace.filter { it.className.startsWith("com.K1rAQu") }.take(5).joinToString("") { " < ${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+        }
+        i(ctx, "$what failed (${DmgTrouble.of(e)}): $from")
+        for (f in files) i(ctx, "   ${f.path}: ${place(f)}")
+    }
+
+    /** A file's size and its volume: free room, how it is mounted. */
+    fun place(f: File): String = (if (f.isFile) "${f.length()} bytes" else if (f.isDirectory) "a folder" else "not there") +
+        ", ${DmgInstallUi.freeBytes(f.parentFile ?: f) shr 20} MiB free, mounted: ${StoragePaths.mountsOf(f.path)}"
+
+    /** The words for an error ([DmgTrouble]) and, below them, its own text. */
+    fun words(e: Throwable): String {
+        val said = when (DmgTrouble.of(e)) {
+            DmgTrouble.DRIVE -> tr("The drive answered with an input/output error: it could not read or write the file. Check the cable and " +
+                "the port; if it happens again, check the drive for errors on a computer.",
+                "Накопитель ответил ошибкой ввода-вывода: он не смог прочитать или записать файл. Проверьте кабель и разъём; если " +
+                    "повторится, проверьте диск на ошибки на компьютере.",
+                "Накопичувач відповів помилкою введення-виведення: він не зміг прочитати або записати файл. Перевірте кабель і роз'єм; " +
+                    "якщо повториться, перевірте диск на помилки на комп'ютері.")
+            DmgTrouble.GONE -> tr("The file is not there any more: was the drive disconnected?", "Файл больше не доступен: накопитель отключился?",
+                "Файл більше не доступний: накопичувач від'єднався?")
+            DmgTrouble.REFUSED -> tr("The phone does not let the app read or write there. The drive may be connected for reading only.",
+                "Телефон не даёт приложению читать или писать в этом месте. Возможно, накопитель подключён только для чтения.",
+                "Телефон не дає застосунку читати або писати в цьому місці. Можливо, накопичувач підключено лише для читання.")
+            DmgTrouble.ROOM -> tr("The room ran out where the game is being installed.", "Закончилось место там, куда ставится игра.",
+                "Закінчилося місце там, куди встановлюється гра.")
+            DmgTrouble.FILE_TOO_LARGE -> tr("The drive's file system cannot hold a file this large (FAT32 holds up to 4 GB). Format the drive as " +
+                "exFAT or NTFS, or install into another folder.",
+                "Файловая система накопителя не вмещает такой большой файл (в FAT32 предел 4 ГБ). Отформатируйте накопитель в exFAT или " +
+                    "NTFS либо установите игру в другую папку.",
+                "Файлова система накопичувача не вміщує такий великий файл (у FAT32 межа 4 ГБ). Відформатуйте накопичувач в exFAT або " +
+                    "NTFS чи встановіть гру в іншу папку.")
+            DmgTrouble.CUT_SHORT -> tr("This is not a .dmg image, or it was not copied whole: its end is missing. Compare its size with the " +
+                "original and copy it again; take the drive out of the computer with \"Safely remove\".",
+                "Это не образ .dmg, или он скопирован не до конца: в файле нет его последней части. Сравните размер с исходным файлом и " +
+                    "скопируйте заново; от компьютера отключайте накопитель через «Безопасное извлечение».",
+                "Це не образ .dmg, або його скопійовано не до кінця: у файлі немає його останньої частини. Порівняйте розмір із " +
+                    "початковим файлом і скопіюйте заново; від комп'ютера від'єднуйте накопичувач через «Безпечне вилучення».")
+            DmgTrouble.ENCRYPTED -> tr("The image is encrypted (a Mac asks for a password): such images are not supported.",
+                "Образ зашифрован (на Mac он спрашивает пароль): такие не поддерживаются.",
+                "Образ зашифровано (на Mac він запитує пароль): такі не підтримуються.")
+            DmgTrouble.UNSUPPORTED -> tr("The image is whole, but this version cannot install it.", "Образ целый, но эта версия не умеет его ставить.",
+                "Образ цілий, але ця версія не вміє його встановити.")
+            DmgTrouble.DAMAGED -> tr("What was read from the image does not fit its own checksums. Usually the file was copied with errors or not " +
+                "whole: copy it again (and take the drive out with \"Safely remove\"), or try the same image from the phone's storage.",
+                "Прочитанное из образа не сходится с его же контрольными данными. Чаще всего файл скопирован с ошибками или не до конца: " +
+                    "скопируйте его заново (и отключайте накопитель через «Безопасное извлечение») или попробуйте тот же образ из памяти телефона.",
+                "Прочитане з образу не сходиться з його ж контрольними даними. Найчастіше файл скопійовано з помилками або не до кінця: " +
+                    "скопіюйте його заново (і від'єднуйте накопичувач через «Безпечне вилучення») або спробуйте той самий образ із пам'яті телефона.")
+            DmgTrouble.MEMORY -> tr("The app ran out of memory while reading the image. Close other apps and try again.",
+                "Приложению не хватило оперативной памяти при чтении образа. Закройте другие приложения и попробуйте ещё раз.",
+                "Застосунку не вистачило оперативної пам'яті під час читання образу. Закрийте інші застосунки й спробуйте ще раз.")
+            DmgTrouble.OTHER -> ""
+        }
+        return listOf(said, e.message ?: e.toString()).filter { it.isNotEmpty() }.joinToString("\n\n")
+    }
+}
+
+/**
  * The one installation from a disk image that can run at a time, kept outside any screen: the library screen may be
  * left, rotated or rebuilt while the worker thread goes on, and shows the job again when it comes back. If the whole
  * process is ended, the journal (DmgInstaller) holds everything needed to continue: the library screen offers that.
@@ -52,13 +123,15 @@ object DmgInstallJob {
     fun busyFolders(ctx: Context): List<File> {
         val out = ArrayList<File>()
         if (running) dest?.let { out += it }
-        if (!running) runCatching { DmgInstaller(journalDir(ctx)).pending() }.getOrNull()?.let { out += it.dest }
+        if (!running) runCatching { installer(ctx).pending() }.getOrNull()?.let { out += it.dest }
         return out
     }
     /** Called (on any thread) when anything above changes. */
     @Volatile var listener: (() -> Unit)? = null
 
     fun journalDir(ctx: Context): File = File(ctx.filesDir, "dmg_install")
+
+    fun installer(ctx: Context): DmgInstaller = DmgInstaller(journalDir(ctx)) { ImageRoutes.open(ctx, it) }
 
     fun requestPause() {
         stopRequested = true
@@ -78,19 +151,36 @@ object DmgInstallJob {
         done = 0
         total = 0
         Thread({
+            val began = System.nanoTime()
+            fun seconds() = (System.nanoTime() - began) / 1_000_000_000
             try {
-                val installer = DmgInstaller(journalDir(app))
+                val installer = installer(app)
+                DmgLog.i(app, "${if (installer.pending() == null) "installing" else "going on with"} ${plan.image.name} -> ${plan.dest.path}: " +
+                    "${plan.files.size} files, ${plan.totalBytes} bytes, the image is ${if (plan.keepImage) "kept" else "used up"}" +
+                    (if (plan.forward) ", from its start" else ""))
+                DmgLog.i(app, "   image: ${DmgLog.place(plan.image)}")
+                DmgLog.i(app, "   game: ${DmgLog.place(plan.dest)}")
                 var last = 0L
+                var noted = 0L
+                var noticed = -1
                 val outcome = installer.run(plan, { d, t ->
                     done = d
                     total = t
                     phase = installer.phase
                     val now = System.nanoTime()
+                    // The phases, and where it stands every half minute: a run that only stands still is seen from that.
+                    if (phase != noticed || now - noted > 30_000_000_000L) {
+                        noticed = phase
+                        noted = now
+                        DmgLog.i(app, "${if (phase == DmgInstaller.PHASE_VERIFY) "checking the image" else "unpacking"}: ${d shr 20} of ${t shr 20} MiB, ${seconds()} s")
+                    }
                     if (now - last > 300_000_000L) {
                         last = now
                         listener?.invoke()
                     }
                 }) { stopRequested }
+                DmgLog.i(app, "${plan.dest.name}: $outcome after ${seconds()} s" +
+                    (installer.lastVerified?.let { v -> "; checksum of the image ${v.crc ?: "none"}, ${v.sealFiles} files match their publisher's hashes" } ?: ""))
                 if (outcome == DmgInstaller.Outcome.DONE) {
                     if (installer.linksNotMade.isNotEmpty()) {
                         notice = tr("Installed, but ${installer.linksNotMade.size} link(s) inside the game could not be made as " +
@@ -106,7 +196,8 @@ object DmgInstallJob {
                     finished = plan.dest
                 }
             } catch (e: Throwable) {
-                error = e.message ?: e.toString()
+                DmgLog.failed(app, "installing ${plan.dest.name} after ${seconds()} s, at ${done shr 20} of ${total shr 20} MiB,", e, plan.image, plan.dest)
+                error = DmgLog.words(e)
             } finally {
                 running = false
                 listener?.invoke()
@@ -185,7 +276,7 @@ class DmgInstallUi(
     }
 
     private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
-    private fun installer() = DmgInstaller(DmgInstallJob.journalDir(activity))
+    private fun installer() = DmgInstallJob.installer(activity)
     private fun mib(bytes: Long): String =
         if (bytes >= 1024L * 1024 * 1024) String.format(java.util.Locale.US, tr("%.1f GB", "%.1f ГБ", "%.1f ГБ"), bytes / 1073741824.0)
         else tr("${bytes / (1024 * 1024)} MB", "${bytes / (1024 * 1024)} МБ", "${bytes / (1024 * 1024)} МБ")
@@ -239,6 +330,7 @@ class DmgInstallUi(
     /** Reads the image (off the UI thread) and asks how to install what it holds. */
     fun offer(image: File) {
         if (DmgInstallJob.running || installer().pending() != null) {
+            DmgLog.i(activity, "${image.name} not opened: another installation is not finished")
             Toast.makeText(activity, tr("Another installation is not finished yet", "Другая установка ещё не закончена",
                 "Інше встановлення ще не завершено"), Toast.LENGTH_LONG).show()
             return
@@ -249,14 +341,19 @@ class DmgInstallUi(
             .setCancelable(false)
             .show()
         Thread {
+            DmgLog.i(activity, "reading ${image.path}: ${DmgLog.place(image)}")
+            val began = System.nanoTime()
             val found = runCatching { installer().bundlesIn(image) }
+            found.onSuccess { l -> DmgLog.i(activity, "it holds ${l.joinToString { "${it.name} (${it.fileSystem}, ${it.files} files, ${it.bytes} bytes, " +
+                "${it.foreignCpu?.let { c -> "only $c" } ?: "arm64"})" }.ifEmpty { "no .app" }}, read in ${(System.nanoTime() - began) / 1_000_000} ms") }
+                .onFailure { DmgLog.failed(activity, "reading", it, image) }
             activity.runOnUiThread {
                 if (wait.isShowing) wait.dismiss()
                 if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                 val list = found.getOrNull()
                 when {
                     list == null -> problem(tr("This image cannot be installed", "Этот образ установить нельзя", "Цей образ встановити не можна"),
-                        found.exceptionOrNull()?.message ?: "?")
+                        found.exceptionOrNull()?.let { DmgLog.words(it) } ?: "?")
                     list.isEmpty() -> problem(tr("No game in the image", "В образе нет игры", "В образі немає гри"),
                         tr("${image.name} holds no .app folder with Contents/Info.plist.",
                             "В ${image.name} нет папки .app с Contents/Info.plist.",
@@ -292,6 +389,7 @@ class DmgInstallUi(
     }
 
     private fun problem(title: String, text: String) {
+        DmgLog.i(activity, "shown: $title: ${text.replace('\n', ' ')}")
         AlertDialog.Builder(activity).setTitle(title).setMessage(text).setPositiveButton("OK", null).show()
     }
 
@@ -483,11 +581,11 @@ class DmgInstallUi(
             val plan = runCatching {
                 destParent.mkdirs()
                 installer().plan(image, found.volumePath, destParent, keep)
-            }
+            }.onFailure { DmgLog.failed(activity, "laying the installation of ${found.name} out", it, image, destParent) }
             activity.runOnUiThread {
                 val p = plan.getOrNull()
                 if (p == null) {
-                    problem(tr("This image cannot be installed", "Этот образ установить нельзя", "Цей образ встановити не можна"), plan.exceptionOrNull()?.message ?: "?")
+                    problem(tr("This image cannot be installed", "Этот образ установить нельзя", "Цей образ встановити не можна"), plan.exceptionOrNull()?.let { DmgLog.words(it) } ?: "?")
                 } else {
                     DmgInstallJob.start(activity, p)
                     // No service keeps this work alive: said once, where the card used to say it all the time.
@@ -620,7 +718,7 @@ class DmgInstallUi(
                 Thread({
                     try {
                         while (DmgInstallJob.running) Thread.sleep(100)
-                        DmgInstaller(DmgInstallJob.journalDir(app)).abandon()
+                        DmgInstallJob.installer(app).abandon()
                         DmgInstallJob.error = null
                     } finally {
                         DmgInstallJob.discarding = null

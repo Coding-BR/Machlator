@@ -11,6 +11,7 @@
 #include <string_view>
 #include <unordered_set>
 
+#include "../core/controller_use.hpp"
 #include "../core/logger.hpp"
 
 namespace machlator::loader {
@@ -176,6 +177,7 @@ bool apply_chained_fixups(
     const uint8_t* sym_pool = base + hdr.symbols_offset;
     size_t sym_pool_len = (cf.datasize > hdr.symbols_offset) ? (cf.datasize - hdr.symbols_offset) : 0;
     const uint8_t* imp_ptr = base + hdr.imports_offset;
+    const bool speaks_for_game = !names_controllers_for_itself(img.parsed.path);
 
     for (uint32_t i = 0; i < hdr.imports_count; ++i) {
         ChainedImportEntry entry;
@@ -221,6 +223,7 @@ bool apply_chained_fixups(
             return false;
         }
         entry.name = read_cstr_safe(sym_pool, sym_pool_len, name_off);
+        if (speaks_for_game) note_controller_api(entry.name);
         entry.lib_name = lib_name_from_ordinal(img.parsed, ord);
         entry.weak_lookup = ord == macho::kOrdinalWeakLookup;
         entry.resolved = resolver.resolve(entry.lib_name, entry.name, entry.weak, uses.use_of(entry.name));
@@ -506,6 +509,7 @@ bool apply_dyld_info_bind_region(
     // Weak binds (coalescing) name exports that exist; only ordinary and lazy binds need to say how a name is used.
     std::unique_ptr<ImportUses> uses;
     if (!force_weak && !is_lazy) uses = std::make_unique<ImportUses>(img.parsed);
+    const bool speaks_for_game = !force_weak && !names_controllers_for_itself(img.parsed.path);
 
     auto do_bind = [&]() {
         if (!ok) return;
@@ -514,6 +518,7 @@ bool apply_dyld_info_bind_region(
             ok = false;
             return;
         }
+        if (speaks_for_game) note_controller_api(sym_name);
         std::string lib_name = lib_name_from_ordinal(img.parsed, lib_ord);
         const ImportUse use = is_lazy ? ImportUse::kCall : (uses ? uses->use_of(sym_name) : ImportUse::kUnknown);
         void* resolved = resolver.resolve(lib_name, sym_name, weak_sym, use);

@@ -34,6 +34,10 @@
 #include "../loader/macho_mapper.hpp"
 #include "../objc/objc_runtime.hpp"
 
+namespace machlator::frameworks {
+void* cf_make_string(const std::string& utf8);  // frameworks_core.cpp: a new CFString, +1
+}
+
 namespace machlator::audio {
 namespace {
 
@@ -513,6 +517,18 @@ bool hal_property(uint32_t obj, const AudioObjectPropertyAddress& a, std::vector
     return false;
 }
 
+// The properties that are a CFString the caller releases (a new one per query); null for any other.
+const char* hal_string(uint32_t obj, uint32_t sel) {
+    if (obj == kHalSystemObject) return sel == fourcc("lnam") ? "Audio System" : nullptr;
+    if (obj != kHalOutputDevice && obj != kHalOutputStream) return nullptr;
+    if (sel == fourcc("lnam")) return "Built-in Output";                             // Name
+    if (sel == fourcc("lmak")) return "Apple Inc.";                                  // Manufacturer
+    if (obj != kHalOutputDevice) return nullptr;
+    if (sel == fourcc("uid ")) return "BuiltInSpeakerDevice";                        // DeviceUID
+    if (sel == fourcc("muid")) return "Speaker";                                     // ModelUID
+    return nullptr;
+}
+
 // Logs a property the HAL shim does not implement, once per (call, object, selector, scope).
 void log_hal_query(const char* what, uint32_t obj, const AudioObjectPropertyAddress* a, bool known) {
     if (known || !a) return;
@@ -531,6 +547,10 @@ void log_hal_query(const char* what, uint32_t obj, const AudioObjectPropertyAddr
 
 int32_t audio_object_get_size(uint32_t obj, const AudioObjectPropertyAddress* a, uint32_t, const void*, uint32_t* out_size) {
     if (!a || !out_size) return kHalUnknownPropertyError;
+    if (hal_string(obj, a->mSelector)) {
+        *out_size = sizeof(void*);
+        return 0;
+    }
     std::vector<uint8_t> v;
     const bool known = hal_property(obj, *a, v);
     log_hal_query("AudioObjectGetPropertyDataSize", obj, a, known);
@@ -540,6 +560,13 @@ int32_t audio_object_get_size(uint32_t obj, const AudioObjectPropertyAddress* a,
 }
 int32_t audio_object_get_data(uint32_t obj, const AudioObjectPropertyAddress* a, uint32_t, const void*, uint32_t* io_size, void* out_data) {
     if (!a || !io_size) return kHalUnknownPropertyError;
+    if (const char* s = hal_string(obj, a->mSelector)) {
+        if (!out_data || *io_size < sizeof(void*)) return static_cast<int32_t>(fourcc("!siz"));  // BadPropertySizeError
+        void* const str = frameworks::cf_make_string(s);
+        std::memcpy(out_data, &str, sizeof(str));
+        *io_size = sizeof(str);
+        return 0;
+    }
     std::vector<uint8_t> v;
     const bool known = hal_property(obj, *a, v);
     log_hal_query("AudioObjectGetPropertyData", obj, a, known);

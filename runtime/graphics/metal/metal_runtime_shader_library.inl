@@ -782,6 +782,14 @@ MTLSizeAndAlign dev_heap_tex_size_and_align(MlrMTLDevice*, objc::SEL, MlrMTLText
     return {total, kAlign};
 }
 
+// -newFence, -newEvent: all work runs on one queue, in order, so nothing waits on them.
 void* dev_new_opaque_obj(MlrMTLDevice*, objc::SEL) {
-    return objc::alloc_object(objc::lookup_class("NSObject"), sizeof(objc::ObjcObject));
+    static objc::ObjcClass* const s_cls = [] {
+        objc::ObjcClass* c = objc::register_class("MLRMTLFence", objc::lookup_class("NSObject"), sizeof(objc::ObjcObject));
+        objc::register_method(c, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
+        objc::register_method(c, "label", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> void* { return nullptr; }));
+        objc::register_method(c, "device", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> void* { return g_default_device; }));
+        return c;
+    }();
+    return objc::alloc_object(s_cls, sizeof(objc::ObjcObject));
 }

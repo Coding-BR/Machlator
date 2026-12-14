@@ -1804,10 +1804,30 @@ void build_rest_in_game(const std::vector<WarmState>& rest) {
     for (const std::string* l : lines) bg_submit(nullptr, BgRank::kRest, [work, line = *l] { work->build(line); });
 }
 
+// Saves the cache now (the game must not lose it to a crash), then remembers what it contains.
+void save_what_the_start_built(const std::vector<std::string>& lines) {
+    const std::string& cache_path = g_debug_opts.pipeline_cache_path;
+    if (cache_path.empty() || lines.empty()) return;
+    bool idle = false;
+    while (!g_cache_save_busy.compare_exchange_weak(idle, true)) {
+        idle = false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    {
+        std::lock_guard lock(g_psolib_mtx);
+        for (const std::string& l : lines) {
+            if (g_psolib_listed.insert(l).second) g_psolib_built.push_back(l);
+        }
+    }
+    save_pipeline_cache_and_list(cache_path);
+    g_pipelines_at_last_save.store(g_pipelines_created.load());
+    g_last_cache_save_ns.store(steady_now_ns());
+    g_cache_save_busy.store(false, std::memory_order_release);
+}
+
 // Builds `todo` into the driver's cache and saves that. `first`: the part before the particle kernels.
 void build_warm_states(const std::vector<WarmState>& todo, bool first, WarmCounts& count) {
     if (todo.empty()) return;
-    const std::string& cache_path = g_debug_opts.pipeline_cache_path;
     const int64_t t_start = steady_now_ns();
     // 1) Shaders: AIR -> SPIR-V (mostly SPIR-V disk-cache hits) + VkShaderModule.
     std::unordered_set<uint64_t> fn_keys;
@@ -1849,35 +1869,19 @@ void build_warm_states(const std::vector<WarmState>& todo, bool first, WarmCount
         return it == by_key.end() ? nullptr : it->second;
     };
     std::mutex done_mtx;
-    std::vector<const std::string*> done_lines;
+    std::vector<std::string> done_lines;
     std::atomic<uint32_t> n_done{0};
     parallel_for(g_skip_compiling ? 0 : todo.size(), [&](size_t i) {
         if (build_warm_state(todo[i], function, count)) {
             std::lock_guard lock(done_mtx);
-            done_lines.push_back(todo[i].line);
+            done_lines.push_back(*todo[i].line);
         }
         progress("pipelines", n_done.fetch_add(1) + 1, todo.size());
     });
     fns.clear();  // ~MlrMTLFunction destroys the shader modules
 
-    // 3) Persist the cache now (the game must not lose it to a crash), then remember what it contains.
-    if (!cache_path.empty() && !done_lines.empty()) {
-        bool idle = false;
-        while (!g_cache_save_busy.compare_exchange_weak(idle, true)) {
-            idle = false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        {
-            std::lock_guard lock(g_psolib_mtx);
-            for (const std::string* l : done_lines) {
-                if (g_psolib_listed.insert(*l).second) g_psolib_built.push_back(*l);
-            }
-        }
-        save_pipeline_cache_and_list(cache_path);
-        g_pipelines_at_last_save.store(g_pipelines_created.load());
-        g_last_cache_save_ns.store(steady_now_ns());
-        g_cache_save_busy.store(false, std::memory_order_release);
-    }
+    // 3) Persist it.
+    save_what_the_start_built(done_lines);
     count.gone_through += n_done.load();
 }
 

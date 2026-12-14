@@ -11,6 +11,7 @@
 #include <string>
 #include <thread>
 
+#include "core/controller_use.hpp"
 #include "core/device_info.hpp"
 #include "core/logger.hpp"
 #include "darwin/thread_placement.hpp"
@@ -50,6 +51,8 @@ bool g_steam_drm_free = false;
 bool g_hdr_output = false;
 // Game setting "Mac's network address" (MachlatorJni.nativeSetMacAddress, before nativeRunGame): RunnerConfig::mac_address.
 std::string g_mac_address;
+// Game setting "The game's own controller support" (MachlatorJni.nativeSetGameGamepad): RunnerConfig::game_gamepad.
+bool g_game_gamepad = false;
 // Debug switch "Split large indexed draws" (MachlatorJni.nativeSetIndexedDrawSplit, before nativeRunGame):
 // RunnerConfig::split_indexed_draws, 0 = Auto, 1 = Off, 2 = On.
 uint32_t g_split_indexed_draws = 0;
@@ -403,6 +406,14 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetHdrOutput(JNIEnv* /*env*/, jclas
     machlator::game::set_hdr_output_setting(g_hdr_output);  // the overlay's switch while the game runs
 }
 
+// Before nativeRunGame and while the game runs. False: the running copy of the game does not allow it.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetGameGamepad(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
+    g_game_gamepad = (on == JNI_TRUE);
+    machlator::game::GameProfile* profile = machlator::game::active_profile();
+    return !profile || profile->set_own_gamepad(g_game_gamepad) ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetMacAddress(JNIEnv* env, jclass /*clazz*/, jstring address) {
     g_mac_address = jstring_to_std(env, address);
@@ -519,6 +530,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
     cfg.steam_drm_free = g_steam_drm_free;
     cfg.hdr_output = g_hdr_output;
     cfg.mac_address = g_mac_address;
+    cfg.game_gamepad = g_game_gamepad;
     cfg.split_indexed_draws = g_split_indexed_draws;
     cfg.lsfg_dll = jstring_to_std(env, lsfg_dll);
     cfg.frame_gen = (frame_gen == 2 || frame_gen == 3) ? static_cast<uint32_t>(frame_gen) : 0;
@@ -615,6 +627,21 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetGamepadState(
     machlator::frameworks::set_virtual_gamepad_state(st);
 }
 
+// The player has a controller: a real one is connected, or the layout on the screen is a gamepad.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetControllerPresent(JNIEnv* /*env*/, jclass /*clazz*/, jboolean present) {
+    machlator::frameworks::set_gamepad_present(present == JNI_TRUE);
+}
+
+// Whether the game reads controllers: its profile knows, or it has shown so far that it does (core/controller_use.hpp).
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeGameReadsControllers(JNIEnv* /*env*/, jclass /*clazz*/) {
+    if (const machlator::game::GameProfile* profile = machlator::game::active_profile()) {
+        if (const int known = profile->reads_controllers(); known >= 0) return known ? JNI_TRUE : JNI_FALSE;
+    }
+    return machlator::game_reads_controllers() || machlator::frameworks::gc_gamepad_read_by_game() ? JNI_TRUE : JNI_FALSE;
+}
+
 // Touch scheme (TouchControlsView) -> AppKit mouse / keyboard events for the game's GameView (runtime/frameworks).
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeMouseMove(JNIEnv* /*env*/, jclass /*clazz*/, jfloat dx, jfloat dy) {
@@ -656,6 +683,14 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeMouseScroll(JNIEnv* /*env*/, jclass
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeKey(JNIEnv* /*env*/, jclass /*clazz*/, jint mac_key_code, jboolean down) {
     machlator::frameworks::push_key(static_cast<uint16_t>(mac_key_code), down == JNI_TRUE);
+}
+
+// A key of a connected keyboard: the character it types in the phone's layout (0: none) and whether it repeats.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeHardwareKey(
+    JNIEnv* /*env*/, jclass /*clazz*/, jint mac_key_code, jboolean down, jint character, jboolean repeat) {
+    machlator::frameworks::push_key(static_cast<uint16_t>(mac_key_code), down == JNI_TRUE,
+                                    static_cast<uint32_t>(character), repeat == JNI_TRUE);
 }
 
 // Text committed by the Android keyboard (InputConnection.commitText): any script, one key press per character.
@@ -772,6 +807,16 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetPresentUpscaler(JNIEnv* /*env*/,
                                                                  jint sharpness_pct) {
     machlator::gfx::metal::set_present_upscaler(mode >= 1 && mode <= 2 ? static_cast<uint32_t>(mode) : 0u,
                                                 static_cast<float>(sharpness_pct) / 100.0f);
+}
+
+// What the last present really did: layout in MachlatorJni.nativeGetPictureState.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetPictureState(JNIEnv* env, jclass /*clazz*/, jintArray out) {
+    const machlator::gfx::metal::PictureState s = machlator::gfx::metal::picture_state();
+    const jint vals[7] = {static_cast<jint>(s.upscaler), static_cast<jint>(s.frame_w),  static_cast<jint>(s.frame_h),
+                          static_cast<jint>(s.screen_w), static_cast<jint>(s.screen_h), static_cast<jint>(s.scene_w),
+                          static_cast<jint>(s.scene_h)};
+    if (out && env->GetArrayLength(out) >= 7) env->SetIntArrayRegion(out, 0, 7, vals);
 }
 
 // FSR 4's network: the package the launcher installed ("" = none) and the benchmark mode (random weights, picture

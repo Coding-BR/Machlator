@@ -72,6 +72,11 @@ public:
     // yet: served copies of game files, checks of the game folder.
     virtual void prepare(const RunnerConfig& cfg) { (void)cfg; }
 
+    // A game that calls Vulkan itself (graphics/mvk): its program was read, and it leaves out a draw whose pipeline has not
+    // been made yet instead of waiting. The runtime then builds its pipelines in the order the picture needs them from the
+    // first one on (mvk/late_pipelines.hpp); of other games it finds that out while they run.
+    virtual bool goes_on_without_pipelines() const { return false; }
+
     // The game runs in its own low-memory mode with the memory it is told it has. The Metal layer then places MTLHeap
     // resources in the heap's blocks by default.
     virtual bool low_memory_mode() { return false; }
@@ -101,6 +106,18 @@ public:
     // ... and after the ObjC metadata is registered, before the static initializers run: config variables, state
     // logs, hooks into the Metal layer.
     virtual void image_ready(const GameImage& img) { (void)img; }
+
+    // --- The player's controller --------------------------------------------------------------------------------------
+    // Whether the game reads controllers by itself at the moment: 1 yes, 0 no, -1 the profile does not say (then what the
+    // game's code names decides: core/controller_use.hpp). When it does not, the launcher can make a controller a mouse
+    // and keys.
+    virtual int reads_controllers() const { return -1; }
+    // The panel's switch "The game's own controller support", for a game whose program contains it although its Mac build
+    // does not offer it. Before the start and while the game runs. False: this copy of the game does not allow it.
+    virtual bool set_own_gamepad(bool on) {
+        (void)on;
+        return false;
+    }
 
     // --- Config variables (the launcher's in-game graphics panel) ------------------------------------------------------
     virtual bool vars_ready() { return false; }

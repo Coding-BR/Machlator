@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../core/controller_use.hpp"
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
 #include "../loader/dyld_compat.hpp"
@@ -795,6 +796,7 @@ extern "C" void* darwin_dlsym(void* handle, const char* symbol) {
         t_dl_error = "dlsym: no loader or no symbol name";
         return nullptr;
     }
+    note_controller_api(symbol);
     void* res = nullptr;
     // Darwin's special handles (<dlfcn.h>): RTLD_NEXT -1, RTLD_DEFAULT -2, RTLD_SELF -3, RTLD_MAIN_ONLY -5. Up to
     // 0.2.69 only RTLD_DEFAULT was known and the others were taken for a loaded image: Civilization VI 1.4.6 wraps

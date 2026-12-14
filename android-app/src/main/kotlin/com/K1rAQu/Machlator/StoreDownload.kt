@@ -129,6 +129,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         @Volatile var addOnIds: List<String> = emptyList()
         /** The wrapper of a Windows game (eON, Cider, Wine) the file list shows; null for none. Read once. */
         val wrapper: WrapperCheck.Found? by lazy { WrapperCheck.check(files.map { it.path } + folders) }
+        /** The online services whose libraries the game carries ([StoreListing.notes]). */
+        val notes: String by lazy { StoreListing.notes(files.map { it.path }) }
     }
 
     class Executable(val path: String, val info: MachO.Info)
@@ -189,6 +191,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         var last: Throwable? = null
         val n = source.servers.coerceAtLeast(1)
         for (attempt in 0 until minOf(4, n + 1)) {
+            // A server that answers 503 does so for a moment: the next try waits a little longer each time.
+            if (attempt > 0) Thread.sleep(RETRY_LOOK_MS * attempt)
             try {
                 return source.fetch(item, c, attempt % n, buf)
             } catch (e: Exception) {
@@ -200,26 +204,92 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
     }
 
     /**
+     * What a look at a game's files before the download found: [result] is [StoreListing.ARM64], [StoreListing.INTEL_ONLY]
+     * or [StoreListing.NOTHING] with the [reason]; [exe] the program it was read from.
+     */
+    class Look(val result: Int, val reason: String, val exe: Executable?, val wrapper: WrapperCheck.Found?, val notes: String) {
+        fun describe(): String = (exe?.let { "${it.path}: ${it.info.describe()}" } ?: reason) +
+            (if (exe != null && reason.isNotEmpty()) "; $reason" else "") +
+            (if (wrapper != null) "; a Windows game in a wrapper: ${wrapper.describe()}" else "") +
+            (if (notes.isNotEmpty()) "; carries $notes" else "")
+    }
+
+    /**
+     * [mainExecutable] as a result that can be kept. Throws when the store's servers did not give what was asked for:
+     * such a failure says nothing about the game (up to 0.3.97 a 503 for Info.plist was kept as "no executable", and
+     * RoboCop: Rogue City, an arm64 game, stayed out of the list until its next update).
+     */
+    fun look(plan: Plan): Look {
+        val exe = mainExecutable(plan)
+        val result = when {
+            exe == null || !exe.info.isMachO -> StoreListing.NOTHING
+            exe.info.hasArm64 -> StoreListing.ARM64
+            else -> StoreListing.INTEL_ONLY
+        }
+        val why = if (result != StoreListing.NOTHING) emptyList() else listOf(when {
+            exe != null -> "${exe.path} is not a program for the Mac"
+            StoreListing.bundles(plan.files.map { it.path }, emptyList()).isEmpty() -> StoreListing.REASON_NO_APP
+            else -> "no executable found in the .app"
+        }) + plan.leftOut.filter { "not owned" in it }
+        return Look(result, why.joinToString("; "), exe, plan.wrapper, plan.notes)
+    }
+
+    /**
      * The main executable of the game and the processors it is built for, read from its first chunk before anything
-     * else is downloaded (Info.plist names it; only that one chunk of it is fetched). Null when the plan holds no .app
-     * with a readable executable (the reason is logged).
+     * else is downloaded (Info.plist names it; only that one chunk of it is fetched). Where the game has several
+     * bundles ([StoreListing.bundles]), one with arm64 code wins. Null when the plan holds no .app with an executable
+     * (the reason is logged); an error of the servers is thrown.
      */
     fun mainExecutable(plan: Plan): Executable? {
-        val byPath = plan.files.associateBy { it.path }
-        val plist = plan.files.filter { it.path.endsWith(".app/Contents/Info.plist") }.minByOrNull { it.path.length }
-        if (plist == null) { log("download: no .app/Contents/Info.plist among the files"); return null }
-        val app = plist.path.removeSuffix("/Contents/Info.plist")
-        val name = runCatching { fetch(plan, plist)?.let { Plist.parseDict(it)["CFBundleExecutable"] as? String } }
-            .onFailure { log("download: Info.plist of $app: $it") }.getOrNull()
-        val exe = name?.let { byPath["$app/Contents/MacOS/$it"] }
-            ?: plan.files.filter { it.path.startsWith("$app/Contents/MacOS/") && it.executable }.maxByOrNull { it.size }
-        if (exe == null || exe.chunks.isEmpty()) { log("download: no executable found in $app (CFBundleExecutable=$name)"); return null }
-        val first = exe.chunks.first()
+        // Names in any case: the game was made for a file system that does not tell them apart.
+        val byPath = plan.files.associateBy { it.path.lowercase() }
+        val apps = StoreListing.bundles(plan.files.map { it.path }, plan.launchApps.map { it.first })
+        if (apps.isEmpty()) { log("download: no .app/Contents/Info.plist among the files"); return null }
+        var best: Executable? = null
+        for (app in apps.take(MAX_BUNDLES)) {
+            val e = executableOf(plan, app, byPath) ?: continue
+            if (e.info.hasArm64) return e
+            val b = best
+            if (b == null || (!b.info.isMachO && e.info.isMachO)) best = e
+        }
+        return best
+    }
+
+    /** The program the bundle [app] starts; where that is a launch script, the program the script starts. */
+    private fun executableOf(plan: Plan, app: String, byPath: Map<String, Item>): Executable? {
+        val plist = byPath["$app/Contents/Info.plist".lowercase()] ?: return null
+        val bytes = fetch(plan, plist)
+        val name = bytes?.let { b -> runCatching { (Plist.parseDict(b)["CFBundleExecutable"] as? String)?.trim() }
+            .onFailure { log("download: Info.plist of $app: $it") }.getOrNull() }?.takeIf { it.isNotEmpty() }
+        val dir = "$app/Contents/MacOS/"
+        val programs = plan.files.filter { it.path.startsWith(dir, ignoreCase = true) && it.chunks.isNotEmpty() }
+        val main = name?.let { byPath[(dir + it).lowercase()] }?.takeIf { it.chunks.isNotEmpty() }
+            ?: programs.firstOrNull { it.path.substringAfterLast('/').lowercase() in LaunchScript.NAMES }
+            ?: programs.filter { it.executable }.maxByOrNull { it.size }
+        if (main == null) { log("download: no executable found in $app (CFBundleExecutable=$name)"); return null }
+        val first = probe(main)
+        if (first.info.isMachO) return first
+        // A script (run.sh, Launch.sh, or one named like the game): its start line names the program, read as data.
+        val text = if (main.size <= MAX_SCRIPT) runCatching { fetch(plan, main)?.let { String(it) } }.getOrNull() else null
+        if (text != null && text.startsWith("#!")) {
+            val started = runCatching { LaunchScript.parse(text, "/game/${main.path}").executable }.getOrNull()
+                ?.removePrefix("/game/")?.let { byPath[it.lowercase()] }?.takeIf { it.chunks.isNotEmpty() && it !== main }
+            if (started != null) probe(started).let { if (it.info.isMachO) return it }
+        }
+        // Nothing the script says in so many words: the largest programs beside it.
+        for (p in programs.filter { it !== main && it.executable && it.size >= MIN_PROGRAM && LIBRARY.none { e -> it.path.endsWith(e, ignoreCase = true) } }
+            .sortedByDescending { it.size }.take(2)) probe(p).let { if (it.info.isMachO) return it }
+        return first
+    }
+
+    /** The processors of one file of the plan, from its first chunk. */
+    private fun probe(item: Item): Executable {
+        val first = item.chunks.first()
         val buf = ByteArray(first.size)
-        val n = fetchAnyServer(exe, first, buf)
+        val n = fetchAnyServer(item, first, buf)
         val info = MachO.probe(buf, n)
-        log("download: ${exe.path}: ${if (info.isMachO) info.describe() else "not a Mach-O file"}")
-        return Executable(exe.path, info)
+        log("download: ${item.path}: ${if (info.isMachO) info.describe() else "not a Mach-O file"}")
+        return Executable(item.path, info)
     }
 
     // ---------------------------------------------------------------- the journal
@@ -388,18 +458,6 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
 
     /** Chunks written by the [run] under way: what the check at its end knows the drive was given moments ago. */
     private val writtenThisRun: MutableSet<Long> = ConcurrentHashMap.newKeySet()
-
-    /**
-     * How the system mounted the volume of [path] (device, mount point, file system and the start of its options, from
-     * /proc/mounts), for the log: which driver writes a USB drive (NTFS on a phone may be one of several) is not
-     * known otherwise. "unknown" where it cannot be read (the PC test).
-     */
-    private fun mountsOf(path: String): String = runCatching {
-        val id = StoragePaths.volumeRoot(path)?.substringAfterLast('/') ?: return@runCatching "unknown"
-        File("/proc/mounts").readLines().filter { line -> line.split(' ').getOrNull(1)?.endsWith("/$id") == true }
-            .take(4).joinToString(" | ") { line -> line.split(' ').let { p -> "${p[0]} ${p[1]} ${p.getOrNull(2)} ${p.getOrNull(3)?.take(120)}" } }
-            .ifEmpty { "not listed" }
-    }.getOrDefault("unknown")
 
     fun run(plan: Plan, threads: Int, progress: (Long, Long, Int) -> Unit, stop: () -> Boolean): Outcome {
         if (source.servers < 1) throw IllegalStateException("no content server")
@@ -625,7 +683,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         val aheadMax = unsyncedMax
         val commitMs = if (slowDrive) COMMIT_SLOW_MS else COMMIT_MS
         val unsynced = AtomicLong(0L)
-        if (slowDrive) log("download: ${plan.dest} is on a removable drive: at most ${aheadMax shr 20} MiB written ahead of the force to disk; mounted as: ${mountsOf(plan.dest.path)}")
+        if (slowDrive) log("download: ${plan.dest} is on a removable drive: at most ${aheadMax shr 20} MiB written ahead of the force to disk; mounted as: ${StoragePaths.mountsOf(plan.dest.path)}")
         val crcs = ConcurrentHashMap<Long, Int>()  // of chunks without a digest of their own, until they are recorded
 
         fun channel(fi: Int): FileChannel = channels.computeIfAbsent(fi) {
@@ -1172,6 +1230,12 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
 
     companion object {
         const val MAGIC = "machlator-store-download 1"
+        /** The look before a download ([look]): how long a failed request waits, and how far it goes. */
+        private const val RETRY_LOOK_MS = 400L
+        private const val MAX_BUNDLES = 4
+        private const val MAX_SCRIPT = 64L shl 10
+        private const val MIN_PROGRAM = 16L shl 10
+        private val LIBRARY = listOf(".dylib", ".so", ".dll", ".bundle")
         const val PHASE_DOWNLOAD = 0
         const val PHASE_VERIFY = 1
         /** Looking at files that were in the folder before this run: its progress counts those files only. */

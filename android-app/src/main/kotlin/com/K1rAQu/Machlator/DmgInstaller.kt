@@ -27,9 +27,17 @@ import java.io.RandomAccessFile
  *    state file (written aside and renamed: the old or the new state, never half of one), and only then cut the
  *    image. Stopped between any two of these, the next start repeats at most one step from data that is still there.
  *
- * With [Plan.keepImage] the image is left as it is (the game then needs room beside it).
+ * With [Plan.keepImage] the image is left as it is (the game then needs room beside it), and nothing asks for the order
+ * from the end: it is worked through from its start ([Plan.forward]), so the game's files grow with their data. From the
+ * end, a file's last bytes came first, and the file systems of USB drives and memory cards (NTFS, exFAT, FAT) answer a
+ * write far behind the end of a file's data by filling everything before it with zeros: gigabytes for one file, inside
+ * one write, and then written again with the data.
  */
-class DmgInstaller(private val journalDir: File) {
+class DmgInstaller(
+    private val journalDir: File,
+    /** How an image file is read (on the phone [ImageRoutes]: a USB drive can be read in several ways). */
+    private val open: (File) -> ImageSource = { FileSource(it) },
+) {
     class InstallException(message: String) : IOException(message)
 
     class PlanFile(val path: String, val size: Long, val packed: Boolean)
@@ -60,6 +68,8 @@ class DmgInstaller(private val journalDir: File) {
         val skipped: List<String> = emptyList(),
         /** Bytes the copies made for links take. Known when the plan is made, not kept in the journal. */
         val linkBytes: Long = 0,
+        /** The image is worked through from its start (see the class); false for an installation begun by 0.3.98 or older. */
+        val forward: Boolean = keepImage,
     ) {
         val totalBytes: Long get() = files.sumOf { it.size }
         val pieceBytes: Long get() = pieces.sumOf { it.len }
@@ -70,7 +80,7 @@ class DmgInstaller(private val journalDir: File) {
 
     /**
      * Where an installation stands (the state file). [watermark] is an offset in the image file: everything stored
-     * at or behind it is unpacked.
+     * at or behind it is unpacked; with [Plan.forward] everything stored before it. Long.MAX_VALUE: nothing yet.
      */
     class State(var verified: Boolean = false, var smallDone: Boolean = false, var watermark: Long = Long.MAX_VALUE, var cutStarted: Boolean = false,
                 var finished: Boolean = false)
@@ -115,6 +125,9 @@ class DmgInstaller(private val journalDir: File) {
     /** Test hook: may change the hashes read from the bundle's seal before files are compared with them. */
     var sealHook: ((MutableMap<String, ByteArray>) -> Unit)? = null
 
+    /** Test hook: how much of the image file one step takes ([STEP]). */
+    var step: Long = STEP
+
     /** Test hook: called after a step's data is copied and synced, before the state is written. May throw. */
     var afterCopy: ((watermark: Long) -> Unit)? = null
     /** Test hook: called after the state is written, before the image is cut. May throw. */
@@ -149,7 +162,7 @@ class DmgInstaller(private val journalDir: File) {
         val foreignCpu: String? = null,
     )
 
-    fun bundlesIn(image: File): List<Found> = DmgImage(image).use { dmg ->
+    fun bundlesIn(image: File): List<Found> = DmgImage(image, open(image)).use { dmg ->
         val part = dmg.mainPartition()
         val fs = ImageFs.open { pos, buf, off, len -> dmg.read(part, pos, buf, off, len) }
         fs.bundles().map { path ->
@@ -251,7 +264,7 @@ class DmgInstaller(private val journalDir: File) {
      * Reads the image and lays the installation of the bundle at [volumePath] out. Throws [DmgFormatException] for an
      * image this reader cannot unpack correctly (encrypted, an unsupported packing): nothing is started then.
      */
-    fun plan(image: File, volumePath: String, destParent: File, keepImage: Boolean): Plan = DmgImage(image).use { dmg ->
+    fun plan(image: File, volumePath: String, destParent: File, keepImage: Boolean): Plan = DmgImage(image, open(image)).use { dmg ->
         val part = dmg.mainPartition()
         val fs = ImageFs.open { pos, buf, off, len -> dmg.read(part, pos, buf, off, len) }
         // Every packing in the image must be one this reader unpacks: found out now, not halfway through.
@@ -299,7 +312,7 @@ class DmgInstaller(private val journalDir: File) {
     private fun writeJournal(p: Plan) {
         journalDir.mkdirs()
         val sb = StringBuilder(64 * 1024)
-        sb.append(MAGIC).append('\n')
+        sb.append(if (p.forward) MAGIC_FORWARD else MAGIC).append('\n')
         sb.append("image ").append(p.image.absolutePath).append('\n')
         sb.append("imageSize ").append(p.imageSize).append('\n')
         sb.append("dest ").append(p.dest.absolutePath).append('\n')
@@ -333,8 +346,8 @@ class DmgInstaller(private val journalDir: File) {
             fun field(name: String): String = next().also { if (!it.startsWith("$name ")) throw InstallException("journal: '$name' expected") }
                 .substring(name.length + 1)
             val magic = next()
-            if (magic != MAGIC && magic != MAGIC_V3) return null
-            val un: (String) -> String = if (magic == MAGIC) ::unescapePath else { s -> s }
+            if (magic != MAGIC && magic != MAGIC_V3 && magic != MAGIC_FORWARD) return null
+            val un: (String) -> String = if (magic != MAGIC_V3) ::unescapePath else { s -> s }
             val image = File(field("image"))
             val imageSize = field("imageSize").toLong()
             val dest = File(field("dest"))
@@ -362,7 +375,7 @@ class DmgInstaller(private val journalDir: File) {
                 BundleLinks.Link(path, un(next()))
             }
             if (next() != "end") return null  // cut short: it was never completed, so nothing was cut either
-            Plan(image, imageSize, dest, keep, chunks, files, pieces, folders, links, crc, copies, sealed)
+            Plan(image, imageSize, dest, keep, chunks, files, pieces, folders, links, crc, copies, sealed, forward = magic == MAGIC_FORWARD)
         } catch (e: Exception) {
             null
         }
@@ -394,7 +407,7 @@ class DmgInstaller(private val journalDir: File) {
     /** (bytes of the image unpacked, bytes of the image to unpack) of a started installation, for a progress bar. */
     fun imageProgress(p: Plan, s: State = readState()): Pair<Long, Long> {
         val layout = Layout(p.chunks)
-        return (layout.storedBytes - layout.storedBelow(s.watermark)) to layout.storedBytes
+        return layout.unpacked(s.watermark, p.forward) to layout.storedBytes
     }
 
     /**
@@ -433,7 +446,7 @@ class DmgInstaller(private val journalDir: File) {
      * A bundle without a signature has no second check at all.
      * Returns null when [stop] asked to end early.
      */
-    fun verifyImage(plan: Plan, progress: (Long, Long) -> Unit, stop: () -> Boolean): Verified? = DmgImage(plan.image).use { dmg ->
+    fun verifyImage(plan: Plan, progress: (Long, Long) -> Unit, stop: () -> Boolean): Verified? = DmgImage(plan.image, open(plan.image)).use { dmg ->
         val part = dmg.mainPartition()
         val read = { pos: Long, buf: ByteArray, off: Int, len: Int -> dmg.read(part, pos, buf, off, len) }
         val fs = ImageFs.open(read)
@@ -607,6 +620,13 @@ class DmgInstaller(private val journalDir: File) {
             return prefixBytes[i] + minOf(c.length, f - c.offset)
         }
 
+        /** Bytes of the chunks' data unpacked when an installation stands at [f] ([State.watermark]). */
+        fun unpacked(f: Long, forward: Boolean): Long = when {
+            !forward -> storedBytes - storedBelow(f)
+            f == Long.MAX_VALUE -> 0L
+            else -> storedBelow(f)
+        }
+
         /** The image file may be cut down to this length once everything stored at or behind [f] is unpacked. */
         fun keep(f: Long): Long {
             val i = lastBelow(f)
@@ -625,8 +645,9 @@ class DmgInstaller(private val journalDir: File) {
      * unpack); [stop] is asked between steps: true ends the call with [Outcome.PAUSED], and a later [run] continues.
      */
     fun run(plan: Plan, progress: (Long, Long) -> Unit, stop: () -> Boolean): Outcome {
-        val fresh = readJournal() == null
-        if (fresh) {
+        val kept = readJournal()
+        val forward = (kept ?: plan).forward
+        if (kept == null) {
             stateFile.delete()
             if (plan.dest.exists()) throw InstallException("${plan.dest} already exists")
             writeJournal(plan)
@@ -674,45 +695,51 @@ class DmgInstaller(private val journalDir: File) {
         for (f in plan.folders) File(plan.dest, f).mkdirs()
 
         // 1) While the image is whole: the files stored with HFS+ compression (their data is in resource forks and
-        // attributes, read through the volume's own tables), and every other file created at its full size (the parts
-        // of a file that the image does not store are zeros, and stay as created).
+        // attributes, read through the volume's own tables), and every other file created: at its full size (the parts
+        // of a file that the image does not store are zeros, and stay as created), or empty where files grow with their
+        // data ([Plan.forward]).
         if (!state.smallDone) {
-            DmgImage(plan.image).use { dmg ->
+            if (plan.files.any { it.packed }) DmgImage(plan.image, open(plan.image)).use { dmg ->
                 val part = dmg.mainPartition()
                 val fs = ImageFs.open { pos, buf, off, len -> dmg.read(part, pos, buf, off, len) }
                 val appPath = fs.bundles().firstOrNull { it.substringAfterLast('/') == plan.dest.name }
                     ?: throw InstallException("the image no longer holds ${plan.dest.name}")
                 val byPath = fs.itemsUnder(appPath).filter { !it.isDir }.associateBy { it.path }
                 for (f in plan.files) {
+                    if (!f.packed) continue
                     val out = File(plan.dest, f.path)
                     out.parentFile?.mkdirs()
-                    if (f.packed) {
-                        val e = byPath[f.path] ?: throw InstallException("the image no longer holds ${f.path}")
-                        RandomAccessFile(out, "rw").use { r ->
-                            r.setLength(0)
-                            fs.unpackTo(e) { b, o, n -> r.write(b, o, n) }
-                            if (r.length() != f.size) throw InstallException("${f.path} unpacked to ${r.length()} bytes instead of ${f.size}")
-                            r.fd.sync()
-                        }
-                    } else {
-                        RandomAccessFile(out, "rw").use { r ->
-                            r.setLength(f.size)
-                            r.fd.sync()
-                        }
+                    val e = byPath[f.path] ?: throw InstallException("the image no longer holds ${f.path}")
+                    RandomAccessFile(out, "rw").use { r ->
+                        r.setLength(0)
+                        fs.unpackTo(e) { b, o, n -> r.write(b, o, n) }
+                        if (r.length() != f.size) throw InstallException("${f.path} unpacked to ${r.length()} bytes instead of ${f.size}")
+                        r.fd.sync()
                     }
+                }
+            }
+            for (f in plan.files) {
+                if (f.packed) continue
+                val out = File(plan.dest, f.path)
+                out.parentFile?.mkdirs()
+                RandomAccessFile(out, "rw").use { r ->
+                    r.setLength(if (forward) 0L else f.size)
+                    r.fd.sync()
                 }
             }
             state.smallDone = true
             writeState(state)
         }
-        progress(layout.storedBytes - layout.storedBelow(state.watermark), layout.storedBytes)
+        progress(layout.unpacked(state.watermark, forward), layout.storedBytes)
 
-        // 2) The image file from its end towards its start: each stretch into the files whose data it holds.
+        // 2) The image file from its end towards its start (from its start, [Plan.forward]): each stretch into the files
+        // whose data it holds.
         val buf = ByteArray(COPY_BUFFER)
-        RandomAccessFile(plan.image, if (plan.keepImage) "r" else "rw").use { img ->
-            val reader = ChunkReader(img, plan.chunks)
+        // The second opening is for cutting the image off.
+        open(plan.image).use { source -> RandomAccessFile(plan.image, if (plan.keepImage) "r" else "rw").use { img ->
+            val reader = ChunkReader(source, plan.chunks)
             // Output files stay open across steps (a file's data is mostly in neighbouring chunks); a few at most.
-            val open = object : LinkedHashMap<Int, RandomAccessFile>(8, 0.75f, true) {
+            val outputs = object : LinkedHashMap<Int, RandomAccessFile>(8, 0.75f, true) {
                 override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, RandomAccessFile>): Boolean {
                     if (size <= 6) return false
                     eldest.value.fd.sync()
@@ -736,7 +763,7 @@ class DmgInstaller(private val journalDir: File) {
                     val a = maxOf(vlo, x.vol)
                     val b = minOf(vhi, x.vol + x.len)
                     if (b <= a) continue
-                    val out = open.getOrPut(x.file) { RandomAccessFile(File(plan.dest, plan.files[x.file].path), "rw") }
+                    val out = outputs.getOrPut(x.file) { RandomAccessFile(File(plan.dest, plan.files[x.file].path), "rw") }
                     touched += x.file
                     var pos = a
                     while (pos < b) {
@@ -748,13 +775,70 @@ class DmgInstaller(private val journalDir: File) {
                     }
                 }
             }
+            /** Whether the image stores anything of file [file] from byte [from] on (else that part is zeros). */
+            fun storedFrom(file: Int, from: Long): Boolean = plan.pieces.any { x ->
+                if (x.file != file || x.fileOff + x.len <= from) return@any false
+                var v = x.vol + maxOf(0L, from - x.fileOff)
+                while (v < x.vol + x.len) {
+                    val c = reader.chunkAt(v)
+                    if (c != null && DmgImage.isStored(c.type)) return@any true
+                    v = if (c != null) (c.sector + c.sectors) * DmgImage.SECTOR else (v / DmgImage.SECTOR + 1) * DmgImage.SECTOR
+                }
+                false
+            }
             try {
-                while (true) {
+                if (forward) {
+                    var f = if (state.watermark == Long.MAX_VALUE) 0L else state.watermark
+                    var ci = layout.stored.indexOfFirst { it.offset + it.length > f }
+                    while (ci >= 0 && ci < layout.stored.size) {
+                        if (stop()) return Outcome.PAUSED
+                        var budget = step
+                        while (budget > 0 && ci < layout.stored.size) {
+                            val c = layout.stored[ci]
+                            val end = c.offset + c.length
+                            val vol0 = c.sector * DmgImage.SECTOR
+                            if (c.type == DmgImage.CHUNK_RAW) {
+                                // Stored as it is: in slices, the place of the last one inside it.
+                                val lo = maxOf(c.offset, f)
+                                val hi = if (end - lo > budget) lo + maxOf(budget / DmgImage.SECTOR, 1L) * DmgImage.SECTOR else end
+                                copyVolumeRange(vol0 + (lo - c.offset), vol0 + (hi - c.offset))
+                                budget -= maxOf(hi - lo, 1L)
+                                if (hi < end) {
+                                    f = hi
+                                    continue
+                                }
+                            } else {
+                                copyVolumeRange(vol0, vol0 + c.sectors * DmgImage.SECTOR)
+                                budget -= maxOf(c.length, 1L)
+                            }
+                            ci++
+                            f = layout.stored.getOrNull(ci)?.offset ?: end
+                        }
+                        for (k in touched) outputs[k]?.fd?.sync()
+                        touched.clear()
+                        afterCopy?.invoke(f)
+                        state.watermark = f
+                        writeState(state)
+                        afterState?.invoke(f)
+                        progress(layout.storedBelow(f), layout.storedBytes)
+                    }
+                    // A file that ends in zeros the image does not store grew no further than its data.
+                    for (i in plan.files.indices) {
+                        val p = plan.files[i]
+                        val out = File(plan.dest, p.path)
+                        val have = out.length()
+                        if (p.packed || have >= p.size || storedFrom(i, have)) continue
+                        RandomAccessFile(out, "rw").use { r ->
+                            r.setLength(p.size)
+                            r.fd.sync()
+                        }
+                    }
+                } else while (true) {
                     var f = minOf(state.watermark, layout.stored.lastOrNull()?.let { it.offset + it.length } ?: 0L)
                     if (layout.lastBelow(f) < 0) break
                     if (stop()) return Outcome.PAUSED
                     // One step: about STEP bytes of the image file, counted back from f.
-                    var budget = STEP
+                    var budget = step
                     while (budget > 0) {
                         val ci = layout.lastBelow(f)
                         if (ci < 0) break
@@ -771,7 +855,7 @@ class DmgInstaller(private val journalDir: File) {
                         budget -= maxOf(hi - lo, 1L)
                         f = lo
                     }
-                    for (k in touched) open[k]?.fd?.sync()
+                    for (k in touched) outputs[k]?.fd?.sync()
                     touched.clear()
                     afterCopy?.invoke(f)
                     state.watermark = f
@@ -784,9 +868,9 @@ class DmgInstaller(private val journalDir: File) {
                     progress(layout.storedBytes - layout.storedBelow(f), layout.storedBytes)
                 }
             } finally {
-                for (r in open.values) runCatching { r.fd.sync(); r.close() }
+                for (r in outputs.values) runCatching { r.fd.sync(); r.close() }
             }
-        }
+        } }
 
         // 3) Done: every file has its size; the rest of the image and the journal go.
         for (f in plan.files) {
@@ -817,6 +901,9 @@ class DmgInstaller(private val journalDir: File) {
         // of version 3 (paths as they are) is still read.
         private const val MAGIC = "machlator-dmg-install 4"
         private const val MAGIC_V3 = "machlator-dmg-install 3"
+        // 0.3.99: worked through from the image's start ([Plan.forward]). Another name on purpose: an older version of
+        // the app would take the state's position for the other order, and does not know this journal instead.
+        private const val MAGIC_FORWARD = "machlator-dmg-install 5 forward"
 
         /** '%', CR and LF as %25 / %0D / %0A: one path, one journal line. */
         fun escapePath(s: String): String {

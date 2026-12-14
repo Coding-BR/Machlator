@@ -39,8 +39,8 @@ def main() -> int:
     argfile = work / "kotlinc.args"
     argfile.write_text('-classpath "' + libs.replace("\\", "\\\\") + '"\n', encoding="utf-8")
     cmd = [str(tc.kotlinc), "-jvm-target", "17", "-nowarn", f"@{argfile}", "-d", str(jar),
-           str(KT / "SteamSession.kt"), str(KT / "QrCode.kt"), str(KT / "SteamDownload.kt"), str(KT / "StoreDownload.kt"), str(KT / "StoragePaths.kt"), str(KT / "GogSession.kt"), str(HERE / "GogTest.kt"),
-           *[str(KT / n) for n in ("Plist.kt", "MacBundle.kt", "LaunchScript.kt", "Lzfse.kt", "DmgImage.kt", "ApfsVolume.kt", "ImageFs.kt")],
+           str(KT / "SteamSession.kt"), str(KT / "QrCode.kt"), str(KT / "SteamDownload.kt"), str(KT / "StoreDownload.kt"), str(KT / "StoreListing.kt"), str(KT / "StoragePaths.kt"), str(KT / "GogSession.kt"), str(HERE / "GogTest.kt"),
+           *[str(KT / n) for n in ("Plist.kt", "MacBundle.kt", "LaunchScript.kt", "Lzfse.kt", "ImageSource.kt", "DmgImage.kt", "ApfsVolume.kt", "ImageFs.kt")],
            str(HERE / "SteamProbe.kt"), str(HERE / "QrTest.kt"), str(HERE / "SteamDownloadTest.kt")]
     print(">> compiling SteamSession.kt and the probe", flush=True)
     subprocess.run(cmd, check=True, env=tc.env())

@@ -18,6 +18,8 @@ import kotlin.math.max
 class PhysicalGamepad(
     /** The guide / home button of the controller (KEYCODE_BUTTON_MODE) was pressed. */
     private val onModeButton: () -> Unit,
+    /** Who takes its state: the game's controller, or the mouse and keys made of it (PadRouter). */
+    private val out: PadOutput,
 ) {
     companion object {
         private const val BTN_A = 0
@@ -52,7 +54,7 @@ class PhysicalGamepad(
          * touch controls for good (github.com/K1rAQu/CyPort-Android/issues/3; the same filter as
          * github.com/Droid-Deck/DroidDeck/issues/925). A real controller never carries a uinput name.
          */
-        private fun rejectReason(d: InputDevice): String? {
+        fun rejectReason(d: InputDevice): String? {
             if (d.isVirtual) return "virtual"
             val n = d.name ?: ""
             if (n.equals("uinput", ignoreCase = true) || n.startsWith("uinput-", ignoreCase = true) ||
@@ -213,6 +215,6 @@ class PhysicalGamepad(
         if (mask == sentMask && a[0] == lx && a[1] == ly && a[2] == rx && a[3] == ry && a[4] == l && a[5] == r) return
         sentMask = mask
         a[0] = lx; a[1] = ly; a[2] = rx; a[3] = ry; a[4] = l; a[5] = r
-        MachlatorJni.nativeSetGamepadState(mask, lx, ly, rx, ry, l, r)
+        out.state(mask, lx, ly, rx, ry, l, r)
     }
 }

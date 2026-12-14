@@ -168,6 +168,13 @@ inline void* kept(void* obj) {
     keep_owed(obj);
     return obj;
 }
+// A number, array or dictionary a literal of the game made (@(1.0f), @[...], @{...}): its factory method hands it out
+// with one reference too many, because much of the host code that such objects are given to keeps them by plain pointer
+// and nothing says when the last use is over. mark_factory_ref notes that the reference is there; a host method that has
+// read the object, keeps nothing of it and knows its caller holds a reference of its own gives it back with
+// drop_factory_ref (nothing happens without the mark, or when the mark's reference is the only one).
+void mark_factory_ref(ObjcObject* obj);
+void drop_factory_ref(void* obj);
 // A method body for -setX:(id) methods that do nothing but may be given such an object: vouch_unkept(arg).
 void unkept_arg_method(void* self, SEL op, void* arg);
 class AutoreleasePoolScope {

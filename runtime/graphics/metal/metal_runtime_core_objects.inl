@@ -66,6 +66,10 @@ struct MlrMTLTexture : objc::ObjcObject {
     // depth / motion snapshot of the frame the game last wrote into it (fsr_note_drawable_write; 0 = none; atomic).
     bool fg_drawable = false;
     bool fg_empty_clear = false;
+    // The frame of a game that draws with Vulkan itself (metal_runtime_vk_direct.inl): the image is sRGB, vk_img.format
+    // and array_view name its UNORM twin, so whoever reads the frame gets the encoded values. A blit, which goes by the
+    // image's own format, would decode them.
+    bool srgb_image = false;
     uint64_t fg_prep_seq = 0;
     uint64_t fg_base_seq = 0;
     uint64_t fg_hudless_seq = 0;

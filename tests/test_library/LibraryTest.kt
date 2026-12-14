@@ -142,6 +142,11 @@ private fun testMachO() {
     eq("thin arm64", probe(thinArm).describe(), "arm64")
     check("thin x86_64 has no arm64", !probe(thinX86).hasArm64 && probe(thinX86).isMachO)
     eq("thin x86_64", probe(thinX86).describe(), "x86_64")
+    // Old games: 32-bit Intel (the number little-endian) and PowerPC (big-endian). Programs, but not for this phone.
+    val thin386 = byteArrayOf(0xCE.toByte(), 0xFA.toByte(), 0xED.toByte(), 0xFE.toByte(), 0x07, 0, 0, 0)
+    eq("thin i386", probe(thin386).describe(), "i386")
+    eq("thin ppc", probe(be32(0xFEEDFACE.toInt()) + be32(18)).describe(), "ppc")
+    check("a 32-bit program has no arm64", probe(thin386).isMachO && !probe(thin386).hasArm64)
     // Universal: x86_64 + arm64, 20-byte slice records.
     val fat = be32(0xCAFEBABE.toInt()) + be32(2) +
         be32(MachO.CPU_X86_64) + be32(3) + be32(0x4000) + be32(100) + be32(14) +

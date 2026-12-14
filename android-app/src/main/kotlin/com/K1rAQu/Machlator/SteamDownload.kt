@@ -118,6 +118,7 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
             when {
                 d.manifestId == 0L -> skipped += "${d.id}: no public manifest"
                 !forMac(d) -> {}  // another platform's: not worth a line
+                game.superseded(d) -> skipped += "${d.id}: 32-bit, there is a 64-bit one"
                 d.dlcAppId != 0 -> { if (d.dlcAppId !in chosen) skipped += "${d.id}: add-on ${d.dlcAppId}" }  // a chosen one is added below
                 !common(d) && d.language != choice.language -> skipped += "${d.id}: language pack (${d.language})"
                 d.fromAppId != 0 && d.fromAppId != game.appId -> skipped += "${d.id}: shared from app ${d.fromAppId}"

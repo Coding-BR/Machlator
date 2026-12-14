@@ -313,6 +313,8 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
         if (!l->delegate) l->delegate = new void*(nullptr);
         objc::weak_store(l->delegate, d);
     }));
+    objc::register_method(g_cls_layer, "name", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls_layer, "setName:", reinterpret_cast<IMP>(&objc::unkept_arg_method));
     objc::register_method(g_cls_layer, "colorspace", reinterpret_cast<IMP>(+[](MlrCAMetalLayer* l, SEL) -> void* { return l ? l->colorspace : nullptr; }));
 }
 

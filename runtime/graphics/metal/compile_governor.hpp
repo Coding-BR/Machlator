@@ -26,8 +26,10 @@ int mode();
 // The hottest CPU sensor in degrees C (launcher, every 2 s); NaN or out of range = unknown.
 void set_cpu_temp(float celsius);
 
-// The current heat level, 0 (cool) .. 4 (hot): for the launcher's start-up note.
+// The current heat level, 0 (cool) .. 4 (hot): for the launcher's start-up note. Only as new as the last slot taken;
+// look() reads the temperature again first.
 int level();
+int look();
 
 // Threads worth starting for a bulk compile pool: the cores it may use (darwin::bulk_compile_core_count), capped by
 // the mode. The slots decide how many of them work at a time.

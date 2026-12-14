@@ -145,6 +145,11 @@ void set_cpu_temp(float c) {
 }
 
 int level() { return g_level_pub.load(std::memory_order_relaxed); }
+int look() {
+    std::lock_guard lk(g_mtx);
+    evaluate_locked(now_ns());
+    return g_level;
+}
 
 uint32_t pool_threads() { return cap_threads(); }
 

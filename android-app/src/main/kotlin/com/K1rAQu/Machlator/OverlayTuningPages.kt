@@ -177,6 +177,12 @@ internal object PicturePage {
                 "там есть.",
             "FSR 3.1 і SGSR 2 з'являться тут, коли гра запустить MetalFX: увімкніть його в її налаштуваннях графіки, якщо " +
                 "він там є.")
+        // What the frames on the screen really went through, as the runtime tells it.
+        val state = IntArray(7)
+        fun now(): String {
+            MachlatorJni.nativeGetPictureState(state)
+            return OverlayModel.pictureLine(state)?.let { "\n" + it } ?: ""
+        }
         fun paint() {
             val on = live.spatialUpscaler != LiveSettings.SPATIAL_OFF
             sharp.shown = on && enlarges
@@ -198,7 +204,7 @@ internal object PicturePage {
                 else -> tr("${gw}×$gh → ${ow}×$oh in one pass, made for phone GPUs.",
                     "${gw}×$gh → ${ow}×$oh за один проход, сделан для GPU телефонов.",
                     "${gw}×$gh → ${ow}×$oh за один прохід, зроблений для GPU телефонів.")
-            } + later)
+            } + now() + later)
         }
         row = h.selectRow(tr("Upscaler", "Апскейлер", "Апскейлер"), "", LiveSettings.SPATIAL_LABELS, live.spatialUpscaler,
             enabled = { i -> i == LiveSettings.SPATIAL_OFF || (enlarges && !f.warmupRun) },
@@ -215,6 +221,7 @@ internal object PicturePage {
             },
             onDone = { h.save() }).first
         paint()
+        h.ticks += { paint() }
     }
 
     /**
@@ -519,7 +526,37 @@ internal object PerformancePage {
  * Shown only for the game they were measured in (OverlayModel).
  */
 internal object GameGraphicsPage {
-    val builders: Map<String, OverlayBuilder> = mapOf("gfx_groups" to ::groups, "population" to ::population)
+    val builders: Map<String, OverlayBuilder> = mapOf("own_gamepad" to ::ownGamepad, "gfx_groups" to ::groups, "population" to ::population)
+
+    /**
+     * Path of Exile's own controller support (user, 2026-12-14: in its profile, off by default, switched while the game
+     * runs). A version of the game that keeps it elsewhere does not allow it: the switch goes back and says so.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    private fun ownGamepad(h: OverlayHost, item: OverlayItem) {
+        val live = h.live
+        lateinit var row: OverlayRow
+        lateinit var switch: android.widget.Switch
+        fun refused() = row.sub(LiveSettings.OWN_GAMEPAD_REFUSED, Ui.WARN)
+        val made = h.switchRow(LiveSettings.OWN_GAMEPAD_TITLE, LiveSettings.OWN_GAMEPAD_TEXT, live.ownGamepad) { on ->
+            val done = MachlatorJni.nativeSetGameGamepad(on)
+            live.ownGamepad = on && done
+            h.save()
+            h.onPadChanged()
+            if (on && !done) {
+                switch.isChecked = false
+                refused()
+            } else if (on) {
+                row.sub(LiveSettings.OWN_GAMEPAD_TEXT)
+                h.toast(tr("Press any button on the gamepad in the game", "Нажмите в игре любую кнопку геймпада",
+                    "Натисніть у грі будь-яку кнопку геймпада"))
+            }
+        }
+        row = made.first
+        switch = made.second
+        // Saved as on, and this copy of the game did not allow it at its start (an update of the game).
+        if (live.ownGamepad && !MachlatorJni.nativeGameReadsControllers()) refused()
+    }
 
     @Suppress("UNUSED_PARAMETER")
     private fun groups(h: OverlayHost, item: OverlayItem) {

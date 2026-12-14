@@ -161,7 +161,8 @@ internal object GamePage {
 /** The on-screen controls: which layout, how it shows, how the camera and the gyroscope answer. */
 internal object ControlsPage {
     val builders: Map<String, OverlayBuilder> = mapOf(
-        "layout" to ::layout, "controls_show" to ::show, "look" to ::look, "haptics" to ::haptics, "gyro" to ::gyro)
+        "layout" to ::layout, "controls_show" to ::show, "pad_mode" to ::padMode, "look" to ::look, "haptics" to ::haptics,
+        "gyro" to ::gyro)
 
     @Suppress("UNUSED_PARAMETER")
     private fun layout(h: OverlayHost, item: OverlayItem) {
@@ -206,6 +207,129 @@ internal object ControlsPage {
             onDone = { h.save() })
     }
 
+    private fun padModeText(mode: PadMode, reads: Boolean): String = when {
+        mode == PadMode.MOUSE -> tr("The gamepad moves the cursor and the camera and presses keys.",
+            "Геймпад двигает курсор и камеру и нажимает клавиши.", "Геймпад рухає курсор і камеру та натискає клавіші.")
+        reads -> tr("The game reads gamepads and gets yours as it is, the one on the screen too.",
+            "Игра понимает геймпад и получает его как есть, экранный тоже.", "Гра розуміє геймпад і отримує його як є, екранний теж.")
+        mode == PadMode.AUTO -> tr("The game does not read gamepads: yours works as a mouse and keys, the one on the screen too.",
+            "Игра не понимает геймпад, поэтому он работает как мышь и клавиши, экранный тоже.",
+            "Гра не розуміє геймпад, тому він працює як миша й клавіші, екранний теж.")
+        else -> tr("The game does not read gamepads: it will not answer.", "Игра не понимает геймпад и отвечать на него не будет.",
+            "Гра не розуміє геймпад і відповідати на нього не буде.")
+    }
+
+    private fun padSchemeText(scheme: PadScheme): String = when (scheme) {
+        PadScheme.WASD -> tr("Left stick: W A S D. Right stick: the camera or the cursor.",
+            "Левый стик: W A S D. Правый: камера или курсор.", "Лівий стік: W A S D. Правий: камера або курсор.")
+        PadScheme.WALK -> tr("The figure walks where the left stick points: for games that are played with the mouse. Right stick: the cursor.",
+            "Персонаж идёт туда, куда наклонён левый стик: для игр, где ходят мышью. Правый стик: курсор.",
+            "Персонаж іде туди, куди нахилено лівий стік: для ігор, де ходять мишею. Правий стік: курсор.")
+        PadScheme.MAP -> tr("Left stick: the arrow keys, they scroll the map. Right stick: the cursor.",
+            "Левый стик: стрелки, они двигают карту. Правый: курсор.", "Лівий стік: стрілки, вони рухають карту. Правий: курсор.")
+    }
+
+    /** What a controller is in the game, and what its stick and buttons send as a mouse and keys (PadMouseLogic). */
+    private fun padMode(h: OverlayHost, item: OverlayItem) {
+        val live = h.live
+        val reads = MachlatorJni.nativeGameReadsControllers()
+        val extras = ArrayList<View>()
+        lateinit var mode: OverlayRow
+        lateinit var buttons: () -> Unit
+        fun paint() {
+            mode.sub(padModeText(live.padMode, reads), if (live.padMode == PadMode.GAMEPAD && !reads) Ui.WARN else Ui.MUTED)
+            val mouse = PadRouter.asMouse(live.padMode, reads)
+            extras.forEach { it.visibility = if (mouse) View.VISIBLE else View.GONE }
+        }
+        mode = h.selectRow(tr("Gamepad in the game", "Геймпад в игре", "Геймпад у грі"), "",
+            listOf(tr("By itself", "Само", "Само"), tr("Gamepad", "Геймпад", "Геймпад"), tr("Mouse and keys", "Мышь и клавиши", "Миша й клавіші")),
+            live.padMode.ordinal) { i ->
+            live.padMode = PadMode.values()[i]
+            h.save()
+            h.onPadChanged()
+            paint()
+        }.row
+        lateinit var scheme: OverlayRow
+        scheme = h.selectRow(tr("Left stick", "Левый стик", "Лівий стік"), padSchemeText(live.padMap.scheme),
+            listOf("W A S D", tr("Walks to it", "Идти за стиком", "Іти за стіком"), tr("Arrow keys", "Стрелки", "Стрілки")),
+            live.padMap.scheme.ordinal) { i ->
+            live.padMap.scheme = PadScheme.values()[i]
+            h.save()
+            h.onPadChanged()
+            scheme.sub(padSchemeText(live.padMap.scheme))
+            buttons()
+        }.row
+        extras += scheme.view
+        extras += h.sliderRow(tr("Speed of the right stick", "Скорость правого стика", "Швидкість правого стіка"), "", LiveSettings.LOOK_SENS_MIN,
+            LiveSettings.LOOK_SENS_MAX, live.padMouseSpeed, 10, { "$it %" },
+            onChange = { v ->
+                live.padMouseSpeed = v
+                h.onPadChanged()
+            },
+            onDone = { h.save() }).first.view
+        val box = h.foldRow(item.id, tr("Gamepad buttons", "Кнопки геймпада", "Кнопки геймпада"))
+        extras += h.units.last()
+        buttons = padButtons(h, box)
+        paint()
+    }
+
+    /** Every button of the controller with what it sends; a tap on one opens the choice under the list. Returns "draw again". */
+    private fun padButtons(h: OverlayHost, into: LinearLayout): () -> Unit {
+        val map = h.live.padMap
+        val ui = h.ui
+        val all = PadButtons.ALL
+        var chosen = -1
+        var type: ControlAction.Type? = null  // null: the button does nothing
+        lateinit var draw: () -> Unit
+        fun later() { into.post { draw() } }
+        fun set(action: ControlAction?) {
+            map.set(chosen, action)
+            h.save()
+            h.onPadChanged()
+            later()
+        }
+        draw = {
+            into.removeAllViews()
+            into.addView(ui.chips(all.map { (b, name) -> name + "  " + (map.action(b)?.name ?: "—") }, 3, isOn = { all[it].first == chosen }) { i ->
+                chosen = if (chosen == all[i].first) -1 else all[i].first
+                type = map.action(chosen)?.type
+                later()
+            }.first)
+            if (chosen >= 0) {
+                val now = map.action(chosen)
+                into.addView(ui.label(tr("What ${PadButtons.name(chosen)} sends", "Что отправляет ${PadButtons.name(chosen)}",
+                    "Що надсилає ${PadButtons.name(chosen)}"), top = 12))
+                val types = listOf(ControlAction.Type.KEY, ControlAction.Type.MOUSE, ControlAction.Type.WHEEL_UP, ControlAction.Type.WHEEL_DOWN, null)
+                into.addView(ui.segmented(listOf(tr("Key", "Клавиша", "Клавіша"), tr("Mouse", "Мышь", "Миша"), tr("Wheel ↑", "Колесо ↑", "Колесо ↑"),
+                    tr("Wheel ↓", "Колесо ↓", "Колесо ↓"), tr("Nothing", "Ничего", "Нічого")), types.indexOf(type)) { i ->
+                    type = types[i]
+                    when (val t = type) {
+                        null -> set(null)
+                        ControlAction.Type.WHEEL_UP, ControlAction.Type.WHEEL_DOWN -> set(ControlAction(t))
+                        else -> later()
+                    }
+                }.first)
+                when (type) {
+                    ControlAction.Type.KEY -> into.addView(ui.chips(MacKeys.ALL.map { it.second }, 6,
+                        isOn = { now?.type == ControlAction.Type.KEY && MacKeys.ALL[it].first == now.code }) { i -> set(ControlAction.key(MacKeys.ALL[i].first)) }.first,
+                        ui.full(into, 10))
+                    ControlAction.Type.MOUSE -> into.addView(ui.chips(listOf(0, 1, 2).map { ControlTemplates.mouseButtonName(it) }, 3,
+                        isOn = { now?.type == ControlAction.Type.MOUSE && it == now.code }) { i -> set(ControlAction.mouse(i)) }.first, ui.full(into, 10))
+                    else -> {}
+                }
+            }
+            if (map.isChanged) into.addView(ui.ghost(tr("As they were", "Вернуть как было", "Повернути як було"), Ui.MUTED) {
+                map.reset()
+                chosen = -1
+                h.save()
+                h.onPadChanged()
+                later()
+            }, ui.full(into, 10))
+        }
+        draw()
+        return draw
+    }
+
     @Suppress("UNUSED_PARAMETER")
     private fun look(h: OverlayHost, item: OverlayItem) {
         val live = h.live
@@ -245,6 +369,18 @@ internal object ControlsPage {
             },
             onDone = { h.save() }).first
         paint()
+        if (KeyboardMouse.mousePresent()) {
+            h.sliderRow(tr("Speed of the connected mouse", "Скорость подключённой мыши", "Швидкість під'єднаної миші"),
+                tr("The camera and the cursor. Ctrl + Alt + M on the keyboard opens and closes these settings.",
+                    "Камера и курсор. Ctrl + Alt + M на клавиатуре открывает и закрывает эти настройки.",
+                    "Камера й курсор. Ctrl + Alt + M на клавіатурі відкриває й закриває ці налаштування."),
+                LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, live.mouseSpeed, 10, { "$it %" },
+                onChange = { v ->
+                    live.mouseSpeed = v
+                    h.onPadChanged()
+                },
+                onDone = { h.save() })
+        }
     }
 
     @Suppress("UNUSED_PARAMETER")

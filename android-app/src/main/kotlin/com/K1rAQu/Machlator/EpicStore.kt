@@ -225,16 +225,18 @@ object EpicStore {
                 refreshing = false
                 changed()
             }
-            checkProcessors(app)
+            checkProcessors(app, again = true)
         }
     }
 
     // ---------------------------------------------------------------- the processor, read from the games' files
 
     /** A kept look at a game's Mac build: the build, the processor ([SteamSession.MAC_ARM] ...), the wrapper ("" for none). */
-    class Checked(val key: String, val result: Int, val wrapper: String)
+    class Checked(val key: String, val result: Int, val wrapper: String, val evidence: String = "", val notes: String = "", val rule: Int = 1)
 
     private val verified = java.util.concurrent.ConcurrentHashMap<String, Checked>()
+    /** Games whose look failed in this run of the app, with the error: listed as not checked. */
+    private val failures = java.util.concurrent.ConcurrentHashMap<String, String>()
     @Volatile var archTotal = 0; private set
     @Volatile var archDone = 0; private set
     @Volatile var archRunning = false; private set
@@ -248,47 +250,50 @@ object EpicStore {
             val f = archFile(ctx)
             if (f.isFile) for (line in f.readLines()) {
                 val p = line.split('\t')
-                if (p.size >= 3) verified[p[0]] = Checked(p[1], p[2].toInt(), p.getOrNull(3) ?: "")
+                if (p.size < 3) continue
+                val c = Checked(p[1], p[2].toInt(), p.getOrNull(3) ?: "", p.getOrNull(4) ?: "", p.getOrNull(5) ?: "", p.getOrNull(6)?.toIntOrNull() ?: 1)
+                // "Nothing found" of the older rules may have been a failed request: not believed.
+                if (c.rule >= StoreListing.RULE || c.result != StoreListing.NOTHING) verified[p[0]] = c
             }
         }.onFailure { log("processor cache: $it") }
     }
 
-    private fun remember(ctx: Context, g: EpicSession.Game, key: String, result: Int, wrapper: WrapperCheck.Found?) {
-        verified[g.appName] = Checked(key, result, wrapper?.kind ?: "")
+    private fun remember(ctx: Context, g: EpicSession.Game, key: String, look: StoreDownload.Look) =
+        remember(ctx, g, key, look.result, look.wrapper, look.reason, look.notes)
+
+    private fun remember(ctx: Context, g: EpicSession.Game, key: String, result: Int, wrapper: WrapperCheck.Found?, reason: String = "", notes: String = "") {
+        failures.remove(g.appName)
+        verified[g.appName] = Checked(key, result, wrapper?.kind ?: "", clean(wrapper?.evidence?.joinToString("; ") ?: reason), notes, StoreListing.RULE)
         synchronized(verified) {
-            runCatching { writeAtomically(archFile(ctx), verified.entries.joinToString("") { "${it.key}\t${it.value.key}\t${it.value.result}\t${it.value.wrapper}\n" }) }
+            runCatching {
+                writeAtomically(archFile(ctx), verified.entries.joinToString("") { (id, c) ->
+                    "$id\t${c.key}\t${c.result}\t${c.wrapper}\t${c.evidence}\t${c.notes}\t${c.rule}\n"
+                })
+            }
         }
     }
 
     fun verifiedProcessor(g: EpicSession.Game): Int? = verified[g.appName]?.result
     fun wrapperOf(g: EpicSession.Game): String? = verified[g.appName]?.wrapper?.takeIf { it.isNotEmpty() }
 
-    /**
-     * Only builds found to be Intel-only are hidden; a game whose check has not finished or could not read the
-     * executable is listed with that said; a game Epic has no Mac build of is listed only when all games are shown.
-     */
-    fun listingOf(g: EpicSession.Game): SteamStore.Listing {
-        val c = verified[g.appName] ?: return if (g.mac == EpicSession.MAC_NO) SteamStore.Listing.NO_MAC else SteamStore.Listing.PENDING
-        return when {
-            c.wrapper.isNotEmpty() -> SteamStore.Listing.ARM
-            c.result == SteamSession.MAC_ARM -> SteamStore.Listing.ARM
-            c.result == SteamSession.MAC_INTEL -> SteamStore.Listing.HIDDEN
-            c.result == SteamStore.NO_MAC_BUILD -> SteamStore.Listing.NO_MAC
-            else -> SteamStore.Listing.UNKNOWN
-        }
-    }
+    fun notesOf(g: EpicSession.Game): String = verified[g.appName]?.notes.orEmpty()
 
-    private fun resultOf(exe: StoreDownload.Executable?): Int = when {
-        exe == null || !exe.info.isMachO -> SteamStore.NO_EXECUTABLE
-        exe.info.hasArm64 -> SteamSession.MAC_ARM
-        else -> SteamSession.MAC_INTEL
+    /**
+     * How the game stands on this phone ([StoreListing.state]); null for a game that is not one for the Mac (the list
+     * holds every game of the account): Epic says so, or gave no Mac build of it.
+     */
+    fun stateOf(g: EpicSession.Game): StoreListing.State? {
+        val c = verified[g.appName]
+        if (g.mac == EpicSession.MAC_NO || c?.result == StoreListing.NO_MAC || (c == null && g.mac == EpicSession.MAC_UNKNOWN)) return null
+        return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), false, failures.containsKey(g.appName))
     }
 
     /**
      * For every game whose current build was not looked at yet: its manifest, then Info.plist and the first piece of
-     * the executable it names. A few games at a time; nothing is written to the games' folders.
+     * the executable it names. A few games at a time; nothing is written to the games' folders. [again]: the list was
+     * read anew, so whatever is not settled is tried once more ([StoreListing.toCheck]).
      */
-    fun checkProcessors(ctx: Context) {
+    fun checkProcessors(ctx: Context, again: Boolean = false) {
         val app = ctx.applicationContext
         // Games Epic's signs say have no Mac build are not looked at (shown only with all games, as such).
         val todo = games.filter { it.mac != EpicSession.MAC_NO }
@@ -309,19 +314,18 @@ object EpicStore {
                                 val known = verified[g.appName]
                                 // Without a build version from Epic a kept look stays until the list is read again
                                 // with one (reading 200 manifests at each start of the app would be wasted).
-                                if (known == null || (g.build.isNotEmpty() && known.key != g.build)) {
+                                if (known == null || (g.build.isNotEmpty() && known.key != g.build) || StoreListing.toCheck(known.result, known.rule, again)) {
                                     looked.incrementAndGet()
                                     val epic = session.plan(g, File(app.cacheDir, "epic_probe"), File(app.cacheDir, "epic_probe.journal"), valid(app))
-                                    val exe = StoreDownload(epic, ::log).mainExecutable(epic.plan)
-                                    val wrapper = epic.plan.wrapper
-                                    remember(app, g, epic.buildVersion, resultOf(exe), wrapper)
-                                    log("processor: ${g.appName} ${g.title}: ${exe?.info?.describe() ?: "no executable found"}" +
-                                        (if (wrapper != null) "; a Windows game in a wrapper: ${wrapper.describe()}" else ""))
+                                    val look = StoreDownload(epic, ::log).look(epic.plan)
+                                    remember(app, g, epic.buildVersion, look)
+                                    log("processor: ${g.appName} ${g.title}: ${look.describe()}")
                                 }
                             } catch (e: EpicSession.NoMacBuild) {
                                 remember(app, g, g.build, SteamStore.NO_MAC_BUILD, null)
                                 log("processor: ${g.appName} ${g.title}: ${e.message}")
                             } catch (e: Throwable) {
+                                failures[g.appName] = e.message ?: e.toString()
                                 failed.incrementAndGet()
                                 log("processor: ${g.appName} ${g.title}: could not be read: ${e.message ?: e}")
                             }
@@ -334,9 +338,8 @@ object EpicStore {
             } finally {
                 archRunning = false
                 log("processor: ${todo.size} Epic games, ${looked.get()} read anew in ${(System.nanoTime() - started) / 1_000_000} ms, " +
-                    "${failed.get()} not readable now; arm64: ${todo.count { verifiedProcessor(it) == SteamSession.MAC_ARM }}, " +
-                    "hidden: ${todo.count { listingOf(it) == SteamStore.Listing.HIDDEN }}, not checked: ${todo.count { listingOf(it) == SteamStore.Listing.PENDING }}, " +
-                    "Windows games in a wrapper: ${todo.count { wrapperOf(it) != null }}")
+                    "${failed.get()} not readable now; Mac games: " +
+                    todo.mapNotNull { stateOf(it) }.groupingBy { it }.eachCount().entries.sortedBy { it.key }.joinToString(", ") { "${it.value} ${it.key}" })
                 onArch?.invoke()
             }
         }
@@ -357,10 +360,11 @@ object EpicStore {
                 StoreJob.journalDir(app, "epic", game.appName), t, prep)
             prep?.stage(StorePrep.Stage.PROCESSOR)
             val down = StoreDownload(epic, ::log)
-            val exe = runCatching { down.mainExecutable(epic.plan) }.onFailure { log("executable: $it") }.getOrNull()
+            // Null: Epic's servers did not give the executable; that is said in the dialog and not kept.
+            val look = runCatching { down.look(epic.plan) }.onFailure { log("executable: $it") }.getOrNull()
+            val exe = look?.exe
             val wrapper = epic.plan.wrapper
-            if (wrapper != null) log("prepare: ${game.title} is a Windows game in a wrapper: ${wrapper.describe()}")
-            if (exe != null) remember(app, game, epic.buildVersion, resultOf(exe), wrapper)
+            if (look != null) { log("prepare: ${game.title}: ${look.describe()}"); remember(app, game, epic.buildVersion, look); onArch?.invoke() }
             if (adopt) {
                 prep?.stage(StorePrep.Stage.EXISTING)
                 val (finished, _) = down.adoptExisting(epic.plan, { d, tt -> prep?.progress(d, tt) }, { prep?.cancelled == true })

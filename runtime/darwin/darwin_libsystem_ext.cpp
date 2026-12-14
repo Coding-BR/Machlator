@@ -50,6 +50,7 @@
 #include "darwin_abi.hpp"
 #include "fork_in_place.hpp"
 #include "guest_pthread.hpp"
+#include "icmp_dgram.hpp"
 #include "darwin_libarchive.hpp"
 #include "../vfs/net_vfs.hpp"
 
@@ -1747,6 +1748,62 @@ ssize_t recvmsg_impl(int fd, DarwinMsghdr* m, int flags) {
 // game's getsockname / recvmsg (already converted) did not match. Now every address crosses in Darwin's form, and a
 // send never raises SIGPIPE (Darwin code relies on SO_NOSIGPIPE, which Linux does not have).
 
+// Sockets for ping (icmp_dgram.hpp). recv and recvfrom turn their replies into macOS's; recvmsg and read do not.
+std::atomic<bool> g_icmp_any{false};
+std::mutex g_icmp_mtx;
+std::unordered_map<int, icmp::EchoIds> g_icmp_ids;  // by descriptor, under g_icmp_mtx
+
+void icmp_socket_made(int fd) {
+    std::lock_guard lock(g_icmp_mtx);
+    g_icmp_ids[fd] = {};
+    if (!g_icmp_any.exchange(true)) {
+        MLR_LOGI(sockjournal::kNetTag, "The game pings (an ICMP datagram socket): replies get their IP header and the "
+                 "identifier that was sent, as on a Mac");
+    }
+}
+
+bool is_icmp_socket(int fd) {
+    if (!g_icmp_any.load(std::memory_order_relaxed)) return false;
+    std::lock_guard lock(g_icmp_mtx);
+    const auto it = g_icmp_ids.find(fd);
+    if (it == g_icmp_ids.end()) return false;
+    int type = 0, protocol = 0;
+    socklen_t tl = sizeof(type), pl = sizeof(protocol);
+    if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_DGRAM &&
+        ::getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &pl) == 0 && protocol == IPPROTO_ICMP) {
+        return true;
+    }
+    g_icmp_ids.erase(it);  // closed since: the number is something else's now
+    return false;
+}
+
+void icmp_sent(int fd, const void* buf, size_t n) {
+    if (!buf || !is_icmp_socket(fd)) return;
+    std::lock_guard lock(g_icmp_mtx);
+    g_icmp_ids[fd].sent(buf, n);
+}
+
+// recvfrom of such a socket.
+ssize_t icmp_receive(int fd, void* buf, size_t n, int host_flags, sockaddr_storage& from, socklen_t& from_len) {
+    if (!buf || n <= icmp::kIpHeader) {
+        return ::recvfrom(fd, buf, n, host_flags, reinterpret_cast<sockaddr*>(&from), &from_len);
+    }
+    std::vector<uint8_t> in(std::min<size_t>(n - icmp::kIpHeader, 65535));
+    const ssize_t r = ::recvfrom(fd, in.data(), in.size(), host_flags, reinterpret_cast<sockaddr*>(&from), &from_len);
+    const int e = errno;
+    if (r >= 0) {
+        sockaddr_storage own{};
+        socklen_t ol = sizeof(own);
+        (void)::getsockname(fd, reinterpret_cast<sockaddr*>(&own), &ol);
+        std::lock_guard lock(g_icmp_mtx);
+        return static_cast<ssize_t>(icmp::to_darwin(static_cast<uint8_t*>(buf), n, in.data(), static_cast<size_t>(r), g_icmp_ids[fd],
+                                                    reinterpret_cast<const sockaddr_in&>(from).sin_addr.s_addr,
+                                                    reinterpret_cast<const sockaddr_in&>(own).sin_addr.s_addr));
+    }
+    errno = e;
+    return r;
+}
+
 int socket_impl(int domain, int type, int protocol) {
     const int fd = ::socket(af_to_host(domain), type, protocol);
     const int e = errno;
@@ -1757,6 +1814,7 @@ int socket_impl(int domain, int type, int protocol) {
         return fail_host();
     }
     const int gfd = guest_fd_adopt(fd);
+    if (af_to_host(domain) == AF_INET && type == SOCK_DGRAM && protocol == IPPROTO_ICMP) icmp_socket_made(gfd);
     if (sockjournal::take(gfd, true)) {
         MLR_LOGD(sockjournal::kNetTag, "socket(%s, %s, proto %d) -> fd %d", af_to_host(domain) == AF_INET6 ? "IPv6" :
                  af_to_host(domain) == AF_INET ? "IPv4" : "other family", sockjournal::type_text(type), protocol, gfd);
@@ -1788,6 +1846,7 @@ int bind_impl(int fd, const void* addr, socklen_t len) {
     return r == 0 ? 0 : fail_host();
 }
 ssize_t send_impl(int fd, const void* buf, size_t n, int flags) {
+    icmp_sent(fd, buf, n);
     const ssize_t r = ::send(fd, buf, n, msg_flags_to_host(flags) | MSG_NOSIGNAL);
     if (r < 0) {
         const int e = errno;
@@ -1802,6 +1861,7 @@ ssize_t send_impl(int fd, const void* buf, size_t n, int flags) {
 ssize_t sendto_impl(int fd, const void* buf, size_t n, int flags, const void* addr, socklen_t len) {
     sockaddr_storage h{};
     const socklen_t hl = addr ? sockaddr_to_host(addr, len, h) : 0;
+    icmp_sent(fd, buf, n);
     const ssize_t r = ::sendto(fd, buf, n, msg_flags_to_host(flags) | MSG_NOSIGNAL,
                                addr ? reinterpret_cast<const sockaddr*>(&h) : nullptr, hl);
     const int e = errno;
@@ -1829,7 +1889,10 @@ struct SocketWait {
 
 ssize_t recv_impl(int fd, void* buf, size_t n, int flags) {
     const SocketWait wait(fd);
-    const ssize_t r = ::recv(fd, buf, n, msg_flags_to_host(flags));
+    sockaddr_storage from{};
+    socklen_t from_len = sizeof(from);
+    const ssize_t r = is_icmp_socket(fd) ? icmp_receive(fd, buf, n, msg_flags_to_host(flags), from, from_len)
+                                         : ::recv(fd, buf, n, msg_flags_to_host(flags));
     if (r < 0) {
         const int e = errno;
         if (!sockjournal::would_block(e) && sockjournal::take(fd)) {
@@ -1844,7 +1907,9 @@ ssize_t recvfrom_impl(int fd, void* buf, size_t n, int flags, void* addr, sockle
     sockaddr_storage h{};
     socklen_t hl = sizeof(h);
     const SocketWait wait(fd);
-    const ssize_t r = ::recvfrom(fd, buf, n, msg_flags_to_host(flags), reinterpret_cast<sockaddr*>(&h), &hl);
+    const ssize_t r = is_icmp_socket(fd)
+                          ? icmp_receive(fd, buf, n, msg_flags_to_host(flags), h, hl)
+                          : ::recvfrom(fd, buf, n, msg_flags_to_host(flags), reinterpret_cast<sockaddr*>(&h), &hl);
     const int e = errno;
     if ((r >= 0 || !sockjournal::would_block(e)) && sockjournal::take(fd)) {
         MLR_LOGD(sockjournal::kNetTag, "recvfrom(fd %d) -> %s from %s", fd,

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -66,6 +67,32 @@ struct Zeroed {  // a slot in calloc'ed memory, as in a pipeline state object
 };
 void until(const std::atomic<bool>& b) {
     while (!b) std::this_thread::yield();
+}
+
+// A build that says how urgent it is (late_pipelines.cpp).
+struct Ranked {
+    int value = 0;
+    const std::atomic<uint64_t>* urgent = nullptr;
+    BuildRank at = BuildRank::kCount;
+    uint64_t urgency() const { return *urgent; }
+    void begun(BuildRank r) { at = r; }
+};
+using RankedPool = CompilePool<Ranked, int>;
+std::atomic<bool> g_ranked_go{false};
+std::atomic<int> g_ranked_now{0}, g_ranked_most{0};
+std::mutex g_ranked_mtx;
+std::vector<std::pair<int, BuildRank>> g_ranked;  // in the order they were begun by the one thread
+int compile_ranked(Ranked& b) {
+    const int now = ++g_ranked_now;
+    int most = g_ranked_most;
+    while (now > most && !g_ranked_most.compare_exchange_weak(most, now)) {}
+    {
+        std::lock_guard lock(g_ranked_mtx);
+        g_ranked.push_back({b.value, b.at});
+    }
+    while (!g_ranked_go) std::this_thread::yield();
+    --g_ranked_now;
+    return b.value;
 }
 }  // namespace
 
@@ -415,6 +442,62 @@ int main() {
         check(draw_order_class(6, true, off, 0xF) != draw_order_class(6, true, off, 0xFF) &&
                   draw_order_class(6, true, off, 0xF) != draw_order_class(6, true, mark, 0xF),
               "what they write sets classes apart");
+    }
+    {
+        // What is drawn most goes first, and only so many threads work for what nothing has drawn with yet.
+        static std::vector<std::thread> threads;
+        static int count = 1;
+        const RankedPool::Hooks hooks{&compile_ranked, [](Ranked&, void*) {}, [](int) {}, [](RankedPool& pool) {
+            for (int i = 0; i < count; ++i) threads.emplace_back([&pool, i] { pool.work(static_cast<uint32_t>(i)); });
+        }};
+        auto working = [](int n) {
+            for (int i = 0; i < 2000 && g_ranked_now != n; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            return g_ranked_now == n;
+        };
+        {
+            RankedPool pool{hooks};
+            Zeroed s[6];
+            std::atomic<uint64_t> urgent[6]{};
+            auto slot = [&](int i) { return reinterpret_cast<RankedPool::Slot*>(s[i].s); };
+            for (int i = 0; i < 6; ++i) pool.submit(*slot(i), Ranked{i, &urgent[i]}, nullptr, true);
+            check(working(1), "the thread has the first");
+            for (int i : {1, 3, 4, 5}) pool.missing(*slot(i), BuildRank::kWanted);
+            urgent[3] = 5;
+            urgent[4] = 9;
+            urgent[5] = 5;
+            g_ranked_go = true;
+            for (int i = 0; i < 6; ++i) (void)pool.wait_for(*slot(i), 10'000'000'000);
+            const BuildRank c = BuildRank::kCreated, w = BuildRank::kWanted;
+            check(g_ranked == std::vector<std::pair<int, BuildRank>>{{0, c}, {4, w}, {3, w}, {5, w}, {1, w}, {2, c}},
+                  "then the most urgent, the older of two alike, and the build is told its rank");
+            pool.stop(std::chrono::milliseconds(10000));
+            for (auto& t : threads) t.join();
+            threads.clear();
+        }
+        {
+            g_ranked_go = false;
+            g_ranked_now = g_ranked_most = 0;
+            count = 4;
+            RankedPool pool{hooks};
+            pool.set_limits(3, 4, 1);
+            Zeroed s[8];
+            std::atomic<uint64_t> urgent{0};
+            auto slot = [&](int i) { return reinterpret_cast<RankedPool::Slot*>(s[i].s); };
+            for (int i = 0; i < 8; ++i) pool.submit(*slot(i), Ranked{i, &urgent}, nullptr, true);
+            check(working(1), "one thread builds ahead");
+            pool.missing(*slot(6), BuildRank::kWanted);
+            check(working(2), "a second one comes for what a draw asked for, and no more than that");
+            pool.set_limits(3, 4, 3);
+            check(working(3), "three ahead");
+            pool.hurry(true);
+            check(working(4), "all of them while the game loads");
+            pool.hurry(false);
+            g_ranked_go = true;
+            pool.stop(std::chrono::milliseconds(10000));
+            for (auto& t : threads) t.join();
+            check(g_ranked_most == 4, "never more");
+        }
     }
     std::printf(g_failed ? "%d FAILED\n" : "all passed\n", g_failed.load());
     return g_failed ? 1 : 0;

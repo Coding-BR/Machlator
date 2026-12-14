@@ -79,6 +79,8 @@ object OverlayModel {
     const val PROFILE_CP2077 = "cp2077"
     /** Palworld: its own groups of GameGraphics (view distance, far world pieces, LOD, foliage). */
     const val PROFILE_PALWORLD = "palworld"
+    /** Path of Exile: the switch of its own controller support (runtime/profiles/pathofexile). */
+    const val PROFILE_POE = "pathofexile"
 
     private val G = OverlaySection.GAME
     private val P = OverlaySection.PICTURE
@@ -121,10 +123,14 @@ object OverlayModel {
         // Touch controls.
         OverlayItem("layout", C),
         OverlayItem("controls_show", C),
+        // What a controller is in the game: itself, or a mouse and keys where the game does not read controllers.
+        OverlayItem("pad_mode", C),
         OverlayItem("look", C),
         OverlayItem("haptics", C),
         OverlayItem("gyro", C),
-        // The game engine's own switches: only the game they were measured in has them.
+        // The game engine's own switches: only the game they were measured in has them. A game whose profile is about
+        // something else than its picture names the page after the profile (title).
+        OverlayItem("own_gamepad", X, shown = { it.profileId == PROFILE_POE }),
         OverlayItem("gfx_groups", X, shown = { it.profileId == PROFILE_CP2077 || it.profileId == PROFILE_PALWORLD }),
         OverlayItem("population", X, shown = { it.profileId == PROFILE_CP2077 }),
         // Service things.
@@ -172,20 +178,22 @@ object OverlayModel {
     /** The sections that have something to show in this run. */
     fun sections(f: OverlayFacts): List<OverlaySection> = OverlaySection.values().filter { items(it, f).isNotEmpty() }
 
-    fun title(s: OverlaySection): String = when (s) {
+    fun title(s: OverlaySection, f: OverlayFacts = OverlayFacts()): String = when (s) {
         OverlaySection.GAME -> tr("Game", "Игра", "Гра")
         OverlaySection.PICTURE -> tr("Picture", "Изображение", "Зображення")
         OverlaySection.PERFORMANCE -> tr("Performance", "Производительность", "Продуктивність")
         OverlaySection.CONTROLS -> tr("Controls", "Управление", "Керування")
-        OverlaySection.GAME_GRAPHICS -> tr("Game graphics", "Графика игры", "Графіка гри")
+        OverlaySection.GAME_GRAPHICS -> if (f.profileId == PROFILE_POE) tr("Game profile", "Профиль игры", "Профіль гри")
+            else tr("Game graphics", "Графика игры", "Графіка гри")
         OverlaySection.DEBUG -> tr("Debug", "Отладка", "Налагодження")
     }
 
     /** The name under a section's icon on the rail: one short word. */
-    fun railTitle(s: OverlaySection): String = when (s) {
+    fun railTitle(s: OverlaySection, f: OverlayFacts = OverlayFacts()): String = when (s) {
         OverlaySection.PICTURE -> tr("Picture", "Картинка", "Картинка")
         OverlaySection.PERFORMANCE -> tr("Speed", "Скорость", "Швидкість")
-        OverlaySection.GAME_GRAPHICS -> tr("Graphics", "Графика", "Графіка")
+        OverlaySection.GAME_GRAPHICS -> if (f.profileId == PROFILE_POE) tr("Profile", "Профиль", "Профіль")
+            else tr("Graphics", "Графика", "Графіка")
         else -> title(s)
     }
 
@@ -194,6 +202,30 @@ object OverlayModel {
         OverlayApply.LIVE -> ""
         OverlayApply.MAYBE_NEXT_START -> tr("may need a restart", "может потребовать перезапуска", "може знадобитися перезапуск")
         OverlayApply.NEXT_START -> tr("after a restart", "после перезапуска", "після перезапуску")
+    }
+
+    /**
+     * What the frames on the screen go through at the moment, from MachlatorJni.nativeGetPictureState: the size the game draws
+     * its scene at (where it can be told), its frame, and who enlarged that. Null before the first frame.
+     */
+    fun pictureLine(s: IntArray): String? {
+        val (by, fw, fh, sw, sh) = s
+        val cw = s[5]
+        val ch = s[6]
+        if (fw <= 0 || fh <= 0) return null
+        val frame = "$fw×$fh"
+        val shown = when {
+            by != 0 -> (if (by == 1) "FSR 1" else "SGSR 1") + " → $sw×$sh"
+            sw > fw || sh > fh -> tr("plain stretching → $sw×$sh", "простое растягивание → $sw×$sh", "просте розтягування → $sw×$sh")
+            else -> tr("stretched by the phone", "растягивает телефон", "розтягує телефон")
+        }
+        val now = tr("Now: ", "Сейчас: ", "Зараз: ")
+        if (cw <= 0 || ch <= 0) return now + tr("frame", "кадр", "кадр") + " $frame, $shown."
+        val scene = now + tr("scene", "сцена", "сцена") + " $cw×$ch, " + tr("frame", "кадр", "кадр") + " $frame, $shown."
+        if (cw * 50L >= fw * 49L) return scene
+        return scene + " " + tr("The game itself draws the scene smaller: its dynamic resolution or its own upscaler.",
+            "Сцену уменьшает сама игра: её динамическое разрешение или её апскейлер.",
+            "Сцену зменшує сама гра: її динамічна роздільність або її апскейлер.")
     }
 
     /** "1920×1080 (16:9)" for the run's render size; the aspect is named when it is a common one. */

@@ -165,7 +165,7 @@ controls: () -> ControlProfiles,
     // The rail of sections at the screen's edge where the thumb is: the close button above them, the way out of the
     // game at the bottom (user, 2026-12-10: it asks first). It scrolls when a short screen cannot hold it all.
     private val closeButton = ui.iconButton(Icon.CLOSE, Ui.MUTED, filled = false) { hide() }
-    private val railNav = ui.bottomNav(sections.map { railIcon(it) to OverlayModel.railTitle(it) }, vertical = true,
+    private val railNav = ui.bottomNav(sections.map { railIcon(it) to OverlayModel.railTitle(it, facts) }, vertical = true,
         top = closeButton) { i -> showSection(sections[i]) }
     // The exit confirms on the button itself (user, 2026-12-10): the first tap turns it into a red "Sure?" for three
     // seconds, a second tap in that time quits.

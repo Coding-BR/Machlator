@@ -627,7 +627,7 @@ class MainActivity : Activity() {
                 setPadding(dp(10), 0, 0, 0)
             })
             addView(TextView(this@MainActivity).apply {
-                text = listOf(game.version, game.engine, game.store).filter { it.isNotEmpty() }.joinToString(" · ")
+                text = GameLibrary.about(game)
                 setTextColor(Ui.MUTED)
                 textSize = 12.5f
                 maxLines = 1
@@ -657,7 +657,7 @@ class MainActivity : Activity() {
                 ellipsize = android.text.TextUtils.TruncateAt.END
             })
             addView(TextView(this@MainActivity).apply {
-                text = listOf(game.version, game.engine, game.store).filter { it.isNotEmpty() }.joinToString(" · ")
+                text = GameLibrary.about(game)
                 setTextColor(Ui.MUTED)
                 textSize = 12.5f
                 maxLines = 1
@@ -1498,6 +1498,15 @@ class MainActivity : Activity() {
                 "Екранне керування. Контролер через USB / Bluetooth підхоплюється сам і ховає екранне."),
             live.padEnabled) { live.padEnabled = it; live.save(this) }
         ingame.addView(padRow)
+        // Also in the game, on the panel's Profile page; here for a start that it would keep from getting that far.
+        if (this.game.profileId == OverlayModel.PROFILE_POE) {
+            val (ownRow, ownSw) = ui.toggle(LiveSettings.OWN_GAMEPAD_TITLE, LiveSettings.OWN_GAMEPAD_TEXT, live.ownGamepad) {
+                live.ownGamepad = it
+                live.save(this)
+            }
+            ingame.addView(ownRow)
+            liveSync += { if (ownSw.isChecked != live.ownGamepad) ownSw.isChecked = live.ownGamepad }
+        }
         // The list is read from disk each time: the game process (editor, in-game panel) changes it too.
         var controlProfiles = ControlStore.load(this)
         lateinit var padBlock: ControlProfilesBlock
@@ -1995,6 +2004,17 @@ class MainActivity : Activity() {
                 "спрятано. ВКЛЮЧЕНО — порядок, который Unity берёт для GPU Apple, без сортировки; только для сравнения.",
                 "Для звичайної гри залиште ВИМКНЕНИМ: спершу малюється близьке, і GPU не витрачає сили на те, що за ним " +
                 "сховане. УВІМКНЕНО — порядок, який Unity бере для GPU Apple, без сортування; лише для порівняння."))
+        flagToggle(ab, MachlatorJni.EXP_GAME_MOLTENVK, tr("Vulkan games through their MoltenVK",
+            "Игры на Vulkan через их MoltenVK", "Ігри на Vulkan через їхній MoltenVK"),
+            tr("Leave OFF for normal play: a Mac game written for Vulkan (with MoltenVK in it) then draws straight with the " +
+                "phone's Vulkan driver. ON: its calls go through MoltenVK to Metal and back to Vulkan, as on a Mac; only " +
+                "for comparing.",
+                "Для обычной игры оставьте ВЫКЛЮЧЕННЫМ: игра для Mac, написанная под Vulkan (с MoltenVK внутри), тогда " +
+                "рисует прямо через Vulkan-драйвер телефона. ВКЛЮЧЕНО — её вызовы идут через MoltenVK в Metal и обратно в " +
+                "Vulkan, как на Mac; только для сравнения.",
+                "Для звичайної гри залиште ВИМКНЕНИМ: гра для Mac, написана під Vulkan (з MoltenVK всередині), тоді " +
+                "малює прямо через Vulkan-драйвер телефона. УВІМКНЕНО — її виклики йдуть через MoltenVK у Metal і назад у " +
+                "Vulkan, як на Mac; лише для порівняння."))
         flagToggle(ab, MachlatorJni.EXP_RT_GPU_FAMILY, tr("Report a ray tracing GPU (Apple M3)", "Сообщать GPU с трассировкой лучей (Apple M3)",
             "Повідомляти GPU з трасуванням променів (Apple M3)"),
             tr("MTLDevice answers yes for GPU families Apple8 / Apple9 while ray query is on, so games that check " +

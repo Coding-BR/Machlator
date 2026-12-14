@@ -155,6 +155,12 @@ void note(MlrMTLCommandBuffer* cb) {
     if (cb->enqueue_serial != 0) return;
     cb->enqueue_serial = g_next++;
     g_waiting.emplace(cb->enqueue_serial, cb);
+    // -status says Enqueued from here on (up to 0.3.90 it stayed NotEnqueued until the commit). MoltenVK hands a
+    // command buffer it encoded ahead to its submission with -enqueue and then commits it by itself if it is still
+    // NotEnqueued (a buffer nobody submitted); it was committed there, before the submission had added the completion
+    // handler that signals the game's fence: Path of Exile waited for that fence for ever (log 20261214_150236).
+    uint32_t not_enqueued = 0;
+    cb->status.compare_exchange_strong(not_enqueued, 1, std::memory_order_acq_rel);  // MTLCommandBufferStatusEnqueued
     if (g_used.exchange(1, std::memory_order_acq_rel) == 0) MLR_LOGI(kTag, "-[MTLCommandBuffer enqueue] is used by the game");
 }
 void forget(MlrMTLCommandBuffer* cb) {
@@ -875,6 +881,18 @@ void completion_thread_main() {
         if (pc.cb) pc.cb->status.store(status, std::memory_order_release);
         g_stat_handlers.fetch_add(pc.sync.completed_handlers.size(), std::memory_order_relaxed);
         invoke_cb_handlers(pc.sync.completed_handlers, pc.cb);
+        if (pc.cb) {  // what was added after the commit (cb_add_completed_handler); from here on they run where added
+            std::vector<void*> late;
+            {
+                std::lock_guard lock(g_cbsync_mtx);
+                if (auto it = g_cbsync.find(pc.cb); it != g_cbsync.end()) {
+                    late = std::move(it->second.completed_handlers);
+                    g_cbsync.erase(it);
+                }
+            }
+            g_stat_handlers.fetch_add(late.size(), std::memory_order_relaxed);
+            invoke_cb_handlers(late, pc.cb);
+        }
         {
             std::lock_guard lock(g_cq_mtx);
             g_handled_seq.store(pc.seq, std::memory_order_release);
@@ -948,24 +966,27 @@ void enqueue_completion(MlrMTLCommandBuffer* cb, VkFence fence, bool failed) MLR
 
 void cb_add_completed_handler(MlrMTLCommandBuffer* cb, objc::SEL, void* block) {
     if (!cb || !block) return;
-    if (cb->status.load(std::memory_order_acquire) >= 4) {
-        // Added after completion: run it right away.
-        std::vector<void*> one{darwin_Block_copy(block)};
-        invoke_cb_handlers(one, cb);
-        return;
-    }
-    if (cb->submit_seq != 0) {
-        // Metal forbids adding handlers after commit; the entry was already handed to the completion
-        // thread, so this one would never run.
-        static std::atomic<uint32_t> s_warn{0};
-        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
-            MLR_LOGW(kTag, "addCompletedHandler: called after commit on command buffer #%llu (handler dropped)",
-                     static_cast<unsigned long long>(cb->submit_seq));
+    void* copy = darwin_Block_copy(block);
+    {
+        // The completion thread sets the final status first and takes what was added after the commit afterwards, under
+        // this lock: a handler goes into the list it will still look at, or the buffer is seen completed here.
+        std::lock_guard lock(g_cbsync_mtx);
+        if (cb->status.load(std::memory_order_acquire) < 4) {
+            if (cb->committed.load(std::memory_order_acquire)) {
+                // Metal refuses a handler after -commit (an assertion on a Mac). Dropped here up to 0.3.90, which left a
+                // game that waits for it waiting for ever; it is run like the others instead.
+                static std::atomic<uint32_t> s_warn{0};
+                if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
+                    MLR_LOGW(kTag, "addCompletedHandler: called after commit on command buffer #%llu (Metal refuses that; "
+                             "the handler runs when the buffer completes)", static_cast<unsigned long long>(cb->submit_seq));
+                }
+            }
+            g_cbsync[cb].completed_handlers.push_back(copy);
+            return;
         }
-        return;
     }
-    std::lock_guard lock(g_cbsync_mtx);
-    g_cbsync[cb].completed_handlers.push_back(darwin_Block_copy(block));
+    std::vector<void*> one{copy};  // added after completion: it runs right away
+    invoke_cb_handlers(one, cb);
 }
 void cb_add_scheduled_handler(MlrMTLCommandBuffer* cb, objc::SEL, void* block) {
     if (!cb || !block) return;

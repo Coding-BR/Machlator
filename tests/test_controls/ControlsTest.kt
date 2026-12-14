@@ -1,6 +1,8 @@
 // PC test of the on-screen controls: the layout file (reading version 1, writing version 2, import / export), the
 // built-in layouts, the editor's undo and snapping, and what fingers do (ControlsEngine) with a sink that records.
-// Compiled with ControlModel.kt and ControlsEngine.kt by run_controls_test.py; no Android class is involved.
+// And what a connected keyboard and mouse do (KeyMouseLogic), and a controller in their place (PadMouseLogic). Compiled
+// with ControlModel.kt, ControlsEngine.kt, KeyMouseLogic.kt and PadMouseLogic.kt by run_controls_test.py; no Android
+// class is involved.
 package com.K1rAQu.Machlator
 
 import kotlin.math.abs
@@ -979,7 +981,474 @@ private fun testPointer() {
     check(abs(vx - (200f + g.pointerX * 1600f)) < 0.5f && abs(vy - g.pointerY * H) < 0.5f, "the pointer is drawn over the picture (got $vx, $vy)")
 }
 
+/** Records what a connected keyboard and mouse send. */
+private class KeyMouseRecorder : KeyMouseSink {
+    val log = ArrayList<String>()
+    val keys = HashSet<Int>()
+    val mouse = HashSet<Int>()
+    var moveX = 0f
+    var moveY = 0f
+    var wayX = 0f
+    var wayY = 0f
+    var at = 0.5f to 0.5f
+    var scrollX = 0f
+    var scrollY = 0f
+
+    override fun key(code: Int, down: Boolean, character: Int, repeat: Boolean) {
+        check(if (repeat) code in keys else if (down) keys.add(code) else keys.remove(code), "key ${MacKeys.name(code)}: an event out of order")
+        log += (if (repeat) "=" else if (down) "+" else "-") + MacKeys.name(code) + (if (character > 0) "'${character.toChar()}'" else "")
+    }
+
+    override fun mouseButton(button: Int, down: Boolean) {
+        check(if (down) mouse.add(button) else mouse.remove(button), "mouse $button: an event out of order")
+        log += "${if (down) "+" else "-"}M$button"
+    }
+
+    override fun mouseMove(dx: Float, dy: Float) {
+        check(dx == dx.toInt().toFloat() && dy == dy.toInt().toFloat(), "the camera gets whole points (got $dx, $dy)")
+        moveX += dx
+        moveY += dy
+    }
+
+    override fun mousePointer(nx: Float, ny: Float, dnx: Float, dny: Float) {
+        at = nx to ny
+        wayX += dnx
+        wayY += dny
+    }
+
+    override fun mouseScroll(dx: Float, dy: Float) {
+        scrollX += dx
+        scrollY += dy
+    }
+}
+
+/** The kernel's code of a key against the Mac key of the same name: the names of MacKeys say what the code is. */
+private fun testHardwareKeys() {
+    val want = mapOf(1 to "Esc", 16 to "Q", 17 to "W", 18 to "E", 30 to "A", 31 to "S", 32 to "D", 44 to "Z", 50 to "M",
+        2 to "1", 11 to "0", 57 to "Space", 59 to "F1", 68 to "F10", 87 to "F11", 88 to "F12")
+    for ((scan, name) in want) eq(MacKeys.name(HardwareKeys.macKey(scan)), name, "kernel key $scan")
+    eq(HardwareKeys.macKey(42), 56, "left Shift")
+    eq(HardwareKeys.macKey(54), 60, "right Shift")
+    eq(HardwareKeys.macKey(29), 59, "left Ctrl is Control")
+    eq(HardwareKeys.macKey(97), 62, "right Ctrl")
+    eq(HardwareKeys.macKey(56), 58, "left Alt is Option")
+    eq(HardwareKeys.macKey(100), 61, "right Alt")
+    eq(HardwareKeys.macKey(125), 55, "the Windows key is Command")
+    eq(listOf(103, 105, 106, 108).map { HardwareKeys.macKey(it) }, listOf(0x7E, 0x7B, 0x7C, 0x7D), "arrows: up, left, right, down")
+    eq(HardwareKeys.macKey(183), 0x69, "F13")
+    // What stays Android's: Mute, the volume, Power, Print Screen, Back, Home, the media keys, a code there is no key for.
+    for (scan in listOf(0, 99, 113, 114, 115, 116, 158, 163, 164, 165, 172, 191, 240, 700, -1))
+        eq(HardwareKeys.macKey(scan), HardwareKeys.NONE, "kernel key $scan is not the game's")
+    // No place on the keyboard is another one's key: two keys with one code would let go of each other. Scroll Lock and
+    // Pause are F14 and F15 to a Mac; a keyboard that has all four is rare enough.
+    val codes = (0..255).map { HardwareKeys.macKey(it) }.filter { it != HardwareKeys.NONE }
+    val twice = codes.groupBy { it }.filter { it.value.size > 1 }.keys
+    eq(twice, setOf(HardwareKeys.macKey(184), HardwareKeys.macKey(185)), "every other key has a code of its own")
+    check(codes.all { it in 0..127 }, "the codes are a Mac's")
+}
+
+private fun testKeyboard() {
+    val rec = KeyMouseRecorder()
+    val k = KeyboardLogic(rec)
+    val w = HardwareKeys.macKey(17)
+    val shift = HardwareKeys.macKey(42)
+    val enter = HardwareKeys.macKey(28)
+    k.down(shift, 0)
+    k.down(shift, 0)
+    k.down(w, 'W'.code)
+    k.down(w, 'W'.code)
+    check(k.up(w), "the game had the key")
+    check(k.up(shift), "and Shift")
+    eq(rec.log, listOf("+${MacKeys.name(56)}", "+W'W'", "=W'W'", "-W'W'", "-${MacKeys.name(56)}"), "a held key repeats, Shift does not")
+    check(!k.up(w), "an \"up\" the game has no \"down\" for is not its own")
+    rec.log.clear()
+    // Enter types a line feed in Android and a carriage return on a Mac: the runtime's own character stays.
+    k.down(enter, '\n'.code)
+    k.up(enter)
+    eq(rec.log, listOf("+${MacKeys.name(0x24)}", "-${MacKeys.name(0x24)}"), "Enter carries no character of Android's")
+    rec.log.clear()
+    k.down(w, 0x446)  // the same key in a Russian layout
+    eq(rec.log, listOf("+W'\u0446'"), "the key of the place, the character of the layout")
+    // A dead key (an accent waiting for its letter) has its top bit set.
+    k.down(shift, 0x80000000.toInt() or 0x301)
+    k.releaseAll()
+    check(rec.keys.isEmpty(), "nothing stays held")
+    k.releaseAll()
+    check(!k.up(w), "released keys are not let go of twice")
+}
+
+private fun testMouse() {
+    val rec = KeyMouseRecorder()
+    val m = MouseLogic(rec)
+    m.aspect = 2f
+    // The free cursor.
+    m.move(216f, -108f)
+    check(abs(m.x - 0.6f) < 1e-4f && abs(m.y - 0.4f) < 1e-4f, "steps move the pointer, the same length both ways (got ${m.x}, ${m.y})")
+    m.move(100000f, 0f)
+    check(m.x == 1f && rec.at.first == 1f, "the pointer stops at the edge")
+    check(rec.wayX > 40f, "and the mouse goes on")
+    m.move(-216f, 0f)
+    check(abs(m.x - 0.9f) < 1e-4f, "it comes back from the edge at once")
+    m.warped(0.25f, 0.75f)
+    m.speed = 50
+    m.move(216f, 0f)
+    check(abs(m.x - 0.3f) < 1e-4f && m.y == 0.75f, "from where the game put it, at half the speed (got ${m.x})")
+    // The locked cursor: whole points, and the halves are kept for the next time.
+    m.locked = true
+    repeat(5) { m.move(1f, -3f) }
+    check(rec.moveX == 2f && rec.moveY == -7f, "the camera at 50 % (got ${rec.moveX}, ${rec.moveY})")
+    check(abs(m.x - 0.3f) < 1e-4f, "the pointer stays where it was")
+    m.locked = false
+    m.locked = true
+    m.move(1f, 0f)
+    check(rec.moveX == 2f, "what was left over does not outlive the lock")
+    // Buttons: Android's bits 1, 2, 4, 8, 16 are left, right, middle, back, forward.
+    m.setButtons(1)
+    m.setButtons(1)
+    m.setButtons(3)
+    m.setButtons(2)
+    m.setButtons(8 or 16)
+    m.setButtons(4)
+    m.releaseAll()
+    eq(rec.log, listOf("+M0", "+M1", "-M0", "-M1", "+M3", "+M4", "+M2", "-M3", "-M4", "-M2"), "buttons")
+    m.wheel(0f, 1f)
+    m.wheel(1f, 0f)
+    check(rec.scrollY == 1f && rec.scrollX == -1f, "the wheel: up is +, to the right is -")
+
+    // A phone that does not hand the mouse over: places instead of steps.
+    val r2 = KeyMouseRecorder()
+    val n = MouseLogic(r2)
+    n.moveTo(0.75f, 0.5f)
+    check(r2.at == (0.75f to 0.5f) && r2.wayX == 0.25f, "the cursor goes where the system's pointer is")
+}
+
+private fun testPointerSources() {
+    val keyboard = 0x101
+    val joystick = 0x1000010
+    val gamepad = 0x401
+    val touchscreen = 0x1002
+    val stylus = 0x4002
+    check(PointerSources.isPointer(0x2002) && PointerSources.isPointer(0x2002 or keyboard), "a mouse as Android's pointer")
+    check(PointerSources.isPointer(0x20004) && PointerSources.isPointer(0x20004 or keyboard), "the same mouse while the window holds it")
+    check(PointerSources.isPointer(0x100008) && PointerSources.isPointer(0x2002 or 0x100008), "a touchpad")
+    for (s in listOf(0, keyboard, joystick, gamepad, gamepad or joystick, touchscreen, touchscreen or stylus, 0x10004)) {
+        check(!PointerSources.isPointer(s), "0x${s.toString(16)} is not a mouse")
+    }
+}
+
+private fun testTouchpad() {
+    val rec = KeyMouseRecorder()
+    val m = MouseLogic(rec)
+    val p = TouchpadLogic(m)
+    // A tap.
+    p.fingers(1, 0.5f, 0.3f, 1000)
+    p.move(0.505f, 0.3f)
+    p.fingers(0, 0.505f, 0.3f, 1100)
+    eq(rec.log, listOf("+M0", "-M0"), "a tap is a click")
+    rec.log.clear()
+    // A tap with two fingers, which never land or leave together.
+    p.fingers(1, 0.5f, 0.3f, 2000)
+    p.fingers(2, 0.6f, 0.3f, 2020)
+    p.fingers(1, 0.7f, 0.3f, 2100)
+    p.fingers(0, 0.7f, 0.3f, 2110)
+    eq(rec.log, listOf("+M1", "-M1"), "two fingers: the right button")
+    rec.log.clear()
+    // One finger moves; a long or far touch is no click.
+    val x = m.x
+    p.fingers(1, 0.2f, 0.3f, 3000)
+    p.move(0.4f, 0.3f)
+    p.fingers(0, 0.4f, 0.3f, 3100)
+    check(m.x > x + 0.1f && rec.log.isEmpty(), "a swipe moves the pointer and does not click")
+    p.fingers(1, 0.2f, 0.3f, 4000)
+    p.fingers(0, 0.2f, 0.3f, 4600)
+    check(rec.log.isEmpty(), "a resting finger does not click")
+    // Two fingers turn the wheel and leave the pointer alone.
+    val before = m.x to m.y
+    p.fingers(1, 0.4f, 0.2f, 5000)
+    p.fingers(2, 0.5f, 0.2f, 5010)
+    p.move(0.5f, 0.3f)
+    p.move(0.5f, 0.41f)
+    check(rec.scrollY == 5f && rec.scrollX == 0f, "two fingers down: the wheel up (got ${rec.scrollY})")
+    check(before == (m.x to m.y), "the pointer stays")
+    p.fingers(0, 0.5f, 0.41f, 5400)
+    check(rec.log.isEmpty(), "and nothing is clicked")
+    // The pad pressed down: a drag, and the right button with two fingers, until the pad comes up.
+    p.fingers(1, 0.2f, 0.2f, 6000)
+    p.press(1)
+    p.move(0.3f, 0.2f)
+    p.press(0)
+    p.fingers(0, 0.3f, 0.2f, 6100)
+    eq(rec.log, listOf("+M0", "-M0"), "a pressed pad is one click, not a tap as well")
+    rec.log.clear()
+    p.fingers(1, 0.2f, 0.2f, 7000)
+    p.fingers(2, 0.3f, 0.2f, 7010)
+    p.press(1)
+    p.fingers(1, 0.2f, 0.2f, 7100)
+    p.press(1)
+    p.press(0)
+    p.fingers(0, 0.2f, 0.2f, 7150)
+    eq(rec.log, listOf("+M1", "-M1"), "pressed with two fingers: the right button until it is up")
+    p.fingers(1, 0.2f, 0.2f, 8000)
+    p.press(1)
+    p.cancel()
+    check(rec.mouse.isEmpty(), "a touch taken away leaves nothing held")
+}
+
+/** Records what a controller sends as a mouse and keys; a key down twice or up without down is an error. */
+private class PadRecorder : PadMouseSink {
+    val keys = HashSet<Int>()
+    var bits = 0
+    val log = ArrayList<String>()
+    var moveX = 0f
+    var moveY = 0f
+    var at: Pair<Float, Float>? = null
+    var wheel = 0f
+
+    override fun key(code: Int, down: Boolean) {
+        check(if (down) keys.add(code) else keys.remove(code), "pad key ${MacKeys.name(code)} ${if (down) "down twice" else "up without down"}")
+        log += "${if (down) "+" else "-"}${MacKeys.name(code)}"
+    }
+
+    override fun buttons(bits: Int) {
+        check(bits != this.bits, "the pad's mouse buttons are sent on a change only")
+        this.bits = bits
+        log += "B$bits"
+    }
+
+    override fun move(dx: Float, dy: Float) {
+        moveX += dx
+        moveY += dy
+    }
+
+    override fun point(nx: Float, ny: Float) {
+        at = nx to ny
+        log += "P"
+    }
+
+    override fun wheel(steps: Float) {
+        wheel += steps
+    }
+}
+
+private fun bit(button: Int) = 1 shl button
+
+private fun testPadRouter() {
+    val log = ArrayList<String>()
+    var reads = false
+    fun out(name: String) = PadOutput { b, lx, _, _, _, _, rt -> log += "$name $b $lx $rt" }
+    val changes = ArrayList<Boolean>()
+    val r = PadRouter(out("game"), out("mouse"), { changes += it }) { reads }
+    r.state(1, 0.5f, 0f, 0f, 0f, 0f, 1f)
+    eq(log, listOf("game 0 0.0 0.0", "mouse 1 0.5 1.0"), "a game that reads no controllers: a mouse and keys")
+    check(r.isMouse, "and the router says so")
+    log.clear()
+    reads = true
+    r.state(1, 0.5f, 0f, 0f, 0f, 0f, 0f)
+    eq(log, listOf("mouse 0 0.0 0.0", "game 1 0.5 0.0"), "the game begins to read controllers: the mouse side lets go first")
+    log.clear()
+    r.mode = PadMode.MOUSE
+    eq(log, listOf("game 0 0.0 0.0"), "chosen in the settings: the game's controller rests at once")
+    r.state(2, 0f, 0f, 0f, 0f, 0f, 0f)
+    eq(log.last(), "mouse 2 0.0 0.0", "and the mouse side plays, whatever the game reads")
+    r.mode = PadMode.GAMEPAD
+    reads = false
+    r.state(2, 0f, 0f, 0f, 0f, 0f, 0f)
+    check(!r.isMouse && log.last() == "game 2 0.0 0.0", "a controller by choice stays one")
+    eq(changes, listOf(true, false, true, false), "every change is told once (the arrow on the screen goes with it)")
+    for (mode in PadMode.values()) eq(PadMode.named(mode.name), mode, "the mode $mode is read back")
+    eq(PadMode.named("what"), PadMode.AUTO, "an unknown mode: by itself")
+    eq(PadMode.named(null), PadMode.AUTO, "no saved mode: by itself")
+}
+
+private fun testPadMap() {
+    eq(PadScheme.forGame("com.GGG.PathOfExile"), PadScheme.WALK, "Path of Exile walks after the cursor")
+    eq(PadScheme.forGame("com.example.game"), PadScheme.WASD, "other games start with W A S D")
+    eq(PadScheme.named("MAP", PadScheme.WASD), PadScheme.MAP, "a saved scheme")
+    eq(PadScheme.named("x", PadScheme.WALK), PadScheme.WALK, "an unknown one: the game's own")
+    val m = PadMouseMap(PadScheme.WASD)
+    for (s in PadScheme.values()) {
+        m.scheme = s
+        check(m.buttonOf(ControlAction.mouse(0)) != null, "$s can click")
+        check(m.buttonOf(ControlAction.mouse(1)) != null, "$s can click with the right button")
+        check(m.buttonOf(ControlAction.key(MacKeys.ESCAPE)) != null, "$s has Esc")
+        for ((b, name) in PadButtons.ALL) check(m.action(b) != null, "$s: $name does something")
+        check(!m.isChanged && m.text().isEmpty(), "$s begins unchanged")
+    }
+    m.scheme = PadScheme.WASD
+    m.set(PadButtons.A, ControlAction.key(MacKeys.I))
+    m.set(PadButtons.B, null)
+    m.set(PadButtons.LB, ControlAction(ControlAction.Type.WHEEL_UP))
+    m.set(PadButtons.RB, ControlAction(ControlAction.Type.WHEEL_DOWN))
+    m.set(PadButtons.Y, ControlAction.mouse(2))
+    check(m.isChanged && m.action(PadButtons.B) == null, "a button can do nothing")
+    m.scheme = PadScheme.MAP
+    check(!m.isChanged, "the changes belong to their scheme")
+    m.set(PadButtons.A, ControlAction.mouse(1))
+    val read = PadMouseMap(PadScheme.MAP)
+    for (s in PadScheme.values()) read.read(m.text(s), s)
+    for (s in PadScheme.values()) {
+        m.scheme = s
+        read.scheme = s
+        for ((b, name) in PadButtons.ALL) eq(read.action(b), m.action(b), "$s: $name is read back")
+    }
+    m.scheme = PadScheme.WASD
+    m.set(PadButtons.A, ControlAction.key(MacKeys.SPACE))
+    check("${PadButtons.A}=" !in m.text().split(' ').map { it.substringBefore('=') + "=" }, "set back to the scheme's own: no change is kept")
+    m.read("0=K999 77=K1 1=M9 zzz 5")
+    check(!m.isChanged, "what cannot be read is left out")
+    m.read(null)
+    check(!m.isChanged, "no text: no changes")
+    m.set(PadButtons.A, null)
+    m.reset()
+    check(!m.isChanged && m.action(PadButtons.A) == ControlAction.key(MacKeys.SPACE), "as they were")
+}
+
+private fun testPadKeys() {
+    val rec = PadRecorder()
+    val p = PadMouseLogic(rec)
+    p.state(bit(PadButtons.A), 0f, 0f, 0f, 0f, 0f, 0f)
+    p.state(bit(PadButtons.A), 0f, 0f, 0f, 0f, 0f, 0f)
+    eq(rec.log, listOf("+" + MacKeys.name(MacKeys.SPACE)), "held is sent once")
+    p.releaseAll()
+    check(rec.keys.isEmpty() && rec.bits == 0, "and let go")
+    // The left stick as W A S D: eight directions, with a dead zone that does not flutter.
+    fun stick(x: Float, y: Float): Set<Int> {
+        p.state(0, x, y, 0f, 0f, 0f, 0f)
+        return rec.keys.toSet()
+    }
+    eq(stick(0f, 1f), setOf(MacKeys.W), "up = W")
+    eq(stick(0.7f, 0.7f), setOf(MacKeys.W, MacKeys.D), "up and right = W and D")
+    eq(stick(1f, 0.1f), setOf(MacKeys.D), "right = D")
+    eq(stick(-0.7f, -0.7f), setOf(MacKeys.A, MacKeys.S), "down and left")
+    eq(stick(-0.3f, 0f), setOf(MacKeys.A), "a little back from the edge still holds")
+    eq(stick(-0.2f, 0f), emptySet(), "near the middle it lets go")
+    eq(stick(-0.3f, 0f), emptySet(), "and does not take it again so near")
+    // The triggers are the mouse buttons, at a pressure of their own.
+    p.state(0, 0f, 0f, 0f, 0f, 0f, 0.3f)
+    eq(rec.bits, 0, "a light touch of the trigger is no click")
+    p.state(0, 0f, 0f, 0f, 0f, 0f, 0.5f)
+    eq(rec.bits, 1, "RT = the left button")
+    p.state(0, 0f, 0f, 0f, 0f, 0.5f, 0.3f)
+    eq(rec.bits, 3, "LT = the right one, RT still held")
+    p.releaseAll()
+    eq(rec.bits, 0, "both up")
+    // Two controls with the same key.
+    val map = PadMouseMap()
+    map.set(PadButtons.A, ControlAction.key(MacKeys.W))
+    p.map = map
+    rec.log.clear()
+    p.state(bit(PadButtons.A), 0f, 1f, 0f, 0f, 0f, 0f)
+    p.state(0, 0f, 1f, 0f, 0f, 0f, 0f)
+    eq(rec.log, listOf("+" + MacKeys.name(MacKeys.W)), "the button's W does not end the stick's")
+    // Another scheme while the stick is held.
+    map.scheme = PadScheme.MAP
+    p.map = map
+    eq(rec.keys.toSet(), setOf(MacKeys.UP), "the scheme changes under a held stick: W up, the arrow down")
+    p.releaseAll()
+    check(rec.keys.isEmpty(), "nothing stays held")
+}
+
+private fun testPadPointer() {
+    val rec = PadRecorder()
+    val p = PadMouseLogic(rec)
+    check(!p.moves, "at rest nothing has to go on")
+    p.state(0, 0f, 0f, 0.05f, 0f, 0f, 0f)
+    check(!p.moves, "a stick that does not quite stand in the middle is at rest")
+    p.state(0, 0f, 0f, 1f, 0f, 0f, 0f)
+    check(p.moves, "a tilted stick goes on")
+    repeat(60) { p.tick(1f / 60f) }
+    check(abs(rec.moveX - 1500f) < 1f && rec.moveY == 0f, "a second at the edge: 1500 steps to the right (${rec.moveX}, ${rec.moveY})")
+    rec.moveX = 0f
+    p.state(0, 0f, 0f, 0f, 1f, 0f, 0f)
+    repeat(120) { p.tick(1f / 120f) }
+    check(abs(rec.moveY + 1500f) < 1f, "up is up, and the same at 120 pictures a second (${rec.moveY})")
+    rec.moveY = 0f
+    p.speed = 50
+    p.state(0, 0f, 0f, 0f, -1f, 0f, 0f)
+    repeat(60) { p.tick(1f / 60f) }
+    check(abs(rec.moveY - 750f) < 1f, "half the speed (${rec.moveY})")
+    rec.moveY = 0f
+    p.speed = 100
+    p.state(0, 0f, 0f, 0f, -0.5f, 0f, 0f)
+    repeat(60) { p.tick(1f / 60f) }
+    check(rec.moveY in 100f..600f, "half a tilt is much slower than half the speed, for aiming (${rec.moveY})")
+    p.releaseAll()
+    check(!p.moves, "let go: nothing goes on")
+    // The wheel: one step at the press, then more while it is held.
+    val map = PadMouseMap(PadScheme.MAP)
+    p.map = map
+    p.state(bit(PadButtons.RB), 0f, 0f, 0f, 0f, 0f, 0f)
+    eq(rec.wheel, 1f, "RB turns the wheel up at once")
+    repeat(60) { p.tick(1f / 60f) }
+    check(rec.wheel in 8f..11f, "and goes on while it is held (${rec.wheel})")
+    p.state(bit(PadButtons.LB), 0f, 0f, 0f, 0f, 0f, 0f)
+    rec.wheel = 0f
+    p.tick(0.12f)
+    eq(rec.wheel, -1f, "LB turns it down")
+    p.releaseAll()
+    check(!p.moves, "the wheel stops with the button")
+}
+
+private fun testPadWalk() {
+    val rec = PadRecorder()
+    val p = PadMouseLogic(rec)
+    p.map = PadMouseMap(PadScheme.WALK)
+    p.aspect = 2f
+    p.state(0, 1f, 0f, 0f, 0f, 0f, 0f)
+    eq(rec.log, listOf("P", "B1"), "the cursor goes to that side first, then the button goes down")
+    val (x, y) = rec.at!!
+    check(x > 0.5f && abs(y - 0.5f) < 0.001f, "to the right of the figure ($x, $y)")
+    val far = (x - 0.5f) * 2f
+    p.state(0, 0f, 1f, 0f, 0f, 0f, 0f)
+    check(abs(rec.at!!.first - 0.5f) < 0.001f && abs(0.5f - rec.at!!.second - far) < 0.001f, "the same distance upwards, whatever the picture's shape")
+    p.state(0, 0f, 0.5f, 0f, 0f, 0f, 0f)
+    check(0.5f - rec.at!!.second in 0.1f..far - 0.05f, "a smaller tilt: nearer to the figure")
+    p.state(0, 0f, 0.5f, 1f, 0f, 0f, 0f)
+    p.tick(0.1f)
+    eq(rec.moveX, 0f, "the right stick leaves the cursor alone while the figure walks")
+    p.state(bit(PadButtons.A), 0f, 1f, 0f, 0f, 0f, 0f)
+    p.state(0, 0f, 1f, 0f, 0f, 0f, 0f)
+    eq(rec.bits, 1, "A (a click) pressed on the way does not stop the walk")
+    p.state(0, 0f, 0f, 1f, 0f, 0f, 0f)
+    eq(rec.bits, 0, "the stick let go: the figure stops")
+    p.tick(0.1f)
+    check(rec.moveX > 0f, "and the right stick has the cursor again")
+    // The game locks its cursor: there is nothing to point with, the stick is W A S D.
+    p.state(0, 0f, 1f, 0f, 0f, 0f, 0f)
+    p.locked = true
+    check(rec.bits == 0 && rec.keys == setOf(MacKeys.W), "locked under a held stick: the button up, W down")
+    p.locked = false
+    check(rec.bits == 1 && rec.keys.isEmpty(), "and back")
+    p.releaseAll()
+    check(rec.bits == 0 && rec.keys.isEmpty(), "nothing stays held")
+}
+
+/** A mouse and a controller in its place share the buttons of one mouse. */
+private fun testPadWithMouse() {
+    val rec = KeyMouseRecorder()
+    val m = MouseLogic(rec)
+    m.setButtons(1)
+    m.setPadButtons(1)
+    m.setButtons(0)
+    eq(rec.log, listOf("+M0"), "the controller still holds the button")
+    m.setPadButtons(0)
+    eq(rec.log, listOf("+M0", "-M0"), "both have let go")
+    m.setPadButtons(2)
+    m.setButtons(1)
+    m.releaseAll()
+    check(rec.mouse.isEmpty(), "everything let go")
+    m.setButtons(1)
+    check(rec.mouse == setOf(0), "the controller's button does not come back with the mouse's")
+    m.releaseAll()
+}
+
 fun main() {
+    testPadRouter()
+    testPadMap()
+    testPadKeys()
+    testPadPointer()
+    testPadWalk()
+    testPadWithMouse()
     testJson()
     testV1()
     testBroken()
@@ -993,6 +1462,11 @@ fun main() {
     testShooterPad()
     testGyro()
     testPointer()
+    testHardwareKeys()
+    testKeyboard()
+    testMouse()
+    testPointerSources()
+    testTouchpad()
     println("controls test: $passed checks passed, $failed failed")
     if (failed > 0) exitProcess(1)
 }

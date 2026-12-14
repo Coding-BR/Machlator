@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "../core/controller_use.hpp"
 #include "../core/logger.hpp"
 
 // Fallback IMP for unimplemented selectors (assembly below): logs, then returns nil / 0 in x0, x1 and d0-d3.
@@ -85,6 +86,7 @@ static_assert(sizeof(HostObjHeader) == 32, "host objects must stay 16-byte align
 constexpr uint32_t kHdrAssoc = 1;    // objc_setAssociatedObject was used on it
 constexpr uint32_t kHdrOwed = 2;     // autorelease_owed: its creating pool holds an entry for it
 constexpr uint32_t kHdrVouched = 4;  // vouch_unkept: that pool may release it
+constexpr uint32_t kHdrFactory = 8;  // mark_factory_ref: one of its references belongs to nobody
 
 std::mutex g_objc_mtx;  // classes, selectors, method tables, associated objects
 std::unordered_map<std::string, ObjcClass*, SelNameHash, std::equal_to<>> g_classes;
@@ -597,6 +599,7 @@ std::vector<ObjcClass*> game_classes_implementing(const char* sel) {
 // Game-facing objc_lookUpClass / objc_getClass / NSClassFromString: a nil class silently turns every message to
 // it into a no-op (how MTLVertexDescriptor went missing until 0.1.15), so unknown names are logged once.
 ObjcClass* rt_lookup_class_logged(const char* name) {
+    if (name) note_controller_api(name);
     ObjcClass* c = lookup_class(name);
     if (!c && name) {
         static std::mutex s_mtx;
@@ -1368,6 +1371,23 @@ void keep_owed(void* p) {
     if (hdr->flags.load(std::memory_order_relaxed) & kHdrOwed) {
         hdr->flags.fetch_and(~(kHdrOwed | kHdrVouched), std::memory_order_acq_rel);
     }
+}
+
+void mark_factory_ref(ObjcObject* obj) {
+    if (!is_valid_heap_objc_ptr(obj)) return;
+    HostObjHeader* hdr = header_of(obj);
+    if (hdr->magic == kHostObjMagic) hdr->flags.fetch_or(kHdrFactory, std::memory_order_acq_rel);
+}
+
+void drop_factory_ref(void* p) {
+    auto* obj = static_cast<ObjcObject*>(p);
+    if (!is_valid_heap_objc_ptr(obj)) return;
+    HostObjHeader* hdr = header_of(obj);
+    if (hdr->magic != kHostObjMagic || !(hdr->flags.load(std::memory_order_acquire) & kHdrFactory)) return;
+    // The only reference: the caller took none of its own (code without ARC uses the object until its pool closes).
+    if (hdr->refcount.load(std::memory_order_acquire) < 2) return;
+    if (!(hdr->flags.fetch_and(~kHdrFactory, std::memory_order_acq_rel) & kHdrFactory)) return;
+    release_object(obj);
 }
 
 void unkept_arg_method(void*, SEL, void* arg) { vouch_unkept(arg); }

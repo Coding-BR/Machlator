@@ -67,6 +67,10 @@ struct RunnerConfig {
     // the game was downloaded on, "aa:bb:cc:dd:ee:ff". The game checks its App Store receipt against it
     // (frameworks::set_mac_address); empty = no en0.
     std::string mac_address;
+    // Game setting "The game's own controller support" (off by default): a game whose Mac program contains controller
+    // support that its Mac build does not offer gets it connected to the runtime's virtual controller, in memory
+    // (GameProfile::set_own_gamepad; Path of Exile). Off = the program stays as it is.
+    bool game_gamepad = false;
 
     // Custom Vulkan driver (launcher "Drivers" section). Empty driver_lib = system driver.
     std::string vk_driver_dir;
@@ -137,7 +141,9 @@ struct RunnerConfig {
     static constexpr uint32_t kExpBarriersAll = 0x4000000u;    // sync_test: full barriers at all four sites (dispatches too)
     // 0x8000000 was kExpSlotQuarantine until 0.3.74 (its marker file stays). 0.3.75: the CPU profiler (cpu_profiler.hpp).
     static constexpr uint32_t kExpCpuProfile = 0x8000000u;
-    // 0x10000000 was kExpObjcLifecycle (guest -dealloc / .cxx_* + UE frame pools) until 0.3.74: free.
+    // 0x10000000 was kExpObjcLifecycle (guest -dealloc / .cxx_* + UE frame pools) until 0.3.74. 0.3.91: a game that brings
+    // MoltenVK draws through it (Vulkan -> Metal -> Vulkan) and not straight with the phone's driver (mvk_direct.hpp).
+    static constexpr uint32_t kExpGameMoltenVk = 0x10000000u;
     // Adreno 830 DEVICE_LOST hunt (from CyPort 0.1.296-0.1.297): launcher Debug switches.
     static constexpr uint32_t kExpRobustBuffer = 0x20000000u;  // VkContext::set_robust_buffer_on(true)
     static constexpr uint32_t kExpDrawBounds = 0x40000000u;    // MetalDebugOptions::draw_bounds_check
@@ -155,7 +161,7 @@ struct RunnerConfig {
                                          kExpBarriersAll | kExpRobustBuffer | kExpDrawBounds | kExpRtGpuFamily |
                                          kExpNoUboCbuffers | kExpFreeDisplayLink | kExpOldThreadPlacement |
                                          kExpOldWakes | kExpUncachedBuffers | kExpAppleDrawOrder | kExpRelaxedMath |
-                                         kExpCpuProfile;
+                                         kExpCpuProfile | kExpGameMoltenVk;
     uint32_t ab_flags = 0;
 };
 

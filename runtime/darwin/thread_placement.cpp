@@ -37,6 +37,7 @@ constexpr const char* kTag = "MLR_THR";
 constexpr int kScanEveryTicks = 5;       // the thread list: the game starts and ends threads, and names them late
 constexpr uint64_t kPlayingFrames = 5;   // frames in a second that mean "the game is running", not loading
 constexpr float kHotHeadroom = 0.95f;    // 1.0 = the phone throttles
+constexpr float kHotLimited = 0.90f;     // under a frame limit: from where the thermal guard sets one
 
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_running{false};  // mlr-place runs
@@ -51,10 +52,20 @@ std::atomic<int> g_present_tid{0};
 constexpr int kCommitSlots = 16;
 std::atomic<int> g_commit_tids[kCommitSlots];
 thread_local bool t_commit_noted = false;
+struct CompileSlot {
+    std::atomic<int> tid{0};
+    std::atomic<int64_t> ns{0};          // in the driver's compiler, in all
+    std::atomic<bool> compiler{false};   // written by mlr-place
+};
+constexpr int kCompileSlots = 16;
+CompileSlot g_compilers[kCompileSlots];
+thread_local CompileSlot* t_compiler = nullptr;
+std::atomic<bool> g_compile_rest{false};  // written by mlr-place: the phone is hot
 
 // Written by mlr-place, read by everyone.
 std::atomic<int> g_frame_tids[kMaxFrameThreads];
 std::atomic<bool> g_boosting{false};
+std::atomic<int> g_boost_level{0};
 std::atomic<bool> g_clamp_ok{false};  // sched_setattr may be called in this process (probe_clock_floor)
 std::atomic<int64_t> g_target_ns{0};
 std::vector<int> g_app_tids;  // sorted; written once in start()
@@ -211,6 +222,7 @@ private:
         int64_t cpu_ns = 0;
         Role role = Role::kFree;
         int floor = 0;      // the clock floor we gave it
+        CoreMask compile = 0;  // the cores we gave it as a thread that compiles
         uint32_t pass = 0;  // the last scan that saw it
     };
 
@@ -232,18 +244,47 @@ private:
                 // Loading: background work is what the player waits for, so it gets every core back.
                 boost_.pause();
                 apply_floor();
+                g_compile_rest.store(false, std::memory_order_relaxed);
                 scan(now);
             }
             last_ns_ = now;
             rebase_frame_clocks();
             return;
         }
-        if (!was || ++since_scan_ >= kScanEveryTicks) {
+        if (judge_compilers(now, was) || !was || ++since_scan_ >= kScanEveryTicks) {
             since_scan_ = 0;
             scan(now);
         }
         judge(drawn, now);
         last_ns_ = now;
+    }
+
+    // Which threads of the game do nothing but compile, and whether that has to spare the phone. True = it changed.
+    bool judge_compilers(int64_t now, bool was_playing) {
+        const double span = static_cast<double>(now - last_ns_);
+        bool changed = false;
+        for (int i = 0; i < kCompileSlots; ++i) {
+            CompileSlot& s = g_compilers[i];
+            if (!s.tid.load(std::memory_order_acquire)) continue;
+            const int64_t ns = s.ns.load(std::memory_order_relaxed);
+            const double share = was_playing && span > 0.0 ? static_cast<double>(ns - compile_ns_[i]) / span : 0.0;
+            compile_ns_[i] = ns;
+            const bool before = compile_judge_[i].compiler;
+            if (compile_judge_[i].tick(share) == before) continue;
+            s.compiler.store(!before, std::memory_order_release);
+            changed = true;
+        }
+        const bool sparing = heat_.sparing;
+        const bool limited = g_paced_ns.load(std::memory_order_relaxed) > 0;
+        const auto headroom = g_headroom.load(std::memory_order_relaxed);
+        heat_.tick(limited, headroom ? headroom() : NAN);
+        g_compile_rest.store(heat_.resting, std::memory_order_relaxed);
+        return changed || (sparing != heat_.sparing && compilers() > 0);
+    }
+    static int compilers() {
+        int n = 0;
+        for (const CompileSlot& s : g_compilers) n += s.compiler.load(std::memory_order_relaxed);
+        return n;
     }
 
     // Which threads are which, and their cores.
@@ -276,6 +317,7 @@ private:
             t.presents = tid == present_tid;
             t.app = is_app_thread(tid);
             t.before = s.role;
+            t.compiles = is_compile_thread(tid);
             t.frame_name = s.name.rfind("GameThread", 0) == 0;
             for (const std::string& p : prefixes) t.frame_name |= s.name.rfind(p, 0) == 0;
             for (const auto& c : g_commit_tids) t.commits |= c.load(std::memory_order_relaxed) == tid;
@@ -291,6 +333,16 @@ private:
             int tid = c.load(std::memory_order_relaxed);
             if (tid && !seen_.count(tid)) c.compare_exchange_strong(tid, 0, std::memory_order_relaxed);
         }
+        for (int i = 0; i < kCompileSlots; ++i) {
+            CompileSlot& c = g_compilers[i];
+            int tid = c.tid.load(std::memory_order_relaxed);
+            if (!tid || seen_.count(tid) || thread_cpu_ns(tid) >= 0) continue;  // one that just started lives
+            c.compiler.store(false, std::memory_order_relaxed);
+            c.ns.store(0, std::memory_order_relaxed);
+            compile_judge_[i] = {};
+            compile_ns_[i] = 0;
+            c.tid.compare_exchange_strong(tid, 0, std::memory_order_release);
+        }
 
         std::vector<Role> roles = assign_roles(threads);
         int busy_frame = 0;
@@ -301,6 +353,7 @@ private:
         const CoreMask allowed = get_cores(0);
         const Masks masks = playing_ ? pick_masks(core_classes(), allowed, busy_frame) : Masks{masks_.frame & allowed};
         remember(masks);
+        const CoreMask compile = playing_ ? game_compile_cores(core_classes(), allowed, masks.frame, heat_.sparing) : 0;
         // New frame threads are named to the others before they are bound: what they create from now on resets itself.
         int n = 0;
         for (size_t i = 0; i < threads.size(); ++i) {
@@ -317,13 +370,13 @@ private:
             const Role role = roles[i];
             CoreMask want = role == Role::kFrame        ? masks.frame
                             : role == Role::kHelper     ? masks.helper
-                            : role == Role::kBackground ? masks.background
+                            : role == Role::kBackground ? (t.compiles ? compile : masks.background)
                                                         : 0;
             if (want == 0) want = allowed;
             const CoreMask cur = get_cores(t.tid);
             // A mask that is neither the process's nor one of ours is a choice of someone else (the shader compile
             // threads): left alone. A free thread with one of ours inherited it.
-            if (cur != 0 && cur != want && (cur == allowed || ours(cur))) {
+            if (cur != 0 && cur != want && (cur == allowed || ours(cur) || cur == s.compile)) {
                 if (set_cores(t.tid, want)) {
                     ++moved;
                 } else if (errno != ESRCH) {
@@ -331,6 +384,7 @@ private:
                     err = errno;
                 }
             }
+            s.compile = role == Role::kBackground && t.compiles ? want : 0;
             if (role != Role::kFrame && (s.floor != 0 || (s.role == Role::kFree && cur != allowed && ours(cur)))) {
                 if (clamp_ == 0) set_clock_floor(t.tid, 0);
                 s.floor = 0;
@@ -347,6 +401,27 @@ private:
         }
         apply_floor();
         log_scan(threads, roles, masks, allowed, text[1], groups, moved, refused, err);
+        log_compilers(threads, compile ? compile : allowed);
+    }
+
+    void log_compilers(const std::vector<ThreadInfo>& threads, CoreMask on) {
+        std::string names;
+        for (const ThreadInfo& t : threads) {
+            if (t.compiles) names += (names.empty() ? "" : ", ") + t.name + "(" + std::to_string(t.tid) + ")";
+        }
+        const std::string key = names.empty() ? names : names + cores_text(on) + (heat_.sparing ? "s" : "");
+        if (key == compilers_logged_) return;
+        compilers_logged_ = key;
+        if (++compiler_logs_ > 40) return;
+        if (names.empty()) {
+            MLR_LOGI(kTag, "The game's own threads that compile pipelines all the time: none any more");
+            return;
+        }
+        MLR_LOGI(kTag, "The game's own threads that compile pipelines all the time: %s | on cores %s, %s; no frame waits for "
+                 "them, so ADPF is not told of them", names.c_str(), cores_text(on).c_str(),
+                 !playing_        ? "no frames (loading)"
+                 : heat_.sparing  ? "where they need the least energy (a frame limit holds)"
+                                  : "beside the frame threads");
     }
 
     void log_scan(const std::vector<ThreadInfo>& threads, const std::vector<Role>& roles, const Masks& masks,
@@ -426,7 +501,7 @@ private:
         in.cpu_ms = cpu / n;
         const auto headroom = g_headroom.load(std::memory_order_relaxed);
         const float heat = headroom ? headroom() : NAN;
-        in.hot = !std::isnan(heat) && heat >= kHotHeadroom;
+        in.hot = !std::isnan(heat) && heat >= (paced > 0 ? kHotLimited : kHotHeadroom);
         const BoostController::Event e = boost_.tick(in);
         g_target_ns.store(target, std::memory_order_relaxed);
         apply_floor();
@@ -444,6 +519,7 @@ private:
                            : e == Event::kLowered ? "the game keeps its rate, one step down"
                            : e == Event::kRaised  ? "missed frames again, full clock"
                            : e == Event::kHot     ? "off, the phone is hot"
+                           : e == Event::kNewTarget ? "off, the frame limit changed"
                                                   : "off, not needed";
         char more[96] = "";
         if (e == Event::kKept || e == Event::kNoGain) {
@@ -459,6 +535,7 @@ private:
     // The controller's level on the frame threads that do not have it yet.
     void apply_floor() {
         g_boosting.store(boost_.active(), std::memory_order_relaxed);
+        g_boost_level.store(boost_.level(), std::memory_order_relaxed);
         if (clamp_ != 0) return;
         const int level = boost_.level();
         for (auto& slot : g_frame_tids) {
@@ -494,6 +571,11 @@ private:
     Masks masks_;
     std::vector<CoreMask> masks_seen_;
     BoostController boost_;
+    HeatJudge heat_;
+    CompileJudge compile_judge_[kCompileSlots];
+    int64_t compile_ns_[kCompileSlots] = {};
+    std::string compilers_logged_;
+    uint32_t compiler_logs_ = 0;
     int64_t judged_present_ns_ = 0;
     uint64_t judged_gpu_ns_ = 0;
 };
@@ -550,6 +632,31 @@ void note_commit() noexcept {
     }
 }
 
+void compiled(int64_t ns) noexcept {
+    if (ns <= 0) return;
+    if (!t_compiler) {
+        const int tid = gettid();
+        for (CompileSlot& s : g_compilers) {
+            int cur = 0;
+            if (!s.tid.compare_exchange_strong(cur, tid, std::memory_order_acq_rel)) continue;
+            t_compiler = &s;
+            break;
+        }
+        if (!t_compiler) return;
+    }
+    t_compiler->ns.fetch_add(ns, std::memory_order_relaxed);
+    if (!g_compile_rest.load(std::memory_order_relaxed) || !t_compiler->compiler.load(std::memory_order_relaxed)) return;
+    if (ns < 2'000'000) return;  // the cache had it: no heat
+    std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<int64_t>(ns / 2, 400'000'000)));
+}
+
+bool is_compile_thread(int tid) noexcept {
+    for (const CompileSlot& s : g_compilers) {
+        if (s.tid.load(std::memory_order_acquire) == tid) return s.compiler.load(std::memory_order_acquire);
+    }
+    return false;
+}
+
 void note_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns) noexcept {
     g_present_tid.store(gettid(), std::memory_order_relaxed);
     g_gpu_total_ns.store(gpu_busy_total_ns, std::memory_order_relaxed);
@@ -568,6 +675,7 @@ void cores_changed() noexcept {
 }
 
 bool boosting() noexcept { return g_boosting.load(std::memory_order_relaxed); }
+int boost_level() noexcept { return g_boost_level.load(std::memory_order_relaxed); }
 int64_t target_ns() noexcept { return g_target_ns.load(std::memory_order_relaxed); }
 
 bool is_app_thread(int tid) noexcept {

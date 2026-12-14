@@ -72,7 +72,14 @@ class SteamSession(private val log: (String) -> Unit = {}) {
             }
         }
         /** Depots that hold macOS files (a depot with no platform named holds files for every platform). */
-        val macDepots: List<Depot> get() = depots.filter { "macos" in it.os.split(',') }
+        val macDepots: List<Depot> get() = depots.filter { "macos" in it.os.split(',') && !superseded(it) }
+        /**
+         * A Mac depot marked 32-bit of a game that has a 64-bit one beside it (10 of the 1497 best-selling Mac games,
+         * 2026-12-15: Grim Fandango, Psychonauts, Armello ...): the same game once more, which Steam's own client gives
+         * only to a 32-bit system. Up to 0.3.97 both were downloaded into one folder.
+         */
+        fun superseded(d: Depot): Boolean = d.arch == "32" && "macos" in d.os.split(',') &&
+            depots.any { it.arch == "64" && "macos" in it.os.split(',') && it.manifestId != 0L && it.dlcAppId == 0 }
         /**
          * Whether there is a macOS build to download: a depot with a public file list that is for macOS, or - where
          * the game says it runs on macOS - for every platform. The game's word alone is not enough: of 171 games of
@@ -82,6 +89,8 @@ class SteamSession(private val log: (String) -> Unit = {}) {
             val listed = depots.filter { it.manifestId != 0L && it.dlcAppId == 0 }
             return listed.any { "macos" in it.os.split(',') } || ("macos" in osList.split(',') && listed.any { it.os.isEmpty() })
         }
+        /** The game's page says it runs on the Mac; whether there are files for it says [hasMac]. */
+        val saysMac: Boolean get() = "macos" in osList.split(',')
         /** What Steam says about the processor of the macOS build: "arm64", "x86_64", or "" when it says nothing. */
         val macArch: String get() = macDepots.map { it.arch }.filter { it.isNotEmpty() }.distinct().joinToString(",")
         /**
@@ -293,14 +302,22 @@ class SteamSession(private val log: (String) -> Unit = {}) {
         return r.token
     }
 
-    /** The key a depot's files are encrypted with; null when Steam refuses it (the account has no right to the depot). */
+    /**
+     * The key a depot's files are encrypted with; null when Steam refuses it (the account has no right to the depot).
+     * An answer that only says "not now" is asked for again and then thrown: up to 0.3.97 it counted as a refusal, so
+     * the depot was left out of the download as not owned, and the game out of the list for good.
+     */
     fun depotKey(appId: Int, depotId: Int, timeoutSec: Long = 30): ByteArray? {
-        val r = apps.getDepotDecryptionKey(depotId, appId).toFuture().get(timeoutSec, TimeUnit.SECONDS)
-        if (r.result != EResult.OK) {
+        var last = EResult.Invalid
+        for (attempt in 0 until KEY_ATTEMPTS) {
+            if (attempt > 0) Thread.sleep(1000L * attempt)
+            val r = apps.getDepotDecryptionKey(depotId, appId).toFuture().get(timeoutSec, TimeUnit.SECONDS)
+            if (r.result == EResult.OK) return r.depotKey
+            last = r.result
             log("steam: no key for depot $depotId of app $appId: ${r.result}")
-            return null
+            if (r.result !in NOT_NOW) return null
         }
-        return r.depotKey
+        throw IllegalStateException("Steam did not answer about depot $depotId: $last")
     }
 
     /** A depot's list of files (names decrypted with [key]). Throws when Steam or the server refuses. */
@@ -328,6 +345,10 @@ class SteamSession(private val log: (String) -> Unit = {}) {
     }
 
     companion object {
+        private const val KEY_ATTEMPTS = 3
+        /** Results that say nothing about the account's rights. */
+        private val NOT_NOW = setOf(EResult.Busy, EResult.Timeout, EResult.ServiceUnavailable, EResult.NoConnection, EResult.RateLimitExceeded,
+            EResult.TryAnotherCM, EResult.NotLoggedOn, EResult.ConnectFailed, EResult.RemoteCallFailed, EResult.ServiceReadOnly)
         const val MAC_UNKNOWN = 0
         const val MAC_INTEL = 1
         const val MAC_ARM = 2

@@ -11,6 +11,8 @@
 //   * while the game misses its frames and neither the GPU nor the heat is the reason, the frame threads ask the
 //     kernel for a higher clock (uclamp) and ADPF is told that the frames are late (perf_hint.cpp). It is a trial: kept
 //     only when the frames got shorter.
+//   * threads of the game that do nothing but compile pipelines (a game that calls Vulkan itself) keep off the frame
+//     threads' cores, and go to the ones that need the least energy while a frame limit holds.
 // The decisions are in thread_placement_logic.hpp. A thread of its own (mlr-place) looks once a second; the frame path
 // only bumps a few atomics. Off with the launcher's Debug switch "Old thread scheduling".
 
@@ -39,11 +41,17 @@ void set_frame_tick_ns(int64_t ns);
 void note_commit() noexcept;
 void note_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns) noexcept;
 
+// After each pipeline the driver compiled on a thread of the game itself, with the time it took. Notes which threads
+// do that all the time; on such a thread it may sleep for a while when a frame limit holds and the phone is hot.
+void compiled(int64_t ns) noexcept;
+bool is_compile_thread(int tid) noexcept;
+
 // The launcher's "CPU cores" mask was just applied to every thread of the process: look again at once.
 void cores_changed() noexcept;
 
-// The clock is raised at present; the frame time it is raised for.
+// The clock is raised at present; how far (0 .. BoostController::kFull); the frame time it is raised for.
 bool boosting() noexcept;
+int boost_level() noexcept;
 int64_t target_ns() noexcept;
 
 // The app's own threads (they existed before the game started).

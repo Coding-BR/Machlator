@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -53,6 +54,8 @@
 #include "av_objects.hpp"
 #include "host_net.hpp"
 #include "host_net_util.hpp"
+#include "pad_tap_logic.hpp"
+#include "responder_logic.hpp"
 #include "vsync_pacer.hpp"
 
 extern "C" void* darwin_Block_copy(void* blk);
@@ -329,9 +332,15 @@ void wake_main_run_loop() {
     g_wake_cv.notify_one();
 }
 
+// When pump_virtual_gamepad has something to show next: the release of a short press (pad_tap_logic.hpp); 0 = nothing.
+std::atomic<int64_t> g_gp_due_ns{0};
+
 // Waits at most cap_ms, less if an NSTimer comes due sooner; returns at once if a wake-up came since the last wait.
 void wait_main_run_loop(int64_t cap_ms) {
     int64_t wait_ns = cap_ms * 1'000'000;
+    if (const int64_t due = g_gp_due_ns.load(std::memory_order_acquire); due != 0) {
+        wait_ns = std::min(wait_ns, std::max<int64_t>(due - now_steady_ns(), 1'000'000));
+    }
     {
         const int64_t now = now_steady_ns();
         std::lock_guard lock(g_timer_mtx);
@@ -440,6 +449,7 @@ struct NSEventObj : objc::ObjcObject {
     int16_t subtype;
     int64_t data1, data2;
     int64_t clicks;   // clickCount
+    bool repeat;      // isARepeat
 };
 
 // Key code of a keyDown / keyUp that carries text from the Android keyboard (no key of a Mac keyboard: kVK 0x34 is
@@ -453,7 +463,10 @@ struct PendingInputEvent {
     uint16_t key_code = 0;
     int64_t button = 0;
     int64_t clicks = 0;
-    uint32_t text_cp = 0;  // key_code == kTextKeyCode: the Unicode character typed on the Android keyboard
+    // What the key types: with kTextKeyCode the character from the Android keyboard, with a real key the character a
+    // connected keyboard gives in the phone's layout for it (0: the US layout's, key_char).
+    uint32_t text_cp = 0;
+    bool repeat = false;
 };
 
 objc::ObjcClass* g_cls_nsevent = nullptr;
@@ -473,6 +486,7 @@ double g_click_at = -1.0e9, g_click_x = 0.0, g_click_y = 0.0;
 int g_click_button = -1;
 int64_t g_click_count = 0;
 uint64_t g_modifier_flags = 0;
+std::atomic<uint64_t> g_keys_down[2]{};             // key codes 0..127 held now (key_held)
 constexpr size_t kInputQueueCap = 512;
 double g_last_delta_x = 0.0, g_last_delta_y = 0.0;  // CGGetLastMouseDelta: motion since its last call, +y = down
 bool g_cursor_warped = false;                       // the game put the free cursor somewhere (take_cursor_warp)
@@ -553,7 +567,7 @@ int64_t count_click_locked(int button, double now) {
 uint64_t move_type_locked() {
     if (g_mouse_buttons & (1u << kMouseLeft)) return kEvLeftMouseDragged;
     if (g_mouse_buttons & (1u << kMouseRight)) return kEvRightMouseDragged;
-    if (g_mouse_buttons & (1u << kMouseOther)) return kEvOtherMouseDragged;
+    if (g_mouse_buttons >> kMouseOther) return kEvOtherMouseDragged;  // the middle button or a side one
     return kEvMouseMoved;
 }
 
@@ -567,7 +581,7 @@ void enqueue_move_locked(double dx, double dy) {
     e.dx = dx;
     e.dy = dy;
     e.flags = g_modifier_flags;
-    e.button = (e.type == kEvRightMouseDragged) ? 1 : (e.type == kEvOtherMouseDragged ? 2 : 0);
+    e.button = e.type == kEvMouseMoved ? 0 : std::countr_zero(g_mouse_buttons);  // the button of the type above
     input_enqueue_locked(e, true);
 }
 
@@ -581,6 +595,36 @@ uint64_t modifier_bit(uint16_t key) {
         case 57: return 1ull << 16;           // Caps Lock
         default: return 0;
     }
+}
+
+// The bit that says which of the two keys it is (NX_DEVICEL* / NX_DEVICER* of IOLLEvent.h). A Mac sets it beside the bit
+// above in every event, and UE reads Shift / Control / Option / Command from these alone (FMacApplication:
+// HandleModifierChange with 1 << 1 for the left Shift and so on): without them none of these keys was ever pressed there.
+uint64_t modifier_side_bit(uint16_t key) {
+    switch (key) {
+        case 59: return 0x0001;  // left Control
+        case 56: return 0x0002;  // left Shift
+        case 60: return 0x0004;  // right Shift
+        case 55: return 0x0008;  // left Command
+        case 54: return 0x0010;  // right Command
+        case 58: return 0x0020;  // left Option
+        case 61: return 0x0040;  // right Option
+        case 62: return 0x2000;  // right Control
+        default: return 0;
+    }
+}
+
+// The flags once `key` goes down or up: a modifier stays set until both its keys are up.
+uint64_t flags_after_key(uint64_t flags, uint16_t key, bool down) {
+    const uint64_t bit = modifier_bit(key), side = modifier_side_bit(key);
+    if (down) return flags | bit | side;
+    flags &= ~side;
+    static constexpr uint16_t kOther[][2] = {{56, 60}, {59, 62}, {58, 61}, {55, 54}};
+    for (const auto& pair : kOther) {
+        const uint16_t other = key == pair[0] ? pair[1] : key == pair[1] ? pair[0] : 0;
+        if (other && (flags & modifier_side_bit(other))) return flags;
+    }
+    return flags & ~bit;
 }
 
 const char* event_selector(uint64_t type) {
@@ -697,10 +741,18 @@ void* input_next_event(uint64_t mask, bool dequeue) {
     slot->dy = e.dy;
     slot->sdx = e.sdx;
     slot->sdy = e.sdy;
+    if (e.type == kEvScrollWheel) {
+        // A wheel event's steps are its -deltaX / -deltaY too: UE takes the wheel from there (it got 0 up to 0.3.90).
+        // With Shift held a Mac turns the wheel sideways, and UE then reads -deltaX; the step stays in -deltaY as well
+        // for the games that look only there.
+        slot->dx = e.sdx != 0.0 || !(e.flags & (1ull << 17)) ? e.sdx : e.sdy;
+        slot->dy = e.sdy;
+    }
     slot->flags = e.flags;
     slot->key_code = e.key_code;
     slot->button = e.button;
     slot->clicks = e.clicks;
+    slot->repeat = e.repeat;
     slot->timestamp = event_timestamp();
     slot->subtype = 0;
     slot->data1 = slot->data2 = 0;
@@ -709,7 +761,7 @@ void* input_next_event(uint64_t mask, bool dequeue) {
         slot->chars_raw = slot->chars = key_string(e.text_cp);
     } else {
         slot->chars_raw = key_string(key ? key_char(e.key_code, false) : 0);
-        slot->chars = key_string(key ? key_char(e.key_code, (e.flags & (1ull << 17)) != 0) : 0);
+        slot->chars = key_string(!key ? 0 : e.text_cp ? e.text_cp : key_char(e.key_code, (e.flags & (1ull << 17)) != 0));
     }
     if (key && !event_window(nullptr) && input_path_first("no key window")) {
         MLR_LOGW(kInputTag, "Key event while no window is key or main (-makeKeyWindow / -makeMainWindow / "
@@ -819,19 +871,54 @@ void set_next_responder(objc::ObjcObject* r, objc::SEL, void* next) {
     MLR_LOGI(kTag, "setNextResponder: %s %p -> %s %p", objc_class_name(r), static_cast<void*>(r), objc_class_name(next), next);
 }
 
-// The first object along the responder chain from `r` (r, its next responder, ...) that implements `sel`; for a
-// view without an explicit next responder the chain goes on to its window, as in AppKit.
-void* responder_for(void* r, const char* sel) {
-    for (int depth = 0; r && depth < 8; ++depth) {
-        if (object_responds(r, sel)) return r;
-        void* next = explicit_next_responder(r);
-        if (!next) {  // a window's content view (-setContentView:): its window
-            std::lock_guard lock(g_responder_mtx);
-            if (auto it = g_content_view_window.find(r); it != g_content_view_window.end()) next = it->second;
-        }
-        r = next;
+// View controllers and their views (-[NSViewController setView:]), under g_responder_mtx. The controller is a weak variable:
+// the chain must not lead to one that is gone. A view is kept by its controller.
+std::unordered_map<void*, void*> g_view_controller;  // view -> its controller
+std::unordered_map<void*, void*> g_controller_view;  // controller -> its view
+
+void note_view_controller(void* controller, void* old_view, void* view) {
+    std::lock_guard lock(g_responder_mtx);
+    if (old_view && old_view != view) {
+        if (auto it = g_view_controller.find(old_view); it != g_view_controller.end()) objc::weak_store(&it->second, nullptr);
     }
-    return nullptr;
+    g_controller_view[controller] = view;
+    if (view) objc::weak_store(&g_view_controller[view], controller);
+}
+
+void* controller_of_view(void* view) {
+    void* c = nullptr;
+    {
+        std::lock_guard lock(g_responder_mtx);
+        auto it = g_view_controller.find(view);
+        if (it == g_view_controller.end()) return nullptr;
+        c = objc::weak_load_retained(&it->second);
+    }
+    // Back to the references of its owners (the window, the game); they let go of it on the main thread, as this runs.
+    if (c) objc::release_object(static_cast<objc::ObjcObject*>(c));
+    return c;
+}
+
+struct ResponderLinks {
+    void* explicit_next(void* r) const { return explicit_next_responder(r); }
+    void* controller_of(void* r) const { return controller_of_view(r); }
+    void* view_of(void* r) const {
+        void* v = nullptr;
+        {
+            std::lock_guard lock(g_responder_mtx);
+            if (auto it = g_controller_view.find(r); it != g_controller_view.end()) v = it->second;
+        }
+        return v && controller_of_view(v) == r ? v : nullptr;  // else `r` only took the address of a controller now gone
+    }
+    void* window_of(void* r) const {
+        std::lock_guard lock(g_responder_mtx);
+        auto it = g_content_view_window.find(r);
+        return it != g_content_view_window.end() ? it->second : nullptr;
+    }
+};
+
+// The first object along the responder chain from `r` (r, its next responder, ...) that implements `sel`.
+void* responder_for(void* r, const char* sel) {
+    return responder::find(r, ResponderLinks{}, [sel](void* o) { return object_responds(o, sel); });
 }
 
 // -[NSApplication sendEvent:]: what AppKit's window would do with it. Mouse events go to the content view (the
@@ -878,7 +965,9 @@ void nsapp_sendEvent(objc::ObjcObject*, objc::SEL, void* ev) {
     }
     if (input_path_first(std::string(sel) + " -> " + objc_class_name(target))) {
         MLR_LOGI(kInputTag, "Input path: %s -> %s %s %p (via -[NSApplication sendEvent:])", sel,
-                 target == g_first_responder.load(std::memory_order_acquire) ? "first responder" : "content view",
+                 target == g_first_responder.load(std::memory_order_acquire) ? "first responder"
+                 : target == g_event_view.load(std::memory_order_acquire)    ? "content view"
+                                                                             : "next responder",
                  objc_class_name(target), target);
     }
     g_input_delivered.fetch_add(1, std::memory_order_relaxed);
@@ -946,6 +1035,8 @@ std::atomic<void*> g_key_window{nullptr};
 std::atomic<void*> g_main_window{nullptr};
 std::atomic<void*> g_main_window_pending{nullptr};  // -makeMainWindow: windowDidBecomeMain: on the next run loop tick
 std::atomic<bool> g_window_occluded{false};
+// The window the player saw was closed (-[NSWindow close]) at g_window_closed_ms; a window made or shown since clears it.
+std::atomic<int64_t> g_window_closed_ms{0};
 
 // The window key events belong to (-[NSEvent window]): the key window, else the one about to become key, else the
 // main window, else `fallback` (the last window created).
@@ -1354,6 +1445,28 @@ void* make_owning_dict(void* raw) {
     objc::set_object_dtor(d, &owning_dict_dtor);
     return d;
 }
+// What a literal's factory method returns: see objc::mark_factory_ref.
+template <typename T>
+T* literal(T* r) {
+    objc::mark_factory_ref(r);
+    return r;
+}
+void drop_literal_refs_in(void* v, int depth) {
+    auto* o = static_cast<objc::ObjcObject*>(v);
+    if (!o || depth > 16) return;
+    // Values first, while the container holds them. One that does not is left alone: nothing else may.
+    const CfKind kind = cf_kind_of(o);
+    if (kind == CfKind::kArray && (o->isa == g_cls_nsarray || o->isa == g_cls_nsmutable_array)) {
+        const auto* a = static_cast<CFArrayObj*>(o);
+        if (a->owns_values) for (void* x : a->items) drop_literal_refs_in(x, depth + 1);
+    } else if (kind == CfKind::kDictionary && (o->isa == g_cls_nsdict || o->isa == g_cls_nsmutable_dict)) {
+        const auto* d = static_cast<CFDictObj*>(o);
+        if (d->owns_values) for (const auto& kv : d->kv) drop_literal_refs_in(kv.second, depth + 1);
+    } else if (kind != CfKind::kNumber) {
+        return;
+    }
+    objc::drop_factory_ref(o);
+}
 // A container that does not retain keeps its values by plain pointer: objc::keep_owed, so that a string from a
 // +stringWith... constructor that is also used as a Metal label is not released under it.
 void arr_insert(CFArrayObj* a, size_t pos, void* v) {
@@ -1668,6 +1781,19 @@ void quit_if_asked_on_main() {
              static_cast<long long>(answer));
     if (answer == 1) finish_quit_on_main();
 }
+// A Mac ends the application after its last window closed when the delegate wants that
+// (-applicationShouldTerminateAfterLastWindowClosed:). Path of Exile leaves by closing its window (Esc on its first
+// screen): up to 0.3.93 it ran on without one and took no more input. One second, for a game that makes the next window.
+void quit_after_last_window() {
+    const int64_t closed = g_window_closed_ms.load(std::memory_order_acquire);
+    if (closed == 0 || now_steady_ms() - closed < 1000) return;
+    g_window_closed_ms.store(0, std::memory_order_release);
+    if (event_window(nullptr) || !delegate_responds("applicationShouldTerminateAfterLastWindowClosed:")) return;
+    const bool quit = reinterpret_cast<bool (*)(void*, objc::SEL, void*)>(objc::mlr_objc_msgSend)(
+        g_app_delegate, objc::register_selector("applicationShouldTerminateAfterLastWindowClosed:"), g_shared_app);
+    MLR_LOGI(kTag, "The game closed its last window; its delegate %s", quit ? "wants to end then: quit" : "goes on without one");
+    if (quit) g_quit_requested.store(true);
+}
 void nsapp_replyToShouldTerminate(objc::ObjcObject*, objc::SEL, bool yes) {
     MLR_LOGI(kTag, "replyToApplicationShouldTerminate: %s", yes ? "YES" : "NO");
     if (yes) finish_quit_on_main();
@@ -1685,6 +1811,7 @@ void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
     int64_t stats_ms = start_ms;
     uint64_t ticks = 0;
     while (!g_should_quit.load(std::memory_order_relaxed)) {
+        quit_after_last_window();
         quit_if_asked_on_main();
         tick_run_loop_timers();
         // -[NSApplication run] dequeues the events itself (UE4 never calls nextEventMatchingMask:): local monitors
@@ -2126,9 +2253,9 @@ NSPoint cg_event_get_unflipped_location(void* ev) {
     if (!e) return {0.0, 0.0};
     return {e->x, e->y};
 }
-// CGEventSourceButtonState(stateID, CGMouseButton): left 0, right 1, centre 2, as MouseButton.
+// CGEventSourceButtonState(stateID, CGMouseButton): left 0, right 1, centre 2, then the side buttons, as MouseButton.
 bool cg_event_source_button_state(int32_t, uint32_t button) {
-    if (button > kMouseOther) return false;
+    if (button >= kMouseButtonCount) return false;
     std::lock_guard lock(g_input_mtx);
     return (g_mouse_buttons & (1u << button)) != 0;
 }
@@ -2270,10 +2397,17 @@ GCKeyboardObj* g_vkeyboard = nullptr;
 bool is_mouse_slot(int slot) { return slot >= kMouseSlotBase && slot < kMouseSlotBase + kMsCount; }
 bool is_key_slot(int slot) { return slot >= kKeySlotBase && slot < kKeySlotBase + kKeyCount; }
 
+// How often the game read each button while it was down: in the log with the button's release. A press the game never
+// read was lost on our side; one it read and did nothing with was not.
+std::atomic<uint32_t> g_gp_reads[kSlotPadBase];
+
 float gp_slot_value(int slot) {
     if (is_key_slot(slot)) return g_kb_values[slot - kKeySlotBase].load(std::memory_order_relaxed);
     if (is_mouse_slot(slot)) return g_ms_values[slot - kMouseSlotBase].load(std::memory_order_relaxed);
-    return (slot >= 0 && slot < kSlotCount) ? g_gp_values[slot].load(std::memory_order_relaxed) : 0.0f;
+    if (slot < 0 || slot >= kSlotCount) return 0.0f;
+    const float v = g_gp_values[slot].load(std::memory_order_relaxed);
+    if (v != 0.0f && slot < kSlotPadBase) g_gp_reads[slot].fetch_add(1, std::memory_order_relaxed);
+    return v;
 }
 
 // What an element reports: its snapshot's frozen value, or the live published one.
@@ -2353,13 +2487,55 @@ void gc_fire_button(GCElementObj* e, float ov, float nv) {
     gc_fire_gamepad(e);
 }
 
-// Under g_gp_mtx: everything pressed since the last pump.
-uint32_t g_gp_tap_buttons = 0;
-float g_gp_tap_lt = 0.0f, g_gp_tap_rt = 0.0f;
+// Under g_gp_mtx: the changes the game has not been shown yet (pad_tap_logic.hpp).
+PadButtonTaps g_gp_buttons;
+PadTriggerTap g_gp_lt, g_gp_rt;
+
+// One line for every button that goes down or up, 40 a minute at most; stick and trigger movement has its own few lines
+// at the start. Up to 0.3.97 the first 24 states were logged whatever they were, and a moving stick used them up.
+void log_pad_to_game(const VirtualGamepadState& st, uint32_t before, int64_t now_ns) {
+    static int64_t s_down_ns[32] = {}, s_minute = 0;
+    static int s_lines = 0, s_moves = 0;
+    const uint32_t changed = before ^ st.buttons;
+    if (changed == 0) {
+        if (s_moves >= 12) return;
+        ++s_moves;
+    } else {
+        if (now_ns - s_minute > 60'000'000'000LL) {
+            s_minute = now_ns;
+            s_lines = 0;
+        }
+        for (uint32_t d = changed & st.buttons; d != 0; d &= d - 1) s_down_ns[__builtin_ctz(d)] = now_ns;
+        if (++s_lines > 40) return;
+    }
+    static constexpr int kSlotOfBit[][2] = {
+        {kVgpA, kSlotA}, {kVgpB, kSlotB}, {kVgpX, kSlotX}, {kVgpY, kSlotY}, {kVgpLeftShoulder, kSlotLB},
+        {kVgpRightShoulder, kSlotRB}, {kVgpMenu, kSlotMenu}, {kVgpOptions, kSlotOptions}};
+    std::string up;
+    for (uint32_t d = changed & before; d != 0; d &= d - 1) {
+        const int b = __builtin_ctz(d);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), " | 0x%x was down %.0f ms", 1u << b,
+                      static_cast<double>(now_ns - s_down_ns[b]) / 1e6);
+        up += buf;
+        for (const auto& m : kSlotOfBit) {
+            if (m[0] != b) continue;
+            std::snprintf(buf, sizeof(buf), ", read by the game %u times",
+                          g_gp_reads[m[1]].exchange(0, std::memory_order_relaxed));
+            up += buf;
+        }
+    }
+    MLR_LOGI(kTag, "Virtual gamepad -> game: buttons=0x%x L=(%.2f,%.2f) R=(%.2f,%.2f) LT=%.2f RT=%.2f%s%s",
+             st.buttons, st.lx, st.ly, st.rx, st.ry, st.lt, st.rt, up.c_str(),
+             s_lines == 40 && changed ? " | no more button lines this minute" : "");
+}
+
 void pump_virtual_gamepad() {
     if (!g_vctrl || !g_vctrl->gamepad) return;
     const uint32_t seq = g_gp_seq.load(std::memory_order_acquire);
-    if (seq == g_gp_seen_seq) return;
+    const int64_t now_ns = now_steady_ns();
+    const int64_t was_due = g_gp_due_ns.load(std::memory_order_relaxed);
+    if (seq == g_gp_seen_seq && (was_due == 0 || now_ns < was_due)) return;
     // GCControllerDidBecomeCurrentNotification: macOS makes a controller +current when the player first uses it and
     // posts this then (Control's input.dylib observes it from a static initializer and switches its prompts to the
     // pad). Once, on the first input from the virtual pad, before that input reaches any handler.
@@ -2401,19 +2577,15 @@ void pump_virtual_gamepad() {
     {
         std::lock_guard lock(g_gp_mtx);
         st = g_gp_pending;
-        // A button pressed and let go between two turns of the run loop (a short tap, a slow frame) is shown to the
-        // game as held for this turn; its release comes with the next one.
-        const bool tapped = (g_gp_tap_buttons & ~st.buttons) != 0 || (g_gp_tap_lt > 0.5f && st.lt < 0.1f) ||
-                            (g_gp_tap_rt > 0.5f && st.rt < 0.1f);
-        if (tapped) {
-            st.buttons |= g_gp_tap_buttons;
-            if (st.lt < 0.1f) st.lt = std::max(st.lt, g_gp_tap_lt);
-            if (st.rt < 0.1f) st.rt = std::max(st.rt, g_gp_tap_rt);
-        }
-        g_gp_tap_buttons = 0;
-        g_gp_tap_lt = g_gp_tap_rt = 0.0f;
-        g_gp_seen_seq = tapped ? seq - 1 : seq;
-        if (tapped) wake_main_run_loop();
+        // A button pressed and let go between two turns of the run loop, or between two frames of the game, is shown as
+        // held long enough for a game that looks once a frame. Up to 0.3.97 its release came with the next turn of the
+        // run loop, which is at once when the loop has nothing else to do.
+        int64_t due_ns = 0;
+        st.buttons = g_gp_buttons.shown(now_ns, due_ns);
+        st.lt = g_gp_lt.shown(st.lt, now_ns, due_ns);
+        st.rt = g_gp_rt.shown(st.rt, now_ns, due_ns);
+        g_gp_due_ns.store(due_ns, std::memory_order_release);
+        g_gp_seen_seq = seq;
     }
     float nv[kSlotCount], ov[kSlotCount];
     gp_compute(st, nv);
@@ -2441,11 +2613,9 @@ void pump_virtual_gamepad() {
             gc_fire_gamepad(pad);
         }
     }
-    static std::atomic<uint32_t> s_logs{0};
-    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
-        MLR_LOGI(kTag, "Virtual gamepad -> game: buttons=0x%x L=(%.2f,%.2f) R=(%.2f,%.2f) LT=%.2f RT=%.2f",
-                 st.buttons, st.lx, st.ly, st.rx, st.ry, st.lt, st.rt);
-    }
+    static uint32_t s_shown_buttons = 0;
+    log_pad_to_game(st, s_shown_buttons, now_ns);
+    s_shown_buttons = st.buttons;
     s_in_pump = false;
 }
 
@@ -2815,8 +2985,8 @@ void register_virtual_game_controller() {
         }));
         objc::register_method(cls_min, "hasRemappedElements", reinterpret_cast<IMP>(+[](GCMouseInputObj*, objc::SEL) -> bool { return false; }));
         objc::register_class_method(cls_mouse, "mice", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* {
-            const void* items[1] = {g_vmouse};
-            return cf_array_create(nullptr, items, g_vmouse ? 1 : 0, nullptr);
+            static void* const s_all = cf_array_create(nullptr, const_cast<const void**>(reinterpret_cast<void**>(&g_vmouse)), 1, nullptr);
+            return s_all;  // one array for good: see +controllers
         }));
         objc::register_class_method(cls_mouse, "current", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* { return g_vmouse; }));
         objc::register_method(cls_mouse, "mouseInput", reinterpret_cast<IMP>(+[](GCMouseObj* m, objc::SEL) -> void* { return m ? m->input : nullptr; }));
@@ -2901,8 +3071,10 @@ void register_virtual_game_controller() {
 
     // GCController
     objc::register_class_method(cls_ctrl, "controllers", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* {
-        const void* items[1] = {g_vctrl};
-        return cf_array_create(nullptr, items, g_vctrl ? 1 : 0, nullptr);
+        // The one pad, in one array for good: a game may ask several times a frame, and each answer used to stay (Control,
+        // log 2026-12-14: 14 a frame, 880 thousand arrays after 35 minutes).
+        static void* const s_all = cf_array_create(nullptr, const_cast<const void**>(reinterpret_cast<void**>(&g_vctrl)), 1, nullptr);
+        return s_all;
     }));
     objc::register_class_method(cls_ctrl, "current", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* { return g_vctrl; }));
     objc::register_class_method(cls_ctrl, "shouldMonitorBackgroundEvents", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> bool { return true; }));
@@ -3164,6 +3336,7 @@ std::string cf_dictionary_key(const void* key) {
     return buf;
 }
 
+void drop_literal_refs(void* container) { drop_literal_refs_in(container, 0); }
 CfKind cf_kind_of(const void* obj) {
     if (!obj) return CfKind::kNull;
     if (!plausible_object(obj)) return CfKind::kOther;
@@ -3216,9 +3389,9 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st) {
     {
         std::lock_guard lock(g_gp_mtx);
         g_gp_pending = st;
-        g_gp_tap_buttons |= st.buttons;
-        g_gp_tap_lt = std::max(g_gp_tap_lt, st.lt);
-        g_gp_tap_rt = std::max(g_gp_tap_rt, st.rt);
+        g_gp_buttons.feed(st.buttons);
+        g_gp_lt.feed(st.lt);
+        g_gp_rt.feed(st.rt);
     }
     g_gp_seq.fetch_add(1, std::memory_order_release);
     wake_main_run_loop();
@@ -3289,7 +3462,7 @@ bool take_cursor_warp(float& nx, float& ny) {
 }
 
 void push_mouse_button(int button, bool down) {
-    if (button < kMouseLeft || button > kMouseOther) return;
+    if (button < kMouseLeft || button >= kMouseButtonCount) return;
     {
         std::lock_guard lock(g_input_mtx);
         cursor_place_default_locked();
@@ -3299,7 +3472,8 @@ void push_mouse_button(int button, bool down) {
         PendingInputEvent e;
         static constexpr uint64_t kDown[3] = {kEvLeftMouseDown, kEvRightMouseDown, kEvOtherMouseDown};
         static constexpr uint64_t kUp[3] = {kEvLeftMouseUp, kEvRightMouseUp, kEvOtherMouseUp};
-        e.type = down ? kDown[button] : kUp[button];
+        const int kind = std::min<int>(button, kMouseOther);  // the side buttons are "other" ones, told apart by the number
+        e.type = down ? kDown[kind] : kUp[kind];
         e.x = g_cursor_x;
         e.y = g_cursor_y;
         e.flags = g_modifier_flags;
@@ -3307,7 +3481,7 @@ void push_mouse_button(int button, bool down) {
         e.clicks = down ? count_click_locked(button, event_timestamp()) : button == g_click_button ? g_click_count : 1;
         input_enqueue_locked(e, false);
     }
-    // MouseButton order (left, right, other) is GCMouseInput's left / right / middle.
+    // MouseButton order (left, right, other) is GCMouseInput's left / right / middle (no auxiliary buttons there).
     gc_mouse_feed(0.0, 0.0, button - kMouseLeft, down, 0.0, 0.0);
     wake_main_run_loop();
 }
@@ -3330,7 +3504,16 @@ void push_mouse_scroll(float dx, float dy) {
     wake_main_run_loop();
 }
 
-void push_key(uint16_t key, bool down) {
+bool key_held(uint16_t key) {
+    return key < 128 && ((g_keys_down[key / 64].load(std::memory_order_relaxed) >> (key % 64)) & 1u) != 0;
+}
+
+void push_key(uint16_t key, bool down, uint32_t character, bool repeat) {
+    if (key < 128) {
+        const uint64_t bit = 1ull << (key % 64);
+        if (down) g_keys_down[key / 64].fetch_or(bit, std::memory_order_relaxed);
+        else g_keys_down[key / 64].fetch_and(~bit, std::memory_order_relaxed);
+    }
     gc_keyboard_feed(key, down);
     {
         std::lock_guard lock(g_input_mtx);
@@ -3339,13 +3522,15 @@ void push_key(uint16_t key, bool down) {
         e.x = g_cursor_x;
         e.y = g_cursor_y;
         e.key_code = key;
-        if (const uint64_t bit = modifier_bit(key)) {
-            const uint64_t flags = down ? (g_modifier_flags | bit) : (g_modifier_flags & ~bit);
+        if (modifier_bit(key)) {
+            const uint64_t flags = flags_after_key(g_modifier_flags, key, down);
             if (flags == g_modifier_flags) return;
             g_modifier_flags = flags;
             e.type = kEvFlagsChanged;
         } else {
             e.type = down ? kEvKeyDown : kEvKeyUp;
+            e.text_cp = character;
+            e.repeat = down && repeat;
         }
         e.flags = g_modifier_flags;
         input_enqueue_locked(e, false);
@@ -3662,7 +3847,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             // A literal @{...} retains its values like any NSDictionary. Until 0.3.23 only the mutable class did: Control's
             // GamepadHaptics::makeHapticPatternDict (input.dylib 0x4fe0) puts a new NSMutableArray into @{pattern key: arr}
             // and releases its own reference (0x4ff4), so the array was freed before CoreHaptics read it (-4812).
-            return own_if_mutable(d);
+            return literal(own_if_mutable(d));
         }));
     objc::register_method(g_cls_nsdict, "init", reinterpret_cast<objc::IMP>(&nsdict_init));
     objc::register_method(g_cls_nsdict, "count", reinterpret_cast<objc::IMP>(+[](CFDictObj* self, objc::SEL) -> uint64_t {
@@ -3811,6 +3996,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             void* delegate = nullptr;
             void* first_responder = nullptr;
             uint64_t style_mask = 0;
+            uint64_t collection_behavior = 0;
             bool visible = true;
         };
         struct ViewState {
@@ -3835,6 +4021,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 std::lock_guard lock(AppKitState::mtx());
                 AppKitState::windows()[w].style_mask = style;
                 AppKitState::main_window() = w;
+                g_window_closed_ms.store(0, std::memory_order_release);
             }
             return w;
         }));
@@ -3844,6 +4031,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 std::lock_guard lock(AppKitState::mtx());
                 AppKitState::windows()[w].style_mask = style;
                 AppKitState::main_window() = w;
+                g_window_closed_ms.store(0, std::memory_order_release);
             }
             return w;
         }));
@@ -3939,8 +4127,14 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         wake_main_run_loop();
         MLR_LOGI(kTag, "NSWindow makeKeyWindow: window=%p (becomes key on next run loop tick)", w);
     }));
-    objc::register_method(g_cls_nswindow, "orderFront:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) { window_shown(w); }));
-    objc::register_method(g_cls_nswindow, "orderFrontRegardless", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) { window_shown(w); }));
+    objc::register_method(g_cls_nswindow, "orderFront:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) {
+        g_window_closed_ms.store(0, std::memory_order_release);
+        window_shown(w);
+    }));
+    objc::register_method(g_cls_nswindow, "orderFrontRegardless", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) {
+        g_window_closed_ms.store(0, std::memory_order_release);
+        window_shown(w);
+    }));
     // A closed window is no longer key or main (a splash window closed and released must not stay the window of the
     // key events).
     objc::register_method(g_cls_nswindow, "close", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) {
@@ -3948,7 +4142,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         void* expected = w;
         g_key_window_pending.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
         expected = w;
-        g_key_window.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+        if (g_key_window.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+            g_window_closed_ms.store(now_steady_ms(), std::memory_order_release);  // see quit_after_last_window
+        }
         expected = w;
         g_main_window_pending.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
         expected = w;
@@ -3964,7 +4160,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             std::lock_guard lock(AppKitState::mtx());
             AppKitState::windows()[w].visible = v;
         }
-        if (v) window_shown(w);
+        if (v) {
+            g_window_closed_ms.store(0, std::memory_order_release);
+            window_shown(w);
+        }
     }));
     objc::register_method(g_cls_nswindow, "isVisible", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> bool {
         if (!w) return true;
@@ -3983,7 +4182,20 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         return ws.first_responder ? ws.first_responder : ws.content_view;
     }));
     objc::register_method(g_cls_nswindow, "setAcceptsMouseMovedEvents:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, bool) {}));
-    objc::register_method(g_cls_nswindow, "setCollectionBehavior:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, uint64_t) {}));
+    objc::register_method(g_cls_nswindow, "setCollectionBehavior:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, uint64_t b) {
+        if (!w) return;
+        std::lock_guard lock(AppKitState::mtx());
+        AppKitState::windows()[w].collection_behavior = b;
+    }));
+    objc::register_method(g_cls_nswindow, "collectionBehavior", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> uint64_t {
+        if (!w) return 0;
+        std::lock_guard lock(AppKitState::mtx());
+        return AppKitState::windows()[w].collection_behavior;
+    }));
+    // A Mac moves the frame so that the title bar stays below the menu bar. There is neither here.
+    objc::register_method(g_cls_nswindow, "constrainFrameRect:toScreen:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect r, void*) -> NSRect {
+        return r;
+    }));
     // NSNotification (delegate callbacks receive one; -object is the window).
     g_cls_notification = objc::register_class("NSNotification", nsobj, sizeof(NSNotificationObj));
     objc::register_method(g_cls_notification, "name", reinterpret_cast<objc::IMP>(+[](NSNotificationObj* n, objc::SEL) -> void* { return n ? n->name : nullptr; }));
@@ -4162,6 +4374,15 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // coordinates are the identity; the view's next responder is its window, the view hit is the view itself.
     objc::register_class_method(g_cls_nswindow, "setAllowsAutomaticWindowTabbing:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, bool) {}));
     objc::register_class_method(g_cls_nswindow, "frameRectForContentRect:styleMask:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, NSRect r, uint64_t) -> NSRect { return r; }));
+    // Path of Exile works its window's size out with this one: the content of a window here is the whole window.
+    objc::register_class_method(g_cls_nswindow, "contentRectForFrameRect:styleMask:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, NSRect r, uint64_t) -> NSRect { return r; }));
+    // Key-value observing of a window or a view (MoltenVK watches its view's "layer"): what they are asked to watch does
+    // not change here, so no notification ever comes.
+    for (objc::ObjcClass* c : {g_cls_nswindow, g_cls_nsview}) {
+        objc::register_method(c, "addObserver:forKeyPath:options:context:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, uint64_t, void*) {}));
+        objc::register_method(c, "removeObserver:forKeyPath:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*) {}));
+        objc::register_method(c, "removeObserver:forKeyPath:context:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, void*) {}));
+    }
     objc::register_method(g_cls_nswindow, "convertRectToScreen:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
     objc::register_method(g_cls_nswindow, "convertRectFromScreen:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
     objc::register_method(g_cls_nswindow, "mouseLocationOutsideOfEventStream", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> NSPoint {
@@ -4172,11 +4393,34 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nswindow, "deepestScreen", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return nsscreen_mainScreen(nullptr, nullptr); }));
     objc::register_method(g_cls_nsview, "convertPoint:fromView:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p, void*) -> NSPoint { return p; }));
     objc::register_method(g_cls_nsview, "convertPoint:toView:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p, void*) -> NSPoint { return p; }));
+    // A view's layer has the view's own coordinates. Control takes the cursor's place from -convertPointToLayer: of every
+    // mouse event: until 0.3.97 the method was missing and the cursor of its menus was not where the mouse was.
+    for (const char* sel : {"convertPointToLayer:", "convertPointFromLayer:", "convertSizeToLayer:", "convertSizeFromLayer:"}) {
+        objc::register_method(g_cls_nsview, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p) -> NSPoint { return p; }));
+    }
+    for (const char* sel : {"convertRectToLayer:", "convertRectFromLayer:"}) {
+        objc::register_method(g_cls_nsview, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
+    }
+    for (objc::ObjcClass* c : {g_cls_nsview, g_cls_nswindow, g_cls_nsscreen}) {
+        for (const char* sel : {"convertPointToBacking:", "convertSizeToBacking:"}) {
+            objc::register_method(c, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p) -> NSPoint {
+                const double s = g_display.scale_factor;
+                return {p.x * s, p.y * s};
+            }));
+        }
+        for (const char* sel : {"convertPointFromBacking:", "convertSizeFromBacking:"}) {
+            objc::register_method(c, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p) -> NSPoint {
+                const double s = g_display.scale_factor > 0.0f ? g_display.scale_factor : 1.0;
+                return {p.x / s, p.y / s};
+            }));
+        }
+    }
     objc::register_method(g_cls_nsview, "superview", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return nullptr; }));
     objc::register_method(g_cls_nsview, "hitTest:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL, NSPoint) -> void* { return v; }));
     objc::register_method(g_cls_nsview, "nextResponder", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL) -> void* {
         if (!v) return nullptr;
         if (void* n = explicit_next_responder(v)) return n;
+        if (void* c = controller_of_view(v)) return c;
         std::lock_guard lock(AppKitState::mtx());
         void* w = AppKitState::views()[v].window;
         return w ? w : AppKitState::main_window();
@@ -4199,7 +4443,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         "NSThread", "NSTimer", "NSURLSession", "NSURLSessionConfiguration",
         "NSUUID", "NSValue", "NSBezierPath", "NSButton", "NSColor", "NSEvent",
         "NSFont", "NSImage", "NSMenu", "NSScrollView", "NSScroller", "NSTextView",
-        "NSTrackingArea", "NSWindowController", "CAMetalDisplayLink",
+        "NSWindowController", "CAMetalDisplayLink",
         "GCController", "GCDualSenseGamepad", "GCDualShockGamepad",
         "CHHapticDynamicParameter", "CHHapticEngine", "CHHapticEvent",
         "CHHapticEventParameter", "CHHapticPattern",
@@ -4209,6 +4453,29 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     for (const char* cname : extra_classes) {
         objc::register_class(cname, nsobj);
     }
+    // What the game asked for, given back; the mouse's events go to the view without it (the pointer never leaves the window).
+    struct TrackingArea : objc::ObjcObject {
+        NSRect rect;
+        uint64_t options;
+        void* owner;  // not retained, as on a Mac
+        void* user_info;
+    };
+    objc::ObjcClass* tracking = objc::register_class("NSTrackingArea", nsobj, sizeof(TrackingArea));
+    objc::register_method(tracking, "initWithRect:options:owner:userInfo:", reinterpret_cast<objc::IMP>(
+        +[](TrackingArea* a, objc::SEL, NSRect r, uint64_t options, void* owner, void* info) -> void* {
+            if (a) {
+                a->rect = r;
+                a->options = options;
+                a->owner = owner;
+                if (info) objc::retain_object(static_cast<objc::ObjcObject*>(info));
+                a->user_info = info;
+            }
+            return a;
+        }));
+    objc::register_method(tracking, "rect", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> NSRect { return a ? a->rect : NSRect{}; }));
+    objc::register_method(tracking, "options", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> uint64_t { return a ? a->options : 0; }));
+    objc::register_method(tracking, "owner", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> void* { return a ? a->owner : nullptr; }));
+    objc::register_method(tracking, "userInfo", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> void* { return a ? a->user_info : nullptr; }));
     g_cls_const_integer_number = objc::lookup_class("NSConstantIntegerNumber");
     // +[NSOperationQueue mainQueue] / currentQueue (from the UE4 module since 0.1.68: Control has no engine module and
     // its input.dylib asks for mainQueue in a static initializer, log 174258). Games pass the queue to
@@ -5955,7 +6222,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             return cg_event_source_flags_state(0);
         }));
         objc::register_method(cls_ev, "keyCode", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> uint16_t { return e ? e->key_code : 0; }));
-        objc::register_method(cls_ev, "isARepeat", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> bool { return false; }));
+        objc::register_method(cls_ev, "isARepeat", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> bool { return e && e->repeat; }));
+        // +[NSEvent pressedMouseButtons]: bit 0 left, bit 1 right, then the others, as MouseButton.
+        objc::register_class_method(cls_ev, "pressedMouseButtons", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) -> uint64_t {
+            std::lock_guard lock(g_input_mtx);
+            return g_mouse_buttons;
+        }));
         objc::register_method(cls_ev, "buttonNumber", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> int64_t { return e ? e->button : 0; }));
         objc::register_method(cls_ev, "clickCount", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> int64_t {
             return e ? std::max<int64_t>(e->clicks, 1) : 1;
@@ -6132,7 +6404,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
              "NSString", "NSData", "NSMutableData", "NSArray", "NSMutableArray",
              "NSDictionary", "NSMutableDictionary", "NSNumber", "NSURL", "NSError",
              "NSProcessInfo", "NSFileManager", "NSNotificationCenter", "NSApplication",
-             "NSScreen", "NSWindow", "NSView", "NSCursor", "NSWorkspace", "CAMetalLayer",
+             "NSScreen", "NSWindow", "NSView", "NSCursor", "NSWorkspace", "CAMetalLayer", "NSTrackingArea",
+             "NSNotification",
              // register_virtual_game_controller's classes (Control imports GCXboxGamepad and GCMouse)
              "GCControllerElement", "GCControllerButtonInput", "GCControllerAxisInput", "GCControllerDirectionPad",
              "GCPhysicalInputProfile", "GCExtendedGamepad", "GCXboxGamepad", "GCMouse", "GCMouseInput",

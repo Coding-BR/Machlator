@@ -43,6 +43,7 @@ and changes between versions.
 | The Long Dark | Unity | **Supported** |
 | Disco Elysium | Unity | **Supported** |
 | Death Must Die | Unity | **Supported** |
+| Path of Exile | Grinding Gear Games' own (Vulkan) | **Supported, CPU + GPU native** |
 | Resident Evil Village | RE Engine | Experimental |
 | Stray | Unreal Engine 4 | Experimental |
 | Palworld | Unreal Engine 5 | Experimental |
@@ -51,6 +52,11 @@ and changes between versions.
 
 "Supported" means the game is playable on the test phone; some features, such as online multiplayer, may not work.
 "Experimental" means it starts but has known problems.
+
+**CPU + GPU native:** the CPU code of every game here runs natively. Most Mac games draw with Metal, which Machlator
+translates to Vulkan. Path of Exile draws with Vulkan itself (on a Mac through MoltenVK), so its calls and shaders go
+straight to the phone's own Vulkan driver, and nothing is translated through Metal. The same path is used for any other
+Mac game that carries MoltenVK; no other one has been tried yet.
 
 **Unity games:** most of them already start without problems, but their performance has not been verified. Some may still
 stop on something that is not implemented yet. If you try one, please report how it went and attach the log, even if the
@@ -63,7 +69,8 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
 - **Game library.** Add a game from its folder, or install it from your own Mac disk image (`.dmg`, HFS+ or APFS); the
   launcher reads the bundle, icon, engine and store by itself.
 - **Stores (experimental).** Sign in to **Steam**, **Epic Games** or **GOG** and download the Mac builds of games your
-  account owns.
+  account owns. The list shows the games whose files hold an arm64 build; a switch in the Steam settings shows every Mac
+  game, with the reason beside those that will not run (Intel only, Wine).
 - **Games on a USB SSD or a memory card (experimental).** Download store games to an external drive, or add a game that
   is already on it. FAT, exFAT and NTFS drives are recognised, as far as the phone itself can mount them. If the drive
   is unplugged during a download, plug it back in and continue.
@@ -77,7 +84,10 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
   experimental (Debug tab).
 - **Per-game settings.** Graphics, upscaler, FPS limit, CPU cores, memory budget and controls are kept per game.
 - **Controls.** An on-screen layout editor (gamepad, keyboard and mouse, or mixed, per game), gyro aiming, and USB /
-  Bluetooth controllers.
+  Bluetooth controllers, keyboards and mice (Ctrl + Alt + M opens the in-game settings). In a game that does not read
+  controllers, a controller can work as a mouse and keys.
+- **Direct Vulkan.** Mac games that draw with Vulkan through MoltenVK use the phone's Vulkan driver directly, with a
+  pipeline cache kept between starts.
 - **Custom Vulkan drivers.** Install Mesa **Turnip** or Qualcomm driver packages (adrenotools `.zip`) from the launcher.
 - **In-game overlay.** HUD (FPS, temperatures, CPU / GPU / RAM load) and live settings.
 - English, Ukrainian and Russian interface.

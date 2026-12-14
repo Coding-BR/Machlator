@@ -96,6 +96,67 @@ static void compile_threads() {
     }
 }
 
+// A game that compiles its pipelines on threads of its own (Path of Exile, log 20261214_201641).
+static void game_compilers() {
+    const CoreMask all = 0xFF;
+    std::vector<CoreClass> gen4 = k8sGen4, gen2 = k8Gen2, elite = k8Elite;
+    const uint64_t c4[] = {560, 780, 840, 1024}, c2[] = {325, 800, 1024}, ce[] = {700, 1024};
+    for (size_t i = 0; i < gen4.size(); ++i) gen4[i].capacity = c4[i];
+    for (size_t i = 0; i < gen2.size(); ++i) gen2[i].capacity = c2[i];
+    for (size_t i = 0; i < elite.size(); ++i) elite[i].capacity = ce[i];
+    const CoreMask frame4 = pick_masks(gen4, all, 2).frame, frame2 = pick_masks(gen2, all, 2).frame;
+    CHECK(game_compile_cores(gen4, all, frame4, false) == cores({0, 1, 5, 6}));
+    CHECK(game_compile_cores(gen4, all, frame4, true) == cores({0, 1}));
+    // Small cores alone would take several times as long: everything but the fastest core.
+    CHECK(game_compile_cores(gen2, all, frame2, false) == cores({0, 1, 2, 3, 4, 5, 6}));
+    CHECK(game_compile_cores(gen2, all, frame2, true) == cores({0, 1, 2, 3, 4, 5, 6}));
+    CHECK(game_compile_cores(elite, all, cores({6, 7}), true) == cores({0, 1, 2, 3, 4, 5}));
+    CHECK(game_compile_cores(elite, all, 0, false) == all);
+    // Nothing known of what the cores can do: never onto the slowest alone.
+    CHECK(game_compile_cores(k8sGen4, all, frame4, true) == cores({5, 6}));
+    // The player's own choice of cores is never left.
+    CHECK(game_compile_cores(gen4, cores({2, 3, 4, 7}), 0, true) == cores({2, 3, 4, 7}));
+    CHECK(game_compile_cores(gen4, cores({3, 7}), cores({3, 7}), true) == 0);
+    CHECK(game_compile_cores({{2000000, 0xFF}}, all, 0, true) == 0);
+    CHECK(game_compile_cores({}, all, 0, true) == 0);
+
+    CompileJudge j;
+    CHECK(!j.tick(0.97));  // one long compile is no habit
+    CHECK(!j.tick(0.0));
+    CHECK(!j.tick(0.5) && j.tick(0.5));
+    for (int i = 0; i < 4; ++i) CHECK(j.tick(0.0));  // the next one may take a while
+    CHECK(j.tick(0.10));
+    for (int i = 0; i < 4; ++i) CHECK(j.tick(0.01));
+    CHECK(!j.tick(0.01));
+
+    const float unknown = __builtin_nanf("");
+    HeatJudge h;
+    h.tick(false, unknown);
+    CHECK(!h.sparing && !h.resting);
+    h.tick(true, 0.3f);
+    CHECK(h.sparing && !h.resting);
+    h.tick(false, 0.3f);
+    CHECK(!h.sparing);
+    for (float heat : {0.82f, 0.92f, 1.10f}) {  // without a limit the shaders come first, however warm it is
+        h.tick(false, heat);
+        CHECK(!h.sparing && !h.resting);
+    }
+    h.tick(true, 0.85f);
+    CHECK(h.sparing && !h.resting);
+    h.tick(true, 0.92f);
+    CHECK(h.sparing && h.resting);
+    h.tick(true, 0.85f);
+    CHECK(h.sparing && h.resting);
+    h.tick(true, 0.75f);
+    CHECK(h.sparing && !h.resting);
+    h.tick(true, 0.95f);
+    CHECK(h.resting);
+    h.tick(false, 0.95f);  // the limit is taken off while the phone is hot
+    CHECK(!h.sparing && !h.resting);
+    h.tick(true, unknown);
+    CHECK(h.sparing && !h.resting);
+}
+
 static ThreadInfo thread(int tid, const char* name, double share) {
     ThreadInfo t;
     t.tid = tid;
@@ -162,6 +223,19 @@ static void roles() {
     r = assign_roles(ts);
     CHECK(std::count(r.begin(), r.end(), Role::kFrame) == static_cast<long>(kMaxFrameThreads));
     CHECK(r[5] == Role::kFrame && r[0] == Role::kFrame && r[4] == Role::kFree);
+}
+
+static void compiler_roles() {
+    std::vector<ThreadInfo> ts;
+    for (int i = 0; i < 6; ++i) ts.push_back(thread(18885 + i, "MachlatorGame", 0.1));
+    ts[0].main = true, ts[0].share = 0.16;
+    ts[1].presents = ts[1].commits = true;
+    ts[2].compiles = ts[3].compiles = true, ts[2].share = ts[3].share = 0.98;
+    ts[0].compiles = true;  // the main thread stays what it is, whatever it compiles
+    const std::vector<Role> r = assign_roles(ts);
+    CHECK(r[0] == Role::kFrame && r[1] == Role::kFrame);
+    CHECK(r[2] == Role::kBackground && r[3] == Role::kBackground);
+    CHECK(r[4] == Role::kFree && r[5] == Role::kFree);
 }
 
 using Event = BoostController::Event;
@@ -236,6 +310,24 @@ static void boost() {
         for (int i = 0; i < 4 && e == Event::kNone; ++i) e = b.tick(in(30, 29, 7));
         CHECK(e == Event::kOff && !b.active());
     }
+    {  // Raised for 60 fps, then the player limits the game to 30: off at once, and judged afresh.
+        BoostController b;
+        for (int i = 0; i < 3; ++i) b.tick(in(25, 6, 11));
+        for (int i = 0; i < 5; ++i) b.tick(in(18, 6, 7));
+        CHECK(b.active());
+        const BoostInput slow{33.3, 33.3, 23, 12, false};
+        CHECK(b.tick(slow) == Event::kNewTarget && !b.active() && b.level() == 0);
+        for (int i = 0; i < 100; ++i) CHECK(b.tick(slow) == Event::kNone);
+        CHECK(!b.active());
+        // The limit is lifted: nothing was raised, and it may be tried again at once.
+        CHECK(b.tick(in(25, 6, 11)) == Event::kNone);
+        for (int i = 0; i < 2; ++i) CHECK(b.tick(in(25, 6, 11)) == Event::kNone);
+        CHECK(b.tick(in(25, 6, 11)) == Event::kTrial);
+        // The display link's tick moves a little all the time: no new target.
+        BoostInput near = in(18, 6, 7);
+        near.target_ms = 17.2;
+        CHECK(b.tick(near) == Event::kNone && b.active());
+    }
     {  // No numbers: nothing happens.
         BoostController b;
         CHECK(b.tick(BoostInput{}) == Event::kNone);
@@ -245,7 +337,9 @@ static void boost() {
 int main() {
     masks();
     compile_threads();
+    game_compilers();
     roles();
+    compiler_roles();
     boost();
     std::printf("thread_placement_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

@@ -24,7 +24,7 @@ object GogStore {
     @Volatile var auth = Auth.SIGNED_OUT; private set
     @Volatile var error: String? = null
     @Volatile var account: String? = null; private set
-    /** Every game of the account; which of them have a Mac build that runs here says [listingOf]. */
+    /** Every game of the account; which of them have a Mac build that runs here says [stateOf]. */
     @Volatile var games: List<GogSession.Game> = emptyList(); private set
     /** The kept list is of a launcher up to 0.3.18, which left out the games GOG does not mark for Mac: read again. */
     @Volatile var outdated = false; private set
@@ -191,11 +191,14 @@ object GogStore {
     /**
      * A kept look at a game's Mac build: the build it was read from ("none" when GOG has no build its client installs),
      * the processor ([SteamSession.MAC_ARM], [SteamSession.MAC_INTEL], [SteamStore.NO_EXECUTABLE]), and the wrapper
-     * its file list shows ("" for none). GOG declares no processor: this is the only source.
+     * its file list shows ("" for none). GOG declares no processor: this is the only source. [notes] and [rule] as in
+     * [SteamStore.Checked].
      */
-    class Checked(val key: String, val result: Int, val wrapper: String, val evidence: String)
+    class Checked(val key: String, val result: Int, val wrapper: String, val evidence: String, val notes: String = "", val rule: Int = 1)
 
     private val verified = java.util.concurrent.ConcurrentHashMap<String, Checked>()
+    /** Games whose look failed in this run of the app, with the error: listed as not checked. */
+    private val failures = java.util.concurrent.ConcurrentHashMap<String, String>()
     @Volatile var archTotal = 0; private set
     @Volatile var archDone = 0; private set
     @Volatile var archRunning = false; private set
@@ -209,17 +212,26 @@ object GogStore {
             val f = archFile(ctx)
             if (f.isFile) for (line in f.readLines()) {
                 val p = line.split('\t')
-                if (p.size >= 3) verified[p[0]] = Checked(p[1], p[2].toInt(), p.getOrNull(3) ?: "", p.getOrNull(4) ?: "")
+                if (p.size < 3) continue
+                val c = Checked(p[1], p[2].toInt(), p.getOrNull(3) ?: "", p.getOrNull(4) ?: "", p.getOrNull(5) ?: "", p.getOrNull(6)?.toIntOrNull() ?: 1)
+                // "Nothing found" of the older rules may have been a failed request: not believed ("none": no build at all).
+                if (c.rule >= StoreListing.RULE || c.result != StoreListing.NOTHING || c.key == "none") verified[p[0]] = c
             }
         }.onFailure { log("processor cache: $it") }
     }
 
-    private fun remember(ctx: Context, g: GogSession.Game, key: String, result: Int, wrapper: WrapperCheck.Found?) {
-        verified[g.id] = Checked(key, result, wrapper?.kind ?: "", clean(wrapper?.evidence?.joinToString("; ") ?: ""))
+    private fun remember(ctx: Context, g: GogSession.Game, key: String, look: StoreDownload.Look) =
+        remember(ctx, g, key, look.result, look.wrapper, look.reason, look.notes)
+
+    private fun remember(ctx: Context, g: GogSession.Game, key: String, result: Int, wrapper: WrapperCheck.Found?, reason: String = "", notes: String = "") {
+        failures.remove(g.id)
+        verified[g.id] = Checked(key, result, wrapper?.kind ?: "", clean(wrapper?.evidence?.joinToString("; ") ?: reason), notes, StoreListing.RULE)
         synchronized(verified) {
             runCatching {
                 val tmp = File(archFile(ctx).path + ".tmp")
-                tmp.writeText(verified.entries.joinToString("") { "${it.key}\t${it.value.key}\t${it.value.result}\t${it.value.wrapper}\t${it.value.evidence}\n" })
+                tmp.writeText(verified.entries.joinToString("") { (id, c) ->
+                    "$id\t${c.key}\t${c.result}\t${c.wrapper}\t${c.evidence}\t${c.notes}\t${c.rule}\n"
+                })
                 tmp.renameTo(archFile(ctx))
             }
         }
@@ -228,20 +240,17 @@ object GogStore {
     fun verifiedProcessor(g: GogSession.Game): Int? = verified[g.id]?.result
     fun wrapperOf(g: GogSession.Game): String? = verified[g.id]?.wrapper?.takeIf { it.isNotEmpty() }
 
-    fun listingOf(g: GogSession.Game): SteamStore.Listing {
-        val c = verified[g.id] ?: return SteamStore.Listing.PENDING
-        return when {
-            c.wrapper.isNotEmpty() -> SteamStore.Listing.ARM
-            c.result == SteamSession.MAC_ARM -> SteamStore.Listing.ARM
-            c.result == SteamSession.MAC_INTEL -> SteamStore.Listing.HIDDEN
-            else -> SteamStore.Listing.UNKNOWN
-        }
-    }
+    fun notesOf(g: GogSession.Game): String = verified[g.id]?.notes.orEmpty()
 
-    private fun resultOf(exe: StoreDownload.Executable?): Int = when {
-        exe == null || !exe.info.isMachO -> SteamStore.NO_EXECUTABLE
-        exe.info.hasArm64 -> SteamSession.MAC_ARM
-        else -> SteamSession.MAC_INTEL
+    /**
+     * How the game stands on this phone ([StoreListing.state]); null for a game that is not one for the Mac: GOG does
+     * not mark it, and no Mac build was found (the list holds every game of the account).
+     */
+    fun stateOf(g: GogSession.Game): StoreListing.State? {
+        val c = verified[g.id]
+        if (!g.mac && (c == null || c.key == "none")) return null
+        if (c?.key == "none") return StoreListing.State.NO_FILES
+        return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), false, failures.containsKey(g.id))
     }
 
     private fun installable(g: GogSession.Game): GogSession.Installable = session.installable(g, games.mapTo(HashSet()) { it.id })
@@ -275,7 +284,9 @@ object GogStore {
                             try {
                                 val from = installable(g)
                                 val key = from.build?.id ?: "none"
-                                if (verified[g.id]?.key != key) {
+                                val known = verified[g.id]
+                                // A game without a Mac build has nothing to look at: only a new build is news.
+                                if (known == null || known.key != key || (key != "none" && StoreListing.toCheck(known.result, known.rule, askAgain))) {
                                     looked.incrementAndGet()
                                     if (key == "none") {
                                         remember(app, g, key, SteamStore.NO_EXECUTABLE, null)
@@ -283,14 +294,13 @@ object GogStore {
                                     } else {
                                         if (!g.mac) log("processor: ${g.id} ${g.title}: GOG does not mark it for Mac, but has the Mac build ${from.build?.version}")
                                         val gog = session.plan(from.product, g.title, File(app.cacheDir, "gog_probe"), File(app.cacheDir, "gog_probe.journal"), owned) { valid(app) }
-                                        val exe = StoreDownload(gog, ::log).mainExecutable(gog.plan)
-                                        val wrapper = gog.plan.wrapper
-                                        remember(app, g, key, resultOf(exe), wrapper)
-                                        log("processor: ${g.id} ${g.title}: ${exe?.info?.describe() ?: "no executable found"}" +
-                                            (if (wrapper != null) "; a Windows game in a wrapper: ${wrapper.describe()}" else ""))
+                                        val look = StoreDownload(gog, ::log).look(gog.plan)
+                                        remember(app, g, key, look)
+                                        log("processor: ${g.id} ${g.title}: ${look.describe()}")
                                     }
                                 }
                             } catch (e: Throwable) {
+                                failures[g.id] = e.message ?: e.toString()
                                 failed.incrementAndGet()
                                 log("processor: ${g.id} ${g.title}: could not be read: ${e.message ?: e}")
                             }
@@ -306,9 +316,8 @@ object GogStore {
             } finally {
                 archRunning = false
                 log("processor: ${todo.size} GOG games, ${looked.get()} read anew in ${(System.nanoTime() - started) / 1_000_000} ms, " +
-                    "${failed.get()} not readable now; arm64: ${todo.count { verifiedProcessor(it) == SteamSession.MAC_ARM }}, " +
-                    "hidden (Intel only or no installable build): ${todo.count { listingOf(it) == SteamStore.Listing.HIDDEN }}, " +
-                    "not checked: ${todo.count { listingOf(it) == SteamStore.Listing.PENDING }}, Windows games in a wrapper: ${todo.count { wrapperOf(it) != null }}")
+                    "${failed.get()} not readable now; Mac games: " +
+                    todo.mapNotNull { stateOf(it) }.groupingBy { it }.eachCount().entries.sortedBy { it.key }.joinToString(", ") { "${it.value} ${it.key}" })
                 onArch?.invoke()
             }
         }
@@ -332,10 +341,11 @@ object GogStore {
                 StoreJob.journalDir(app, "gog", game.id), owned, prep) { valid(app) }
             prep?.stage(StorePrep.Stage.PROCESSOR)
             val down = StoreDownload(gog, ::log)
-            val exe = runCatching { down.mainExecutable(gog.plan) }.onFailure { log("executable: $it") }.getOrNull()
+            // Null: GOG's servers did not give the executable; that is said in the dialog and not kept.
+            val look = runCatching { down.look(gog.plan) }.onFailure { log("executable: $it") }.getOrNull()
+            val exe = look?.exe
             val wrapper = gog.plan.wrapper
-            if (wrapper != null) log("prepare: ${game.title} is a Windows game in a wrapper: ${wrapper.describe()}")
-            if (exe != null) remember(app, game, gog.build.id, resultOf(exe), wrapper)
+            if (look != null) { log("prepare: ${game.title}: ${look.describe()}"); remember(app, game, gog.build.id, look); onArch?.invoke() }
             if (adopt) {
                 prep?.stage(StorePrep.Stage.EXISTING)
                 val (finished, _) = down.adoptExisting(gog.plan, { d, t -> prep?.progress(d, t) }, { prep?.cancelled == true })

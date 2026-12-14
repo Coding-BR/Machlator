@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../../loader/symbol_resolver.hpp"
@@ -14,6 +15,18 @@ namespace machlator::gfx::metal {
 // Objective-C classes and selectors into objc_runtime and SymbolResolver.
 void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* vk_ctx);
 
+// For a game that calls Vulkan itself (graphics/mvk/mvk_direct.hpp): the window's side of Vulkan by function name
+// (surface, swapchain, acquire, present), null for any other name; and what -[MTLDevice name] says.
+PFN_vkVoidFunction vk_direct_function(std::string_view name);
+// Such a game had the driver make `n` pipelines into the runtime's VkPipelineCache, in `ns`: the cache file is written again
+// when enough of them are new.
+void note_direct_pipelines(uint32_t n, int64_t ns);
+// The same for one of them, by its name in mvk/pipeline_book.hpp: a later start need not build it for this driver. True: the
+// VkPipelineCache was to have it before.
+bool note_direct_pipeline(const std::string& name);
+bool direct_pipeline_noted(const std::string& name);  // only asks
+std::string mtl_device_name();
+
 struct MetalPerfStats {
     uint64_t total_frames = 0;
     uint64_t total_draws = 0;
@@ -21,6 +34,7 @@ struct MetalPerfStats {
     uint32_t draws_per_sec = 0;
     int64_t last_present_ns = 0;       // steady_clock time of the last present (0 = none yet)
     bool surface_lost = false;         // app in the background: no presents expected
+    bool surface_back = false;         // ... and back, the new surface waits for the game's next drawable request
     bool compiling_pipeline = false;   // some thread is inside vkCreate*Pipelines right now
     uint64_t gpu_busy_ns = 0;          // cumulative GPU execution time of our command buffers (timestamps)
     // Cumulative time the GPU had our work, from the CPU side (max(submit, previous completion) -> completion of each
@@ -70,6 +84,16 @@ bool present_unlocked_requested();  // the last set_present_unlocked value (the 
 // (the launcher gives the surface the screen's own size while one is chosen). `sharpness` 0..1. Any thread, any time;
 // read at every present.
 void set_present_upscaler(uint32_t mode, float sharpness);
+// What the last present really did: the game's frame, the size it has on the screen and what enlarged it (0 bilinear or
+// nothing, 1 FSR 1, 2 SGSR 1). All 0 before the first one. `scene_*`: the size the game draws its 3D scene at, where that can
+// be told (a game that calls Vulkan itself), else 0.
+struct PictureState {
+    uint32_t upscaler = 0;
+    uint32_t frame_w = 0, frame_h = 0;
+    uint32_t screen_w = 0, screen_h = 0;
+    uint32_t scene_w = 0, scene_h = 0;
+};
+PictureState picture_state();
 
 // Called after every present of the game with the number of frames presented so far, on the presenting thread and with
 // no lock held. For what an engine module checks once a frame (at most four; more are refused).
@@ -324,6 +348,7 @@ void set_low_latency(bool on);
 // The other draws are put off to the end of their pass, which waits there for all the pipelines it lacks at once. Compute
 // dispatches wait. Any thread, before or while the game runs.
 void set_render_pipelines_no_wait(bool on);
+bool render_pipelines_no_wait();  // also asked by mvk/mvk_direct.cpp, for a game that calls Vulkan itself
 
 // The game's own frame generation (its "MetalFX" Frame Generation setting; docs/metalfx_frame_interpolation.md,
 // section 9), launcher / in-game panel, any thread, before or while the game runs; takes effect at the next frame.

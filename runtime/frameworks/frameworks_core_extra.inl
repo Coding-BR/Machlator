@@ -1081,10 +1081,11 @@ bool interpret_key_event(void* client, void* ev) {
     if (first < 0x20 || (first >= 0xF700 && first <= 0xF8FF)) return false;  // other control / function keys
     if (log) MLR_LOGI(kTag, "Text input: key %u -> -[%s insertText:'%s' replacementRange:]", e->key_code,
                       cls && cls->name ? cls->name : "?", text.c_str());
-    const bool with_range = object_responds(client, "insertText:replacementRange:");
-    const char* how = with_range                               ? "insertText:replacementRange:"
-                      : object_responds(client, "insertText:") ? "insertText:"
-                                                               : nullptr;
+    bool is_view = false;
+    for (const objc::ObjcClass *c = cls, *view = objc::lookup_class("NSView"); c && view; c = c->superclass) is_view |= c == view;
+    const char* how = responder::text_method(is_view, object_responds(client, "insertText:replacementRange:"),
+                                             object_responds(client, "insertText:"));
+    const bool with_range = how && std::strcmp(how, "insertText:") != 0;
     if (!how) {
         // The view asked for text (it has an input context) but cannot take any: say so instead of eating the key.
         if (input_path_first(std::string("no insertText ") + objc_class_name(client))) {
@@ -1108,6 +1109,22 @@ bool interpret_key_event(void* client, void* ev) {
             client, objc::register_selector("insertText:"), str);
     }
     return true;
+}
+
+// -interpretKeyEvents: of any responder (Path of Exile's view controller gets its text this way): the key bindings over an
+// array of key-downs, as handleEvent: does for one.
+void interpret_key_events(void* self, objc::SEL, void* events) {
+    if (!events) return;
+    if (input_path_first(std::string("interpretKeyEvents ") + objc_class_name(self))) {
+        MLR_LOGI(kInputTag, "Input path: -[%s interpretKeyEvents:]", objc_class_name(self));
+    }
+    const uint64_t n = reinterpret_cast<uint64_t (*)(void*, objc::SEL)>(&objc::mlr_objc_msgSend)(
+        events, objc::register_selector("count"));
+    for (uint64_t i = 0; i < n; ++i) {
+        void* ev = reinterpret_cast<void* (*)(void*, objc::SEL, uint64_t)>(&objc::mlr_objc_msgSend)(
+            events, objc::register_selector("objectAtIndex:"), i);
+        interpret_key_event(self, ev);
+    }
 }
 
 TextInputContextObj* text_context_for(void* view) {
@@ -1178,23 +1195,10 @@ void register_text_input(loader::SymbolResolver& resolver) {
         // NSTextInputClient views); any other view keeps nil.
         M(view, "inputContext", +[](void* self, SEL) -> void* { return text_context_for(self); });
     }
-    // -interpretKeyEvents: (none of the games of 2026-12 call it; their text views use handleEvent:): the key bindings
-    // over an array of key-downs, as handleEvent: does for one.
-    auto interpret_key_events = +[](void* self, SEL, void* events) {
-        if (!events) return;
-        if (input_path_first(std::string("interpretKeyEvents ") + objc_class_name(self))) {
-            MLR_LOGI(kInputTag, "Input path: -[%s interpretKeyEvents:]", objc_class_name(self));
-        }
-        const uint64_t n = reinterpret_cast<uint64_t (*)(void*, SEL)>(&objc::mlr_objc_msgSend)(
-            events, objc::register_selector("count"));
-        for (uint64_t i = 0; i < n; ++i) {
-            void* ev = reinterpret_cast<void* (*)(void*, SEL, uint64_t)>(&objc::mlr_objc_msgSend)(
-                events, objc::register_selector("objectAtIndex:"), i);
-            interpret_key_event(self, ev);
-        }
-    };
-    if (ObjcClass* resp = objc::lookup_class("NSResponder")) M(resp, "interpretKeyEvents:", interpret_key_events);
-    if (ObjcClass* view = objc::lookup_class("NSView")) M(view, "interpretKeyEvents:", interpret_key_events);
+    // NSViewController, made later, gets it where it is made.
+    for (const char* name : {"NSResponder", "NSView", "NSWindow"}) {
+        if (ObjcClass* resp = objc::lookup_class(name)) M(resp, "interpretKeyEvents:", &interpret_key_events);
+    }
 #undef M
 #undef CM
 }
@@ -1281,7 +1285,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     // +stringWithFormat: answered nil). Same storage as NSString (UTF-8 in CFStringObj); ranges and indexes are UTF-16
     // units as in Foundation. -UTF8String hands out an autoreleased copy, so a later append cannot move it.
     if (!g_cls_nsmutablestring) {
-        g_cls_nsmutablestring = objc::register_class("NSMutableString", s, sizeof(CFStringObj));
+        g_cls_nsmutablestring = cls_or_new("NSMutableString", s, sizeof(CFStringObj));
         objc::set_owed_on_autorelease(g_cls_nsmutablestring, true);
         ObjcClass* ms = g_cls_nsmutablestring;
         CM(ms, "string", +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_owed(make_string_of_class(c, "")); });
@@ -1625,15 +1629,15 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     // --- NSNumber ------------------------------------------------------------------------------------------------
     ObjcClass* n = g_cls_nsnumber;
     CM(n, "numberWithBool:", +[](ObjcClass*, SEL, bool v) -> void* { return v ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr; });
-    CM(n, "numberWithLong:", +[](ObjcClass*, SEL, int64_t v) -> void* { return new_number(v, double(v), false); });
-    CM(n, "numberWithLongLong:", +[](ObjcClass*, SEL, int64_t v) -> void* { return new_number(v, double(v), false); });
-    CM(n, "numberWithUnsignedLong:", +[](ObjcClass*, SEL, uint64_t v) -> void* { return new_number(int64_t(v), double(v), false); });
-    CM(n, "numberWithUnsignedLongLong:", +[](ObjcClass*, SEL, uint64_t v) -> void* { return new_number(int64_t(v), double(v), false); });
-    CM(n, "numberWithUnsignedInteger:", +[](ObjcClass*, SEL, uint64_t v) -> void* { return new_number(int64_t(v), double(v), false); });
-    CM(n, "numberWithShort:", +[](ObjcClass*, SEL, int16_t v) -> void* { return new_number(v, double(v), false); });
-    CM(n, "numberWithChar:", +[](ObjcClass*, SEL, int8_t v) -> void* { return new_number(v, double(v), false); });
-    CM(n, "numberWithFloat:", +[](ObjcClass*, SEL, float v) -> void* { return new_number(int64_t(v), double(v), true); });
-    CM(n, "numberWithDouble:", +[](ObjcClass*, SEL, double v) -> void* { return new_number(int64_t(v), v, true); });
+    CM(n, "numberWithLong:", +[](ObjcClass*, SEL, int64_t v) -> void* { return literal(new_number(v, double(v), false)); });
+    CM(n, "numberWithLongLong:", +[](ObjcClass*, SEL, int64_t v) -> void* { return literal(new_number(v, double(v), false)); });
+    CM(n, "numberWithUnsignedLong:", +[](ObjcClass*, SEL, uint64_t v) -> void* { return literal(new_number(int64_t(v), double(v), false)); });
+    CM(n, "numberWithUnsignedLongLong:", +[](ObjcClass*, SEL, uint64_t v) -> void* { return literal(new_number(int64_t(v), double(v), false)); });
+    CM(n, "numberWithUnsignedInteger:", +[](ObjcClass*, SEL, uint64_t v) -> void* { return literal(new_number(int64_t(v), double(v), false)); });
+    CM(n, "numberWithShort:", +[](ObjcClass*, SEL, int16_t v) -> void* { return literal(new_number(v, double(v), false)); });
+    CM(n, "numberWithChar:", +[](ObjcClass*, SEL, int8_t v) -> void* { return literal(new_number(v, double(v), false)); });
+    CM(n, "numberWithFloat:", +[](ObjcClass*, SEL, float v) -> void* { return literal(new_number(int64_t(v), double(v), true)); });
+    CM(n, "numberWithDouble:", +[](ObjcClass*, SEL, double v) -> void* { return literal(new_number(int64_t(v), v, true)); });
     static void* (*const init_num)(CFNumberObj*, int64_t, double, bool) =
         +[](CFNumberObj* x, int64_t i, double f, bool is_float) -> void* {
             if (!x) return nullptr;
@@ -1693,7 +1697,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     CM(a, "arrayWithObjects:count:", +[](ObjcClass* c, SEL, void* const* objs, uint64_t cnt) -> void* {
         auto* r = new_array(c);
         for (uint64_t i = 0; objs && i < cnt; ++i) if (objs[i]) r->items.push_back(objs[i]);
-        return own_if_mutable(r);
+        return literal(own_if_mutable(r));
     });
     CM(a, "arrayWithArray:", +[](ObjcClass* c, SEL, CFArrayObj* o) -> void* {
         auto* r = new_array(c);
@@ -3600,6 +3604,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 old = slot;
                 slot = v;
             }
+            note_view_controller(self, old, v);
             if (old && old != v) objc::release_object(static_cast<ObjcObject*>(old));
         });
         M(vc, "isViewLoaded", +[](ObjcObject* self, SEL) -> bool {
@@ -3636,6 +3641,10 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         }
         M(vc, "setTitle:", +[](ObjcObject*, SEL, void*) {});
         M(vc, "setRepresentedObject:", +[](ObjcObject*, SEL, void*) {});
+        // A responder: its view hands on to it what the view does not take.
+        M(vc, "nextResponder", +[](ObjcObject* self, SEL) -> void* { return responder::next(static_cast<void*>(self), ResponderLinks{}); });
+        M(vc, "setNextResponder:", &set_next_responder);
+        M(vc, "interpretKeyEvents:", &interpret_key_events);
     }
     // -[NSWindow setContentViewController:] (0x10826b524): the window keeps the controller and its content view becomes
     // the controller's view (loaded now, through -setContentView: so the game's window subclass sees it), then the

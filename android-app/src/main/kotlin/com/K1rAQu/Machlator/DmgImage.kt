@@ -7,7 +7,6 @@ import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
-import java.io.RandomAccessFile
 import java.text.Normalizer
 import java.util.zip.Inflater
 
@@ -34,21 +33,58 @@ class DmgFormatException(message: String) : IOException(message)
  * The bytes of one partition, read through its chunk table from an open image file. Works without the image's
  * trailer: the installer keeps the table in its journal and goes on reading after the end of the file is cut off.
  */
-class ChunkReader(private val raf: RandomAccessFile, chunks: List<DmgImage.Chunk>) {
+class ChunkReader(private val source: ImageSource, chunks: List<DmgImage.Chunk>) {
     private val chunks = chunks.sortedBy { it.sector }
+    // The ways the image can be read in, the one in use first ([ImageSource.others]).
+    private val ways = (listOf(source) + source.others).toMutableList()
+    private val helped = HashMap<ImageSource, Int>()
     // One decompressed chunk is kept: reads of a file run through a chunk in order.
     private var cachedChunk: DmgImage.Chunk? = null
     private var cachedData = ByteArray(0)
     // The LZMA decoder's dictionary (megabytes) goes from one chunk to the next instead of being made anew for each.
     private val xzArrays = BasicArrayCache()
 
-    private fun chunkBytes(c: DmgImage.Chunk): ByteArray {
-        if (cachedChunk === c) return cachedData
+    private fun chunkBytes(c: DmgImage.Chunk): ByteArray = if (cachedChunk === c) cachedData else inAnyWay { w ->
+        try {
+            unpacked(c, w)
+        } catch (e: DmgFormatException) {
+            // Where in the file: whether a copy of the image is damaged can then be looked up against another copy of it.
+            throw DmgFormatException("${e.message} (${c.length} bytes at byte ${c.offset} of the image)")
+        }
+    }
+
+    /**
+     * Does [read] with the way in use; where that fails, or gives bytes that do not unpack, with the others. A way that
+     * helped out [SWITCH_AFTER] times is used from then on. The error thrown is that of the first way.
+     */
+    private fun <T> inAnyWay(read: (ImageSource) -> T): T {
+        var first: IOException? = null
+        for (w in ways.toList()) {
+            try {
+                val r = read(w)
+                first?.let { e ->
+                    val n = (helped[w] ?: 0) + 1
+                    helped[w] = n
+                    if (n <= SWITCH_AFTER) source.note("${ways[0].way} failed (${e.message}), ${w.way} gave it" + if (n == SWITCH_AFTER) ": used from now on" else "")
+                    if (n == SWITCH_AFTER) {
+                        ways.remove(w)
+                        ways.add(0, w)
+                        helped.clear()
+                    }
+                }
+                return r
+            } catch (e: IOException) {
+                if (first == null) first = e
+            }
+        }
+        throw first!!
+    }
+
+    private fun unpacked(c: DmgImage.Chunk, way: ImageSource): ByteArray {
         val outLen = c.sectors * DmgImage.SECTOR
         if (outLen > MAX_COMPRESSED_CHUNK) throw DmgFormatException("a compressed chunk of ${outLen / (1024 * 1024)} MiB: too large")
         val comp = ByteArray(c.length.toInt())
-        raf.seek(c.offset)
-        raf.readFully(comp)
+        readSteadily(way, c.offset, comp, 0, comp.size)
         val out = ByteArray(outLen.toInt())
         if (c.type == DmgImage.CHUNK_LZMA) {
             unpackXz(comp, out)
@@ -77,6 +113,9 @@ class ChunkReader(private val raf: RandomAccessFile, chunks: List<DmgImage.Chunk
                 n += k
             }
             if (n != out.size) throw DmgFormatException("a zlib chunk unpacked to $n bytes instead of ${out.size}: the image is damaged")
+            // The stream's own checksum is behind its last byte: compared only when it is read to its end.
+            val over = ByteArray(1)
+            while (!inf.finished()) if (inf.inflate(over) == 0 && (inf.needsInput() || inf.needsDictionary())) break
         } catch (e: java.util.zip.DataFormatException) {
             throw DmgFormatException("a zlib chunk is damaged: ${e.message}")
         } finally {
@@ -151,8 +190,9 @@ class ChunkReader(private val raf: RandomAccessFile, chunks: List<DmgImage.Chunk
             val n = minOf(left.toLong(), c.sectors * DmgImage.SECTOR - inChunk).toInt()
             when (c.type) {
                 DmgImage.CHUNK_RAW -> {
-                    raf.seek(c.offset + inChunk)
-                    raf.readFully(buf, o, n)
+                    val at = c.offset + inChunk
+                    val to = o
+                    inAnyWay { w -> readSteadily(w, at, buf, to, n) }
                 }
                 DmgImage.CHUNK_ZERO, DmgImage.CHUNK_IGNORE -> java.util.Arrays.fill(buf, o, o + n, 0)
                 DmgImage.CHUNK_ZLIB, DmgImage.CHUNK_LZFSE, DmgImage.CHUNK_LZMA -> System.arraycopy(chunkBytes(c), inChunk.toInt(), buf, o, n)
@@ -162,14 +202,33 @@ class ChunkReader(private val raf: RandomAccessFile, chunks: List<DmgImage.Chunk
         }
     }
 
-    private companion object {
-        const val MAX_COMPRESSED_CHUNK = 256L * 1024 * 1024
+    companion object {
+        private const val MAX_COMPRESSED_CHUNK = 256L * 1024 * 1024
+        private const val READ_TRIES = 4
+        private const val RETRY_MS = 250L
+        private const val SWITCH_AFTER = 3
         /** The LZMA decoder's memory, in KiB: enough for the largest dictionary of the xz tool's levels (64 MiB). */
-        const val XZ_MEMORY_KIB = 96 * 1024
+        private const val XZ_MEMORY_KIB = 96 * 1024
+
+        /**
+         * Reads from the image file. A USB drive may answer one read with an input/output error and the next one well:
+         * such a read is tried again ([READ_TRIES] times in all) before an installation of many gigabytes ends on it.
+         */
+        internal fun readSteadily(source: ImageSource, at: Long, buf: ByteArray, off: Int, len: Int) {
+            for (i in 1..READ_TRIES) try {
+                source.read(at, buf, off, len)
+                return
+            } catch (e: java.io.EOFException) {
+                throw DmgFormatException("the image ends before byte ${at + len}: it is cut short")
+            } catch (e: IOException) {
+                if (i == READ_TRIES) throw IOException("${e.message ?: e} ($len bytes at byte $at of the image, $i tries)", e)
+                Thread.sleep(RETRY_MS * i)
+            }
+        }
     }
 }
 
-class DmgImage(val file: File) : Closeable {
+class DmgImage(val file: File, private val source: ImageSource = FileSource(file)) : Closeable {
     /** A run of sectors of a partition and where its bytes are in the image file ([offset] counts from the file's start). */
     class Chunk(val type: Int, val sector: Long, val sectors: Long, val offset: Long, val length: Long)
 
@@ -179,22 +238,19 @@ class DmgImage(val file: File) : Closeable {
         val size: Long get() = sectorCount * SECTOR
     }
 
-    private val raf = RandomAccessFile(file, "r")
     val partitions: List<Partition>
     /** Where the chunk tables' offsets count from (the start of the data fork; 0 in every image seen). */
     private val dataOffset: Long
 
     init {
-        val size = raf.length()
+        val size = source.length()
         if (size < 512) throw DmgFormatException("not a disk image: ${size} bytes")
         val koly = ByteArray(512)
-        raf.seek(size - 512)
-        raf.readFully(koly)
+        ChunkReader.readSteadily(source, size - 512, koly, 0, koly.size)
         if (String(koly, 0, 4, Charsets.ISO_8859_1) != "koly") {
             // An encrypted image starts with "encrcdsa" (version 2) or ends with "cdsaencr" (version 1).
             val head = ByteArray(8)
-            raf.seek(0)
-            raf.readFully(head)
+            ChunkReader.readSteadily(source, 0, head, 0, head.size)
             val enc = String(head, Charsets.ISO_8859_1) == "encrcdsa" || String(koly, 512 - 8, 8, Charsets.ISO_8859_1) == "cdsaencr"
             throw DmgFormatException(if (enc) "the image is encrypted (it asks for a password on a Mac): not supported"
             else "no UDIF trailer: not a .dmg disk image, or the file is cut short")
@@ -206,8 +262,7 @@ class DmgImage(val file: File) : Closeable {
             throw DmgFormatException("the image has no partition list (XML at $xmlOffset, $xmlLength bytes)")
         }
         val xml = ByteArray(xmlLength.toInt())
-        raf.seek(xmlOffset)
-        raf.readFully(xml)
+        ChunkReader.readSteadily(source, xmlOffset, xml, 0, xml.size)
         val top = try {
             Plist.parseDict(xml)
         } catch (e: Exception) {
@@ -250,7 +305,7 @@ class DmgImage(val file: File) : Closeable {
 
     /** Reads [len] bytes of the partition from byte [pos]. Sectors no chunk covers read as zeros. */
     fun read(part: Partition, pos: Long, buf: ByteArray, off: Int, len: Int) =
-        synchronized(readers) { readers.getOrPut(part) { ChunkReader(raf, part.chunks) } }.read(pos, buf, off, len)
+        synchronized(readers) { readers.getOrPut(part) { ChunkReader(source, part.chunks) } }.read(pos, buf, off, len)
 
     /**
      * Unpacks the whole partition and compares its CRC-32 with the one the image states: proof, for this very image,
@@ -282,7 +337,7 @@ class DmgImage(val file: File) : Closeable {
         return crc.value == want
     }
 
-    override fun close() = raf.close()
+    override fun close() = source.close()
 
     companion object {
         const val SECTOR = 512L

@@ -42,6 +42,9 @@ fun main() {
     eq("volume: links of the system", listOf("/storage/self/primary", "/storage/emulated").map { StoragePaths.volumeRoot(it) }, listOf(null, null))
     eq("volume: elsewhere", listOf("/data/x", "/mnt/media_rw", "/mnt/user/0", "D:\\x").map { StoragePaths.volumeRoot(it) }, listOf(null, null, null, null))
 
+    eq("a drive's own mount point", StoragePaths.mountPath("/storage/$ntfs/Games/a b.dmg"), "/mnt/media_rw/$ntfs/Games/a b.dmg")
+    eq("no other way to it", listOf("/storage/emulated/0/a.dmg", "/mnt/media_rw/$ntfs/a.dmg", "/data/a.dmg", "/storage/self/primary/a.dmg").map { StoragePaths.mountPath(it) },
+        listOf(null, null, null, null))
     eq("unplugged", StoragePaths.missingVolume("/mnt/media_rw/$ntfs/Game") { false }, "/mnt/media_rw/$ntfs")
     eq("plugged in", StoragePaths.missingVolume("/mnt/media_rw/$ntfs/Game") { it == "/mnt/media_rw/$ntfs" }, null)
     eq("the phone's storage is never unplugged", StoragePaths.missingVolume("/storage/emulated/0/G") { false }, null)

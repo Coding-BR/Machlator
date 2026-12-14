@@ -490,6 +490,42 @@ static void test_storyboard() {
     CHECK(std::string(objc::object_class(msg(none, "instantiateControllerWithIdentifier:", str("ClientViewController")))->name) == "ClientViewController");
     darwin_dispatch_drain_main_queue();
 }
+// The mouse and the typed text of a game that takes them in its view controller (Path of Exile).
+static std::string g_input;
+static void test_input_of_a_controller(void* window, void* vc) {
+    ObjcClass* c = objc::lookup_class("ClientViewController");
+    for (const char* sel : {"mouseDown:", "mouseUp:", "mouseMoved:", "scrollWheel:"}) {
+        objc::register_method(c, sel, reinterpret_cast<IMP>(+[](void*, SEL s, void*) { g_input += std::string(s) + " "; }));
+    }
+    objc::register_method(c, "keyDown:", reinterpret_cast<IMP>(+[](void* self, SEL, void* e) {
+        msg<void>(self, "interpretKeyEvents:", msg(cls("NSArray"), "arrayWithObject:", e));
+    }));
+    objc::register_method(c, "insertText:", reinterpret_cast<IMP>(+[](void*, SEL, void* s) { g_input += "text=" + text(s) + " "; }));
+    objc::register_method(c, "insertText:replacementRange:", reinterpret_cast<IMP>(+[](void*, SEL, void*, uint64_t, uint64_t) { g_input += "wrong "; }));
+    void* app = msg(cls("NSApplication"), "sharedApplication");
+    const auto pump = [&] {
+        g_input.clear();
+        while (void* e = msg(app, "nextEventMatchingMask:untilDate:inMode:dequeue:", ~uint64_t{0}, static_cast<void*>(nullptr),
+                             static_cast<void*>(nullptr), true)) {
+            msg<void>(app, "sendEvent:", e);
+        }
+        return g_input;
+    };
+    void* view = msg(vc, "view");
+    CHECK(msg(view, "nextResponder") == vc && msg(vc, "nextResponder") == window);
+    pump();
+    fw::push_mouse_move_absolute(0.25f, 0.25f);
+    CHECK_TEXT(pump(), "mouseMoved: ");
+    fw::push_mouse_button(fw::kMouseLeft, true);
+    fw::push_mouse_button(fw::kMouseLeft, false);
+    CHECK_TEXT(pump(), "mouseDown: mouseUp: ");
+    fw::push_mouse_scroll(0.0f, 1.0f);
+    CHECK_TEXT(pump(), "scrollWheel: ");
+    msg<bool>(window, "makeFirstResponder:", vc);
+    fw::push_key(0, true);  // kVK_ANSI_A
+    fw::push_key(0, false);
+    CHECK_TEXT(pump(), "text=a ");
+}
 // Opened by the program, as Path of Exile does in -applicationDidFinishLaunching:.
 static void test_code_storyboard() {
     const auto name_of = [](void* o) { return std::string(o ? objc::object_class(o)->name : "nil"); };
@@ -518,6 +554,7 @@ static void test_code_storyboard() {
     CHECK(g_log.find("NSButton.login: = LoginPanel") != std::string::npos);
     CHECK(g_log.find("Unimplemented") == std::string::npos);
     darwin_dispatch_drain_main_queue();
+    test_input_of_a_controller(w, vc);
 }
 static void test_view_frames() {
     // The view of the start-up draws through its delegate at every tick of the display link, on the main queue.

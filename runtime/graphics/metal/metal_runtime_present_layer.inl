@@ -390,7 +390,7 @@ MlrMTLTexture* composite_backing_texture(MlrCAMetalLayer* l, uint32_t w, uint32_
              "(VkFormat %d): scaled to fit, centered, black bars%s", w, h, static_cast<unsigned long long>(fmt),
              static_cast<int>(t->vk_img.format), sc_ext.width, sc_ext.height, static_cast<int>(sc_fmt),
              srgb_to_unorm(t->vk_img.format) != t->vk_img.format && srgb_to_unorm(sc_fmt) == sc_fmt
-                 ? " (WARNING: sRGB drawable into a UNORM swapchain: the blit decodes sRGB, image will look dark)"
+                 ? " (sRGB drawable into a UNORM swapchain: through the copy shader, which encodes it)"
                  : "");
     return t;
 }

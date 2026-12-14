@@ -75,6 +75,20 @@ class LiveSettings {
      */
     var pointerMouse = false
     var pointerSpeed = 100
+    /** Speed of a connected (USB / Bluetooth) mouse, percent: the camera and the free cursor (KeyboardMouse). */
+    var mouseSpeed = 100
+    /**
+     * What a controller is in the game, the connected one and the one on the screen (PadMode). As a mouse and keys: what
+     * its left stick and its buttons send ([padMap]) and the speed of its right stick, percent.
+     */
+    var padMode = PadMode.AUTO
+    val padMap = PadMouseMap()
+    var padMouseSpeed = 100
+    /**
+     * Path of Exile's profile: the game's own controller support, which its Mac program contains and does not offer
+     * (runtime/profiles/pathofexile). Off by default, switched while the game runs (user, 2026-12-14).
+     */
+    var ownGamepad = false
     /** Size of every on-screen control, percent of what the layout says. */
     var padScale = 100
     /** Vibration when a control takes a press: 0 off, 1 light, 2 strong. */
@@ -257,6 +271,14 @@ class LiveSettings {
         p.setProperty(K_LOOK_SENS, lookSens.toString())
         p.setProperty(K_POINTER_MOUSE, pointerMouse.toString())
         p.setProperty(K_POINTER_SPEED, pointerSpeed.toString())
+        p.setProperty(K_MOUSE_SPEED, mouseSpeed.toString())
+        p.setProperty(K_PAD_MODE, padMode.name)
+        p.setProperty(K_PAD_SCHEME, padMap.scheme.name)
+        for (scheme in PadScheme.values()) {
+            padMap.text(scheme).let { if (it.isNotEmpty()) p.setProperty(K_PAD_KEYS_PREFIX + scheme.name, it) }
+        }
+        p.setProperty(K_PAD_MOUSE_SPEED, padMouseSpeed.toString())
+        p.setProperty(K_OWN_GAMEPAD, ownGamepad.toString())
         p.setProperty(K_PAD_SCALE, padScale.toString())
         p.setProperty(K_PAD_HAPTICS, padHaptics.toString())
         p.setProperty(K_GYRO_MODE, gyroMode.toString())
@@ -314,6 +336,22 @@ class LiveSettings {
         val SCHEME_LABELS get() = listOf(tr("Gamepad", "Геймпад", "Геймпад"), tr("Touch", "Касания", "Дотики"))
         /** [pointerMouse] as the choice the settings show: 0 = touch, 1 = mouse. */
         val POINTER_LABELS get() = listOf(tr("Touch", "Тач", "Тач"), tr("Mouse", "Мышь", "Миша"))
+        // The switch of Path of Exile's profile, in the panel and in the launcher.
+        val OWN_GAMEPAD_TITLE get() = tr("The game's own gamepad controls", "Управление с геймпада от самой игры",
+            "Керування з геймпада від самої гри")
+        val OWN_GAMEPAD_TEXT get() = tr("Path of Exile has controls for a gamepad, but its Mac version does not offer them. On: the game " +
+            "goes over to them at the first press, a mouse or a touch brings the usual ones back. The game's files are not " +
+            "changed, only its program in memory. The game is online: you turn this on at your own risk.",
+            "В Path of Exile есть своё управление с геймпада, но версия для Mac его не предлагает. Включено: игра переходит на " +
+                "него с первого нажатия, мышь или касание возвращает обычное. Файлы игры не меняются, только её программа " +
+                "в памяти. Игра сетевая: включаете на свой риск.",
+            "У Path of Exile є своє керування з геймпада, але версія для Mac його не пропонує. Увімкнено: гра переходить на " +
+                "нього з першого натискання, миша або дотик повертає звичайне. Файли гри не змінюються, лише її програма " +
+                "в пам'яті. Гра мережева: вмикаєте на свій ризик.")
+        val OWN_GAMEPAD_REFUSED get() = tr("This version of the game is different inside: its own gamepad controls cannot be turned on. The " +
+            "gamepad works as a mouse and keys.",
+            "Эта версия игры устроена иначе: её управление с геймпада включить нельзя. Геймпад работает как мышь и клавиши.",
+            "Ця версія гри влаштована інакше: її керування з геймпада ввімкнути не можна. Геймпад працює як миша й клавіші.")
         const val LOOK_SENS_MIN = 20
         const val LOOK_SENS_MAX = 300
         val AUTO_HIDE_SECONDS = listOf(0, 3, 5, 10)
@@ -393,6 +431,12 @@ class LiveSettings {
         private const val K_LOOK_SENS = "look_sens"
         private const val K_POINTER_MOUSE = "pointer_mouse"
         private const val K_POINTER_SPEED = "pointer_speed"
+        private const val K_MOUSE_SPEED = "mouse_speed"
+        private const val K_PAD_MODE = "pad_mode"
+        private const val K_PAD_SCHEME = "pad_scheme"
+        private const val K_PAD_KEYS_PREFIX = "pad_keys."
+        private const val K_PAD_MOUSE_SPEED = "pad_mouse_speed"
+        private const val K_OWN_GAMEPAD = "own_gamepad"
         private const val K_PAD_SCALE = "pad_scale"
         private const val K_PAD_HAPTICS = "pad_haptics"
         private const val K_GYRO_MODE = "gyro_mode"
@@ -562,6 +606,12 @@ class LiveSettings {
             s.lookSens = int(K_LOOK_SENS, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
             s.pointerMouse = bool(K_POINTER_MOUSE, false)
             s.pointerSpeed = int(K_POINTER_SPEED, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
+            s.mouseSpeed = int(K_MOUSE_SPEED, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
+            s.padMode = PadMode.named(p.getProperty(K_PAD_MODE))
+            s.padMap.scheme = PadScheme.named(p.getProperty(K_PAD_SCHEME), PadScheme.forGame(GameLibrary.current?.bundleId ?: ""))
+            for (scheme in PadScheme.values()) s.padMap.read(p.getProperty(K_PAD_KEYS_PREFIX + scheme.name), scheme)
+            s.padMouseSpeed = int(K_PAD_MOUSE_SPEED, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
+            s.ownGamepad = bool(K_OWN_GAMEPAD, false)
             // Without a saved mode: the old HUD log switch of builds up to 0.1.97 if the launcher still has it,
             // otherwise the FPS line.
             val hudFallback = when {

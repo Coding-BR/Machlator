@@ -34,6 +34,9 @@ enum Fs : uint32_t { kFsCopy = 0, kFsEasu = 1, kFsRcas = 2, kFsSgsr = 3, kFsCoun
 // set_present_upscaler (any thread; read at every present): 0 = bilinear, 1 = FSR 1, 2 = SGSR 1; sharpness 0..1.
 std::atomic<uint32_t> g_mode{0};
 std::atomic<float> g_sharp{0.8f};
+// What the last present did (picture_state()): width << 32 | height, and the upscaler that ran.
+std::atomic<uint64_t> g_shown_frame{0}, g_shown_screen{0};
+std::atomic<uint32_t> g_shown_by{0};
 constexpr float kRcasMaxStops = 2.0f;      // FSR 1 RCAS: 0 stops = sharpest, 2 = softest; 0.9 = 0.2 stops (AMD default)
 constexpr float kSgsrMinEdgeSharp = 1.0f;  // SGSR 1 edge sharpness 1..2; 1.0 = 2.0 (Qualcomm's reference value)
 
@@ -366,6 +369,14 @@ uint32_t upscaler_for(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) {
     return mode;
 }
 
+// A blit of `src` into the swapchain would turn its sRGB-encoded values into linear ones that nothing encodes again (the
+// swapchain is UNORM): a dark picture. The copy shader writes them as they belong.
+bool blit_darkens(const MlrMTLTexture* src) {
+    if (src->srgb_image) return true;
+    const VkFormat sc = g_vk->swapchain_format();
+    return srgb_to_unorm(src->vk_img.format) != src->vk_img.format && srgb_to_unorm(sc) == sc;
+}
+
 // Records `src` (sw x sh) into the swapchain image `view` at (ox, oy) dw x dh with a fragment pass: the spatial
 // upscaler of upscaler_for(), or the bilinear copy shader (a pre-rotated swapchain, HDR10, a PQ frame). Returns false
 // when it cannot run (no rotation: the caller blits; a rotation: the caller leaves the frame black).
@@ -378,7 +389,10 @@ bool record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView swap_view, 
     const bool pq = g_layer_pq.load(std::memory_order_acquire);  // the frame holds PQ code values already
     const uint32_t sw = std::max(1u, src->vk_img.width), sh = std::max(1u, src->vk_img.height);
     const uint32_t mode = upscaler_for(sw, sh, dw, dh);
-    if ((rot == 0 && !hdr && !pq && mode == 0) || src->array_view == VK_NULL_HANDLE || !ensure_base()) return false;
+    if ((rot == 0 && !hdr && !pq && mode == 0 && !blit_darkens(src)) || src->array_view == VK_NULL_HANDLE ||
+        !ensure_base()) {
+        return false;
+    }
     const VkExtent2D img_ext = rotated_extent(rot, ext);
     const VkRect2D dst = rotated_rect(rot, ext, ox, oy, dw, dh);
     const VkFormat sc_fmt = g_vk->swapchain_format();
@@ -558,18 +572,22 @@ void record_composite_into(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, uint32_t
                      ox, oy, ext.width, ext.height);
         }
     }
+    present_up::g_shown_frame.store(static_cast<uint64_t>(sw) << 32 | sh, std::memory_order_relaxed);
+    present_up::g_shown_screen.store(static_cast<uint64_t>(dw) << 32 | dh, std::memory_order_relaxed);
     const uint32_t rot = g_vk->swapchain_rotation();
     const bool hdr = g_vk->hdr_output_active();
     const bool pq = g_layer_pq.load(std::memory_order_acquire);
-    if (rot != 0 || hdr || pq || present_up::upscaler_for(sw, sh, dw, dh) != 0) {
+    if (rot != 0 || hdr || pq || present_up::blit_darkens(src) || present_up::upscaler_for(sw, sh, dw, dh) != 0) {
         // A pre-rotated swapchain takes the shader copy: a blit cannot turn the picture. Nor PQ-encode it (HDR10), nor
-        // tone-map a PQ frame to SDR. An enlargement with FSR 1 / SGSR 1 chosen runs the upscaler instead of the blit
-        // (and falls back to the blit when it cannot).
+        // tone-map a PQ frame to SDR, nor keep the brightness of an sRGB frame on a UNORM swapchain. An enlargement with
+        // FSR 1 / SGSR 1 chosen runs the upscaler instead of the blit (and falls back to the blit when it cannot).
         const auto& views = g_vk->swapchain_views();
         if (image_index < views.size() &&
             present_up::record(cb, src, views[image_index], ext, ox, oy, dw, dh, rot)) {
+            present_up::g_shown_by.store(present_up::upscaler_for(sw, sh, dw, dh), std::memory_order_relaxed);
             return;
         }
+        present_up::g_shown_by.store(0, std::memory_order_relaxed);
         if (rot != 0 || hdr) {
             // Nothing can put the picture into the turned image: leave it black (the next frame tries again).
             static std::atomic<uint32_t> s_warn{0};

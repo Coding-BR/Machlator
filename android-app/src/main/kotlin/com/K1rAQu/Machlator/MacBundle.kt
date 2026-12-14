@@ -168,7 +168,7 @@ object MachO {
     const val CPU_ARM64 = 0x0100000C
     const val CPU_X86_64 = 0x01000007
 
-    /** [cpuTypes] is empty when the file is not a 64-bit Mach-O executable or a universal binary. */
+    /** [cpuTypes] is empty when the file is not a Mach-O executable or a universal binary. */
     class Info(val cpuTypes: List<Int>, val universal: Boolean) {
         val isMachO: Boolean get() = cpuTypes.isNotEmpty()
         val hasArm64: Boolean get() = CPU_ARM64 in cpuTypes
@@ -184,12 +184,15 @@ object MachO {
         CPU_X86_64 -> "x86_64"
         7 -> "i386"
         12 -> "arm"
+        18 -> "ppc"
         0x0200000C -> "arm64_32"
         else -> "cpu 0x%x".format(cpu)
     }
 
     /**
-     * Thin 64-bit file: magic 0xFEEDFACF (little-endian on disk), then the CPU type. Universal file: magic 0xCAFEBABE
+     * Thin 64-bit file: magic 0xFEEDFACF (little-endian on disk), then the CPU type; a 32-bit one has 0xFEEDFACE, and
+     * a PowerPC one the same number big-endian (old games: up to 0.3.97 they counted as "not a program", so their
+     * player was not told that the game is for another processor). Universal file: magic 0xCAFEBABE
      * (32-bit slice table) or 0xCAFEBABF (64-bit), big-endian, a slice count and one record per slice starting with its
      * CPU type. Java class files share 0xCAFEBABE: there the "slice count" is a class file version (45 and up), so a
      * count above 30 is not taken for a universal binary.
@@ -208,7 +211,8 @@ object MachO {
         if (length < 8) return Info(emptyList(), false)
         val be = be32(head, 0)
         val le = Integer.reverseBytes(be)
-        if (le == 0xFEEDFACF.toInt()) return Info(listOf(Integer.reverseBytes(be32(head, 4))), false)
+        if (le == 0xFEEDFACF.toInt() || le == 0xFEEDFACE.toInt()) return Info(listOf(Integer.reverseBytes(be32(head, 4))), false)
+        if (be == 0xFEEDFACE.toInt()) return Info(listOf(be32(head, 4)), false)
         if (be == 0xCAFEBABE.toInt() || be == 0xCAFEBABF.toInt()) {
             val count = be32(head, 4)
             val record = if (be == 0xCAFEBABF.toInt()) 32 else 20

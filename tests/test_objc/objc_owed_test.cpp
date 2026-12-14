@@ -205,6 +205,30 @@ int main() {
     check(objc::retain_count(poolless) == 2, "with no pool open the reference stays, as before");
     objc::set_owed_on_autorelease(text, false);
 
+    // 12. drop_factory_ref (0.3.98): an object a constructor of ours returned with one reference of nobody's. It is given
+    // back once, only while somebody else holds the object, and only for an object marked so (Control: a dictionary of
+    // numbers for every rumble, 821 thousand objects in 35 minutes).
+    g_dtors = 0;
+    objc::ObjcObject* number = make(text, false);
+    objc::mark_factory_ref(number);
+    objc::drop_factory_ref(number);
+    check(g_dtors == 0 && objc::retain_count(number) == 1, "the only reference is never taken");
+    objc::retain_object(number);  // a dictionary holds it
+    objc::drop_factory_ref(number);
+    check(g_dtors == 0 && objc::retain_count(number) == 1, "held by a container: the constructor's reference goes");
+    objc::retain_object(number);  // and a second holder
+    objc::drop_factory_ref(number);
+    check(g_dtors == 0 && objc::retain_count(number) == 2, "it goes once only");
+    objc::release_object(number);
+    objc::release_object(number);
+    check(g_dtors == 1, "the object goes with its last holder");
+    g_dtors = 0;
+    objc::ObjcObject* games = make(text, false);  // the game's alloc + init: not marked
+    objc::retain_object(games);
+    objc::drop_factory_ref(games);
+    objc::drop_factory_ref(nullptr);
+    check(g_dtors == 0 && objc::retain_count(games) == 2, "an object that was not marked keeps all its references");
+
     std::printf("owed objects: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

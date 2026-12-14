@@ -53,6 +53,28 @@ object StoragePaths {
         return Regex("^$USB_ROOT/[^/]+(?=/|$)").find(path)?.value
     }
 
+    /**
+     * How the system mounted the volume of [path] (device, mount point, file system and the start of its options, from
+     * /proc/mounts), for the log: which driver reads and writes a USB drive (NTFS on a phone may be one of several) is
+     * not known otherwise. "unknown" where it cannot be read (the PC tests).
+     */
+    fun mountsOf(path: String): String = runCatching {
+        val id = volumeRoot(path)?.substringAfterLast('/') ?: return@runCatching "unknown"
+        File("/proc/mounts").readLines().filter { line -> line.split(' ').getOrNull(1)?.endsWith("/$id") == true }
+            .take(4).joinToString(" | ") { line -> line.split(' ').let { p -> "${p[0]} ${p[1]} ${p.getOrNull(2)} ${p.getOrNull(3)?.take(120)}" } }
+            .ifEmpty { "not listed" }
+    }.getOrDefault("unknown")
+
+    /**
+     * The same file where the system mounted the volume itself (/mnt/media_rw/<id>), for a path that goes through the
+     * layer over shared storage (/storage/<id>); null for any other path.
+     */
+    fun mountPath(path: String): String? {
+        val root = volumeRoot(path) ?: return null
+        if (!root.startsWith("/storage/") || root.startsWith("/storage/emulated/")) return null
+        return USB_ROOT + "/" + root.removePrefix("/storage/") + path.removePrefix(root)
+    }
+
     /** Whether [path] lies on a volume that can be taken out (a memory card, a USB drive). */
     fun removable(path: String): Boolean = volumeRoot(path)?.startsWith("/storage/emulated/") == false
 

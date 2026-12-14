@@ -66,6 +66,7 @@
 #include "../graphics/metal/metal_runtime_particles.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
+#include "../graphics/mvk/mvk_direct.hpp"
 #include "../graphics/vulkan/gpu_turbo.hpp"
 #include "../graphics/vulkan/perf_hint.hpp"
 #include "../graphics/metal/spirv_relaxed.hpp"
@@ -859,7 +860,10 @@ void stall_sampler_main() {
                                 std::chrono::steady_clock::now().time_since_epoch())
                                 .count();
         if (ps.total_frames == 0 || ps.last_present_ns == 0) {
-            if (no_frame_dumps < kNoFrameDumps && now - started >= kNoFrameAtNs[no_frame_dumps] && !ps.surface_lost) {
+            // Back from the background counts as in front: only a drawable request, which such a game never makes, ends
+            // surface_lost (Path of Exile, 0.3.89: the player left for 5 s at second 18, and no sample was ever taken).
+            if (no_frame_dumps < kNoFrameDumps && now - started >= kNoFrameAtNs[no_frame_dumps] &&
+                (!ps.surface_lost || ps.surface_back)) {
                 ++no_frame_dumps;
                 MLR_LOGW(kTag, "No first frame yet, %.0f s after the start -- what the threads are doing (sample %d of %d):",
                          static_cast<double>(now - started) * 1e-9, no_frame_dumps, kNoFrameDumps);
@@ -1657,13 +1661,14 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
     MLR_LOGW("MLR_RUN", "Debug switches (launcher, flags 0x%x): 8 GB phone simulation %s, robustBufferAccess %s, "
              "draw bounds check %s, ray tracing GPU family %s, free-running frame timer %s, old thread scheduling %s, "
              "old thread wake-ups %s, buffers in uncached memory %s, 16-bit maths in pixel shaders %s, function profiler "
-             "%s, Unity's draw order as on an Apple GPU %s, CPU count told to the game %s",
+             "%s, Unity's draw order as on an Apple GPU %s, Vulkan games through their MoltenVK %s, CPU count told to the "
+             "game %s",
              f, on_off(RunnerConfig::kExpRam8Gb), on_off(RunnerConfig::kExpRobustBuffer),
              on_off(RunnerConfig::kExpDrawBounds), on_off(RunnerConfig::kExpRtGpuFamily),
              on_off(RunnerConfig::kExpFreeDisplayLink), on_off(RunnerConfig::kExpOldThreadPlacement),
              on_off(RunnerConfig::kExpOldWakes), on_off(RunnerConfig::kExpUncachedBuffers),
              on_off(RunnerConfig::kExpRelaxedMath), on_off(RunnerConfig::kExpCpuProfile),
-             on_off(RunnerConfig::kExpAppleDrawOrder), cpu_text);
+             on_off(RunnerConfig::kExpAppleDrawOrder), on_off(RunnerConfig::kExpGameMoltenVk), cpu_text);
 }
 
 // Options of the Metal layer: shader dump folder, launcher switches, A/B switches, markers, the RelaxedPrecision
@@ -1932,7 +1937,7 @@ void configure_hdr_output(const MarkerSettings& m, bool setting_on, gfx::vk::VkC
 }
 // Creates the Vulkan device and the swapchain on the window.
 bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk::VkDriverConfig& vk_driver,
-                 gfx::vk::VkContext& vk_ctx) {
+                 const GamePaths& paths, gfx::vk::VkContext& vk_ctx) {
     // Ray tracing: requested from every driver (0.1.199, user's decision): no self-test, no driver exclusions. The
     // device gets ray query wherever the driver exposes the extensions and features (VkContext::init logs "Ray query:
     // ... enabled="), and whether the game traces is its own graphics setting, left to the player. Known risk: Turnip
@@ -1962,11 +1967,28 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     if ((cfg.ab_flags & RunnerConfig::kExpNoUboCbuffers) != 0) {
         MLR_LOGW(kTag, "Debug switch: constant buffers through device addresses, no push-descriptor UBOs (A/B)");
     }
+    // A game that draws with Vulkan through MoltenVK: its calls go straight to this device (mvk_direct.hpp), so it is made
+    // with what the game expects. robustBufferAccess: such games ask for it, and Apple's GPUs never fault on a bad read.
+    // Also for a run that only compiles: its pipelines are for this very device.
+    if (const std::string mvk = gfx::mvk::find_in_bundle(paths.exe_path, paths.bundle_dir); !mvk.empty()) {
+        if ((cfg.ab_flags & RunnerConfig::kExpGameMoltenVk) != 0) {
+            MLR_LOGW(kTag, "Vulkan functions of the game's own found in %s; Debug switch: the game draws through them, that is "
+                     "through Metal", mvk.c_str());
+        } else {
+            MLR_LOGI(kTag, "Vulkan functions of the game's own found in %s: they will lead to the phone's driver", mvk.c_str());
+            vk_ctx.set_game_vulkan(true);
+            vk_ctx.set_robust_buffer_on(true);
+        }
+    }
     if (!vk_ctx.init(cfg.window, cfg.width, cfg.height, &vk_driver)) {
         MLR_LOGE(kTag, "VkContext init failed (window=%p)", static_cast<void*>(cfg.window));
         return false;
     }
     configure_hdr_output(m, cfg.hdr_output, vk_ctx);
+    if (vk_ctx.game_vulkan()) {
+        const GameProfile* const profile = active_profile();
+        gfx::mvk::start(&vk_ctx, profile && profile->goes_on_without_pipelines());
+    }
     return true;
 }
 
@@ -2230,6 +2252,7 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
     }
     frameworks::report_discord_stub_unknown(dyld.resolver());
     apply_cpu_compat_patches(main_img);
+    gfx::mvk::patch_image(*main_img);
     profile_image(cfg, *main_img);
     GameImage gi;
     gi.image = main_img;
@@ -2455,7 +2478,7 @@ int run_game(const RunnerConfig& cfg) {
     };
     auto world = std::make_unique<GameWorld>();
     gfx::vk::VkContext& vk_ctx = world->vk_ctx;
-    if (!init_vulkan(cfg, markers, vk_driver, vk_ctx)) return 1;
+    if (!init_vulkan(cfg, markers, vk_driver, paths, vk_ctx)) return 1;
 
     TrampolinePool& trampolines = world->trampolines;
     loader::SymbolResolver& resolver = world->resolver;
@@ -2482,6 +2505,7 @@ int run_game(const RunnerConfig& cfg) {
     // right after LC_MAIN, 0.1.87 log). Before the image's initializers, as for the executable.
     dyld.set_image_mapped_hook([cfg](loader::LoadedImage& img) {  // a copy: a library may load after run_game returned
         apply_cpu_compat_patches(&img);
+        gfx::mvk::patch_image(img);
         run_image_hooks(img, cfg);
         profile_image(cfg, img);
         objc::register_macho_objc_metadata(img);

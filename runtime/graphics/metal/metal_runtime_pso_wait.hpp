@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <iterator>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -37,6 +38,10 @@ struct CompileSlot {
 
 // Builds (one per slot) done by a few threads, or by a thread that needs one before they got to it. While a pass waits
 // the frame stands still and leaves its cores free, so more of the threads work then (set_limits).
+//
+// A Build may have two functions more, both called under the pool's lock:
+//   uint64_t urgency() const   which of the builds of rank kWanted goes first (the largest; without it the oldest);
+//   void begun(BuildRank)      a thread takes it now, at this rank.
 template <typename Build, typename Result>
 class CompilePool {
 public:
@@ -60,11 +65,12 @@ public:
     explicit CompilePool(const Hooks& hooks) : hooks_(hooks) {}
 
     // How many of the threads build at once: `usual`, and `most` while somebody is inside wait(), a kNeeded build is
-    // queued, or the game loads (hurry).
-    void set_limits(uint32_t usual, uint32_t most) {
+    // queued, or the game loads (hurry). `ahead`: while nothing has drawn with any of those queued yet.
+    void set_limits(uint32_t usual, uint32_t most, uint32_t ahead = UINT32_MAX) {
         std::lock_guard lock(mtx_);
         usual_ = usual;
         most_ = most;
+        ahead_ = std::min(ahead, usual);
         work_cv_.notify_all();
     }
     void hurry(bool on) {
@@ -114,7 +120,7 @@ public:
             std::erase(queue(was), job);
             queue(rank).push_back(job);
             note_sizes();
-            if (rank == BuildRank::kNeeded) work_cv_.notify_all();  // more threads may work now
+            if (rank == BuildRank::kNeeded || ahead_ < usual_) work_cv_.notify_all();  // more threads may work now
         }
         slot.rank.store(rank, std::memory_order_relaxed);
         return true;
@@ -129,7 +135,7 @@ public:
         };
         std::unique_lock lock(mtx_);
         stats.waiting.store(++waiting_, std::memory_order_relaxed);
-        if (next_job()) work_cv_.notify_all();  // more threads may work now
+        if (any_job()) work_cv_.notify_all();  // more threads may work now
         for (size_t i = 0; i < n; ++i) {
             Job* job = job_of(*slots[i]);
             if (!job || job->running) continue;
@@ -204,7 +210,7 @@ public:
             Job* job = nullptr;
             {
                 std::unique_lock lock(mtx_);
-                work_cv_.wait(lock, [this, index] { return stopped_ || (next_job() && index < limit()); });
+                work_cv_.wait(lock, [this, index] { return stopped_ || (any_job() && index < limit()); });
                 if (stopped_) return;
                 job = next_job();
                 begin(job);
@@ -248,14 +254,31 @@ private:
     // All of these under mtx_.
     Job* job_of(const Slot& slot) const { return static_cast<Job*>(slot.job.load(std::memory_order_acquire)); }
     std::deque<Job*>& queue(BuildRank rank) { return queues_[static_cast<size_t>(rank)]; }
-    Job* next_job() const {
-        for (size_t r = kRanks; r-- != 0;) {
-            if (!queues_[r].empty()) return queues_[r].front();
+    bool any_job() const {
+        return std::any_of(std::begin(queues_), std::end(queues_), [](const auto& q) { return !q.empty(); });
+    }
+    Job* next_job() {
+        if (auto& needed = queue(BuildRank::kNeeded); !needed.empty()) return needed.front();
+        if (auto& wanted = queue(BuildRank::kWanted); !wanted.empty()) {
+            if constexpr (requires(const Build& b) { b.urgency(); }) {
+                Job* best = nullptr;
+                uint64_t most = 0;
+                for (Job* job : wanted) {
+                    const uint64_t u = job->build.urgency();
+                    if (best && u <= most) continue;
+                    best = job;
+                    most = u;
+                }
+                return best;
+            }
+            return wanted.front();
         }
-        return nullptr;
+        auto& created = queue(BuildRank::kCreated);
+        return created.empty() ? nullptr : created.front();
     }
     uint32_t limit() {
-        return waiting_ || !queue(BuildRank::kNeeded).empty() || hurry_.load(std::memory_order_relaxed) ? most_ : usual_;
+        if (waiting_ || !queue(BuildRank::kNeeded).empty() || hurry_.load(std::memory_order_relaxed)) return most_;
+        return queue(BuildRank::kWanted).empty() ? ahead_ : usual_;
     }
     void note_sizes() {
         size_t n = 0;
@@ -271,6 +294,9 @@ private:
         note_sizes();
     }
     void begin(Job* job) {
+        if constexpr (requires(Build& b) { b.begun(BuildRank::kCreated); }) {
+            job->build.begun(job->slot->rank.load(std::memory_order_relaxed));
+        }
         take_out(job);
         job->running = true;
         stats.running.store(++running_, std::memory_order_relaxed);
@@ -311,7 +337,7 @@ private:
     std::deque<Job*> queues_[kRanks];  // not begun, by rank
     uint32_t running_ = 0;
     uint32_t waiting_ = 0;  // threads inside wait()
-    uint32_t usual_ = UINT32_MAX, most_ = UINT32_MAX;
+    uint32_t usual_ = UINT32_MAX, most_ = UINT32_MAX, ahead_ = UINT32_MAX;
     std::atomic<bool> hurry_{false};
     bool started_ = false, stopped_ = false;
 };

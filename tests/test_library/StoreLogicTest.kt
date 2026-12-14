@@ -1,7 +1,8 @@
 // PC test of three Android-free pieces of the launcher (0.2.19):
 //  - DownloadControl: what a tap and the cross on a download's card do, and what becomes of a cancelled download;
 //  - SteamRegions: Steam's list of download regions (app 7's client_cell_list) and their readable names;
-//  - SteamRuntimePackage: Valve's client manifest, the package checksum, the unpacking rules, the token's SteamID.
+//  - SteamRuntimePackage: Valve's client manifest, the package checksum, the unpacking rules, the token's SteamID;
+//  - StoreListing (0.3.98): how a game of a store's list stands on the phone and whether the list shows it.
 // Run by tests/test_library/run_store_logic_test.py. The manifest and appinfo samples are written here in the shape
 // Valve's files have; no file of Valve's is used.
 
@@ -9,6 +10,8 @@ import com.K1rAQu.Machlator.DownloadControl
 import com.K1rAQu.Machlator.DownloadControl.Phase
 import com.K1rAQu.Machlator.SteamRegions
 import com.K1rAQu.Machlator.SteamRuntimePackage
+import com.K1rAQu.Machlator.StoreListing
+import com.K1rAQu.Machlator.StoreListing.State
 import com.K1rAQu.Machlator.TlsNames
 import java.io.File
 import java.util.zip.ZipEntry
@@ -224,12 +227,64 @@ fun tlsNameTests() {
     eq("arbitrary der not apple root", TlsNames.appleRootTrustName(byteArrayOf(0x30, 0x03, 0x01, 0x01, 0x00)), null)
 }
 
+fun storeListingTests() {
+    fun state(result: Int?, wrapper: String = "", reason: String = "", declared: Boolean = false, failed: Boolean = false) =
+        StoreListing.state(result, wrapper, reason, declared, failed)
+    // What the files said.
+    eq("arm64", state(StoreListing.ARM64), State.ARM)
+    eq("Intel only", state(StoreListing.INTEL_ONLY), State.INTEL)
+    eq("Intel only though sold as Apple silicon", state(StoreListing.INTEL_ONLY, declared = true), State.CONFLICT)
+    eq("a wrapper with an arm64 program", state(StoreListing.ARM64, wrapper = "eON"), State.WRAPPER)
+    eq("not owned", state(StoreListing.NOTHING, reason = "no .app among the files; 2694493: Steam gave no key (not owned)"), State.NOT_OWNED)
+    eq("names that differ in case", state(StoreListing.NOTHING, reason = "two files differ only in case: a/B and a/b"), State.CASE_CLASH)
+    eq("no depot", state(StoreListing.NOTHING, reason = "no macOS depot to download for X"), State.NO_FILES)
+    eq("no .app", state(StoreListing.NOTHING, reason = StoreListing.REASON_NO_APP), State.NO_APP)
+    eq("a program that cannot be judged", state(StoreListing.NOTHING, reason = "X.app/Contents/MacOS/X is not a program for the Mac"), State.UNCLEAR)
+    // What is known without them.
+    eq("not looked at", state(null), State.CHECKING)
+    eq("not looked at, sold as Apple silicon", state(null, declared = true), State.DECLARED)
+    eq("the look failed", state(null, failed = true), State.UNREAD)
+    eq("the look failed, sold as Apple silicon", state(null, declared = true, failed = true), State.DECLARED)
+
+    // The short list: everything but what is known not to run. The long one: everything.
+    val short = State.entries.filter { StoreListing.shown(it, all = false, declaredArm = false) }
+    eq("the short list", short, listOf(State.ARM, State.DECLARED, State.CONFLICT, State.UNREAD, State.UNCLEAR))
+    check("the long list holds every game", State.entries.all { StoreListing.shown(it, all = true, declaredArm = false) })
+    check("a game sold as Apple silicon is never left out without a word",
+        listOf(State.NOT_OWNED, State.NO_FILES, State.NO_APP, State.CASE_CLASH).all { StoreListing.shown(it, all = false, declaredArm = true) })
+    check("nothing that may run is greyed", State.entries.none { StoreListing.hopeless(it) && StoreListing.shown(it, false, false) })
+
+    // When a game is looked at again: never for a processor that was read by the current rules.
+    check("no result yet", StoreListing.toCheck(null, 0, again = false))
+    check("a result of older rules", StoreListing.toCheck(StoreListing.ARM64, 1, again = false))
+    check("settled", !StoreListing.toCheck(StoreListing.INTEL_ONLY, StoreListing.RULE, again = true))
+    check("nothing found: left alone", !StoreListing.toCheck(StoreListing.NOTHING, StoreListing.RULE, again = false))
+    check("nothing found: tried again with the list read anew", StoreListing.toCheck(StoreListing.NOTHING, StoreListing.RULE, again = true))
+
+    // Online services by their libraries.
+    eq("no services", StoreListing.notes(listOf("X.app/Contents/MacOS/X")), "")
+    eq("EOS", StoreListing.notes(listOf("X.app/Contents/Frameworks/libEOSSDK-Mac-Shipping.dylib", "X.app/Contents/PlugIns/libEOSSDK-Mac-Shipping.dylib")), "EOS")
+    eq("EOS and EAC", StoreListing.notes(listOf("X.app/Contents/EasyAntiCheat/settings.json", "X.app/libeossdk.dylib")), "EAC,EOS")
+
+    // Which bundles are looked into.
+    fun plist(vararg apps: String) = apps.map { "$it/Contents/Info.plist" }
+    eq("the only bundle", StoreListing.bundles(plist("Game.app"), emptyList()), listOf("Game.app"))
+    eq("the one the store starts comes first", StoreListing.bundles(plist("A.app", "bin/Game.app"), listOf("bin/game.app")), listOf("bin/Game.app", "A.app"))
+    eq("tools are not the game", StoreListing.bundles(plist("Game.app", "Uninstall Game.app", "Game Launcher.app", "CrashReporter.app"), emptyList()), listOf("Game.app"))
+    eq("a lone launcher is the game", StoreListing.bundles(plist("Game Launcher.app"), emptyList()), listOf("Game Launcher.app"))
+    eq("a bundle inside another one", StoreListing.bundles(plist("Game.app", "Game.app/Contents/Frameworks/Helper.app"), emptyList()), listOf("Game.app"))
+    eq("... unless there is no other", StoreListing.bundles(plist("Data.app/Contents/Resources/Game.app"), emptyList()), listOf("Data.app/Contents/Resources/Game.app"))
+    eq("any case", StoreListing.bundles(listOf("Game.APP/contents/info.plist"), emptyList()), listOf("Game.APP"))
+    eq("no bundle", StoreListing.bundles(listOf("hl2_osx", "bin/Info.plist"), listOf("Game.app")), emptyList<String>())
+}
+
 fun main(args: Array<String>) {
     val work = File(args.firstOrNull() ?: "work/test_store_logic")
     downloadControlTests()
     regionTests()
     runtimePackageTests(work)
     tlsNameTests()
+    storeListingTests()
     println("\n$checks checks, $failures failed")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

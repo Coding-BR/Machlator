@@ -4,6 +4,7 @@
 // gone is downloaded again. Run by tests/test_library/run_store_files_test.py <empty folder>.
 
 import com.K1rAQu.Machlator.StoreDownload
+import com.K1rAQu.Machlator.StoreListing
 import java.io.File
 import java.io.RandomAccessFile
 import java.security.MessageDigest
@@ -52,8 +53,71 @@ private fun complete(p: StoreDownload.Plan) = p.files.all { f ->
     File(p.dest, f.path).let { it.isFile && it.length() == f.size && (f.size == 0L || sha(it.readBytes()).contentEquals(f.hash)) }
 }
 
+/** A store of small files given whole; [failing] times it answers 503 before it gives [failOn]. */
+private class Shelf(val files: Map<String, ByteArray>, val failOn: String = "", var failing: Int = 0) : StoreDownload.Source {
+    override val hashAlgorithm = "SHA-1"
+    override val servers = 3
+    val asked = ArrayList<String>()
+    override fun serverName(server: Int) = "server $server"
+    override fun fetch(item: StoreDownload.Item, chunk: StoreDownload.Chunk, server: Int, dest: ByteArray): Int {
+        asked += item.path
+        if (item.path == failOn && failing-- > 0) throw java.io.IOException("Response status code does not indicate success: 503 ()")
+        return files.getValue(item.path).also { it.copyInto(dest) }.size
+    }
+    fun look(leftOut: List<String> = emptyList(), launch: List<String> = emptyList()): StoreDownload.Look {
+        val items = files.map { (path, b) ->
+            StoreDownload.Item(path, b.size.toLong(), sha(b), "g", if (b.isEmpty()) emptyList() else listOf(StoreDownload.Chunk(sha(b), 0, b.size, null)),
+                "/MacOS/" in path && !path.endsWith(".dylib"))
+        }
+        val plan = StoreDownload.layOut("Look", File("look"), File("look.journal"), items, emptyList(), emptyList(), leftOut, "v1")
+        plan.launchApps = launch.map { it to "" }
+        return StoreDownload(this).look(plan)
+    }
+}
+
+private fun le32(v: Int) = byteArrayOf(v.toByte(), (v ushr 8).toByte(), (v ushr 16).toByte(), (v ushr 24).toByte())
+private fun program(magic: Long, cpu: Int, size: Int = 20_000) = (le32(magic.toInt()) + le32(cpu)).copyOf(size)
+private fun plist(exe: String) = ("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>$exe</string></dict></plist>").toByteArray()
+
+/** The look at a game before its download: the processor of what it really starts, and never a result out of a failed request. */
+private fun lookTests() {
+    val arm = program(0xFEEDFACF, 0x0100000C); val intel = program(0xFEEDFACF, 0x01000007); val old = program(0xFEEDFACE, 7)
+    fun game(app: String, exe: String, b: ByteArray) = mapOf("$app/Contents/Info.plist" to plist(exe), "$app/Contents/MacOS/$exe" to b)
+
+    check("an arm64 game", Shelf(game("G.app", "G", arm)).look().let { it.result == StoreListing.ARM64 && it.exe?.path == "G.app/Contents/MacOS/G" })
+    check("an Intel game", Shelf(game("G.app", "G", intel)).look().result == StoreListing.INTEL_ONLY)
+    check("a 32-bit game is an Intel one", Shelf(game("G.app", "G", old)).look().let { it.result == StoreListing.INTEL_ONLY && it.exe?.info?.describe() == "i386" })
+
+    // 503 for Info.plist (2026-12-06, RoboCop: Rogue City): asked again; when it stays, an error and not "no executable".
+    check("a server that fails twice is asked again", Shelf(game("G.app", "G", arm), "G.app/Contents/Info.plist", 2).look().result == StoreListing.ARM64)
+    val dead = runCatching { Shelf(game("G.app", "G", arm), "G.app/Contents/Info.plist", 99).look() }
+    check("a server that keeps failing is an error, not a result", dead.exceptionOrNull()?.message?.contains("503") == true, dead.getOrNull()?.describe())
+
+    // Launch scripts: the program they start counts.
+    val script = "#!/bin/bash\ncd \"$(dirname \"$0\")\"\nexport DYLD_LIBRARY_PATH=.\n./Engine \"$@\"\n".toByteArray()
+    val scripted = game("S.app", "run.sh", script) + mapOf("S.app/Contents/MacOS/Engine" to arm, "S.app/Contents/MacOS/Tool" to program(0xFEEDFACF, 0x01000007, 90_000))
+    check("a launch script is followed", Shelf(scripted).look().let { it.result == StoreListing.ARM64 && it.exe?.path == "S.app/Contents/MacOS/Engine" })
+    val vague = game("S.app", "S", "#!/bin/sh\n\$WHERE/x\n".toByteArray()) + mapOf("S.app/Contents/MacOS/S.bin.osx" to intel, "S.app/Contents/MacOS/libfmod.dylib" to arm)
+    check("a script that says nothing: the program beside it", Shelf(vague).look().let { it.result == StoreListing.INTEL_ONLY && it.exe?.path == "S.app/Contents/MacOS/S.bin.osx" })
+    val lone = Shelf(game("S.app", "S", "#!/bin/sh\nmono game.exe\n".toByteArray())).look()
+    check("a script with no program at all is not judged", lone.result == StoreListing.NOTHING && "not a program for the Mac" in lone.reason, lone.describe())
+
+    // Several bundles; names in another case than Info.plist's.
+    val two = game("A.app", "A", intel) + game("Bin/Game.app", "Game", arm)
+    check("one arm64 bundle of two is enough", Shelf(two).look().let { it.result == StoreListing.ARM64 && it.exe?.path == "Bin/Game.app/Contents/MacOS/Game" })
+    check("the store's launch option is looked at first", Shelf(two).let { s -> s.look(launch = listOf("bin/game.app")).result == StoreListing.ARM64 && s.asked.none { it.startsWith("A.app") } })
+    check("an arm64 tool does not make an Intel game one", Shelf(game("G.app", "G", intel) + game("Game Updater.app", "U", arm)).look().result == StoreListing.INTEL_ONLY)
+    check("names in another case", Shelf(mapOf("G.app/contents/info.plist" to plist("GAME"), "G.app/contents/macos/Game" to arm)).look().result == StoreListing.ARM64)
+
+    // Nothing to run, and why.
+    val bare = Shelf(mapOf("hl2_osx" to intel)).look(listOf("5: no public manifest", "6: Steam gave no key (not owned)"))
+    check("no .app", bare.result == StoreListing.NOTHING && bare.reason == StoreListing.REASON_NO_APP + "; 6: Steam gave no key (not owned)", bare.reason)
+    check("the online services are noted", Shelf(game("G.app", "G", arm) + ("G.app/Contents/Frameworks/libEOSSDK-Mac-Shipping.dylib" to arm)).look().notes == StoreListing.EOS)
+}
+
 fun main(args: Array<String>) {
     val root = File(args[0])
+    lookTests()
     val quiet = { _: Long, _: Long, _: Int -> }
 
     // A pause asked before the first chunk: nothing is fetched, no file takes room.

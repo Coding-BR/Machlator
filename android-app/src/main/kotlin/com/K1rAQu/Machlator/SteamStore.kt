@@ -89,15 +89,26 @@ object SteamStore {
 
     private fun clean(s: String) = s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
 
-    /** Version 5: every depot of the public branch again (4, of 0.3.26, held Cyberpunk 2077 at patch 2.5); an older list is read from Steam again. */
-    private const val LIBRARY_MAGIC = "machlator-steam-library 5"
+    /**
+     * Version 6 (0.3.98): the launch options of each game, and the games that say "Mac" but have no Mac files. A list
+     * of version 5 is used as it is and read from Steam again at the next opening of the tab ([outdated]).
+     */
+    private const val LIBRARY_MAGIC = "machlator-steam-library 6"
+    private const val LIBRARY_MAGIC_5 = "machlator-steam-library 5"
+
+    /** The kept list is of an older version of the launcher: it is read anew when the tab opens. */
+    @Volatile var outdated = false; private set
+
+    /** A launch option in one field of the list: its three parts with "|" between them. */
+    private fun packed(l: SteamSession.Launch) = listOf(l.app, l.description, l.type).joinToString("|") { clean(it).replace('|', ' ').replace(';', ' ') }
 
     private fun writeLibrary(ctx: Context) {
         val sb = StringBuilder("$LIBRARY_MAGIC\t${clean(account ?: "")}\t$updatedAt\t$gamesOnAccount\n")
         for (g in games + addOns) {
             sb.append(g.appId).append('\t').append(clean(g.name)).append('\t').append(clean(g.osExtended)).append('\t').append(clean(g.osList)).append('\t')
             sb.append(g.depots.joinToString(";") { d -> listOf(d.id, d.os, d.arch, d.bytes, d.language, d.manifestId, d.dlcAppId, d.fromAppId).joinToString("|") })
-            sb.append('\t').append(clean(g.picture)).append('\t').append(clean(g.type)).append('\t').append(g.parent).append('\n')
+            sb.append('\t').append(clean(g.picture)).append('\t').append(clean(g.type)).append('\t').append(g.parent)
+            sb.append('\t').append(g.macLaunch.joinToString(";") { packed(it) }).append('\n')
         }
         val tmp = File(libraryFile(ctx).path + ".tmp")
         tmp.writeText(sb.toString())
@@ -110,7 +121,8 @@ object SteamStore {
             if (!f.isFile) return
             val lines = f.readLines()
             val head = lines.firstOrNull()?.split('\t') ?: return
-            if (head.size < 4 || head[0] != LIBRARY_MAGIC || head[1] != (account ?: "")) return
+            if (head.size < 4 || head[0] !in setOf(LIBRARY_MAGIC, LIBRARY_MAGIC_5) || head[1] != (account ?: "")) return
+            outdated = head[0] != LIBRARY_MAGIC
             val list = ArrayList<SteamSession.Game>()
             for (line in lines.drop(1)) {
                 val p = line.split('\t')
@@ -119,7 +131,11 @@ object SteamStore {
                     val q = d.split('|')
                     if (q.size < 8) null else SteamSession.Depot(q[0].toInt(), q[1], q[2], q[3].toLong(), q[4], q[5].toLong(), q[6].toInt(), q[7].toInt())
                 }
-                list += SteamSession.Game(p[0].toInt(), p[1], p.getOrNull(6) ?: "Game", p[3], depots, p[2], p.getOrNull(5) ?: "", p.getOrNull(7)?.toIntOrNull() ?: 0)
+                val launch = p.getOrNull(8).orEmpty().split(';').mapNotNull { e ->
+                    val q = e.split('|')
+                    if (q.size < 3 || q[0].isEmpty()) null else SteamSession.Launch(q[0], q[1], q[2])
+                }
+                list += SteamSession.Game(p[0].toInt(), p[1], p.getOrNull(6) ?: "Game", p[3], depots, p[2], p.getOrNull(5) ?: "", p.getOrNull(7)?.toIntOrNull() ?: 0, launch)
             }
             games = list.filter { it.isGame }
             addOns = list.filter { it.isAddOn }
@@ -302,17 +318,19 @@ object SteamStore {
             try {
                 val everything = session(app).ownedApps()
                 val all = everything.filter { it.isGame }
-                val mac = all.filter { it.hasMac }.sortedBy { it.name.lowercase() }
+                // Also those whose page says "Mac" and that have no Mac files: the long list says so.
+                val mac = all.filter { it.hasMac || it.saysMac }.sortedBy { it.name.lowercase() }
                 val macIds = mac.map { it.appId }.toSet()
                 addOns = everything.filter { it.isAddOn && it.parent in macIds }.sortedBy { it.name.lowercase() }
                 log("library: ${addOns.size} owned add-ons of those games, ${addOns.count { a -> mac.first { it.appId == a.parent }.let { g -> SteamDownload.addOnBytes(g, a) > 0 } }} with macOS files of their own")
                 games = mac
                 gamesOnAccount = all.size
                 updatedAt = System.currentTimeMillis()
+                outdated = false
                 writeLibrary(app)
                 // Games installed from here are named in the library as Steam names them now.
                 if (GameLibrary.applyStoreTitles(app)) StoreJob.onLibraryChanged?.invoke()
-                log("library: ${all.size} games, ${mac.size} with a macOS build, ${mac.count { it.macProcessor == SteamSession.MAC_ARM }} marked for Apple silicon, " +
+                log("library: ${all.size} games, ${mac.size} for macOS (${mac.count { !it.hasMac }} of them without files), ${mac.count { it.macProcessor == SteamSession.MAC_ARM }} marked for Apple silicon, " +
                     "${mac.count { it.macProcessor == SteamSession.MAC_INTEL }} marked 64-bit only, ${mac.count { it.macProcessor == SteamSession.MAC_UNKNOWN }} unmarked")
                 // A size Steam does not give is said out loud, with what the depots look like, so that the reason can be found.
                 val sizeless = mac.filter { it.macBytes == 0L }
@@ -326,9 +344,20 @@ object SteamStore {
                 refreshing = false
                 changed()
             }
-            // Which of the games run here is read from their files in the background (kept by file list).
-            checkProcessors(app)
+            // Which of the games run here is read from their files in the background (kept by file list); what an
+            // earlier look could not settle is tried again: the player asked for the list anew.
+            checkProcessors(app, again = true)
         }
+    }
+
+    // ---------------------------------------------------------------- which games the stores' lists show
+
+    /** Every Mac game of the account (with a mark on those that will not run), or only what runs on arm64 (the default). */
+    fun showAll(ctx: Context): Boolean = settings(ctx).getBoolean("show_all_mac", false)
+
+    fun setShowAll(ctx: Context, all: Boolean) {
+        settings(ctx).edit().putBoolean("show_all_mac", all).apply()
+        log("list: shown are ${if (all) "all Mac games" else "only the games that run on arm64"}")
     }
 
     // ---------------------------------------------------------------- the download region
@@ -403,12 +432,17 @@ object SteamStore {
     // ---------------------------------------------------------------- the processor, read from the games' files
 
     /** What a look at a game's executable found: [SteamSession.MAC_ARM], [SteamSession.MAC_INTEL], or [NO_EXECUTABLE]. */
-    const val NO_EXECUTABLE = 3
+    const val NO_EXECUTABLE = StoreListing.NOTHING
 
-    /** A kept result: the file lists it was read from, the processor, and the wrapper the file list shows ("" for none). */
-    class Checked(val key: String, val result: Int, val wrapper: String, val evidence: String)
+    /**
+     * A kept result: the file lists it was read from, the processor, the wrapper the file list shows ("" for none), the
+     * online services it carries ([StoreListing.notes]) and the rules it was made with ([StoreListing.RULE]).
+     */
+    class Checked(val key: String, val result: Int, val wrapper: String, val evidence: String, val notes: String = "", val rule: Int = 1)
 
     private val verified = java.util.concurrent.ConcurrentHashMap<Int, Checked>()  // app id -> result
+    /** Games whose look failed in this run of the app (the network, Steam's servers), with the error: listed as not checked. */
+    private val failures = java.util.concurrent.ConcurrentHashMap<Int, String>()
     @Volatile var archTotal = 0; private set
     @Volatile var archDone = 0; private set
     @Volatile var archRunning = false; private set
@@ -425,7 +459,10 @@ object SteamStore {
             val f = archFile(ctx)
             if (f.isFile) for (line in f.readLines()) {
                 val p = line.split('\t')
-                if (p.size >= 3) verified[p[0].toInt()] = Checked(p[1], p[2].toInt(), p.getOrNull(3) ?: "", p.getOrNull(4) ?: "")
+                if (p.size < 3) continue
+                val c = Checked(p[1], p[2].toInt(), p.getOrNull(3) ?: "", p.getOrNull(4) ?: "", p.getOrNull(5) ?: "", p.getOrNull(6)?.toIntOrNull() ?: 1)
+                // "Nothing found" of the older rules may have been a failed request: not believed.
+                if (c.rule >= StoreListing.RULE || c.result != StoreListing.NOTHING) verified[p[0].toInt()] = c
             }
         }.onFailure { log("processor cache: $it") }
     }
@@ -446,61 +483,38 @@ object SteamStore {
     }
 
     /** A look found that the store has no Mac build of the game at all (Epic, which lists every game of the account). */
-    const val NO_MAC_BUILD = 4
+    const val NO_MAC_BUILD = StoreListing.NO_MAC
 
-    /**
-     * How a game of the list stands: runs on arm64; its check is to come; checked, but its executable could not be read
-     * (shown, processor not known); Intel only (hidden); no Mac build at all (shown only when all games are).
-     */
-    enum class Listing { ARM, PENDING, UNKNOWN, HIDDEN, NO_MAC }
+    /** Whether the publisher marked the game for Apple silicon. */
+    fun declaredArm(g: SteamSession.Game): Boolean = g.macProcessor == SteamSession.MAC_ARM
 
-    fun listingOf(g: SteamSession.Game): Listing {
+    /** How the game stands on this phone: what its files say, else what is known without them ([StoreListing.state]). */
+    fun stateOf(g: SteamSession.Game): StoreListing.State {
+        if (!g.hasMac) return StoreListing.State.NO_FILES
         val c = checkedOf(g)
-        return when {
-            c != null && c.wrapper.isNotEmpty() -> Listing.ARM  // shown with its mark, whatever its executable
-            c != null -> when (c.result) {
-                SteamSession.MAC_ARM -> Listing.ARM
-                SteamSession.MAC_INTEL -> Listing.HIDDEN
-                else -> Listing.UNKNOWN
-            }
-            g.macProcessor == SteamSession.MAC_ARM -> Listing.ARM
-            else -> Listing.PENDING
-        }
+        return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), declaredArm(g), failures.containsKey(g.appId))
     }
 
-    /**
-     * Why a game the publisher marked for Apple silicon has nothing to run here, as the check found it (e.g. "Steam gave
-     * no key (not owned)"); null for any other game. Such a game is listed greyed with this reason instead of vanishing:
-     * a player who owns it on Steam is told why it cannot be installed (issue of 2026-12-11, Cyberpunk 2077 not listed).
-     */
-    fun blockedReason(g: SteamSession.Game): String? {
-        if (g.macProcessor != SteamSession.MAC_ARM) return null
-        val c = checkedOf(g) ?: return null
-        return if (c.result == NO_EXECUTABLE && c.wrapper.isEmpty()) c.evidence.ifEmpty { "no executable found" } else null
-    }
+    /** The online services the game carries libraries of ([StoreListing.notes]); "" when none or not looked at. */
+    fun notesOf(g: SteamSession.Game): String = checkedOf(g)?.notes.orEmpty()
 
-    private fun remember(ctx: Context, g: SteamSession.Game, result: Int, wrapper: WrapperCheck.Found?, reason: String = "") {
-        verified[g.appId] = Checked(archKey(g), result, wrapper?.kind ?: "", clean(wrapper?.evidence?.joinToString("; ") ?: reason))
+    private fun remember(ctx: Context, g: SteamSession.Game, result: Int, wrapper: WrapperCheck.Found?, reason: String, notes: String) {
+        failures.remove(g.appId)
+        verified[g.appId] = Checked(archKey(g), result, wrapper?.kind ?: "", clean(wrapper?.evidence?.joinToString("; ") ?: reason), notes, StoreListing.RULE)
         synchronized(verified) {
             runCatching {
                 val tmp = File(archFile(ctx).path + ".tmp")
-                tmp.writeText(verified.entries.joinToString("") { "${it.key}\t${it.value.key}\t${it.value.result}\t${it.value.wrapper}\t${it.value.evidence}\n" })
+                tmp.writeText(verified.entries.joinToString("") { (id, c) ->
+                    "$id\t${c.key}\t${c.result}\t${c.wrapper}\t${c.evidence}\t${c.notes}\t${c.rule}\n"
+                })
                 tmp.renameTo(archFile(ctx))
             }
         }
     }
 
-    private fun resultOf(exe: StoreDownload.Executable?): Int = when {
-        exe == null || !exe.info.isMachO -> NO_EXECUTABLE
-        exe.info.hasArm64 -> SteamSession.MAC_ARM
-        else -> SteamSession.MAC_INTEL
-    }
-
-    /** Called with what an installation's look at the executable found, so that it is not read a second time. */
-    private fun noteExecutable(ctx: Context, g: SteamSession.Game, exe: StoreDownload.Executable?, wrapper: WrapperCheck.Found?, choice: SteamDownload.Choice) {
-        if (choice.addOns.isNotEmpty() || choice.language.isNotEmpty()) return  // the key names the plain game's file lists
-        remember(ctx, g, resultOf(exe), wrapper)
-    }
+    /** Keeps what a look found: the background check's, or an installation's, so that it is not read a second time. */
+    private fun remember(ctx: Context, g: SteamSession.Game, look: StoreDownload.Look) =
+        remember(ctx, g, look.result, look.wrapper, look.reason, look.notes)
 
     /** A plan's failure that says something about the game, not the network: kept like a result. */
     private fun definitive(e: Throwable): Boolean {
@@ -513,11 +527,13 @@ object SteamStore {
      * the first chunk of the executable Info.plist names, and keeps the processor and any wrapper (nothing is written
      * to the games' folders; the file lists are kept in the cache, so an installation later reads them from there).
      * [PARALLEL] games at a time; the games without the publisher's Apple silicon mark first. A failure of the network
-     * is not kept: the game is looked at again at the next reading of the list.
+     * is not kept: the game is listed as not checked and looked at again at the next reading of the list. [again]:
+     * the list was read anew, so whatever is not settled is tried once more ([StoreListing.toCheck]).
      */
-    fun checkProcessors(ctx: Context) {
+    fun checkProcessors(ctx: Context, again: Boolean = false) {
         val app = ctx.applicationContext
-        val todo = games.filter { verifiedProcessor(it) == null }.sortedBy { it.macProcessor == SteamSession.MAC_ARM }
+        val todo = games.filter { g -> g.hasMac && checkedOf(g).let { StoreListing.toCheck(it?.result, it?.rule ?: 0, again) } }
+            .sortedBy { it.macProcessor == SteamSession.MAC_ARM }
         if (archRunning || todo.isEmpty() || auth != Auth.SIGNED_IN) return
         archRunning = true; archStop = false; archTotal = todo.size; archDone = 0
         onArch?.invoke()
@@ -536,18 +552,16 @@ object SteamStore {
                             try {
                                 val steam = SteamDownload(session(app), ::log).plan(g, File(app.cacheDir, "steam_probe"), File(app.cacheDir, "steam_probe.journal"),
                                     servers, cacheDir = manifestCache(app))
-                                val exe = StoreDownload(steam, ::log).mainExecutable(steam.plan)
-                                val wrapper = steam.plan.wrapper
-                                remember(app, g, resultOf(exe), wrapper,
-                                    if (exe == null) "no executable found; " + steam.plan.leftOut.filter { "not owned" in it }.joinToString("; ") else "")
-                                log("processor: ${g.appId} ${g.name}: ${exe?.info?.describe() ?: "no executable found"}" +
-                                    (if (wrapper != null) "; a Windows game in a wrapper: ${wrapper.describe()}" else ""))
+                                val look = StoreDownload(steam, ::log).look(steam.plan)
+                                remember(app, g, look)
+                                log("processor: ${g.appId} ${g.name}: ${look.describe()}")
                             } catch (e: Throwable) {
                                 if (definitive(e)) {
-                                    remember(app, g, NO_EXECUTABLE, null, e.message ?: e.toString())
+                                    remember(app, g, NO_EXECUTABLE, null, e.message ?: e.toString(), "")
                                     log("processor: ${g.appId} ${g.name}: nothing to run: ${e.message ?: e}")
                                 } else {
                                     // A network error and the like: not kept, the game is looked at again next time.
+                                    failures[g.appId] = e.message ?: e.toString()
                                     failed.incrementAndGet()
                                     log("processor: ${g.appId} ${g.name}: could not be read: ${e.message ?: e}")
                                 }
@@ -567,8 +581,7 @@ object SteamStore {
                 log("processor: checked ${archDone} of ${todo.size} games in ${(System.nanoTime() - started) / 1_000_000} ms, ${failed.get()} not readable now; " +
                     "of ${mac.size} Mac games: ${mac.count { it.macProcessor == SteamSession.MAC_ARM }} marked for Apple silicon, " +
                     "${unmarked.count { verifiedProcessor(it) == SteamSession.MAC_ARM }} arm64 without the mark, " +
-                    "${mac.count { listingOf(it) == Listing.HIDDEN }} hidden (Intel only or nothing to run), " +
-                    "${mac.count { listingOf(it) == Listing.PENDING }} not checked yet, ${mac.count { wrapperOf(it) != null }} Windows games in a wrapper")
+                    mac.groupingBy { stateOf(it) }.eachCount().entries.sortedBy { it.key }.joinToString(", ") { "${it.value} ${it.key}" })
                 onArch?.invoke()
             }
         }
@@ -644,10 +657,13 @@ object SteamStore {
             prep?.stage(StorePrep.Stage.PROCESSOR)
             val down = StoreDownload(steam, ::log)
             val plan = steam.plan
-            val exe = runCatching { down.mainExecutable(plan) }.onFailure { log("executable: $it") }.getOrNull()
+            // Null: the servers did not give the executable; that is said in the dialog and not kept.
+            val look = runCatching { down.look(plan) }.onFailure { log("executable: $it") }.getOrNull()
+            val exe = look?.exe
             val wrapper = plan.wrapper
-            if (wrapper != null) log("prepare: ${game.name} is a Windows game in a wrapper: ${wrapper.describe()}")
-            if (exe != null) noteExecutable(app, game, exe, wrapper, choice)  // null here may also be a failed read
+            if (look != null) log("prepare: ${game.name}: ${look.describe()}")
+            // The kept result names the plain game's file lists: not a download with add-ons or a language pack.
+            if (look != null && choice.addOns.isEmpty() && choice.language.isEmpty()) { remember(app, game, look); onArch?.invoke() }
             if (adopt) {
                 prep?.stage(StorePrep.Stage.EXISTING)
                 val (finished, _) = down.adoptExisting(plan, { d, t -> prep?.progress(d, t) }, { prep?.cancelled == true })
@@ -673,6 +689,10 @@ object SteamStore {
                 return@worker
             } catch (e: Throwable) {
                 log("prepare: $e")
+                if (definitive(e) && choiceFor(app, game).let { it.addOns.isEmpty() && it.language.isEmpty() }) {
+                    remember(app, game, NO_EXECUTABLE, null, e.message ?: e.toString(), "")
+                    onArch?.invoke()
+                }
                 if (!prep.cancelled) done(null, e.message ?: e.toString())
                 return@worker
             }

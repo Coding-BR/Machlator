@@ -36,6 +36,18 @@ private fun testCatalogue() {
     for (s in OverlaySection.values()) check(OverlayModel.items(s, CP2077).isNotEmpty(), "section $s is not empty")
     // The engine's presets belong to the game they were measured in.
     check(OverlaySection.GAME_GRAPHICS !in OverlayModel.sections(OTHER), "another game has no engine presets")
+    // Path of Exile's profile is about its controller support: the page has that switch alone and its own name.
+    val poe = OverlayFacts(profileId = OverlayModel.PROFILE_POE)
+    eq(OverlayModel.items(OverlaySection.GAME_GRAPHICS, poe).map { it.id }, listOf("own_gamepad"), "Path of Exile's profile page")
+    eq(OverlayModel.ITEMS.first { it.id == "own_gamepad" }.apply(poe), OverlayApply.LIVE, "its switch works while the game runs")
+    check(OverlayModel.items(OverlaySection.GAME_GRAPHICS, CP2077).none { it.id == "own_gamepad" }, "another profile does not have it")
+    for (ru in listOf(false, true)) {
+        russian = ru
+        check(OverlayModel.title(OverlaySection.GAME_GRAPHICS, poe) != OverlayModel.title(OverlaySection.GAME_GRAPHICS, CP2077), "the page is named after the profile")
+        check(OverlayModel.railTitle(OverlaySection.GAME_GRAPHICS, poe).length <= 10, "its name on the rail is short")
+    }
+    russian = false
+    check(OverlayModel.items(OverlaySection.CONTROLS, OTHER).any { it.id == "pad_mode" }, "every game has the choice of what a controller is")
     eq(OverlayModel.sections(OTHER).first(), OverlaySection.GAME, "the panel opens on the game page")
     eq(OverlayModel.sections(OTHER).last(), OverlaySection.DEBUG, "debug is the last section")
     // 2026-12-10: the way back and out are the rail's buttons, the HUD is on the game page, nothing is offered twice.
@@ -160,6 +172,19 @@ private fun testTexts() {
     eq(OverlayModel.resolutionText(2400, 1080), "2400×1080 (20.0:9)", "a wide size names its width in ninths")
     eq(OverlayModel.resolutionText(1024, 768), "1024×768 (4:3)", "a 4:3 size is named")
     eq(OverlayModel.resolutionText(0, 0), "—", "no size is a dash")
+    eq(OverlayModel.pictureLine(IntArray(7)), null, "nothing is said before the first frame")
+    eq(OverlayModel.pictureLine(intArrayOf(0, 1576, 720, 1576, 720, 0, 0)), "Now: frame 1576×720, stretched by the phone.",
+        "no upscaler, a game whose scene cannot be told")
+    eq(OverlayModel.pictureLine(intArrayOf(1, 1576, 720, 2362, 1080, 1576, 720)), "Now: scene 1576×720, frame 1576×720, FSR 1 → 2362×1080.",
+        "FSR 1 runs")
+    eq(OverlayModel.pictureLine(intArrayOf(2, 1576, 720, 2362, 1080, 1056, 480)), "Now: scene 1056×480, frame 1576×720, SGSR 1 → 2362×1080. " +
+        "The game itself draws the scene smaller: its dynamic resolution or its own upscaler.", "the game's own scaling is named")
+    eq(OverlayModel.pictureLine(intArrayOf(0, 1280, 720, 1920, 1080, 0, 0)), "Now: frame 1280×720, plain stretching → 1920×1080.",
+        "an enlargement without an upscaler")
+    russian = true
+    eq(OverlayModel.pictureLine(intArrayOf(0, 1576, 720, 1576, 720, 1576, 720)), "Сейчас: сцена 1576×720, кадр 1576×720, растягивает телефон.",
+        "in Russian")
+    russian = false
     eq(OverlayModel.sentenceCase("ULTRA"), "Ultra", "a preset stored in capitals reads in sentence case")
     eq(OverlayModel.sentenceCase("ВЫКЛ"), "Выкл", "in Russian too")
     eq(OverlayModel.sentenceCase("FSR 3.1"), "Fsr 3.1", "capitals only: lowered")

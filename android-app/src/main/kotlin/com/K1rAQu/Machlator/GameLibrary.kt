@@ -271,8 +271,8 @@ object GameLibrary {
 
     /**
      * Games the player confirmed playable on the phone (2026-12-07: Cyberpunk 2077, Lies of P, Control; 2026-12-10:
-     * Civilization VI; 2026-12-14: the others), by bundle id; Cyberpunk 2077 in its GOG copy. The README's table names the
-     * same games. Others are shown as experimental.
+     * Civilization VI; 2026-12-14: the others; 2026-12-15: Path of Exile), by bundle id; Cyberpunk 2077 in its GOG copy.
+     * The README's table names the same games. Others are shown as experimental.
      */
     val CONFIRMED: Set<String> = setOf(
         "com.cdprojektred.Cyberpunk2077",
@@ -286,9 +286,23 @@ object GameLibrary {
         "com.Hinterland.TheLongDark",   // its WINTERMUTE episodes 1-4
         "com.zaumstudio.discoelysium",  // Disco Elysium
         "com.Realm-Archive.Death-Must-Die",
+        "com.GGG.PathOfExile",
     )
 
     fun isConfirmed(e: GameEntry): Boolean = e.bundleId in CONFIRMED
+
+    /**
+     * Confirmed games that draw with Vulkan themselves: their calls and shaders go to the phone's own driver with no Metal
+     * in between (runtime/graphics/mvk). The README's table says the same of them.
+     */
+    private val NATIVE_GPU: Set<String> = setOf("com.GGG.PathOfExile")
+
+    fun isNativeGpu(e: GameEntry): Boolean = e.bundleId in NATIVE_GPU
+
+    /** What a game's line in the library says of it: version, engine, "CPU + GPU native" and, where asked for, the store. */
+    fun about(e: GameEntry, store: Boolean = true): String = listOf(e.version, e.engine,
+        if (isNativeGpu(e)) tr("CPU + GPU native", "CPU + GPU нативно", "CPU + GPU нативно") else "",
+        if (store) e.store else "").filter { it.isNotEmpty() }.joinToString(" · ")
 
     /** The runtime's profile id for a bundle id, "" for none (also when the native library cannot be loaded here). */
     fun profileFor(bundleId: String): String = try {

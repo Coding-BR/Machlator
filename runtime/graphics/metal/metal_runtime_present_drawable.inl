@@ -215,11 +215,13 @@ void pace_next_drawable() {
 namespace enqueue_order {
 void release_all();  // metal_runtime_submit_completion.inl
 }
-void* layer_next_drawable(MlrCAMetalLayer* l, objc::SEL) {
+// `own`: the frame is drawn into this texture of the caller's and not into one of the layer's (a game that calls Vulkan
+// itself, metal_runtime_vk_direct.inl); it is always composited into the swapchain image.
+MlrCAMetalDrawable* next_drawable(MlrCAMetalLayer* l, MlrMTLTexture* own, const void* caller) {
     enqueue_order::release_all();  // a present held behind an earlier-enqueued buffer goes before the acquire below
     if (static std::atomic<int> s_n{0}; s_n.fetch_add(1, std::memory_order_relaxed) < 6) {
         MLR_LOGI(kTag, "nextDrawable #%d on thread %d (caller %p)", s_n.load(std::memory_order_relaxed),
-                 static_cast<int>(gettid()), __builtin_return_address(0));
+                 static_cast<int>(gettid()), caller);
     }
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return nullptr;
     if (g_hdr_reeval.exchange(false, std::memory_order_acq_rel)) update_layer_hdr(l);
@@ -290,18 +292,18 @@ void* layer_next_drawable(MlrCAMetalLayer* l, objc::SEL) {
     // game then renders into an offscreen drawableSize texture (shaders see exactly the coordinates they
     // expect, [[position]] included) and presenting composites it centered into the swapchain image.
     const VkExtent2D sc_ext = from.extent;
-    const uint32_t lw = (l && l->width) ? l->width : sc_ext.width;
-    const uint32_t lh = (l && l->height) ? l->height : sc_ext.height;
+    const uint32_t lw = own ? static_cast<uint32_t>(own->width) : (l && l->width) ? l->width : sc_ext.width;
+    const uint32_t lh = own ? static_cast<uint32_t>(own->height) : (l && l->height) ? l->height : sc_ext.height;
     g_drawable_size.store(uint64_t{lw} << 32 | lh, std::memory_order_relaxed);
     // Frame generation reads the game's frame as a texture and presents several swapchain images per frame: it
     // needs the offscreen drawable even when the sizes match (one copy into the swapchain per presented image). So
     // does a pre-rotated swapchain (portrait images holding the picture turned: the present pass turns it), and an
     // HDR10 swapchain (the game draws scRGB, the present pass PQ-encodes it), and a PQ frame on an SDR swapchain (the
     // present pass tone-maps it).
-    if (lw != sc_ext.width || lh != sc_ext.height || framegen::wanted() || fsr_present_on() ||
+    if (own || lw != sc_ext.width || lh != sc_ext.height || framegen::wanted() || fsr_present_on() ||
         g_vk->swapchain_rotation() != 0 ||
         g_vk->hdr_output_active() || g_layer_pq.load(std::memory_order_acquire)) {
-        if (MlrMTLTexture* backing = composite_backing_texture(l, lw, lh, sc_ext, img_idx)) {
+        if (MlrMTLTexture* backing = own ? own : composite_backing_texture(l, lw, lh, sc_ext, img_idx)) {
             backing->fg_drawable = true;
             backing->fg_empty_clear = false;
             __atomic_store_n(&backing->fg_base_seq, uint64_t{0}, __ATOMIC_RELAXED);
@@ -335,4 +337,5 @@ void* layer_next_drawable(MlrCAMetalLayer* l, objc::SEL) {
     drw->texture = tex;
     return drw;
 }
+void* layer_next_drawable(MlrCAMetalLayer* l, objc::SEL) { return next_drawable(l, nullptr, __builtin_return_address(0)); }
 void* drawable_texture(MlrCAMetalDrawable* d, objc::SEL) { return d ? d->texture : nullptr; }

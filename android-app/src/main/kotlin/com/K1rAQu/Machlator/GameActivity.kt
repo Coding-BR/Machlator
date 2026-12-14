@@ -32,6 +32,7 @@ import android.widget.FrameLayout
 import android.widget.Toast
 import java.io.File
 import java.util.Locale
+import kotlin.math.abs
 
 class GameActivity : Activity(), SurfaceHolder.Callback {
     companion object {
@@ -56,6 +57,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         private const val SCREEN_SETTLE_TIMEOUT_MS = 1500L
         /** The system's animation of the screen turning on its side, after the new shape arrived (endTurn). */
         private const val TURN_SETTLE_MS = 500L
+        /** The screen was touched so recently that a key or the mouse does not take the on-screen controls away. */
+        private const val FINGER_RESTS_MS = 5000L
         /** The longest the loading picture waits for that turn. */
         private const val TURN_TIMEOUT_MS = 2000L
 
@@ -1111,7 +1114,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         mfxRan = GameLibrary.current?.let { MetalFxProbe.hasRun(GameLibrary.dataDir(this, it.id)) } == true
         activityManager =getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
 
-        val root = FrameLayout(this).apply {
+        val root = GameRoot(this).apply {
             setBackgroundColor(Color.BLACK)
         }
 
@@ -1173,6 +1176,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // gamepad, keyboard and mouse, or the player's own; ControlProfiles). Its gear opens the settings panel.
         controls = ControlStore.load(this)
         controlsView = ControlsView(this)
+        controlsView.padOutput = padRouter
         controlsView.toGame = { x, y ->
             // The picture is the surface view (centred, its aspect kept): the touch as a fraction of it.
             val w = surfaceView.width.coerceAtLeast(1)
@@ -1188,6 +1192,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.LEFT),
         )
         gyroAim = GyroAim(this) { yaw, pitch, dt -> controlsView.gyro(yaw, pitch, dt) }
+        // A connected keyboard and mouse: the mouse's arrow lies over the controls, under the panel and the editor.
+        keyMouse = KeyboardMouse(this, surfaceView, gamePlays = { gameTakesInput() }, runtimeAlive = { launched && !gameReturned },
+            onUsed = { keyMouseUsed() }, onSettings = { if (settingsPanel.isShown) settingsPanel.hide() else openSettings() })
+        root.onCapturedPointer = { ev -> keyMouse.onCaptured(ev) }
+        root.addView(keyMouse.focusHolder, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
+        root.addView(
+            keyMouse.arrow,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.LEFT),
+        )
         applyPadSettings()
         controlsView.onGearTap = { openSettings() }
         controlsView.onSwitchLayout = { switchLayout() }
@@ -1241,6 +1254,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             onVisibility = { shown ->
                 if (!shown) controlsView.wake()
                 applyGameFocus()
+                keyMouse.update()
             },
             onFrameProbe = { label -> requestFrameProbe(label) },
         )
@@ -1372,10 +1386,18 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         controlsView.lookSens = live.lookSens
         controlsView.pointerMouse = live.pointerMouse
         controlsView.pointerSpeed = live.pointerSpeed
-        // A real controller replaces the on-screen controls; only the gear stays, and it always fades out then.
-        controlsView.controlsEnabled = live.padEnabled && !physicalConnected
+        // A real controller replaces the on-screen controls, and so do a real keyboard and mouse while they are used; only
+        // the gear stays, and it always fades out then.
+        val outOfSight = physicalConnected || keyMouseInUse
+        controlsView.controlsEnabled = live.padEnabled && !outOfSight
         val hideMs = live.padAutoHideSec * 1000L
-        controlsView.autoHideMs = if (physicalConnected && hideMs == 0L) 3000L else hideMs
+        controlsView.autoHideMs = if (outOfSight && hideMs == 0L) 3000L else hideMs
+        keyMouse.speed = live.mouseSpeed
+        keyMouse.padSpeed = live.padMouseSpeed
+        keyMouse.padMap = live.padMap
+        padRouter.mode = live.padMode
+        MachlatorJni.nativeSetControllerPresent(live.padMode != PadMode.MOUSE &&
+            (physicalConnected || controlsView.controlsEnabled && !controlsView.engine.isKbm))
         controlsView.baseAlpha = live.padOpacity / 100f
         controlsView.scale = live.padScale / 100f
         controlsView.hapticLevel = live.padHaptics
@@ -1431,6 +1453,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         controlsView.controlsEnabled = true
         controlsView.editing = true
         editor.show(controlsView, controls)
+        keyMouse.update()
     }
 
     private fun finishLayoutEditor() {
@@ -1439,13 +1462,98 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         controlsView.editing = false
         ControlStore.save(this, controls)
         applyPadSettings()
+        keyMouse.update()
     }
 
-    // ---- real controllers (USB / Bluetooth) ----
+    // ---- a real keyboard and mouse (USB / Bluetooth) ----
+
+    private lateinit var keyMouse: KeyboardMouse
+    /** They play: the on-screen controls are out of sight until a finger touches the screen. */
+    private var keyMouseInUse = false
+    private var keyMouseAnnounced = false
+    private var lastFingerMs = 0L
+
+    /** The game is on screen with nothing of ours over it: keys and the mouse are the game's. */
+    private fun gameTakesInput(): Boolean = launched && !gameReturned && resumed && !quitting && !psoWarmupOnly &&
+        hasWindowFocus() && loadingView.visibility != View.VISIBLE &&
+        ::settingsPanel.isInitialized && !settingsPanel.isShown && !editor.isShown
+
+    /**
+     * A key was pressed in the game or the mouse used. Not the mere presence of a device hides the controls: some phones
+     * list a keyboard or a mouse nobody has connected. And not while the screen is being touched: a player with a keyboard
+     * and no mouse turns the camera with a finger.
+     */
+    private fun keyMouseUsed() {
+        if (!keyMouseAnnounced) {
+            keyMouseAnnounced = true
+            Toast.makeText(this, tr("Keyboard and mouse play in the game. Settings: Ctrl + Alt + M",
+                "Клавиатура и мышь работают в игре. Настройки: Ctrl + Alt + M",
+                "Клавіатура й миша працюють у грі. Налаштування: Ctrl + Alt + M"), Toast.LENGTH_LONG).show()
+        }
+        if (keyMouseInUse || controlsView.engine.pointerCount > 0 ||
+            SystemClock.uptimeMillis() - lastFingerMs < FINGER_RESTS_MS) return
+        keyMouseInUse = true
+        applyPadSettings()
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (::keyMouse.isInitialized && !quitting) {
+            if (keyMouse.onPointer(ev)) return true
+            if (gameTakesInput()) {
+                lastFingerMs = SystemClock.uptimeMillis()
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                    keyMouse.fingerUsed(steers = controlsView.controlsEnabled && controlsView.engine.isKbm)
+                    if (keyMouseInUse) {
+                        keyMouseInUse = false
+                        applyPadSettings()
+                    }
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    /** A dialog, the notification shade or another window took the keys, or gave them back. */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (::keyMouse.isInitialized) keyMouse.update()
+    }
+
+    // ---- controllers: the one on the screen and real ones (USB / Bluetooth) ----
+
+    /** A controller for the game, or a mouse and keys for a game that does not read controllers (PadMode). */
+    private val padRouter = PadRouter(
+        game = { buttons, lx, ly, rx, ry, lt, rt -> MachlatorJni.nativeSetGamepadState(buttons, lx, ly, rx, ry, lt, rt) },
+        mouse = { buttons, lx, ly, rx, ry, lt, rt ->
+            if (::keyMouse.isInitialized) {
+                if (buttons != 0 || lt > 0.4f || rt > 0.4f || maxOf(abs(lx), abs(ly), abs(rx), abs(ry)) > 0.4f) announcePadMouse()
+                keyMouse.pad(buttons, lx, ly, rx, ry, lt, rt)
+            }
+        },
+        onChange = { asMouse -> if (!asMouse && ::keyMouse.isInitialized) keyMouse.padGone() },
+        gameReads = { MachlatorJni.nativeGameReadsControllers() })
+    private var padMouseAnnounced = false
+
+    /** Once a run: the controller is a mouse and keys here, and which of its buttons clicks. */
+    private fun announcePadMouse() {
+        if (padMouseAnnounced || !gameTakesInput()) return
+        padMouseAnnounced = true
+        val click = live.padMap.buttonOf(ControlAction.mouse(0))?.let { PadButtons.name(it) }
+        val how = if (click == null) tr("The gamepad works as a mouse and keys.", "Геймпад работает как мышь и клавиши.",
+            "Геймпад працює як миша й клавіші.")
+        else tr("The gamepad works as a mouse and keys, $click is the left mouse button.",
+            "Геймпад работает как мышь и клавиши, $click — левая кнопка мыши.",
+            "Геймпад працює як миша й клавіші, $click — ліва кнопка миші.")
+        val where = if (intent.getStringExtra(EXTRA_PROFILE_ID) == OverlayModel.PROFILE_POE && !live.ownGamepad)
+            tr("The game's own gamepad controls: settings, Profile", "Управление с геймпада от самой игры: настройки, «Профиль»",
+                "Керування з геймпада від самої гри: налаштування, «Профіль»")
+        else tr("To change it: settings, Controls", "Изменить: настройки, «Управление»", "Змінити: налаштування, «Керування»")
+        Toast.makeText(this, how + "\n" + where, Toast.LENGTH_LONG).show()
+    }
 
     private val physicalPad = PhysicalGamepad(onModeButton = {
         if (settingsPanel.isShown) settingsPanel.hide() else openSettings()
-    })
+    }, out = padRouter)
     private var physicalConnected = false
     private var physicalNames: List<String> = emptyList()
     private var lastControllerReport = ""
@@ -1464,6 +1572,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             MachlatorJni.nativeLogLine(report)
         }
         Rumble.devicesChanged()
+        keyMouse.devicesChanged()
         val names = PhysicalGamepad.connected()
         val now = names.isNotEmpty()
         val changed = now != physicalConnected || names != physicalNames
@@ -1476,6 +1585,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             } else {
                 physicalPad.reset()
             }
+            keyMouse.padGone()
             applyPadSettings()
         }
         if (announce && changed) {
@@ -1494,6 +1604,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // The game is on its way out (showClosing): no key or controller button reaches it or the panel any more. The
         // system's own keys (volume; Back, which handleBack ignores by then) go their usual way.
         if (quitting) return if (event.isSystem) super.dispatchKeyEvent(event) else true
+        // Escape on a keyboard closes the panel or the layout editor, as Back does.
+        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && (settingsPanel.isShown || editor.isShown)) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) handleBack()
+            return true
+        }
+        if (keyMouse.onKey(event)) return true
         if (physicalPad.onKey(event)) return true
         return super.dispatchKeyEvent(event)
     }
@@ -1501,6 +1617,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         if (quitting) return true
         if (physicalPad.onMotion(ev)) return true
+        if (keyMouse.onPointer(ev)) return true
         return super.dispatchGenericMotionEvent(ev)
     }
 
@@ -1510,6 +1627,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // The HUD updater re-posts itself every 250 ms and holds this Activity: it stops with the window (a recreated
         // window starts its own in surfaceCreated). The process-exit timers stay: they are posted when the game ends.
         perfHandler.removeCallbacks(perfUpdater)
+        if (::keyMouse.isInitialized) keyMouse.stop()
         sensorThread.quitSafely()
         if (front === this) front = null
         super.onDestroy()
@@ -1582,6 +1700,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetDiscordStub(intent.getBooleanExtra(EXTRA_DISCORD_STUB, true))
         MachlatorJni.nativeSetSteamDrmFree(intent.getBooleanExtra(EXTRA_STEAM_DRM_FREE, false))
         MachlatorJni.nativeSetHdrOutput(!psoWarmupOnly && live.hdrOutput)
+        MachlatorJni.nativeSetGameGamepad(!psoWarmupOnly && live.ownGamepad)
         MachlatorJni.nativeSetMacAddress(intent.getStringExtra(EXTRA_MAC_ADDRESS) ?: "")
         MachlatorJni.nativeSetIndexedDrawSplit(intent.getIntExtra(EXTRA_SPLIT_DRAWS, MachlatorJni.SPLIT_DRAWS_AUTO))
         // The game's HTTP(S) and certificate checks (NSURLConnection, SecTrust: online services such as Epic's) go to
@@ -1721,6 +1840,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (::editor.isInitialized && editor.isShown) ControlStore.save(this, controls)
         if (launched) physicalPad.reset()
         resumed = false
+        if (::keyMouse.isInitialized) keyMouse.update()
         applyGameFocus()
         applyGyro()
     }
@@ -2034,6 +2154,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             controlsView.visibility = View.INVISIBLE
         }
         if (alive) physicalPad.reset()
+        if (::keyMouse.isInitialized) keyMouse.update()
         if (::gyroAim.isInitialized) gyroAim.stop()
         hud.held = true
         if (!::loadingView.isInitialized) return

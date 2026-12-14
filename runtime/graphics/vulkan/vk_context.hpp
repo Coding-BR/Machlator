@@ -210,6 +210,21 @@ public:
     // Launcher Debug switch (EXP 0x20000000, Adreno 830 DEVICE_LOST hunt): robustBufferAccess on. Out-of-range vertex
     // attribute fetches and descriptor buffer accesses read zeros instead of faulting; read in init().
     void set_robust_buffer_on(bool on) { robust_buffer_on_ = on; }
+    // The game itself calls Vulkan (it carries MoltenVK) and shares this device: mvk_direct.hpp. The device is then
+    // created with everything MoltenVK offers on a Mac and this driver has. Set before init(); off changes nothing.
+    void set_game_vulkan(bool on) { game_vulkan_ = on; }
+    bool game_vulkan() const { return game_vulkan_; }
+    // What the device was created with, as the game is told it. Filled only with set_game_vulkan(true).
+    struct GameVulkanInfo {
+        VkPhysicalDeviceFeatures core{};
+        VkPhysicalDeviceVulkan11Features v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+        VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        std::vector<std::string> extensions;
+    };
+    const GameVulkanInfo& game_vulkan_info() const { return game_vulkan_info_; }
+    // Device memory the game allocated (+) or freed (-) by itself: part of memory_stats() from then on.
+    void count_game_memory(int64_t delta) { mem_heaps_.fetch_add(static_cast<uint64_t>(delta), std::memory_order_relaxed); }
     bool suballocation_enabled() const { return allocator_ != nullptr; }
     GpuAllocator* allocator() { return allocator_.get(); }
     // The block buffer over a sub-allocated resource's range (GPU fills of a new texture's memory).
@@ -565,6 +580,8 @@ private:
     uint32_t max_texel_buffer_elems_ = 0;
     bool robust_image_off_ = false;
     bool robust_buffer_on_ = false;
+    bool game_vulkan_ = false;
+    GameVulkanInfo game_vulkan_info_;
     bool ubo_cbuffers_ = false;
     bool driver_is_qualcomm_ = false;
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_set_ = nullptr;

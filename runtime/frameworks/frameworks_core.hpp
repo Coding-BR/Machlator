@@ -88,7 +88,8 @@ VirtualGamepadState current_virtual_gamepad_state();
 // (-nextEventMatchingMask: then -sendEvent:, 0x104eb974c) and its GameView reads deltaX / deltaY (camera),
 // locationInWindow (menu cursor), scrollingDeltaX / Y, keyCode and modifierFlags. All calls are thread-safe; the
 // events reach the game on its main thread.
-enum MouseButton : int { kMouseLeft = 0, kMouseRight = 1, kMouseOther = 2 };
+// kMouseOther is the middle button; the two side buttons of a connected mouse follow it (NSEvent buttonNumber 3 and 4).
+enum MouseButton : int { kMouseLeft = 0, kMouseRight = 1, kMouseOther = 2, kMouseButtonCount = 5 };
 // Relative motion in view points, +dy = down (NSEvent deltaY). Moves the cursor too while the game has not locked it.
 void push_mouse_move_relative(float dx, float dy);
 // Cursor to a point of the game view: 0..1, origin top-left (Android); sent as a mouse move with that delta.
@@ -103,7 +104,10 @@ void push_mouse_button(int button, bool down);
 // Wheel: +dy = scroll up (NSEvent scrollingDeltaY).
 void push_mouse_scroll(float dx, float dy);
 // macOS virtual key code (kVK_*). Shift / Control / Option / Command / Caps Lock become flagsChanged: events.
-void push_key(uint16_t mac_key_code, bool down);
+// A connected keyboard also says which character the key types in the phone's layout (0: the US layout's), and whether
+// this "down" is the key's repetition while it is held (-[NSEvent isARepeat]).
+void push_key(uint16_t mac_key_code, bool down, uint32_t character = 0, bool repeat = false);
+bool key_held(uint16_t mac_key_code);
 // Text typed on the Android keyboard (UTF-8, any script): one key press per character carrying it as -characters,
 // so a text field gets it through NSTextInputContext (-insertText:) or the key event, as from a Mac keyboard.
 void push_text(const std::string& utf8);
@@ -141,6 +145,13 @@ HapticsSink haptics_sink();
 void register_iokit_hid(loader::SymbolResolver& resolver);
 // Every virtual gamepad state (set_virtual_gamepad_state passes it on): element values, queues, callbacks.
 void hid_gamepad_feed(const VirtualGamepadState& st);
+// The player has a controller: a real one is connected, or the layout on the screen is a gamepad. Told by the Android
+// side, before the game starts and at every change. Any thread.
+void set_gamepad_present(bool present);
+// What an engine module adds for the input library of its games; both may be nullptr. `pad_from_start(caller)`: the code
+// at `caller` opens a HID manager that looks for controllers; true = a controller that is present is shown at once, not
+// with the player's first press. `values_taken(cb)`: the game's queue callback `cb` has just run, on this thread.
+void set_hid_game_hooks(bool (*pad_from_start)(const void* caller), void (*values_taken)(const void* cb));
 // Whether the game has read the virtual controller through GameController (-extendedGamepad, -physicalInputProfile,
 // -capture): the HID pad is then not shown, or every press would reach the game twice.
 bool gc_gamepad_read_by_game();
@@ -180,6 +191,9 @@ struct CfNumberValue {
     bool is_unsigned = false;  // `i` holds a uint64_t
 };
 bool cf_number_value(const void* obj, CfNumberValue* out);  // false: not a number object
+// For a method of ours that has read a dictionary or an array the game gave it and keeps nothing of it: gives back the
+// extra reference of every literal in it (objc::drop_factory_ref), the container's own included.
+void drop_literal_refs(void* container);
 // "<what>: object %p of class X, called from game vm 0x..., thread ..." once per (what, class): for a CF / Foundation
 // shim handed an object it does not handle. `what` must be a string literal (it is part of the key).
 void cf_log_once_per_class(const char* what, const void* obj, const void* caller);

@@ -431,6 +431,9 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
     ObjcClass* cls_dparam = cls("CHHapticDynamicParameter", sizeof(ParamObj));
     g_cls_player = objc::register_class("_CHHapticPatternPlayer", nsobj, sizeof(PlayerObj));
     g_cls_adv_player = objc::register_class("_CHHapticAdvancedPatternPlayer", g_cls_player, sizeof(PlayerObj));
+    // The mixer holds a player's state, never the player: one the game lets go of goes with its pool.
+    objc::set_pool_managed(g_cls_player, true);
+    objc::set_pool_managed(g_cls_adv_player, true);
     ObjcClass* cls_dev = objc::register_class("GCDeviceHaptics", nsobj, sizeof(ObjcObject));
     g_device_haptics = objc::alloc_object(cls_dev, sizeof(ObjcObject));
 
@@ -586,7 +589,11 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
     M(g_cls_pattern, "initWithDictionary:error:", +[](ObjcObject* self, SEL, void* dict, void** error) -> void* {
         auto data = std::make_shared<PatternData>();
         std::string why;
-        if (!parse_pattern_dict(dict, *data, why)) {
+        const bool good = parse_pattern_dict(dict, *data, why);
+        // The pattern is copied out. Control writes one with some two hundred events for every rumble: 13 dictionaries
+        // and numbers an event stayed for good (log 2026-12-14: 821 thousand of them after 35 minutes).
+        drop_literal_refs(dict);
+        if (!good) {
             objc::release_object(self);
             set_error(error, make_error(kErrInvalidPattern, why.c_str()));
             return nullptr;

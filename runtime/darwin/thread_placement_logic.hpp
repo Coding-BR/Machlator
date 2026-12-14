@@ -21,6 +21,7 @@ inline int core_count(CoreMask m) { return __builtin_popcountll(m); }
 struct CoreClass {
     uint64_t speed = 0;
     CoreMask cores = 0;
+    uint64_t capacity = 0;  // what one of them gets done (cpu_capacity, 1024 = the fastest), 0 = not known
 };
 
 // ---- Which cores -----------------------------------------------------------------------------------------------------
@@ -96,6 +97,58 @@ inline CoreMask compile_cores(CompileCores which, const std::vector<CoreClass>& 
     return 0;
 }
 
+// ---- A game that compiles on threads of its own ----------------------------------------------------------------------
+// A game that calls Vulkan itself has the driver compile its pipelines on its own threads. Path of Exile (log
+// 20261214_201641) keeps two of them at 98 % of a core for minutes: at 2.9 GHz next to the frame threads, also under a
+// limit of 30 fps, and the heat took the GPU's clock away.
+
+// Whether a thread is one of them, by the share of each second it spent in the driver's compiler.
+struct CompileJudge {
+    static constexpr double kEnter = 0.30, kStay = 0.05;
+    static constexpr int kEnterTicks = 2, kLeaveTicks = 5;
+    bool compiler = false;
+    int odd = 0;
+
+    bool tick(double share) {
+        odd = (compiler ? share < kStay : share >= kEnter) ? odd + 1 : 0;
+        if (odd >= (compiler ? kLeaveTicks : kEnterTicks)) {
+            compiler = !compiler;
+            odd = 0;
+        }
+        return compiler;
+    }
+};
+
+// Whether background compiling is to make as little heat as possible: only while a frame limit holds, that is when the
+// player or the thermal guard wants the phone to do less. Without one the shaders come first, however warm the phone is:
+// 0.3.95 spared a warm phone as well, and Path of Exile's pipelines came at 4 a second (log 20261214_211328: the slowest
+// cores at 1.0 GHz, a third of the time in pauses, and always more to do). `heat`: the 10 s forecast, 1.0 = throttling.
+struct HeatJudge {
+    bool sparing = false;  // on the cores that need the least energy
+    bool resting = false;  // and with a pause after each pipeline
+
+    void tick(bool limited, float heat) {  // NaN compares false: an unknown heat changes nothing
+        sparing = limited;
+        if (!limited || !(heat >= 0.80f)) resting = false;
+        else if (heat >= 0.90f) resting = true;
+    }
+};
+
+// `frame`: the frame threads' cores (Masks). 0 = any core.
+// 8s Gen 4: 0-1 + 5-6 beside the frame threads, 0-1 to spare the phone (A720 cores as the others, at 2.0 GHz). Small
+// cores (a third of the speed or less) would take minutes longer: there the compiler keeps off the fastest class only.
+inline CoreMask game_compile_cores(const std::vector<CoreClass>& classes, CoreMask allowed, CoreMask frame, bool sparing) {
+    if (classes.size() < 2) return 0;
+    const CoreClass &slowest = classes.front(), &fastest = classes.back();
+    const bool small = slowest.capacity * 5 < fastest.capacity * 2 || slowest.capacity == 0;
+    const CoreMask slow = allowed & slowest.cores;
+    if (sparing && !small && core_count(slow) >= 2) return slow;
+    const CoreMask beside = allowed & ~frame & (small ? ~slow : ~CoreMask{0});
+    if (core_count(beside) >= 2) return beside;
+    const CoreMask most = allowed & ~fastest.cores;
+    return core_count(most) >= 2 ? most : 0;
+}
+
 // ---- Which thread ----------------------------------------------------------------------------------------------------
 enum class Role : uint8_t { kFree, kFrame, kHelper, kBackground };
 
@@ -109,6 +162,7 @@ struct ThreadInfo {
     bool frame_name = false;   // GameThread*, or a name an engine module gave
     bool app = false;          // existed before the game started: Android's and the launcher's threads
     bool low_class = false;    // asked for QoS utility / background
+    bool compiles = false;     // spends its time in the driver's compiler (CompileJudge)
     Role before = Role::kFree;
 };
 
@@ -156,7 +210,7 @@ inline std::vector<Role> assign_roles(const std::vector<ThreadInfo>& threads) {
         }
         if (t.app) {
             out[i] = Role::kHelper;
-        } else if (t.low_class || background_name(t.name)) {
+        } else if (t.low_class || t.compiles || background_name(t.name)) {
             out[i] = Role::kBackground;
         }
     }
@@ -186,7 +240,7 @@ struct BoostInput {
 
 class BoostController {
 public:
-    enum class Event : uint8_t { kNone, kTrial, kKept, kNoGain, kLowered, kRaised, kOff, kHot };
+    enum class Event : uint8_t { kNone, kTrial, kKept, kNoGain, kLowered, kRaised, kOff, kHot, kNewTarget };
     static constexpr int kFull = 1024;
     static constexpr int kMissTicks = 3;      // ticks (seconds) of missed frames before a trial
     static constexpr int kTrialTicks = 5;     // the first one is the change itself and is not counted
@@ -212,6 +266,19 @@ public:
 
     Event tick(const BoostInput& in) {
         if (in.period_ms <= 0.0 || in.target_ms <= 0.0) return Event::kNone;
+        // Another frame limit: a clock raised for the old one is not needed for the new one. Until 0.3.94 it stayed
+        // (Silksong, log 20261213_202420: raised for 60 fps, and at full level for half a minute of a 30 fps limit).
+        const double was_target = target_;
+        target_ = in.target_ms;
+        if (was_target > 0.0 && (target_ > was_target * 1.1 || target_ < was_target * 0.9)) {
+            const bool was = active();
+            pause();
+            state_ = State::kWatch;
+            wait_ = 0;
+            next_wait_ = kFirstWait;
+            patience_ = kFirstPatience;
+            return was ? Event::kNewTarget : Event::kNone;
+        }
         const bool missing = in.period_ms > in.target_ms * kMiss;
         const bool useful = in.gpu_ms < in.period_ms * kGpuBound && in.cpu_ms > in.target_ms * kCpuShare;
         if (in.hot && state_ != State::kWait) {
@@ -289,6 +356,7 @@ private:
     static constexpr int kLevels[] = {0, 512, 768, kFull};
     static constexpr int kTop = 3;
     static constexpr int kFirstWait = 30;
+    static constexpr int kFirstPatience = 10;
 
     void rest(int ticks) {
         step_ = 0;
@@ -302,7 +370,8 @@ private:
     int step_ = 0;
     int misses_ = 0, ticks_ = 0, good_ = 0, odd_ = 0, wait_ = 0;
     int next_wait_ = kFirstWait;
-    int patience_ = 10;  // seconds at the target before the level goes one step down
+    int patience_ = kFirstPatience;  // seconds at the target before the level goes one step down
+    double target_ = 0.0;            // of the tick before
     double sum_ = 0.0, before_ = 0.0, after_ = 0.0;
 };
 

@@ -1509,7 +1509,7 @@ void ndk_ostream_ls_short() __asm__("_ZNSt6__ndk113basic_ostreamIcNS_11char_trai
 void ndk_istream_rs_int() __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEErsERi");
 void ndk_istream_rs_ulong() __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEErsERm");
 void ndk_shared_count_dtor() __asm__("_ZNSt6__ndk114__shared_countD2Ev");
-void ndk_runtime_err_copy_c1() __asm__("_ZNSt13runtime_errorC1ERKS_");
+void ndk_runtime_err_copy_c1(void*, const void*) __asm__("_ZNSt13runtime_errorC1ERKS_");
 void ndk_bad_alloc_c2() __asm__("_ZNSt9bad_allocC2Ev");
 void ndk_cxa_bad_cast() __asm__("__cxa_bad_cast");
 extern void* ndk_zti_streambuf_c[] __asm__("_ZTINSt6__ndk115basic_streambufIcNS_11char_traitsIcEEEE");
@@ -1523,7 +1523,7 @@ void ndk_bad_cast_d2() __asm__("_ZNSt8bad_castD2Ev");
 void ndk_bad_alloc_d2() __asm__("_ZNSt9bad_allocD2Ev");
 void ndk_bad_alloc_what() __asm__("_ZNKSt9bad_alloc4whatEv");
 void ndk_runtime_err_assign() __asm__("_ZNSt13runtime_erroraSERKS_");
-void ndk_exc_ptr_copy() __asm__("_ZNSt13exception_ptrC1ERKS_");
+void ndk_exc_ptr_copy(void*, const void*) __asm__("_ZNSt13exception_ptrC1ERKS_");
 void ndk_exc_ptr_dtor() __asm__("_ZNSt13exception_ptrD1Ev");
 void ndk_exc_ptr_assign() __asm__("_ZNSt13exception_ptraSERKS_");
 void ndk_current_exception() __asm__("_ZSt17current_exceptionv");
@@ -2557,9 +2557,10 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEs", &ndk_ostream_ls_short);
     reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERi", &ndk_istream_rs_int);
     reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERm", &ndk_istream_rs_ulong);
-    reg("__ZNSt3__114__shared_countD2Ev", &ndk_shared_count_dtor);
-    reg("__ZNSt13runtime_errorC1ERKS_", &ndk_runtime_err_copy_c1);
-    reg("__ZNSt9bad_allocC2Ev", &ndk_bad_alloc_c2);
+    reg("__ZNSt3__114__shared_countD2Ev", &ThisReturning<&ndk_shared_count_dtor>::call);
+    // Without ThisReturning until 0.3.92: Path of Exile throws what this one returns, a null pointer (SIGSEGV in __cxa_throw).
+    reg("__ZNSt13runtime_errorC1ERKS_", &ThisReturning<&ndk_runtime_err_copy_c1>::call);
+    reg("__ZNSt9bad_allocC2Ev", &ThisReturning<&ndk_bad_alloc_c2>::call);
     reg("___cxa_bad_cast", &ndk_cxa_bad_cast);
     reg("__ZNSt11logic_errorC2ERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEE", &ThisReturning<&d_logic_error_ctor_dstr>::call);
     reg("__ZNSt3__14stolERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", &d_stol);

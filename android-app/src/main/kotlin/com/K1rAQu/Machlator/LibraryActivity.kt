@@ -807,7 +807,10 @@ class LibraryActivity : Activity() {
     private fun verdictLong(e: GameEntry): String = when (e.verdict()) {
         GameEntry.Verdict.SUPPORTED -> tr("Supported: the game was checked and plays on a phone",
             "Поддерживается: игра проверена и играется на телефоне",
-            "Підтримується: гру перевірено, і в неї грають на телефоні")
+            "Підтримується: гру перевірено, і в неї грають на телефоні") +
+            (if (GameLibrary.isNativeGpu(e)) tr(". CPU + GPU native: its Vulkan goes straight to the phone's driver, with no Metal in between",
+                ". CPU + GPU нативно: её Vulkan идёт прямо в драйвер телефона, без Metal посередине",
+                ". CPU + GPU нативно: її Vulkan іде прямо в драйвер телефона, без Metal посередині") else "")
         GameEntry.Verdict.TRY -> tr("Experimental: the game is not checked yet, it may not start or show errors",
             "Экспериментально: игра ещё не проверена, она может не запуститься или работать с ошибками",
             "Експериментально: гру ще не перевірено, вона може не запуститися або працювати з помилками")
@@ -1024,7 +1027,7 @@ class LibraryActivity : Activity() {
                 setPadding(dp(4), if (ui.landscape) dp(8) else dp(12), dp(4), 0)
             })
             addView(TextView(this@LibraryActivity).apply {
-                text = listOf(e.version, e.engine).filter { it.isNotEmpty() }.joinToString(" · ")
+                text = GameLibrary.about(e, store = false)
                 setTextColor(Ui.MUTED)
                 textSize = 12f
                 maxLines = 1
@@ -1074,7 +1077,7 @@ class LibraryActivity : Activity() {
                     ellipsize = android.text.TextUtils.TruncateAt.END
                 })
                 addView(TextView(this@LibraryActivity).apply {
-                    text = listOf(e.version, e.engine, e.store).filter { it.isNotEmpty() }.joinToString(" · ")
+                    text = GameLibrary.about(e)
                     setTextColor(Ui.MUTED)
                     textSize = 12f
                     maxLines = 1

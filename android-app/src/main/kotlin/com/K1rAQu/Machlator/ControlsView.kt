@@ -71,7 +71,7 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
     /** A control's size, look or binding changed in the editor: lay out and draw again (the selection stays). */
     fun elementChanged() = applyLayout()
 
-    /** Controls drawn and active. Off: only the gear and the keyboard button are left (a physical controller is in use). */
+    /** Controls drawn and active. Off: only the gear and the keyboard button are left (a controller, or a keyboard and mouse, plays). */
     var controlsEnabled = true
         set(v) {
             if (field == v) return
@@ -108,6 +108,9 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
             updatePointer()
             invalidate()
         }
+
+    /** Who takes the virtual controller's state: the game's controller, or the mouse and keys made of it (PadRouter). */
+    var padOutput = PadOutput { buttons, lx, ly, rx, ry, lt, rt -> MachlatorJni.nativeSetGamepadState(buttons, lx, ly, rx, ry, lt, rt) }
 
     /** Speed of that pointer, percent (LiveSettings.pointerSpeed). */
     var pointerSpeed: Int
@@ -189,7 +192,7 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
     override fun mousePointer(nx: Float, ny: Float, dnx: Float, dny: Float) = MachlatorJni.nativeMousePointer(nx, ny, dnx, dny)
     override fun mouseScroll(dx: Float, dy: Float) = MachlatorJni.nativeMouseScroll(dx, dy)
     override fun pad(buttons: Int, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float) =
-        MachlatorJni.nativeSetGamepadState(buttons, lx, ly, rx, ry, lt, rt)
+        padOutput.state(buttons, lx, ly, rx, ry, lt, rt)
 
     override fun service(bind: ControlElement.Bind) {
         when (bind) {
@@ -262,7 +265,8 @@ class ControlsView(ctx: Context) : View(ctx), ControlSink {
 
     /** The mouse mode: the game moved its cursor itself, the pointer follows it before the next finger's move counts. */
     private fun followGameCursor() {
-        if (!engine.steering) return
+        // Controls out of sight (a connected mouse is in use): what the game does with its cursor is KeyboardMouse's to take.
+        if (!engine.steering || !controlsEnabled) return
         val at = MachlatorJni.nativeTakeCursorWarp()
         if (at != -1L) engine.pointerWarped(Float.fromBits((at ushr 32).toInt()), Float.fromBits(at.toInt()))
     }

@@ -641,6 +641,8 @@ const CpuLayout& cpu_layout() {
             if (key != 0) {
                 placement::CoreClass cls{key, 0};
                 for (int c : members) cls.cores |= placement::CoreMask{1} << c;
+                std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", members.front());
+                cls.capacity = read_sys_u64(path);
                 l.by_speed.push_back(cls);
             }
         }
@@ -1162,7 +1164,9 @@ extern "C" int darwin_pthread_create(
             handle->detached = ds == PTHREAD_CREATE_DETACHED;
         }
         start_routine = &guest_start;
-        arg = new GuestStart{handle, start_routine_in, arg_in, placement::is_frame_thread(gettid())};
+        const int creator = gettid();
+        arg = new GuestStart{handle, start_routine_in, arg_in,
+                             placement::is_frame_thread(creator) || placement::is_compile_thread(creator)};
     }
     pthread_t host_thread = 0;
     const int rc_out = pthread_create_host(&host_thread, attr, start_routine, arg,

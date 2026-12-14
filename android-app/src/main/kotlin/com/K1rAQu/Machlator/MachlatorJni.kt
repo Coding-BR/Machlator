@@ -214,6 +214,7 @@ object MachlatorJni {
     const val EXP_SYNC_FULL_BLIT = 0x400000  // full barrier after every blit / copy and at render pass begin
     const val EXP_ZERO_NEW_TEXTURES = 0x800000  // every new color texture cleared to zero
     const val EXP_BARRIERS_ALL = 0x4000000  // full barriers at render pass start / end, every dispatch and blit
+    const val EXP_GAME_MOLTENVK = 0x10000000  // a game with MoltenVK in it draws through it and Metal, not straight
     const val EXP_ROBUST_BUFFER = 0x20000000  // Vulkan robustBufferAccess on
     const val EXP_DRAW_BOUNDS = 0x40000000  // CPU checks draws' vertex / index / indirect reads ("DRAW BOUNDS")
     const val EXP_RT_GPU_FAMILY = 0x80000000.toInt()  // supportsFamily Apple8 / Apple9 = yes while ray query is on
@@ -222,7 +223,7 @@ object MachlatorJni {
     const val DEBUG_FLAGS_KNOWN = EXP_RAM_8GB or EXP_SYNC_FULL_BLIT or EXP_ZERO_NEW_TEXTURES or EXP_BARRIERS_ALL or
         EXP_ROBUST_BUFFER or EXP_DRAW_BOUNDS or EXP_RT_GPU_FAMILY or EXP_CPU_COUNT_MASK or EXP_NO_UBO_CBUFFERS or
         EXP_FREE_DISPLAY_LINK or EXP_OLD_THREAD_PLACEMENT or EXP_OLD_WAKES or EXP_UNCACHED_BUFFERS or
-        EXP_RELAXED_MATH or EXP_CPU_PROFILE or EXP_APPLE_DRAW_ORDER
+        EXP_RELAXED_MATH or EXP_CPU_PROFILE or EXP_APPLE_DRAW_ORDER or EXP_GAME_MOLTENVK
 
     @JvmStatic
     external fun nativeGetPerfStats(outStats: LongArray)
@@ -248,6 +249,21 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetGamepadState(buttons: Int, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float)
 
+    /** The player has a controller (a real one, or the layout on the screen is a gamepad): some games look once, at their start. */
+    @JvmStatic
+    external fun nativeSetControllerPresent(present: Boolean)
+
+    /** The game reads controllers, as far as it has shown; a game that does not gets a mouse and keys from them (PadRouter). */
+    @JvmStatic
+    external fun nativeGameReadsControllers(): Boolean
+
+    /**
+     * Profile setting "The game's own controller support" (Path of Exile): its Mac program contains it and does not offer
+     * it. Before nativeRunGame and while the game runs; false: this copy of the game does not allow it.
+     */
+    @JvmStatic
+    external fun nativeSetGameGamepad(on: Boolean): Boolean
+
     // Touch scheme -> the game's mouse and keyboard (AppKit events, docs/touch_controls.md).
     // Relative move in game view points, +dy = down (turns the camera while the game has locked the cursor).
     @JvmStatic
@@ -268,7 +284,7 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeTakeCursorWarp(): Long
 
-    // button: 0 left, 1 right, 2 middle.
+    // button: 0 left, 1 right, 2 middle, 3 and 4 the side buttons of a connected mouse.
     @JvmStatic
     external fun nativeMouseButton(button: Int, down: Boolean)
 
@@ -279,6 +295,12 @@ object MachlatorJni {
     // macOS virtual key code (MacKeys); Shift / Control / Option are sent as modifier changes.
     @JvmStatic
     external fun nativeKey(macKeyCode: Int, down: Boolean)
+    /**
+     * A key of a connected keyboard (KeyboardMouse): [character] is what it types in the phone's layout for that keyboard
+     * (a code point, 0 = the US layout's), [repeat] a "down" that comes because the key is held.
+     */
+    @JvmStatic
+    external fun nativeHardwareKey(macKeyCode: Int, down: Boolean, character: Int, repeat: Boolean)
     /** Text from the Android keyboard (any script); the game gets one key press per character carrying it. */
     external fun nativeText(text: String)
 
@@ -326,6 +348,12 @@ object MachlatorJni {
     // screen's own size while one is chosen). Before or while the game runs.
     @JvmStatic
     external fun nativeSetPresentUpscaler(mode: Int, sharpnessPct: Int)
+
+    // What the last present really did. out (7): [0] what enlarged the frame (LiveSettings.SPATIAL_*), [1], [2] the game's
+    // frame w, h (0 before the first one), [3], [4] its size in the surface, [5], [6] the size the game draws its 3D scene at
+    // (0 when it cannot be told).
+    @JvmStatic
+    external fun nativeGetPictureState(out: IntArray)
 
     // FSR 4's network: path of the installed package ("" = none) and the benchmark mode (random weights, the picture
     // stays FSR 3.1's). Before or while the game runs.
