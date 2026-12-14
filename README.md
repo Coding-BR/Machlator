@@ -163,9 +163,14 @@ and runs it through Machlator from the Play button, like a native game. Each rel
   `libxcb-xinput` for touch (a finger is the mouse, as in the APK), FFmpeg 8 (`libavformat62`, `libavcodec62`,
   `libswresample6`) for movies, which are skipped without it.
 - The game's Steam API reaches the running Steam client through its native arm64 library (`linuxarm64/steamclient.so`).
-- Tested with DREDGE on an Adreno 830 under gamescope: picture, sound, keyboard, controller, touch and its movies.
-  Steam Cloud does not sync a Mac game run this way: Steam's Linux client resolves only Linux rules and the Windows
-  rules of Windows tools. The log of the last start is in the game's `compatdata/<appid>/machlator/logs`.
+- Saves: Steam's Linux client cannot sync a Mac game's Auto-Cloud files when it runs through a tool, so the runtime keeps
+  the game's Mac home (saves, preferences) in the game's Steam Cloud itself, as one file (`machlator-home.mlrcloud`):
+  it is taken from the cloud before the game starts and kept there when it ends, so every device that runs the game
+  this way has the same saves. On a game first played through Proton, the Windows build's saves that Steam holds go
+  into the Mac home once (Unity games keep the same files on both).
+- Tested with DREDGE on an Adreno 830 under gamescope: picture, sound, keyboard, controller, touch, its movies, and its
+  saves through Steam Cloud (the Windows save loads in the Mac build). The log of the last start is in the game's
+  `compatdata/<appid>/machlator/logs`.
 
 ## Building
 

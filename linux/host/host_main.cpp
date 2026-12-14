@@ -28,6 +28,7 @@
 #include "frameworks/frameworks_core.hpp"
 #include "game/game_profile.hpp"
 #include "game/game_runner.hpp"
+#include "host_cloud.hpp"
 #include "host_input.hpp"
 #include "host_plist.hpp"
 
@@ -135,6 +136,7 @@ void on_quit_signal(int) {
         machlator::frameworks::request_app_quit();
         std::thread([] {
             std::this_thread::sleep_for(std::chrono::seconds(10));
+            machlator::linux_host::cloud_push();
             _exit(0);
         }).detach();
     } else {
@@ -245,8 +247,11 @@ int main(int argc, char** argv) {
 
     window.start_input_thread();
     start_gamepad_thread();
+    machlator::linux_host::cloud_pull(data_dir, id);
+    machlator::game::set_game_end_hook(&machlator::linux_host::cloud_push);
     const int rc = machlator::game::run_game(cfg);
     std::fprintf(stderr, "machlator: game returned %d\n", rc);
+    machlator::linux_host::cloud_push();
     // The runtime's threads (and the game's) are not unwound: leave without running static destructors under them.
     std::fflush(nullptr);
     _exit(rc);
