@@ -168,6 +168,10 @@ and runs it through Machlator from the Play button, like a native game. Each rel
   it is taken from the cloud before the game starts and kept there when it ends, so every device that runs the game
   this way has the same saves. On a game first played through Proton, the Windows build's saves that Steam holds go
   into the Mac home once (Unity games keep the same files on both).
+- `MACHLATOR_GAME_MEMORY_MB=<MiB> %command%` in a game's launch options is the APK's "Memory for the game": what the
+  game is told it has (Cyberpunk 2077's profile sizes its texture and ray tracing budgets from it).
+- Cyberpunk 2077 from Steam (2.51) reaches its menus and character creation on an Adreno 830 with 8 GB; entering the
+  world needs more memory than such a device has beside Steam (about 3 GB of GPU memory and 3.5 GB for the process).
 - Tested with DREDGE on an Adreno 830 under gamescope: picture, sound, keyboard, controller, touch, its movies, and its
   saves through Steam Cloud (the Windows save loads in the Mac build). The log of the last start is in the game's
   `compatdata/<appid>/machlator/logs`.

@@ -38,6 +38,8 @@ namespace machlator::linux_host {
 bool tls_slot_app_ok();
 }
 
+extern "C" void darwin_set_reported_memory(uint64_t bytes);  // runtime/darwin/darwin_sysctl_env.cpp
+
 namespace {
 
 using namespace machlator::linux_host;
@@ -235,6 +237,12 @@ int main(int argc, char** argv) {
     cfg.display_hz = window.refresh_hz();
     if (machlator::game::GameProfile* p = machlator::game::find_profile(id)) cfg.profile_id = p->id();
     if (!opt.game_args.empty()) machlator::game::set_store_args(opt.game_args);
+    // The APK's "Memory for the game": what the game is told it has, so it sizes its caches (and Cyberpunk 2077's
+    // profile its texture and ray tracing budgets) for that. Unset: the device's RAM.
+    if (const char* mb = std::getenv("MACHLATOR_GAME_MEMORY_MB")) {
+        const unsigned long long v = std::strtoull(mb, nullptr, 10);
+        if (v > 0) darwin_set_reported_memory(static_cast<uint64_t>(v) << 20);
+    }
 
     std::fprintf(stderr, "machlator: %s (%s) %ux%u, data %s, log %s\n", bundle.c_str(), id.c_str(), cfg.width,
                  cfg.height, data_dir.c_str(), log_file.c_str());
