@@ -107,35 +107,78 @@ bool safe_rel(const std::string& rel) {
     return true;
 }
 
-bool unpack(const std::vector<uint8_t>& in, const fs::path& home, size_t* files) {
+struct Entry {
+    std::string rel;
+    int64_t mtime;
+    size_t at, size;
+};
+
+// The whole archive is read before anything is written: a damaged copy leaves the home untouched.
+bool parse(const std::vector<uint8_t>& in, std::vector<Entry>& out) {
     if (in.size() < sizeof(kMagic) || std::memcmp(in.data(), kMagic, sizeof(kMagic)) != 0) return false;
     size_t at = sizeof(kMagic);
-    *files = 0;
     while (at < in.size()) {
         uint32_t len = 0;
         int64_t mtime = 0;
         uint64_t size = 0;
         if (!get(in, at, len) || in.size() - at < len) return false;
-        const std::string rel(reinterpret_cast<const char*>(in.data() + at), len);
+        std::string rel(reinterpret_cast<const char*>(in.data() + at), len);
         at += len;
         if (!get(in, at, mtime) || !get(in, at, size) || in.size() - at < size || !safe_rel(rel)) return false;
-        const fs::path p = home / rel;
+        if (!skipped(rel)) out.push_back({std::move(rel), mtime, at, static_cast<size_t>(size)});
+        at += size;
+    }
+    return true;
+}
+
+// The home becomes the archive: every file is staged beside its place first, then all are moved in, then files the
+// archive does not have (deleted on the device that uploaded it) are removed. Null when done, else what went wrong.
+const char* unpack(const std::vector<uint8_t>& in, const std::vector<Entry>& entries, const fs::path& home) {
+    std::vector<fs::path> staged;
+    auto drop_staged = [&] {
+        std::error_code ec;
+        for (const fs::path& t : staged) fs::remove(t, ec);
+    };
+    for (const Entry& e : entries) {
+        const fs::path p = home / e.rel;
         std::error_code ec;
         fs::create_directories(p.parent_path(), ec);
         const fs::path tmp = p.string() + ".mlrcloud-part";
-        {
-            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-            f.write(reinterpret_cast<const char*>(in.data() + at), static_cast<std::streamsize>(size));
-            if (!f) return false;
+        staged.push_back(tmp);
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(in.data() + e.at), static_cast<std::streamsize>(e.size));
+        f.close();
+        if (!f) {
+            drop_staged();
+            return "a file could not be written: the home was left as it is";
         }
-        fs::rename(tmp, p, ec);
-        if (ec) return false;
-        const struct timespec times[2] = {{mtime, 0}, {mtime, 0}};
-        ::utimensat(AT_FDCWD, p.c_str(), times, 0);
-        at += size;
-        ++*files;
     }
-    return true;
+    std::vector<std::string> keep;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const fs::path p = home / entries[i].rel;
+        std::error_code ec;
+        fs::rename(staged[i], p, ec);
+        if (ec) {
+            drop_staged();
+            return "a file could not be moved into place: the home is partly the cloud's";
+        }
+        const struct timespec times[2] = {{entries[i].mtime, 0}, {entries[i].mtime, 0}};
+        ::utimensat(AT_FDCWD, p.c_str(), times, 0);
+        keep.push_back(entries[i].rel);
+    }
+    std::sort(keep.begin(), keep.end());
+    std::vector<fs::path> gone;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(home, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (!it->is_regular_file(ec) || it->is_symlink(ec)) continue;
+        const std::string rel = fs::relative(it->path(), home, ec).generic_string();
+        if (!ec && !rel.empty() && !skipped(rel) && !std::binary_search(keep.begin(), keep.end(), rel)) {
+            gone.push_back(it->path());
+        }
+    }
+    for (const fs::path& p : gone) fs::remove(p, ec);
+    return nullptr;
 }
 
 // Saves of the game's Windows build, which Steam keeps for an Auto-Cloud root it cannot resolve here
@@ -294,8 +337,13 @@ void cloud_pull(const std::string& data_dir, const std::string& bundle_id) {
         return;
     }
     std::vector<uint8_t> cloud;
+    std::vector<Entry> entries;
     if (!steam.read(cloud)) {
         say("the cloud's home could not be read: left as it is");
+        return;
+    }
+    if (!parse(cloud, entries)) {
+        say("the cloud's home is damaged: left as it is");
         return;
     }
     const uint64_t synced = read_state(), cloud_hash = fnv1a(cloud);
@@ -317,13 +365,12 @@ void cloud_pull(const std::string& data_dir, const std::string& bundle_id) {
                                                     static_cast<std::streamsize>(local.size()));
         say("the home changed here too: kept as %s", keep.c_str());
     }
-    size_t files = 0;
-    if (!unpack(cloud, home, &files)) {
-        say("the cloud's home is damaged: left as it is");
+    if (const char* err = unpack(cloud, entries, home)) {
+        say("the cloud's home was not taken: %s", err);
         return;
     }
     write_state(cloud_hash);
-    say("home taken from the cloud: %zu file(s), %zu bytes", files, cloud.size());
+    say("home taken from the cloud: %zu file(s), %zu bytes", entries.size(), cloud.size());
 }
 
 void cloud_push() {

@@ -166,7 +166,8 @@ and runs it through Machlator from the Play button, like a native game. Each rel
 - Saves: Steam's Linux client cannot sync a Mac game's Auto-Cloud files when it runs through a tool, so the runtime keeps
   the game's Mac home (saves, preferences) in the game's Steam Cloud itself, as one file (`machlator-home.mlrcloud`):
   it is taken from the cloud before the game starts and kept there when it ends, so every device that runs the game
-  this way has the same saves. On a game first played through Proton, the Windows build's saves that Steam holds go
+  this way has the same saves, deletions included. A damaged cloud copy is found before anything is written and the
+  home stays as it is. On a game first played through Proton, the Windows build's saves that Steam holds go
   into the Mac home once (Unity games keep the same files on both).
 - `MACHLATOR_GAME_MEMORY_MB=<MiB> %command%` in a game's launch options is the APK's "Memory for the game": what the
   game is told it has (Cyberpunk 2077's profile sizes its texture and ray tracing budgets from it).
