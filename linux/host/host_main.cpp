@@ -5,9 +5,11 @@
 // Started by the Steam compatibility tool (linux/steam/machlator-tool) for games whose macOS depot Steam downloaded,
 // or by hand. It is the Linux counterpart of android-app/src/main/cpp/jni_bridge.cpp: it finds the bundle, makes the
 // window, turns X11 and controller input into the runtime's input calls and runs the game on the main thread.
+#include <dlfcn.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unwind.h>
 #include <xcb/xcb.h>
 
 #include <atomic>
@@ -16,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <thread>
@@ -139,9 +142,45 @@ void on_quit_signal(int) {
     }
 }
 
+// An uncaught C++ exception ends the process: the stack of the throw goes to the log first, as module + offset
+// (llvm-symbolizer on the unstripped linux/out/machlator names the runtime's frames).
+[[noreturn]] void on_terminate() {
+    std::fprintf(stderr, "machlator: uncaught C++ exception");
+    if (std::exception_ptr e = std::current_exception()) {
+        try {
+            std::rethrow_exception(e);
+        } catch (const std::exception& x) {
+            std::fprintf(stderr, ": %s", x.what());
+        } catch (...) {
+        }
+    }
+    std::fprintf(stderr, "; stack of the throw:\n");
+    int depth = 0;
+    _Unwind_Backtrace(
+        [](_Unwind_Context* ctx, void* arg) -> _Unwind_Reason_Code {
+            int& n = *static_cast<int*>(arg);
+            const uintptr_t pc = _Unwind_GetIP(ctx);
+            if (pc == 0 || n >= 48) return _URC_END_OF_STACK;
+            Dl_info info{};
+            if (dladdr(reinterpret_cast<void*>(pc), &info) && info.dli_fname) {
+                std::fprintf(stderr, "  #%02d %s+0x%lx %s\n", n, info.dli_fname,
+                             static_cast<unsigned long>(pc - reinterpret_cast<uintptr_t>(info.dli_fbase)),
+                             info.dli_sname ? info.dli_sname : "");
+            } else {
+                std::fprintf(stderr, "  #%02d 0x%lx\n", n, static_cast<unsigned long>(pc));
+            }
+            ++n;
+            return _URC_NO_REASON;
+        },
+        &depth);
+    std::fflush(stderr);
+    std::abort();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::set_terminate(&on_terminate);
     Options opt;
     if (!parse_args(argc, argv, opt)) {
         usage();
