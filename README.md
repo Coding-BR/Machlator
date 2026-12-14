@@ -167,7 +167,9 @@ and runs it through Machlator from the Play button, like a native game. The work
   the game's Mac home (saves, preferences) in the game's Steam Cloud itself, as one file (`machlator-home.mlrcloud`):
   it is taken from the cloud before the game starts and kept there when it ends, so every device that runs the game
   this way has the same saves, deletions included. A damaged cloud copy is found before anything is written and the
-  home stays as it is. On a game first played through Proton, the Windows build's saves that Steam holds go
+  home stays as it is. A device only replaces the cloud's copy it last took; otherwise its home is kept beside it as
+  `cloud-conflict-<time>.mlrcloud` in `compatdata/<appid>/machlator`, where `cloud-backup.mlrcloud` also holds the home
+  as it was before the last copy taken from the cloud. On a game first played through Proton, the Windows build's saves that Steam holds go
   into the Mac home once (Unity games keep the same files on both).
 - `MACHLATOR_GAME_MEMORY_MB=<MiB> %command%` in a game's launch options is the APK's "Memory for the game": what the
   game is told it has (Cyberpunk 2077's profile sizes its texture and ray tracing budgets from it).
@@ -187,7 +189,7 @@ under other package names.
 The Linux tool is built in Docker with `linux/build.sh --package` (the image in `linux/docker` cross-compiles and
 carries libc++ in the NDK's namespace, which the runtime binds to). The result is `linux/out/machlator-linux-arm64.tar.gz`.
 The workflow `.github/workflows/linux-steam-tool.yml` builds it for every pull request and push to main and keeps it
-as the workflow artifact `machlator-linux-arm64`.
+as the workflow artifact `machlator-linux-arm64`. Before the build it runs `linux/tests/cloud_test.sh`, the Steam Cloud sync between two devices against a stand-in Steam client.
 
 ## Credits
 
