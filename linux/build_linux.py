@@ -109,6 +109,7 @@ def main() -> int:
     per_file = {
         "game_runner.cpp": [f"-DMLR_BUILD_VERSION_RAW={args.version}"],
         "metal_shaders.cpp": ["-DMLR_TRANSLATOR_ID=0x4c696e7578ULL"],
+        "android_media.cpp": ["-isystem/opt/ffmpeg8/include"],  # FFmpeg 8 headers; the libraries are opened at run time
     }
     ldflags = [
         TARGET, "-fuse-ld=lld", "-nostdlib++", "-pie", "-Wl,--no-undefined", "-Wl,--error-limit=0", "-Wl,--export-dynamic-symbol=mlr_*",

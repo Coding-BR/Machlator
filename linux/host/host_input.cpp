@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
+#include <xcb/xinput.h>
 
 #include <chrono>
 #include <cmath>
@@ -43,6 +44,40 @@ xcb_atom_t intern(xcb_connection_t* c, const char* name) {
     const xcb_atom_t a = r ? r->atom : XCB_ATOM_NONE;
     std::free(r);
     return a;
+}
+
+// Touch screens reach X clients only as XInput 2.2 touch events (gamescope passes touches through, and Xwayland sends a
+// client that never asked for them nothing it can click with). libxcb-xinput is opened at run time: without it there
+// is no touch input, everything else works.
+int select_touch(xcb_connection_t* c, xcb_window_t w) {
+    void* lib = dlopen("libxcb-xinput.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) {
+        std::fprintf(stderr, "machlator: no libxcb-xinput.so.0 (%s): no touch input\n", dlerror());
+        return -1;
+    }
+    auto* ext = static_cast<xcb_extension_t*>(dlsym(lib, "xcb_input_id"));
+    auto query = reinterpret_cast<xcb_input_xi_query_version_cookie_t (*)(xcb_connection_t*, uint16_t, uint16_t)>(
+        dlsym(lib, "xcb_input_xi_query_version"));
+    auto query_reply = reinterpret_cast<xcb_input_xi_query_version_reply_t* (*)(
+        xcb_connection_t*, xcb_input_xi_query_version_cookie_t, xcb_generic_error_t**)>(
+        dlsym(lib, "xcb_input_xi_query_version_reply"));
+    auto select = reinterpret_cast<xcb_void_cookie_t (*)(xcb_connection_t*, xcb_window_t, uint16_t,
+                                                         const xcb_input_event_mask_t*)>(
+        dlsym(lib, "xcb_input_xi_select_events"));
+    if (!ext || !query || !query_reply || !select) return -1;
+    const xcb_query_extension_reply_t* info = xcb_get_extension_data(c, ext);
+    if (!info || !info->present) return -1;
+    xcb_input_xi_query_version_reply_t* v = query_reply(c, query(c, 2, 2), nullptr);
+    const bool touch = v && (v->major_version > 2 || (v->major_version == 2 && v->minor_version >= 2));
+    std::free(v);
+    if (!touch) return -1;
+    struct {
+        xcb_input_event_mask_t head;
+        uint32_t mask;
+    } m{{XCB_INPUT_DEVICE_ALL_MASTER, 1},
+        XCB_INPUT_XI_EVENT_MASK_TOUCH_BEGIN | XCB_INPUT_XI_EVENT_MASK_TOUCH_UPDATE | XCB_INPUT_XI_EVENT_MASK_TOUCH_END};
+    select(c, w, 1, &m.head);
+    return info->major_opcode;
 }
 
 }  // namespace
@@ -87,6 +122,7 @@ bool HostWindow::open(const std::string& title, uint32_t width, uint32_t height)
     xcb_change_property(c, XCB_PROP_MODE_REPLACE, w, intern(c, "_NET_WM_STATE"), XCB_ATOM_ATOM, 32, 1, &fullscreen);
     delete_atom_ = intern(c, "WM_DELETE_WINDOW");
     xcb_change_property(c, XCB_PROP_MODE_REPLACE, w, intern(c, "WM_PROTOCOLS"), XCB_ATOM_ATOM, 32, 1, &delete_atom_);
+    xi_opcode_ = select_touch(c, w);
     xcb_map_window(c, w);
     xcb_flush(c);
 
@@ -177,6 +213,28 @@ void HostWindow::input_loop() {
                     width_ = cfg->width;
                     height_ = cfg->height;
                     fw::request_display_resize(width_, height_);
+                }
+                break;
+            }
+            case XCB_GE_GENERIC: {
+                // The first finger is the mouse, as the Android launcher does it: it moves the pointer to where it
+                // touches and holds the left button until it lifts. Other fingers are ignored.
+                auto* ge = reinterpret_cast<xcb_ge_generic_event_t*>(ev);
+                if (xi_opcode_ < 0 || ge->extension != xi_opcode_) break;
+                auto* t = reinterpret_cast<xcb_input_touch_begin_event_t*>(ev);
+                const float nx = static_cast<float>(t->event_x) / 65536.0f / static_cast<float>(width_);
+                const float ny = static_cast<float>(t->event_y) / 65536.0f / static_cast<float>(height_);
+                if (ge->event_type == XCB_INPUT_TOUCH_BEGIN && !touch_down_) {
+                    touch_down_ = true;
+                    touch_id_ = t->detail;
+                    fw::push_mouse_move_absolute(nx, ny);
+                    fw::push_mouse_button(fw::kMouseLeft, true);
+                } else if (touch_down_ && t->detail == touch_id_) {
+                    fw::push_mouse_move_absolute(nx, ny);
+                    if (ge->event_type == XCB_INPUT_TOUCH_END) {
+                        fw::push_mouse_button(fw::kMouseLeft, false);
+                        touch_down_ = false;
+                    }
                 }
                 break;
             }

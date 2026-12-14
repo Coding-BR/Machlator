@@ -29,14 +29,14 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: linux/docker
-          tags: machlator-linux-cross:1
+          tags: machlator-linux-cross:3
           load: true
           cache-from: type=gha,scope=machlator-linux-cross
           cache-to: type=gha,mode=max,scope=machlator-linux-cross
 
       - name: Build and package
         run: |
-          docker run --rm -v "$PWD:/src" -w /src machlator-linux-cross:1 \
+          docker run --rm -v "$PWD:/src" -w /src machlator-linux-cross:3 \
             python3 linux/build_linux.py --package -j "$(nproc)"
           tar -tzvf linux/out/machlator-linux-arm64.tar.gz
 

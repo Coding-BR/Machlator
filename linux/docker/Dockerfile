@@ -28,3 +28,12 @@ RUN curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-18
       -DLIBCXXABI_ENABLE_SHARED=OFF -DLIBCXXABI_USE_LLVM_UNWINDER=ON -DLIBCXXABI_ENABLE_STATIC_UNWINDER=ON \
       -DLIBUNWIND_ENABLE_SHARED=OFF -DLIBUNWIND_INCLUDE_TESTS=OFF -DLIBCXXABI_INCLUDE_TESTS=OFF && \
     ninja -C /tmp/rt install && rm -rf /tmp/rt /tmp/llvm-project-18.1.8.src
+# XInput2 headers for touch (the library itself is opened at run time: linux/host/host_input.cpp).
+RUN apt-get update && apt-get install -y --no-install-recommends libxcb-xinput-dev:arm64 make && rm -rf /var/lib/apt/lists/*
+# FFmpeg 8 headers, matching libavformat62 / libavcodec62 (linux/host/android_media.cpp opens the libraries at run time).
+# Headers only: nothing of FFmpeg is linked or shipped.
+RUN curl -fsSL -o /tmp/ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz && \
+    echo '05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41  /tmp/ffmpeg.tar.xz' | sha256sum -c && \
+    tar -xJf /tmp/ffmpeg.tar.xz -C /tmp && cd /tmp/ffmpeg-8.0.1 && \
+    ./configure --prefix=/opt/ffmpeg8 --cc=clang --disable-x86asm --disable-programs --disable-doc --disable-everything && \
+    make install-headers && cd / && rm -rf /tmp/ffmpeg-8.0.1 /tmp/ffmpeg.tar.xz
