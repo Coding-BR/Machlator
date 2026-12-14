@@ -51,10 +51,14 @@ std::atomic<uint32_t> g_vis_pools_created{0};
 // A pass that begins queries without a reservation writes its slots "visible" once and reserves from then on.
 std::unordered_map<uint64_t, uint32_t> g_vis_pass_need;  // guarded by g_vis_mtx
 
-// Object destructor of the encoder that took its command buffer's query pool: runs when its last reference goes,
-// which the command buffer holds until the GPU completed it (or until it dies uncommitted), so the pool is idle.
-void vis_encoder_dtor(objc::ObjcObject* o) {
+void drop_postponed(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_rec_postponed.inl
+
+// Object destructor of an encoder that took its command buffer's query pool or has put draws off: runs when its last
+// reference goes, which the command buffer holds until the GPU completed it (or until it dies uncommitted), so the pool
+// is idle.
+void render_encoder_dtor(objc::ObjcObject* o) {
     auto* enc = static_cast<MlrMTLRenderCommandEncoder*>(o);
+    drop_postponed(enc);
     std::lock_guard lock(g_vis_mtx);
     if (enc->vis_pool && enc->vis_pool_owner) g_vis_pool_free.push_back(enc->vis_pool);
     enc->vis_pool = nullptr;
@@ -110,7 +114,7 @@ void vis_pool_begin_locked(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer*
         }
     }
     enc->vis_pool = p;  // vis_reset 0 until the range is reserved: no query begins
-    if (enc->vis_pool_owner) objc::set_object_dtor(enc, &vis_encoder_dtor);
+    if (enc->vis_pool_owner) objc::set_object_dtor(enc, &render_encoder_dtor);
     if (cb->vis_pool_next + reserve > kVisPoolQueries) {
         static std::atomic<uint32_t> s_warn{0};
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
@@ -1020,7 +1024,21 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         uint64_t h = 1469598103934665603ULL ^ (static_cast<uint64_t>(ext.width) << 32 | ext.height);
         for (VkImageView v : views) h = (h ^ reinterpret_cast<uint64_t>(v)) * 1099511628211ULL;
         enc->att_hash = h;
-        if (gfx_no_wait()) enc->pass_recurring = note_recurring_pass(h);  // "do not wait for pipeline compiles"
+        // "Do not wait for shader compiles": may draws be left out of this pass?
+        note_pass_thread();
+        enc->pass_w = ext.width;
+        enc->pass_h = ext.height;
+        if (gfx_no_wait() && dref.attachment != VK_ATTACHMENT_UNUSED && !enc->is_swapchain_pass) {
+            const VkAttachmentDescription& ds = ads[dref.attachment];
+            const VkAttachmentLoadOp depth_op = vk_format_has_depth(sig.ds) ? ds.loadOp : ds.stencilLoadOp;
+            const uint64_t screen = g_drawable_size.load(std::memory_order_relaxed);
+            enc->pass_redrawn = g_pass_history.redrawn(
+                g_present_count.load(std::memory_order_relaxed), h, reinterpret_cast<uint64_t>(dsv),
+                depth_op != VK_ATTACHMENT_LOAD_OP_LOAD,
+                view_shaped(ext.width, ext.height, static_cast<uint32_t>(screen >> 32), static_cast<uint32_t>(screen)));
+        }
+        // Diagnostics that look at what a draw reads from its encoder while the draw is recorded.
+        enc->draws_wait = enc->probe_pass != 0 || g_draw_bc_on || g_draw_bounds_check.load(std::memory_order_relaxed);
         bool any_clear = false;
         uint64_t loads = 0, clears_n = 0, stores = 0;
         for (const auto& ad : ads) {
@@ -1104,11 +1122,13 @@ void* cb_render_encoder(MlrMTLCommandBuffer* cb, objc::SEL, MlrMTLRenderPassDesc
 // Resolves the pipeline of `pso` for the encoder's pass (and, with g_static_depth_clamp, its depth clip mode) and binds
 // it now or leaves it pending for the next draw.
 void enc_bind_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso) {
-    t_gfx_pso_pending = false;
+    t_gfx_pending = {};
     VkPipeline target_pipe = resolve_pso_pipeline(enc, pso);
-    // "Do not wait for pipeline compiles": the pipeline is still being built; the encoder's draws ask again
-    // (draw_fallback_pipeline) and are skipped until it is there.
-    enc->pso_pending = target_pipe == VK_NULL_HANDLE && t_gfx_pso_pending;
+    // "Do not wait for shader compiles": the pipeline is still being built; the encoder's draws ask again
+    // (draw_fallback_pipeline) and are left out or put off until it is there.
+    enc->pso_pending = target_pipe == VK_NULL_HANDLE && t_gfx_pending.missing;
+    enc->pso_slot = enc->pso_pending ? t_gfx_pending.slot : nullptr;
+    enc->pso_why = static_cast<uint8_t>(t_gfx_pending.why);
     // Same pipeline: already bound in rec->cmd if this encoder owns it (or pending, see below), and re-bound by
     // apply_raster_state_locked when the encoder takes ownership back.
     if (target_pipe == enc->bound_pipeline && target_pipe != VK_NULL_HANDLE) return;
@@ -1552,6 +1572,10 @@ void bind_index_buffer_locked(MlrMTLRenderCommandEncoder* enc, VkBuffer buf, VkD
 }
 
 void resolve_draw_push_constants(MlrMTLRenderCommandEncoder* enc, PushConstantsData& pc) {
+    if (enc->draw_pc) {  // a put-off draw: its own (record_postponed)
+        pc = *enc->draw_pc;
+        return;
+    }
     if (enc->vs_args_dirty || enc->vs_args_bda == 0) {
         enc->vs_args_bda = alloc_stage_args(enc->rec, enc->cmd_buf, &enc->vs_args);
         // A failed ring allocation hands out the null buffer: the next draw tries again (as the compute path does).

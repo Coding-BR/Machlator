@@ -5,6 +5,8 @@
 #include "indexed_draw_split.hpp"
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
+#include "metal_runtime_particles.hpp"
+#include "metal_runtime_pso_wait.hpp"
 #include "open_cmdbufs.hpp"
 
 #include <algorithm>
@@ -34,6 +36,7 @@
 #include <vector>
 
 #include <climits>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -178,6 +181,9 @@ vk::VkContext* g_vk = nullptr;
 
 // Skinning, LRZ stencil and compute threadgroup statistics: metal_runtime_diag_draw_stats.inl
 #include "metal_runtime_diag_draw_stats.inl"
+
+// Draws put off to the end of their render pass: metal_runtime_rec_postponed.inl
+#include "metal_runtime_rec_postponed.inl"
 
 // Draws, end of encoding, the compute encoder and dispatches: metal_runtime_rec_draw_dispatch.inl
 #include "metal_runtime_rec_draw_dispatch.inl"
@@ -386,6 +392,7 @@ void shutdown_flush() {
     MLR_LOGI(kTag, "Shutdown requested: saving the pipeline cache and flushing the log");
     pso_pool_stop();  // no pool thread may be inside the driver once the device goes
     bg_stop();        // nor a background pipeline compile (metal_runtime_pso_gpl.inl)
+    particles::stop();
     save_pipeline_cache_now(/*force=*/true, /*wait=*/true);
     flush_log();
     const int fd = get_log_file_fd();
@@ -410,16 +417,18 @@ void get_pipeline_hud_stats(PipelineHudStats& out) {
     constexpr auto r = std::memory_order_relaxed;
     out.building_gfx = std::max(0, g_hud_building_gfx.load(r));
     out.building_cs = std::max(0, g_hud_building_cs.load(r));
-    out.queue_urgent = g_hud_q_urgent.load(r);
-    out.queue_background = g_hud_q_background.load(r) + g_hud_q_pool.load(r);
+    const auto& pool = g_pso_pool.stats;
+    const uint32_t pool_wanted = pool.wanted.load(r), pool_queued = pool.queued.load(r);
+    out.queue_urgent = pool_wanted;
+    out.queue_background = g_hud_q_background.load(r) + (pool_queued > pool_wanted ? pool_queued - pool_wanted : 0);
     out.done_cached = g_hud_done_cached.load(r);
     out.done_compiled = g_hud_done_compiled.load(r);
     uint64_t hits = 0, stores = 0;
     get_shader_disk_cache_stats(hits, stores);
     out.translated = stores;
-    out.waits = g_pso_pool_waits.load(r) + g_cs_dispatch_compiles.load(r);
-    out.wait_ns = g_pso_pool_wait_ns.load(r) + g_cs_dispatch_compile_ns.load(r);
-    out.skips = g_cs_async_skips.load(r);
+    out.waits = pool.waits.load(r) + g_cs_dispatch_compiles.load(r);
+    out.wait_ns = pool.wait_ns.load(r) + g_cs_dispatch_compile_ns.load(r);
+    out.skips = g_gfx_skipped_draws.load(r);
     // The name slot the writer flipped to last; a copy torn by a writer in the same instant is retried once.
     for (int attempt = 0; attempt < 2; ++attempt) {
         const uint64_t gen = g_hud_last_gen.load(std::memory_order_acquire);
@@ -635,24 +644,11 @@ void set_hdr_output(bool allowed, float sdr_white_nits, float max_nits) {
 
 bool hdr_output_on() { return g_vk && g_vk->hdr_output_active(); }
 
-void set_async_compute(bool on) {
-    if (g_async_compute.exchange(on, std::memory_order_relaxed) != on) {
-        // Since 0.1.87 the switch skips dispatches only together with the marker machlator_compute_skip (A/B): a
-        // skipped dispatch loses output the game may write only once (compute_variant, metal_runtime_pso_library.inl).
-        MLR_LOGI(kTag, "Compute pipelines: %s", !on ? "compiled at their first dispatch on the game's thread"
-                 : g_debug_opts.compute_skip ? "not waited for (compiled in the background, their dispatches skipped "
-                                               "until ready; A/B marker machlator_compute_skip)"
-                                             : "every dispatch waits for its pipeline (\"do not wait\" skips dispatches "
-                                               "only with the marker machlator_compute_skip)");
-    }
-}
-
 void set_render_pipelines_no_wait(bool on) {
     const bool was = g_gfx_no_wait.exchange(on, std::memory_order_relaxed);
     if (was != on || on) {
-        MLR_LOGI(kTag, "Render pipelines: %s", on ? "compiled in the background, draws of recurring scene passes are "
-                 "skipped until their pipeline is ready (launcher switch \"Do not wait for pipeline compiles\")"
-                                                  : "every draw waits for its pipeline (default)");
+        MLR_LOGI(kTag, "Render pipelines: %s", on ? "built in the background; a draw of a scene pass is left out until its "
+                 "pipeline is ready, the others are put off to the end of their pass" : "every draw waits for its pipeline");
     }
 }
 
@@ -682,7 +678,33 @@ void set_game_fg(uint32_t engine) {
 }
 
 
-PipelineWarmupResult warm_up_pipelines() { return warm_up_pipelines_impl(); }
+PipelineWarmupResult build_before_start(const std::vector<std::string>& shader_files, StartupBuild how, bool game_follows) {
+    if (game_follows) {  // the switches are set before there is a log
+        static constexpr const char* kHow[]{"only what it would stand still for", "that and the effects",
+                                            "that and the effects, the rest while the game runs", "all"};
+        MLR_LOGI(kTag, "Render pipelines: %s | built before the start: %s", gfx_no_wait()
+                 ? "built in the background while the game runs" : "the game waits for each (background compiling is switched off)",
+                 kHow[static_cast<size_t>(how)]);
+    }
+    if (!shader_files.empty()) particles::open();
+    return warm_up_pipelines_impl(shader_files, how, game_follows);
+}
+bool skip_startup_compiling() {
+    int stage = 0;
+    uint32_t done = 0, total = 0;
+    get_startup_progress(stage, done, total);
+    const bool shaders = stage == static_cast<int>(StartupStage::WarmupShaders);
+    if (!shaders && stage != static_cast<int>(StartupStage::WarmupPipelines)) return false;
+    if (g_skip_compiling.exchange(true)) return false;
+    MLR_LOGI(kTag, "Compiling before the start skipped by the player at %u of %u %s: what is in work is finished first", done, total,
+             shaders ? "shaders" : "pipelines");
+    return true;
+}
+
+uint32_t pipelines_holding_frame() {
+    return g_pso_pool.stats.waiting.load(std::memory_order_relaxed) +
+           static_cast<uint32_t>(std::max(0, g_cs_game_waits.load(std::memory_order_relaxed)));
+}
 
 void start_shader_pretranslation(std::vector<std::string> files) {
     if (files.empty()) return;
@@ -695,8 +717,8 @@ void start_shader_pretranslation(std::vector<std::string> files) {
     }
     std::thread([files = std::move(files)] {
         pthread_setname_np(pthread_self(), "mlr-pretrans");
-        // Lowest priority (the game's own threads and the pipeline compiles always go first), on the middle cores.
-        darwin::apply_compile_thread_policy("mlr-pretrans", 19);
+        // Lowest priority, on the slowest cores: the game's own threads and the pipeline compiles always go first.
+        darwin::apply_compile_thread_policy(CompileCores::kSlow, "mlr-pretrans", 19);
         uint64_t hits0 = 0, stores0 = 0;
         get_shader_disk_cache_stats(hits0, stores0);
         MLR_LOGI(kTag, "Shader pre-translation: started on %zu file(s) in the background", files.size());
@@ -747,6 +769,9 @@ void get_startup_progress(int& stage, uint32_t& done, uint32_t& total) {
 
 // MTLArgumentEncoder (argument buffers filled by the CPU): metal_runtime_arg_encoder.inl
 #include "metal_runtime_arg_encoder.inl"
+
+// Asynchronous compiles, argument descriptors, counters, CALayer properties: metal_runtime_device_extra.inl
+#include "metal_runtime_device_extra.inl"
 
 // MetalFX classes, storage self-test, pipeline cache per driver: metal_runtime_setup_support.inl
 #include "metal_runtime_setup_support.inl"

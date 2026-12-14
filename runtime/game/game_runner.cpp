@@ -63,6 +63,7 @@
 #include "../frameworks/frameworks_ext.hpp"
 #include "../frameworks/host_net.hpp"
 #include "../graphics/metal/metal_api.hpp"
+#include "../graphics/metal/metal_runtime_particles.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
 #include "../graphics/vulkan/gpu_turbo.hpp"
@@ -1695,10 +1696,8 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     mdo.texture_pool = m.texture_pool;
     mdo.linear_alias = m.linear_alias;
     mdo.shader_modules_on_disk = m.shader_modules_on_disk;
-    mdo.async_render_pso = m.async_render_pso;
     mdo.pipeline_library = m.pipeline_library;
     mdo.compute_precompile = m.compute_precompile;
-    mdo.compute_skip = m.compute_skip;
     mdo.function_constants = m.function_constants;
     mdo.alpha_to_coverage = m.alpha_to_coverage;
     mdo.depth_only_no_fs = m.depth_only_no_fs;
@@ -2008,17 +2007,16 @@ void disable_heap_pointer_tags() {
 
 // Pipelines recorded by earlier runs go into the VkPipelineCache before the game starts: the game's own
 // vkCreate*Pipelines calls then hit the cache instead of stalling its render thread. Returns true when the run ends
-// here (the launcher's "compile PSO" run).
-bool warm_up_pso_library(const RunnerConfig& cfg) {
-    if (!cfg.pso_warmup && !cfg.pso_warmup_only) {
-        MLR_LOGI(kTag, "PSO warm-up off (launcher): missing pipelines compile when the game first uses them");
-    }
+// here (the launcher's "compile PSO" run). `shader_libraries`: the game's .metallib files that lie in its bundle.
+bool warm_up_pso_library(const RunnerConfig& cfg, const std::vector<std::string>& shader_libraries) {
     // The fault handlers go in before the warm-up: a driver whose shader compiler faults on a recorded pipeline
     // (Qualcomm's libllvm-qgl.so did, 0.1.106) otherwise dies without the "pipelines in flight" report and the
     // SPIR-V dump that name the pipeline. The launcher's test timer is armed later, where the game starts.
     install_crash_handlers(0);
+    using gfx::metal::StartupBuild;
+    const auto how = cfg.pso_warmup_only ? StartupBuild::kAll : static_cast<StartupBuild>(std::clamp(cfg.startup_build, 0, 3));
     const gfx::metal::PipelineWarmupResult warm =
-        (cfg.pso_warmup || cfg.pso_warmup_only) ? gfx::metal::warm_up_pipelines() : gfx::metal::PipelineWarmupResult{};
+        gfx::metal::build_before_start(shader_libraries, how, /*game_follows=*/!cfg.pso_warmup_only);
     if (!cfg.pso_warmup_only) return false;
     MLR_LOGI(kTag, "PSO warm-up only: %u recorded, %u built now, %u failed, %u skipped (%.1f s). Game not started.",
              warm.recorded, warm.built, warm.failed, warm.skipped, warm.seconds);
@@ -2510,7 +2508,7 @@ int run_game(const RunnerConfig& cfg) {
     // HTTP, certificate checks and the keychain on the host's network (frameworks_net.inl): last, so they replace the
     // offline fallbacks of the same names above.
     frameworks::register_host_net_shims(resolver);
-    if (warm_up_pso_library(cfg)) return 0;
+    if (warm_up_pso_library(cfg, engine ? engine->shader_libraries(paths.bundle_dir) : std::vector<std::string>{})) return 0;
     if (!markers.no_shader_pretranslate) {
         // After the warm-up (which needs the cores) and in parallel with the game's start: every shader of the shader
         // caches the profile names goes into the SPIR-V cache, once per cache variant.

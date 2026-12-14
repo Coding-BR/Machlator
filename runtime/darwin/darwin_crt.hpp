@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 #include "../loader/dyld_compat.hpp"
@@ -13,6 +14,10 @@ void register_darwin_symbols(
     loader::SymbolResolver& resolver,
     loader::DyldRuntime* dyld,
     const std::string& executable_path);
+
+// Darwin's <ctype.h> classification bits (_CTYPE_A, _CTYPE_D, ...) of the characters 0..255: __DefaultRuneLocale's
+// table, which libc++'s ctype<char> uses too.
+const uint32_t* darwin_rune_types();
 
 // The game's exit(): what it registered with atexit / __cxa_atexit is kept here, apart from the host C library's list,
 // because the process also holds this runtime, the app and the Vulkan driver, whose threads go on running. The host's

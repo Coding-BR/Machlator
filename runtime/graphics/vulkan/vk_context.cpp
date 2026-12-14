@@ -421,6 +421,14 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR exec_feat{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     void** query_tail = &vk13.pNext;
+    // VK_EXT_texel_buffer_alignment: views of texel buffers at any element (Vulkan 1.3 took over its properties only).
+    const bool tba_ext = avail_set.count(VK_EXT_TEXEL_BUFFER_ALIGNMENT_EXTENSION_NAME) != 0;
+    VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT tba_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT};
+    if (tba_ext) {
+        *query_tail = &tba_feat;
+        query_tail = &tba_feat.pNext;
+    }
     if (exec_ext) {
         *query_tail = &exec_feat;
         query_tail = &exec_feat.pNext;
@@ -694,6 +702,17 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
                           vk12.shaderUniformTexelBufferArrayNonUniformIndexing == VK_TRUE;
     min_texel_buffer_align_ = props.limits.minTexelBufferOffsetAlignment;
     max_texel_buffer_elems_ = props.limits.maxTexelBufferElements;
+    // The same table for writes (storage texel buffers without a format in the shader; which formats the device takes is
+    // checked where the table is made, metal_runtime_core_bindless.inl).
+    en12.descriptorBindingStorageTexelBufferUpdateAfterBind = vk12.descriptorBindingStorageTexelBufferUpdateAfterBind;
+    en12.shaderStorageTexelBufferArrayDynamicIndexing = vk12.shaderStorageTexelBufferArrayDynamicIndexing;
+    en12.shaderStorageTexelBufferArrayNonUniformIndexing = vk12.shaderStorageTexelBufferArrayNonUniformIndexing;
+    storage_texel_buffers_ = texel_buffer_views_ &&
+                             vk12.descriptorBindingStorageTexelBufferUpdateAfterBind == VK_TRUE &&
+                             vk12.shaderStorageTexelBufferArrayDynamicIndexing == VK_TRUE &&
+                             vk12.shaderStorageTexelBufferArrayNonUniformIndexing == VK_TRUE &&
+                             feat2.features.shaderStorageImageReadWithoutFormat == VK_TRUE &&
+                             feat2.features.shaderStorageImageWriteWithoutFormat == VK_TRUE;
     MLR_LOGI(kTag, "Texel buffers: updateAfterBind=%u dynamicIndexing=%u nonUniformIndexing=%u "
              "minTexelBufferOffsetAlignment=%llu maxTexelBufferElements=%u -> native texture-buffer reads %s",
              vk12.descriptorBindingUniformTexelBufferUpdateAfterBind,
@@ -710,6 +729,24 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              vk12.shaderOutputLayer, vk12.shaderOutputViewportIndex, props.limits.maxFramebufferLayers);
 
     VkPhysicalDeviceVulkan13Features en13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    // A texel-buffer view may start at any element where the device allows it (Turnip, PanVK), instead of only at
+    // multiples of minTexelBufferOffsetAlignment.
+    VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT en_tba{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT};
+    const bool tba_on = tba_ext && tba_feat.texelBufferAlignment && props.apiVersion >= VK_API_VERSION_1_3;
+    if (tba_on) {
+        VkPhysicalDeviceVulkan13Properties tp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+        VkPhysicalDeviceProperties2 tp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        tp2.pNext = &tp;
+        vkGetPhysicalDeviceProperties2(physical_device_, &tp2);
+        min_texel_buffer_align_ =
+            std::max(tp.uniformTexelBufferOffsetAlignmentBytes, tp.storageTexelBufferOffsetAlignmentBytes);
+        texel_buffer_align_single_ =
+            tp.uniformTexelBufferOffsetSingleTexelAlignment && tp.storageTexelBufferOffsetSingleTexelAlignment;
+    }
+    MLR_LOGI(kTag, "Texel buffers: storage table %s, views start at multiples of %llu bytes%s",
+             storage_texel_buffers_ ? "possible" : "not possible", static_cast<unsigned long long>(min_texel_buffer_align_),
+             texel_buffer_align_single_ ? " or of their element" : "");
     en13.dynamicRendering = vk13.dynamicRendering;
     en13.synchronization2 = vk13.synchronization2;
     en13.subgroupSizeControl = wave64_pinned_stages_ ? VK_TRUE : VK_FALSE;  // wave size pin (see above)
@@ -733,6 +770,12 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     en12.pNext = &en13;
     VkPhysicalDeviceFaultFeaturesEXT en_fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
     void** enable_tail = &en13.pNext;
+    if (tba_on) {
+        en_tba.texelBufferAlignment = VK_TRUE;
+        *enable_tail = &en_tba;
+        enable_tail = &en_tba.pNext;
+        dev_exts.push_back(VK_EXT_TEXEL_BUFFER_ALIGNMENT_EXTENSION_NAME);
+    }
     if (fault_ext && fault_feat.deviceFault) {
         en_fault.deviceFault = VK_TRUE;
         en_fault.deviceFaultVendorBinary = VK_FALSE;

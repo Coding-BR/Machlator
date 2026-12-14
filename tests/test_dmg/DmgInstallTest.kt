@@ -37,6 +37,7 @@ fun main(args: Array<String>) {
     first.allowUnverifiedApfsConsuming = true
     val found = first.bundlesIn(image)
     println("image holds: ${found.joinToString { "${it.name} (${it.files} files, ${it.bytes / (1024 * 1024)} MiB)" }}")
+    check("the game is not taken for an Intel one", found.single().foreignCpu == null, "${found.single().foreignCpu}")
     val plan = first.plan(image, found.single().volumePath, destParent, keepImage = false)
     println("plan: ${plan.files.size} files (${plan.files.count { it.packed }} packed), ${plan.pieces.size} pieces, " +
         "${plan.folders.size} folders, ${plan.links.size} links to be made as copies, ${plan.skippedLinks} links left out, " +

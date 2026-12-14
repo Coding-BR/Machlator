@@ -30,10 +30,8 @@ struct MarkerSettings {
     bool texture_pool = true;      // machlator_no_texture_pool = false: one allocation per texture (P10)
     bool linear_alias = true;      // machlator_no_linear_alias = false: textures over a buffer get their own image
     bool shader_modules_on_disk = true;  // machlator_keep_shader_modules = false: every function keeps its VkShaderModule
-    bool async_render_pso = false;  // machlator_async_pso_compile = true: render PSOs compiled by the pool (experiment)
     bool pipeline_library = true;   // machlator_no_pipeline_library = false: no pipeline-library fast link (0.1.270)
     bool compute_precompile = true; // machlator_no_compute_precompile = false: compute pipelines only at first dispatch
-    bool compute_skip = false;      // machlator_compute_skip = true: A/B, dispatches skipped while their pipeline compiles
     bool function_constants = true; // machlator_no_function_constants = false: A/B, MTLFunctionConstantValues dropped
     bool alpha_to_coverage = true;  // machlator_no_alpha_to_coverage = false: A/B, alphaToCoverageEnabled ignored (pre-0.1.93)
     bool depth_only_no_fs = true;   // machlator_keep_depth_fs = false: A/B, depth-only pipelines keep their fragment stage

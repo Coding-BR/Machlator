@@ -4,19 +4,37 @@ import java.io.File
 import java.io.InputStream
 
 /**
- * Whether a game can use MetalFX, read from its files before it starts (user, 2026-12-09: the upscaler choice and the
- * FSR 3.1 frame generation are shown only for games that have it). A game that uses MetalFX names its classes: the
- * class references of its Objective-C data, or the strings it passes to NSClassFromString when it loads the framework
- * itself. Both put the class names into the Mach-O file as text, so the files are searched for them:
- *   MTLFXTemporalScaler / MTLFXSpatialScaler  -> the game has a MetalFX upscaler setting;
+ * Whether a game uses MetalFX: what its files say before it starts, and whether it has really run the upscaler.
+ *
+ * A game that uses MetalFX names its classes: the class references of its Objective-C data, or the strings it passes to
+ * NSClassFromString when it loads the framework itself. Both put the class names into the Mach-O file as text, so the
+ * files are searched for them:
+ *   MTLFXTemporalScaler / MTLFXSpatialScaler  -> the game may have a MetalFX upscaler setting;
  *   MTLFXFrameInterpolator                    -> it has MetalFX frame generation.
+ * The names alone do not say that the game uses the upscaler: an engine carries its MetalFX code into games that never
+ * call it (Unreal Engine; seen 2026-12-14 in a game that offered FSR 3.1 and SGSR 2 which could do nothing). So the
+ * choice of the upscaler's implementation and FSR 3.1 frame generation, which lives off its motion vectors, are offered
+ * only for a game that has run it once ([hasRun], written by the game screen at the first pass it sees).
+ *
  * Files: the bundle's Contents/MacOS executables and the Mach-O libraries under Contents/Frameworks and
  * Contents/PlugIns (Unreal and Unity games keep their renderer in a library). Android-free (a PC test can run it).
  * The answer is kept per game with the sizes and dates of the files it read, so a game is searched once per change.
  */
 object MetalFxProbe {
-    class Support(val upscaler: Boolean, val frameInterpolation: Boolean) {
-        val any: Boolean get() = upscaler || frameInterpolation
+    /** [upscalerNamed]: the files name a MetalFX upscaler; [frameInterpolation]: the files name its frame generation. */
+    class Support(val upscalerNamed: Boolean, val frameInterpolation: Boolean)
+
+    private const val RAN_FILE = "metalfx_ran.txt"
+
+    /** The game has run a MetalFX temporal upscaler, in this run or an earlier one. [dataDir] = the game's data folder. */
+    fun hasRun(dataDir: File): Boolean = File(dataDir, RAN_FILE).isFile
+
+    /** Keeps for later starts that the game ran it. */
+    fun noteRun(dataDir: File) {
+        runCatching {
+            dataDir.mkdirs()
+            File(dataDir, RAN_FILE).writeText("The game ran a MetalFX temporal upscaler.\n")
+        }
     }
 
     private val UPSCALER = listOf("MTLFXTemporalScaler".toByteArray(), "MTLFXSpatialScaler".toByteArray())

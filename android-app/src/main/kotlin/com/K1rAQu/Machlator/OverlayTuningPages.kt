@@ -68,7 +68,7 @@ internal object PicturePage {
         }
     }
 
-    /** The upscaler select (user, 2026-12-10): MetalFX's implementation where the game has it, else FSR 1 / SGSR 1. */
+    /** The upscaler select (user, 2026-12-10): MetalFX's implementation where the game runs it, else FSR 1 / SGSR 1. */
     private fun upscaler(h: OverlayHost, item: OverlayItem) {
         if (OverlayModel.spatialUpscalers(h.facts)) spatial(h) else metalFx(h, item)
     }
@@ -80,10 +80,11 @@ internal object PicturePage {
         val st = IntArray(9)  // nativeGetMtlfxState: [0] active, [1] implementation, [2..5] sizes, [6..8] FSR 4
         // FSR 4 and its speed test are Debug-only (0.2.26).
         val debug = live.debugMode
-        val labels = if (debug) LiveSettings.MTLFX_LABELS else LiveSettings.MTLFX_PLAIN_LABELS
+        val choices = MtlfxUpscaler.choices(debug)
+        fun chosen() = choices.indexOf(live.upscalerInUse()).coerceAtLeast(0)
         lateinit var row: OverlayRow
         fun fsr4Note(active: Boolean): String {
-            if (!active || live.upscalerInUse() != LiveSettings.MTLFX_FSR4) return ""
+            if (!active || live.upscalerInUse() != MtlfxUpscaler.FSR4) return ""
             val us = st[7]
             val path = when (st[8] and 15) {
                 1 -> "dot"
@@ -101,10 +102,9 @@ internal object PicturePage {
             MachlatorJni.nativeGetMtlfxState(st)
             val active = st[0] != 0
             val impl = st[1]
-            val all = LiveSettings.MTLFX_LABELS
             val inUse = live.upscalerInUse()
-            val implName = all.getOrElse(impl) { all[0] }
-            val wanted = all.getOrElse(inUse) { all[0] }
+            val implName = MtlfxUpscaler.label(impl)
+            val wanted = MtlfxUpscaler.label(inUse)
             val sizes = "${st[2]}×${st[3]} → ${st[4]}×${st[5]}"
             val text = when {
                 !active -> tr("Works when MetalFX is the upscaler chosen in the game's graphics menu; not in use now.",
@@ -121,11 +121,11 @@ internal object PicturePage {
                 else -> Ui.MUTED
             })
         }
-        val select = h.selectRow(tr("Upscaler", "Апскейлер", "Апскейлер"), "", labels, live.upscalerInUse().coerceAtMost(labels.size - 1),
-            enabled = { i -> i != LiveSettings.MTLFX_FSR4 || Components.fsr4Available(h.activity, live) },
+        val select = h.selectRow(tr("Upscaler", "Апскейлер", "Апскейлер"), "", choices.map { MtlfxUpscaler.label(it) }, chosen(),
+            enabled = { i -> choices[i] != MtlfxUpscaler.FSR4 || Components.fsr4Available(h.activity, live) },
             onDisabled = { h.toast(LiveSettings.FSR4_NEEDS_PACKAGE, long = true) }) { i ->
-            live.mtlfxUpscaler = i
-            MachlatorJni.nativeSetMtlfxUpscaler(i)
+            live.mtlfxUpscaler = choices[i]
+            MachlatorJni.nativeSetMtlfxUpscaler(choices[i])
             h.save()
             refresh()
         }
@@ -139,14 +139,14 @@ internal object PicturePage {
                 h.save()
                 MachlatorJni.nativeSetFsr4(Components.fsr4Package(h.activity).takeIf { it.isFile }?.absolutePath ?: "", on)
                 // FSR 4 may have become possible (or not): the options are drawn again.
-                select.set(live.upscalerInUse())
+                select.set(chosen())
             }
         }
         h.ticks += { refresh() }
     }
 
     /**
-     * A game without a MetalFX upscaler: the present-time AMD FSR 1 or Qualcomm SGSR 1, real spatial upscalers in the
+     * A game that does not run a MetalFX upscaler: the present-time AMD FSR 1 or Qualcomm SGSR 1, real spatial upscalers in the
      * runtime (metal_runtime_present.inl). The surface then gets the screen's own size and the frame (the render size)
      * is enlarged into it; with "off" the phone stretches it as before.
      */
@@ -170,6 +170,13 @@ internal object PicturePage {
         val enlarges = ow > gw && oh > gh
         lateinit var sharp: OverlayRow
         lateinit var row: OverlayRow
+        // The game's files have a MetalFX upscaler, but it has never run: where the other choices are.
+        val later = if (!f.mfxNamed) "" else "\n" + tr("FSR 3.1 and SGSR 2 come here once the game runs MetalFX: turn it on in " +
+            "its graphics settings if it has it.",
+            "FSR 3.1 и SGSR 2 появятся здесь, когда игра запустит MetalFX: включите его в её настройках графики, если он " +
+                "там есть.",
+            "FSR 3.1 і SGSR 2 з'являться тут, коли гра запустить MetalFX: увімкніть його в її налаштуваннях графіки, якщо " +
+                "він там є.")
         fun paint() {
             val on = live.spatialUpscaler != LiveSettings.SPATIAL_OFF
             sharp.shown = on && enlarges
@@ -191,7 +198,7 @@ internal object PicturePage {
                 else -> tr("${gw}×$gh → ${ow}×$oh in one pass, made for phone GPUs.",
                     "${gw}×$gh → ${ow}×$oh за один проход, сделан для GPU телефонов.",
                     "${gw}×$gh → ${ow}×$oh за один прохід, зроблений для GPU телефонів.")
-            })
+            } + later)
         }
         row = h.selectRow(tr("Upscaler", "Апскейлер", "Апскейлер"), "", LiveSettings.SPATIAL_LABELS, live.spatialUpscaler,
             enabled = { i -> i == LiveSettings.SPATIAL_OFF || (enlarges && !f.warmupRun) },
@@ -211,7 +218,7 @@ internal object PicturePage {
     }
 
     /**
-     * Frame generation (user, 2026-12-10): one select, off / LSFG / FSR 3.1. FSR 3.1 only for a game with a MetalFX
+     * Frame generation (user, 2026-12-10): one select, off / LSFG / FSR 3.1. FSR 3.1 only for a game that runs a MetalFX
      * upscaler (it needs its motion vectors) and without a multiplier (it makes one frame per game frame); LSFG greyed
      * out without a Lossless.dll, its multiplier and settings shown only while it is chosen.
      */
@@ -444,14 +451,6 @@ internal object PerformancePage {
             live.lowLatency) { on ->
             live.lowLatency = on
             MachlatorJni.nativeSetLowLatency(on)
-            h.save()
-        }
-        h.switchRow(tr("Do not wait for shader compiles", "Не ждать сборки шейдеров", "Не чекати збирання шейдерів"),
-            tr("No stutter on a new effect; it appears a moment late instead.", "Без рывка на новом эффекте; он появляется чуть позже.",
-                "Без ривка на новому ефекті; він з'являється трохи пізніше."),
-            live.asyncCompute) { on ->
-            live.asyncCompute = on
-            MachlatorJni.nativeSetAsyncCompute(on)
             h.save()
         }
         h.switchRow(tr("Unlock the refresh-rate cap", "Снять лок частоты экрана", "Зняти лок частоти екрана"),

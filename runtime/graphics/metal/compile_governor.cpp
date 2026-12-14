@@ -53,6 +53,10 @@ float g_seen_headroom = NAN;  // g_mtx
 int g_max_level = 0;          // g_mtx
 uint32_t g_changes = 0;       // g_mtx
 std::atomic<int> g_level_pub{0};
+// Work done since the last rest. A job the caches answer takes well under a millisecond and heats nothing: up to 0.3.80
+// each of them was followed by the full rest, and 90 of them before a start of Saleblazers took 45 s on a warm phone.
+constexpr int64_t kRestAfterNs = 10'000'000;
+int64_t g_unrested_ns = 0;  // g_mtx
 std::atomic<uint64_t> g_jobs{0}, g_wait_ns{0}, g_rest_ns{0};
 
 int64_t now_ns() {
@@ -162,8 +166,13 @@ Slot::~Slot() {
     int rest = 0;
     {
         std::lock_guard lk(g_mtx);
-        evaluate_locked(now_ns());
-        rest = table().rest_ms[g_level];
+        const int64_t now = now_ns();
+        evaluate_locked(now);
+        g_unrested_ns += now - t0_;
+        if (g_unrested_ns >= kRestAfterNs) {
+            g_unrested_ns = 0;
+            rest = table().rest_ms[g_level];
+        }
     }
     if (rest > 0) {
         // The slot is held while resting: that is the pause between batches.

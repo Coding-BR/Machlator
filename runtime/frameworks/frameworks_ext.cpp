@@ -89,15 +89,52 @@ uint8_t g_cg_colorspace_srgb[32] = {};
 uint8_t g_cg_colorspace_linear[32] = {};
 uint8_t g_cg_colorspace_hlg[32] = {};
 uint8_t g_cg_colorspace_other[32] = {};
+// A named colour space of another kind: an object of its own per name, so CGColorSpaceGetName can say which it is.
+struct NamedColorSpaces {
+    std::mutex mtx;
+    std::unordered_map<std::string, uint8_t*> by_name;
+    std::unordered_map<const void*, void*> names;  // every colour space made by name -> the constant of its name
+};
+NamedColorSpaces& named_color_spaces() {
+    static NamedColorSpaces s;
+    return s;
+}
+void* other_colorspace(const std::string& name) {
+    if (name.empty()) return g_cg_colorspace_other;
+    NamedColorSpaces& n = named_color_spaces();
+    std::lock_guard lock(n.mtx);
+    uint8_t*& cs = n.by_name[name];
+    if (!cs) cs = new uint8_t[32]{};
+    return cs;
+}
+bool is_other_colorspace(const void* cs) {
+    NamedColorSpaces& n = named_color_spaces();
+    std::lock_guard lock(n.mtx);
+    return cs == g_cg_colorspace_other ||
+           std::any_of(n.by_name.begin(), n.by_name.end(), [cs](const auto& e) { return e.second == cs; });
+}
+// CGColorSpaceGetName: the name it was last made by (a string constant, not the caller's to release); nil for the
+// device colour spaces, as on macOS.
+void* cg_colorspace_get_name(const void* cs) {
+    NamedColorSpaces& n = named_color_spaces();
+    std::lock_guard lock(n.mtx);
+    const auto it = n.names.find(cs);
+    return it != n.names.end() ? it->second : nullptr;
+}
 
 void* cg_colorspace_create_with_name(void* name) {
-    if (name == g_cg_colorspace_pq) return g_cg_colorspace_pq;  // the value of our _kCGColorSpaceITUR_2100_PQ
     std::string text = name ? cf_string_utf8(name) : std::string();
-    void* cs = g_cg_colorspace_other;
+    void* cs = nullptr;
     if (text.find("_PQ") != std::string::npos) cs = g_cg_colorspace_pq;
     else if (text.find("_HLG") != std::string::npos) cs = g_cg_colorspace_hlg;
     else if (text.find("ExtendedLinear") != std::string::npos) cs = g_cg_colorspace_linear;
     else if (text == "kCGColorSpaceSRGB" || text == "kCGColorSpaceExtendedSRGB") cs = g_cg_colorspace_srgb;
+    else cs = other_colorspace(text);
+    if (!text.empty()) {
+        NamedColorSpaces& n = named_color_spaces();
+        std::lock_guard lock(n.mtx);
+        n.names[cs] = framework_string_constant(text.c_str());
+    }
     static std::atomic<uint32_t> s_logs{0};
     if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
         MLR_LOGI(kTag, "CGColorSpaceCreateWithName(%s) -> %s", text.empty() ? "?" : text.c_str(),
@@ -625,7 +662,7 @@ CgTransfer cg_colorspace_transfer(const void* cs) {
     if (cs == g_cg_colorspace_hlg) return CgTransfer::Hlg;
     if (cs == g_cg_colorspace_linear) return CgTransfer::ExtendedLinear;
     if (cs == g_cg_colorspace_srgb) return CgTransfer::Srgb;
-    if (cs == g_cg_colorspace_other) return CgTransfer::Other;
+    if (is_other_colorspace(cs)) return CgTransfer::Other;
     return CgTransfer::Unknown;
 }
 
@@ -774,6 +811,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
              "_NSApplicationDidChangeScreenParametersNotification", "_NSApplicationDidResignActiveNotification",
              "_NSFontAttributeName", "_NSForegroundColorAttributeName", "_NSImageHintInterpolation",
              "_NSWindowDidBecomeKeyNotification", "_NSWindowDidResignKeyNotification",
+             "_NSWindowDidBecomeMainNotification", "_NSWindowDidResignMainNotification",
              "_NSWindowDidResizeNotification", "_NSWindowWillCloseNotification", "_NSWindowWillExitFullScreenNotification",
              // Until 0.1.65 these were registered by the UE4 module as new strings unrelated to the notifications the
              // runtime posts: UE5 never saw its window enter fullscreen or resize (Palworld rendered its scene 8x8).
@@ -794,9 +832,16 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         resolver.register_host_library_symbol("CoreGraphics", name, reinterpret_cast<void*>(ptr));
     };
     static void* g_cg_color_black_ptr = g_cg_color_black;
-    static void* g_cg_colorspace_pq_ptr = g_cg_colorspace_pq;
     reg_cg("_kCGColorBlack", &g_cg_color_black_ptr);
-    reg_cg("_kCGColorSpaceITUR_2100_PQ", &g_cg_colorspace_pq_ptr);
+    // The names CGColorSpaceCreateWithName takes: strings, as on macOS (_kCGColorSpaceITUR_2100_PQ held the colour space
+    // itself until 0.3.81). Names registered elsewhere (sRGB, Display P3) keep their text too.
+    for (const char* s : {"_kCGColorSpaceITUR_2100_PQ", "_kCGColorSpaceITUR_2100_HLG", "_kCGColorSpaceAdobeRGB1998",
+                          "_kCGColorSpaceDCIP3", "_kCGColorSpaceExtendedLinearDisplayP3",
+                          "_kCGColorSpaceExtendedLinearITUR_2020"}) {
+        reg_cg(s, new void*(framework_string_constant(s + 1)));
+    }
+    reg_cg("_CGColorSpaceGetName", &cg_colorspace_get_name);
+    reg_cg("_CGColorSpaceCopyName", &cg_colorspace_get_name);
     reg_cg("_kCGDisplayShowDuplicateLowResolutionModes", new void*(make_cf_const("kCGDisplayShowDuplicateLowResolutionModes")));
     reg_cg("_CGColorGetConstantColor", +[](void*) -> void* { return g_cg_color_black; });
     reg_cg("_CGColorSpaceCreateWithName", &cg_colorspace_create_with_name);
@@ -979,9 +1024,17 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     resolver.register_host_symbol("_DNSServiceRefDeallocate", reinterpret_cast<void*>(+[](void*) {}));
 
     // QuartzCore & Metal constants
-    static uint64_t g_ca_const = 0;
-    resolver.register_host_library_symbol("QuartzCore", "_kCAFilterLinear", &g_ca_const);
-    resolver.register_host_library_symbol("QuartzCore", "_kCAGravityResizeAspect", &g_ca_const);
+    // Strings with the text macOS gives them ("linear", "resizeAspect").
+    const std::pair<const char*, const char*> ca_names[] = {
+        {"_kCAFilterLinear", "linear"}, {"_kCAFilterNearest", "nearest"}, {"_kCAFilterTrilinear", "trilinear"},
+        {"_kCAGravityCenter", "center"}, {"_kCAGravityTop", "top"}, {"_kCAGravityBottom", "bottom"},
+        {"_kCAGravityLeft", "left"}, {"_kCAGravityRight", "right"}, {"_kCAGravityTopLeft", "topLeft"},
+        {"_kCAGravityTopRight", "topRight"}, {"_kCAGravityBottomLeft", "bottomLeft"},
+        {"_kCAGravityBottomRight", "bottomRight"}, {"_kCAGravityResize", "resize"},
+        {"_kCAGravityResizeAspect", "resizeAspect"}, {"_kCAGravityResizeAspectFill", "resizeAspectFill"}};
+    for (const auto& [sym, text] : ca_names) {
+        resolver.register_host_library_symbol("QuartzCore", sym, new void*(framework_string_constant(text)));
+    }
     // Seconds on the mach_absolute_time clock (CLOCK_MONOTONIC here). Was a constant 0.0: any frame pacing
     // or delta-time logic built on it saw time standing still.
     resolver.register_host_library_symbol("QuartzCore", "_CACurrentMediaTime",

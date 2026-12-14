@@ -142,6 +142,11 @@ class DmgInstaller(private val journalDir: File) {
          */
         val consumeRoom: Long = -1,
         val imageBytes: Long = 0,
+        /**
+         * The processors the bundle's programs are for ("x86_64"), when none of them is for arm64: such a game does not
+         * run here. Null when one is, or when that could not be found out.
+         */
+        val foreignCpu: String? = null,
     )
 
     fun bundlesIn(image: File): List<Found> = DmgImage(image).use { dmg ->
@@ -158,8 +163,40 @@ class DmgInstaller(private val journalDir: File) {
                 consumingRoom(part.chunks, lay.pieces, lay.files.filter { it.packed }.sumOf { it.size }, lay.linked.bytes)
             }.getOrDefault(-1L)
             Found(path, path.substringAfterLast('/'), files.sumOf { it.size } + links.bytes, files.size, fs.kind,
-                links.links.size, links.skipped, items.any { it.path == SEAL_PATH && !it.isDir }, room, image.length())
+                links.links.size, links.skipped, items.any { it.path == SEAL_PATH && !it.isDir }, room, image.length(),
+                runCatching { foreignCpu(fs, files) { pos, buf, off, len -> dmg.read(part, pos, buf, off, len) } }.getOrNull())
         }
+    }
+
+    /**
+     * [Found.foreignCpu]: looks at the start of every file in a Contents/MacOS folder, those of bundles inside included:
+     * the program Info.plist names may be a small launcher or a script of another one (MacBundles).
+     */
+    private fun foreignCpu(fs: ImageFs, files: List<ImageFs.Item>, read: (Long, ByteArray, Int, Int) -> Unit): String? {
+        val programs = files.filter { it.size > 8 && it.path.substringBeforeLast('/').let { d -> d == "Contents/MacOS" || d.endsWith("/Contents/MacOS") } }
+        if (programs.size > MAX_PROGRAMS) return null
+        val cpus = LinkedHashSet<Int>()
+        for (p in programs) {
+            val head = ByteArray(minOf(p.size, 4096L).toInt())
+            if (p.packed) {
+                var n = 0
+                val enough = object : RuntimeException() {}
+                try {
+                    fs.unpackTo(p) { b, o, len ->
+                        val k = minOf(len, head.size - n)
+                        System.arraycopy(b, o, head, n, k)
+                        n += k
+                        if (n == head.size) throw enough
+                    }
+                } catch (e: RuntimeException) {
+                    if (e !== enough) throw e
+                }
+            } else {
+                for ((vol, len, off) in fs.pieces(p)) if (off < head.size) read(vol, head, off.toInt(), minOf(len, head.size - off).toInt())
+            }
+            cpus += MachO.probe(head, head.size).cpuTypes
+        }
+        return if (cpus.isEmpty() || MachO.CPU_ARM64 in cpus) null else cpus.joinToString(" + ") { MachO.cpuName(it) }
     }
 
     /** The files of a bundle as an installation needs them: where each file's data is, the folders, the links. */
@@ -218,10 +255,7 @@ class DmgInstaller(private val journalDir: File) {
         val part = dmg.mainPartition()
         val fs = ImageFs.open { pos, buf, off, len -> dmg.read(part, pos, buf, off, len) }
         // Every packing in the image must be one this reader unpacks: found out now, not halfway through.
-        part.chunks.firstOrNull { it.type !in SUPPORTED_CHUNKS }?.let {
-            throw DmgFormatException("the image is packed with ${DmgImage.chunkTypeName(it.type)}: not supported yet " +
-                "(zlib, LZFSE and unpacked images are)")
-        }
+        part.chunks.firstOrNull { !DmgImage.isSupported(it.type) }?.let { throw DmgImage.unsupportedPacking(it.type) }
         // Reading APFS was written without an image to check it against: until a real one has been unpacked and
         // compared, an APFS image is never used up (a misread file layout would cost the image as well as the game).
         if (fs.kind == "APFS" && !keepImage && !APFS_CONSUMING_VERIFIED && !allowUnverifiedApfsConsuming) {
@@ -230,9 +264,11 @@ class DmgInstaller(private val journalDir: File) {
         val lay = layOut(fs, volumePath)
         // An image that is used up must first be proven to unpack correctly. With a checksum in the image that is
         // checked before anything is cut (run); without one only the platform's own zlib is trusted that far.
-        if (!keepImage && part.crc32 == null && part.chunks.any { it.type == DmgImage.CHUNK_LZFSE }) {
-            throw DmgFormatException("the image is packed with LZFSE and carries no checksum to check the unpacking against: " +
-                "it can be installed only with the image kept")
+        if (!keepImage && part.crc32 == null) {
+            part.chunks.firstOrNull { it.type == DmgImage.CHUNK_LZFSE || it.type == DmgImage.CHUNK_LZMA }?.let {
+                throw DmgFormatException("the image is packed with ${DmgImage.chunkTypeName(it.type)} and carries no checksum to " +
+                    "check the unpacking against: it can be installed only with the image kept")
+            }
         }
         Plan(image, image.length(), File(destParent, volumePath.substringAfterLast('/')), keepImage, part.chunks, lay.files, lay.pieces,
             lay.folders, lay.linked.skipped.size, part.crc32, lay.linked.links, lay.sealed, lay.linked.skipped, lay.linked.bytes)
@@ -876,7 +912,7 @@ class DmgInstaller(private val journalDir: File) {
             }
             return written
         }
-        private val SUPPORTED_CHUNKS = setOf(DmgImage.CHUNK_ZERO, DmgImage.CHUNK_RAW, DmgImage.CHUNK_IGNORE, DmgImage.CHUNK_ZLIB,
-            DmgImage.CHUNK_LZFSE)
+        /** Files in the Contents/MacOS folders of a bundle looked at for their processor; with more, nothing is said. */
+        private const val MAX_PROGRAMS = 200
     }
 }

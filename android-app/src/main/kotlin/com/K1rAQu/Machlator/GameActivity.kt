@@ -79,11 +79,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_TU_AUTOTUNE = "tu_autotune_algo"
         const val EXTRA_IR3_DEBUG = "ir3_shader_debug"
         const val EXTRA_GPU_TURBO = "gpu_turbo"
-        const val EXTRA_PSO_WARMUP = "pso_warmup"
         const val EXTRA_PERF_DIAG = "perf_diagnostics"
         const val EXTRA_GPU_BREADCRUMBS = "gpu_breadcrumbs"
         const val EXTRA_SPLIT_DRAWS = "split_indexed_draws"   // MachlatorJni.SPLIT_DRAWS_*: Debug switch, 0 = Auto
-        const val EXTRA_PIPELINES_NO_WAIT = "pipelines_no_wait"  // skip draws whose pipeline is still compiling
         const val EXTRA_AB_FLAGS = "ab_flags"
         const val EXTRA_LSFG_DLL = "lsfg_dll"                 // path of the player's Lossless.dll, "" = no frame gen
         const val EXTRA_GAME_RAM_MB = "game_ram_mb"           // memory the game is told the machine has; 0 = real
@@ -199,9 +197,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var fgWindowFrames = 0L
     private var fgRate = 0.0
     // Detailed HUD: pipelines being built, queued and done (two rows; the second only while something happens).
-    private val pipeStats = LongArray(11)
-    // Detailed HUD with FSR 4 chosen: its conv path and GPU time, or why FSR 3.1 runs alone.
-    private val fsr4State = IntArray(9)
+    private val pipeStats = LongArray(12)
+    // The game's MetalFX upscaler (nativeGetMtlfxState): its first pass, and the detailed HUD's FSR 4 row.
+    private val mtlfxState = IntArray(9)
     // Detailed HUD, a game from a PC: transfer rate and how many reads the phone's cache answered (runtime/vfs).
     private val netStats = LongArray(7)
     private var netPrev = LongArray(3)  // bytes fetched, hits, misses at the previous sample
@@ -241,11 +239,17 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     /**
      * What the launcher found about MetalFX in the game's files (MetalFxProbe, its cache in the game's data folder);
-     * null = not searched yet. Decides the overlay's upscaler and frame generation choices and the engine that runs.
+     * null = not searched yet.
      */
     private val metalFx: MetalFxProbe.Support? by lazy {
         GameLibrary.current?.let { MetalFxProbe.cached(File(GameLibrary.dataDir(this, it.id), "metalfx.txt")) }
     }
+
+    /**
+     * The game has run its MetalFX upscaler, in an earlier run or in this one (checkMetalFxRun). Decides the overlay's
+     * upscaler and frame generation choices and the engine that runs.
+     */
+    private var mfxRan = false
     private lateinit var settingsPanel: GameSettingsPanel
     // The PSO compile screen has no game picture: its progress is the log, so the full HUD always shows there.
     private var psoWarmupOnly = false
@@ -737,7 +741,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val secs = (SystemClock.elapsedRealtime() - startupSinceMs) / 1000
         MachlatorJni.nativeGetStartupProgress(startupProgress)
         val (stage, done, total) = startupProgress
-        loadingView.set(stage, done, total, secs, startupProgress[3])
+        loadingView.set(stage, done, total, secs, startupProgress[3],
+            skip = if (psoWarmupOnly) null else ({ MachlatorJni.nativeSkipStartupCompiling() }))
     }
 
     /**
@@ -806,6 +811,26 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         Toast.makeText(this, text, Toast.LENGTH_LONG).show()
     }
 
+    /**
+     * The first MetalFX upscaler pass ever seen in this game: from now on it counts as a game that runs MetalFX (kept for
+     * its later starts). What was held back until then follows at once: the choice of FSR 3.1 / SGSR 2 takes the place of
+     * FSR 1 / SGSR 1, and a saved FSR 3.1 frame generation takes over from LSFG.
+     */
+    private fun checkMetalFxRun() {
+        if (mfxRan || psoWarmupOnly) return
+        MachlatorJni.nativeGetMtlfxState(mtlfxState)
+        if (mtlfxState[0] == 0) return
+        mfxRan = true
+        GameLibrary.current?.let { MetalFxProbe.noteRun(GameLibrary.dataDir(this, it.id)) }
+        MachlatorJni.nativeLogLine("MetalFX: the game ran its upscaler for the first time (${MtlfxUpscaler.label(mtlfxState[1])}, " +
+            "${mtlfxState[2]}x${mtlfxState[3]} -> ${mtlfxState[4]}x${mtlfxState[5]}): FSR 3.1 / SGSR 2 and FSR 3.1 frame " +
+            "generation are offered from now on")
+        overlayFacts.mfxUpscaler = true
+        applySpatialUpscaler()
+        MachlatorJni.nativeSetFrameGenEngine(LiveSettings.effectiveFgEngine(live.fgEngine, mfxRan))
+        settingsPanel.factsChanged()
+    }
+
     private val perfUpdater = object : Runnable {
         override fun run() {
             if (!launched) return
@@ -822,9 +847,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 fgWindowFrames = perfStats[4]
                 fgWindowMs = nowMs
             }
-            if (tick % 4 == 0) checkFsrFgHint()
+            if (tick % 4 == 0) {
+                checkMetalFxRun()
+                checkFsrFgHint()
+            }
             // LSFG stands in for FSR 3.1 while the game gives no motion vectors (fsrHint 1).
-            val fgName = if (LiveSettings.effectiveFgEngine(live.fgEngine, metalFx) == LiveSettings.FG_ENGINE_FSR &&
+            val fgName = if (LiveSettings.effectiveFgEngine(live.fgEngine, mfxRan) == LiveSettings.FG_ENGINE_FSR &&
                 fsrHint != FsrFgHint.NO_VECTORS_LSFG) "FSR" else "LSFG"
             val fgStr = if (fgRate > 0.5) String.format(Locale.US, tr("%.1f with $fgName", "%.1f с $fgName", "%.1f с $fgName"), fpsX10 / 10.0 + fgRate) else ""
             val mode = hudMode
@@ -938,10 +966,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /**
-     * Full-HUD "Pipelines" rows, every 0.5 s. Busy: what is being built (graphics / compute), what waits in the queues
-     * (urgent = compute a dispatch is skipping; background = built ahead of use), done (from the driver's cache /
-     * compiled, AIR->SPIR-V translations), waits and skips over the last 5 s, and the last compile with its time.
-     * Quiet: one short row, "Pipelines: idle, N built".
+     * Full-HUD "Pipelines" rows, every 0.5 s. Busy: what is being built (graphics / compute), how many the game stands
+     * still for right now (its draws and dispatches), what is queued (first what a left-out draw has asked for), done
+     * (from the driver's cache / compiled, AIR->SPIR-V translations), waits and left-out draws over the last 5 s, and the
+     * last compile with its time.
+     * Quiet: one short row, "Pipelines: idle, N built". Both say so when background compiling is switched off: the game then
+     * stands still for every new pipeline.
      */
     private fun updatePipelineRows() {
         val s = pipeStats
@@ -955,18 +985,22 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val building = s[0] + s[1]
         val queued = s[2] + s[3]
         val built = s[4] + s[5]
-        if (building == 0L && queued == 0L && waits == 0L && skips == 0L) {
+        val noBackground = if (!live.waitsForShaders()) emptyArray<Pair<String, CharSequence>>()
+            else arrayOf<Pair<String, CharSequence>>(tr("in the background", "сборка в фоне", "збірка у фоні") to tr("off", "выкл", "вимк"))
+        if (building == 0L && queued == 0L && waits == 0L && skips == 0L && s[11] == 0L) {
             hud.pipe.text = hud.line(tr("Pipelines", "Пайплайны", "Пайплайни") to String.format(Locale.US, tr("idle, %d built", "простой, собрано %d",
-                "простій, зібрано %d"), built))
+                "простій, зібрано %d"), built), *noBackground)
             hud.pipe2.visibility = android.view.View.GONE
             return
         }
         hud.pipe.text = hud.line(
             tr("Pipelines: building", "Пайплайны: строятся", "Пайплайни: будуються") to String.format(Locale.US, tr("%d gfx + %d compute", "%d гр. + %d выч.",
                 "%d гр. + %d обч."), s[0], s[1]),
-            tr("queue", "очередь", "черга") to String.format(Locale.US, tr("%d urgent + %d background", "%d срочно + %d фон", "%d терміново + %d фон"), s[2], s[3]),
+            tr("the game waits for", "игра ждёт", "гра чекає") to "${s[11]}",
+            tr("queue", "очередь", "черга") to String.format(Locale.US, tr("%d first + %d background", "%d первыми + %d фон", "%d першими + %d фон"), s[2], s[3]),
             tr("done", "готово", "готово") to String.format(Locale.US, tr("%d cached + %d new, %d translated", "%d кэш + %d новых, %d перев.",
                 "%d кеш + %d нових, %d перекл."), s[4], s[5], s[6]),
+            *noBackground,
         )
         val parts = arrayListOf<Pair<String, CharSequence>>(
             tr("Last 5 s: waits", "За 5 с: ожиданий", "За 5 с: очікувань") to String.format(Locale.US, tr("%d (%d ms)", "%d (%d мс)", "%d (%d мс)"), waits, waitMs),
@@ -984,15 +1018,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      */
     private fun updateFsr4Row(full: Boolean) {
         val fsr4Text = hud.fsr4
-        if (!full || live.upscalerInUse() != LiveSettings.MTLFX_FSR4) {
+        if (!full || live.upscalerInUse() != MtlfxUpscaler.FSR4) {
             fsr4Text.visibility = android.view.View.GONE
             return
         }
-        MachlatorJni.nativeGetMtlfxState(fsr4State)
-        val state = fsr4State[6]
-        val us = fsr4State[7]
-        val path = fsr4State[8] and 15
-        val bench = if (fsr4State[8] and 16 != 0) tr(" (speed test)", " (тест скорости)", " (тест швидкості)") else ""
+        MachlatorJni.nativeGetMtlfxState(mtlfxState)
+        val state = mtlfxState[6]
+        val us = mtlfxState[7]
+        val path = mtlfxState[8] and 15
+        val bench = if (mtlfxState[8] and 16 != 0) tr(" (speed test)", " (тест скорости)", " (тест швидкості)") else ""
         val pathName = when (path) {
             1 -> "dot"
             2 -> "plain"
@@ -1074,6 +1108,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         psoWarmupOnly = intent.getBooleanExtra(EXTRA_PSO_WARMUP_ONLY, false)
         live = LiveSettings.load(this)
         live.debugMode = intent.getBooleanExtra(EXTRA_DEBUG_MODE, false)  // FSR 4 and its speed test are Debug-only
+        mfxRan = GameLibrary.current?.let { MetalFxProbe.hasRun(GameLibrary.dataDir(this, it.id)) } == true
         activityManager =getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
 
         val root = FrameLayout(this).apply {
@@ -1093,7 +1128,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (!psoWarmupOnly && live.aspectMode != LiveSettings.ASPECT_16_9) setAspectSize(live.aspectMode)
         surfaceView = AspectSurfaceView(this, gameWidth, gameHeight)
         // The surface has the render size: the phone scales it, the game draws straight into it. With FSR 1 / SGSR 1
-        // chosen (a game without a MetalFX upscaler) it has the screen's own size and the runtime enlarges the frame.
+        // chosen (a game that runs no MetalFX upscaler) it has the screen's own size and the runtime enlarges the frame.
         applySurfaceSize()
         surfaceView.holder.addCallback(this)
         root.addView(
@@ -1187,7 +1222,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             gameName = GameLibrary.current?.name ?: "",
             debugMode = live.debugMode,
             mfxKnown = metalFx != null,
-            mfxUpscaler = metalFx?.upscaler == true,
+            mfxNamed = metalFx?.upscalerNamed == true,
+            mfxUpscaler = mfxRan,
             mfxFrameGen = metalFx?.frameInterpolation == true,
         )
         settingsPanel = GameSettingsPanel(
@@ -1260,9 +1296,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetDisplaySize(gameWidth, gameHeight)
     }
 
-    /** The spatial upscaler that runs: the player's choice, for a game without a MetalFX upscaler (it has its own). */
-    private fun spatialUpscalerInUse(): Int =
-        if (psoWarmupOnly || metalFx?.upscaler == true) LiveSettings.SPATIAL_OFF else live.spatialUpscaler
+    /** The spatial upscaler that runs: the player's choice, for a game that runs no MetalFX upscaler of its own. */
+    private fun spatialUpscalerInUse(): Int = if (psoWarmupOnly || mfxRan) LiveSettings.SPATIAL_OFF else live.spatialUpscaler
 
     /**
      * The size of the surface's buffers: the render size (the phone's compositor scales it), or with FSR 1 / SGSR 1 the
@@ -1513,7 +1548,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val tuAutotune = intent.getStringExtra(EXTRA_TU_AUTOTUNE) ?: ""
         val ir3Debug = intent.getStringExtra(EXTRA_IR3_DEBUG) ?: ""
         val gpuTurbo = intent.getIntExtra(EXTRA_GPU_TURBO, LiveSettings.TURBO_OFF)
-        val psoWarmup = intent.getBooleanExtra(EXTRA_PSO_WARMUP, true)
         val gpuBreadcrumbs = !psoWarmupOnly && intent.getBooleanExtra(EXTRA_GPU_BREADCRUMBS, false)
         val lsfgDll = if (psoWarmupOnly) "" else intent.getStringExtra(EXTRA_LSFG_DLL) ?: ""
         val displayHz = (display?.refreshRate ?: 60f).let { if (it >= 24f && it <= 480f) it else 60f }
@@ -1528,16 +1562,17 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetThermalGuard(!psoWarmupOnly && live.thermalGuard)
         MachlatorJni.nativeSetCompileMode(live.compileMode)
         MachlatorJni.nativeSetLowLatency(!psoWarmupOnly && live.lowLatency)
-        MachlatorJni.nativeSetAsyncCompute(!psoWarmupOnly && live.asyncCompute)
+        // Not in the PSO warm-up: it compiles everything itself, on its own threads.
+        MachlatorJni.nativeSetPipelinesNoWait(!psoWarmupOnly && !live.waitsForShaders())
         MachlatorJni.nativeSetPresentUnlocked(!psoWarmupOnly && live.unlockRefresh)
         MachlatorJni.nativeSetGameFg(live.gameFgEngine)
         // The engine of frame generation at present, before the run: with the built-in FSR 3.1 chosen the swapchain is
         // made with the two extra images its generated frames need (LSFG gets them through its DLL).
-        MachlatorJni.nativeSetFrameGenEngine(if (psoWarmupOnly) LiveSettings.FG_ENGINE_LSFG else LiveSettings.effectiveFgEngine(live.fgEngine, metalFx))
+        MachlatorJni.nativeSetFrameGenEngine(if (psoWarmupOnly) LiveSettings.FG_ENGINE_LSFG else LiveSettings.effectiveFgEngine(live.fgEngine, mfxRan))
         MachlatorJni.nativeSetFsrUiFix(!psoWarmupOnly && live.fsrUiHudless, !psoWarmupOnly && live.fsrUiShader)
         // FSR 4 and its speed test apply only in debug mode (outside it a saved FSR 4 runs as FSR 3.1).
         MachlatorJni.nativeSetMtlfxUpscaler(live.upscalerInUse())
-        // The spatial upscaler (a game without a MetalFX upscaler): the surface already has the screen's size for it.
+        // The spatial upscaler (a game that runs no MetalFX upscaler): the surface already has the screen's size for it.
         MachlatorJni.nativeSetPresentUpscaler(spatialUpscalerInUse(), live.spatialSharpness)
         // FSR 4's network: the installed package (read and checked by the runtime now: MLR_FSR4 lines) and the speed test.
         MachlatorJni.nativeSetFsr4(Components.fsr4Package(this).takeIf { it.isFile }?.absolutePath ?: "", live.fsr4BenchmarkInUse())
@@ -1549,8 +1584,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetHdrOutput(!psoWarmupOnly && live.hdrOutput)
         MachlatorJni.nativeSetMacAddress(intent.getStringExtra(EXTRA_MAC_ADDRESS) ?: "")
         MachlatorJni.nativeSetIndexedDrawSplit(intent.getIntExtra(EXTRA_SPLIT_DRAWS, MachlatorJni.SPLIT_DRAWS_AUTO))
-        // Not in the PSO warm-up: it compiles everything itself, on its own threads.
-        MachlatorJni.nativeSetPipelinesNoWait(!psoWarmupOnly && intent.getBooleanExtra(EXTRA_PIPELINES_NO_WAIT, false))
         // The game's HTTP(S) and certificate checks (NSURLConnection, SecTrust: online services such as Epic's) go to
         // Android's network stack (HostNet). The PSO warm-up runs no game code that would use it.
         MachlatorJni.nativeSetHostNet(!psoWarmupOnly)
@@ -1627,7 +1660,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 vkDriverLib,
                 tuDebug,
                 gpuTurbo,
-                psoWarmup,
+                live.startupBuild,
                 perfDiag,
                 tuAutotune,
                 ir3Debug,

@@ -509,6 +509,7 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
     set_fn_trace_tag(fn_obj);
     scan_spirv_vertex_inputs(fn_obj->spirv, fn_obj);
     fn_obj->skinned = f.stage == ShaderStage::Vertex && spirv_vs_skinned(fn_obj->spirv);
+    particles::recognise(fn_obj, f);
     // OpDecorate <id> BuiltIn Layer: the stage picks the layer / 3D slice of a layered pass (checked there).
     for (size_t i = 5; i + 3 < fn_obj->spirv.size() && !fn_obj->writes_layer;) {
         const uint32_t w = fn_obj->spirv[i];

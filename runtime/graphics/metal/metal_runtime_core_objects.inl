@@ -179,6 +179,11 @@ struct MlrMTLFunction : objc::ObjcObject {
     bool rt_callable = false;
     bool rt_kernel = false;
     bool rt_linked = false;
+    // particles::recognise: one of the kernels built before the start, and its key in their file. Else, of a large
+    // kernel, the names of its arguments for the log.
+    KernelKind kind = KernelKind::None;
+    uint64_t pack_key = 0;
+    std::string arg_text;
     bool dumped = false;          // already written to the shader dump dir (guarded by g_dump_mtx)
     uint64_t lib_key = 0;         // PSO library key (FNV-1a of stage/name/bitcode), 0 = not computed yet
     // Vertex shaders: the game's skinning (spirv_vs_skinned: a uvec4 bone-index attribute and weights normalised by
@@ -250,6 +255,8 @@ struct MlrMTLRenderPassDescriptor : objc::ObjcObject {
     // primitive). 0 / 1 = one layer.
     uint64_t rt_array_length = 0;
 };
+
+using darwin::placement::CompileCores;  // where a compile thread runs (darwin/thread_placement_logic.hpp)
 
 // Attachment format signature of a render pass or PSO. A Vulkan pipeline is compatible with every render pass
 // of the same signature (per-slot color formats + depth/stencil format, all single-sampled).
@@ -374,18 +381,22 @@ struct MlrMTLRenderPipelineDescriptor : objc::ObjcObject {
     bool tess_factor_scale = false;
 };
 
-struct PsoCompileJob;  // metal_runtime_pso_compile_pool.inl
+struct FullCompileTicket;  // metal_runtime_pso_gpl.inl
+struct PsoVariant;         // metal_runtime_rec_cmd_buffer.inl
 struct MlrMTLRenderPipelineState : objc::ObjcObject {
     VkRenderPass render_pass = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;  // g_fetch_pipeline_layout when `fetch`
     bool fetch = false;  // the fragment function reads color attachments (framebuffer fetch): set kFetchSet per draw
-    // Read through render_pso_main_pipeline() (pso_compile_pool.inl): with the compile pool it is written by a pool
-    // thread after newRenderPipelineState returned, and `compile_job` is non-null until then.
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    std::atomic<PsoCompileJob*> compile_job{nullptr};
-    // Pipeline-library path (metal_runtime_pso_gpl.inl): `pipeline` is the linked one and `optimized` the full compile
-    // that a background thread publishes when it is done (render_pso_main_pipeline prefers it). Both retired by the dtor.
+    // The pipeline for the descriptor's formats. A background thread may still be building it after
+    // newRenderPipelineState returned (metal_runtime_pso_compile_pool.inl): read through render_pso_main_pipeline().
+    CompileSlot<VkPipeline> main;
+    // Pipeline-library path (metal_runtime_pso_gpl.inl): `main` is the linked one and `optimized` the full compile that
+    // a background thread publishes when it is done (it is preferred from then on). Both retired by the dtor.
     std::atomic<VkPipeline> optimized{VK_NULL_HANDLE};
+    std::shared_ptr<FullCompileTicket>* full_compile = nullptr;  // that compile's way back here; null = none asked for
+    // The pipelines for other pass formats, static depth clamp, points and lines, made at their first draw: a list that
+    // only grows until the dtor (read without a lock, added to under g_pso_variant_mtx).
+    std::atomic<PsoVariant*> variants{nullptr};
     RtSignature sig;  // attachment formats declared by the descriptor (render_pass / pipeline are built for it)
     MlrMTLFunction* vertex_fn = nullptr;
     MlrMTLFunction* fragment_fn = nullptr;
@@ -393,7 +404,7 @@ struct MlrMTLRenderPipelineState : objc::ObjcObject {
     BlendStates blend{};  // per color slot; slots the descriptor leaves Invalid have writeMask 0
     const VertexInputState* vertex_input = nullptr;  // nullptr = no vertex buffers (vertex pulling only)
     // Post-tessellation vertex function: the pipeline is VS (generated) + TCS (generated) + TES (vertex_fn) + FS
-    // with a patch list (metal_tess.hpp); built synchronously, outside the compile pool and pipeline libraries.
+    // with a patch list (metal_tess.hpp); built outside the pipeline libraries.
     bool tess = false;
     TessPipelineConfig tess_cfg{};
     uint32_t tess_cp_index_type = 0;  // MTLTessellationControlPointIndexType: 0 none, 1 UInt16, 2 UInt32
@@ -407,6 +418,7 @@ struct MlrMTLComputePipelineState : objc::ObjcObject {
     // UE4 hull kernels fetch their [[stage_in]] through it. Set before any variant is compiled.
     bool has_stage_in = false;
     uint32_t stage_in[kStageInSpecWords] = {};
+    int64_t created_ns = 0;  // when the game created the state, for the log of a dispatch that waits (0 = not noted)
     // Ray tracing pipelines only (rt::new_pipeline_state): the functions of the descriptor's MTLLinkedFunctions,
     // retained; a function's index + 1 is its id in function handles and tables.
     std::vector<MlrMTLFunction*>* rt_linked = nullptr;
@@ -467,6 +479,8 @@ struct MlrCAMetalLayer : objc::ObjcObject {
     // setColorspace: what encoding the frame holds (CGColorSpaceCreateWithName). Pq: already HDR10 code values
     // (BT.2020, ST 2084), copied as they are into an HDR10 swapchain or tone-mapped to SDR (update_layer_hdr).
     frameworks::CgTransfer transfer = frameworks::CgTransfer::Unknown;
+    void* colorspace = nullptr;  // what -setColorspace: was given (colour spaces are never freed)
+    void** delegate = nullptr;   // weak slot of CALayer's delegate (its address outlives the layer), made when set
 };
 
 struct MlrMTLCommandQueue : objc::ObjcObject {};

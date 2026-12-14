@@ -34,7 +34,8 @@ int level();
 uint32_t pool_threads();
 
 // One background compile job. The constructor waits for a slot (re-checking the temperature at most every 250 ms);
-// the destructor rests as long as the current heat level asks and then frees the slot.
+// the destructor rests as long as the current heat level asks (once 10 ms of work have come together, so not after
+// every job that a cache answered at once) and then frees the slot.
 class Slot {
 public:
     Slot();

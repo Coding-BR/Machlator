@@ -61,6 +61,41 @@ inline Masks pick_masks(const std::vector<CoreClass>& classes, CoreMask allowed,
     return out;
 }
 
+// ---- Where shaders and pipelines are compiled ------------------------------------------------------------------------
+enum class CompileCores : uint8_t {
+    kMiddle,  // what the game has asked for, next to its frames: not the slowest class, and not the fastest, which the
+              // render thread needs and which costs the most energy (heat) for the same compile
+    kFast,    // what a frame stands still for, or the loading game: every class but the slowest
+    kBulk,    // many at once before the game starts: every core but a small fastest class, which heats up the most
+    kSlow,    // what nobody waits for while the game runs: the slowest class
+};
+
+// `classes`: slowest first. 0 = leave the thread on every core the process may use.
+// 8s Gen 4 (0-1 2.02, 5-6 2.80, 2-4 3.01, 7 3.21 GHz): 2-6, 2-7, 0-6, 0-1.
+inline CoreMask compile_cores(CompileCores which, const std::vector<CoreClass>& classes, CoreMask allowed) {
+    if (classes.size() < 2) return 0;  // all cores alike
+    const CoreMask slowest = classes.front().cores, fastest = classes.back().cores;
+    switch (which) {
+        case CompileCores::kMiddle: {
+            CoreMask middle = 0;
+            for (size_t i = 1; i + 1 < classes.size(); ++i) middle |= classes[i].cores;
+            return allowed & middle;
+        }
+        case CompileCores::kFast: {
+            const CoreMask fast = allowed & ~slowest;
+            return core_count(fast) >= 4 ? fast : 0;  // two prime cores next to six others: too few for a pool
+        }
+        case CompileCores::kBulk: {
+            int all = 0;
+            for (const CoreClass& c : classes) all += core_count(c.cores);
+            // Half the phone's cores in the fastest class (4 + 4): without them it would take twice as long.
+            return core_count(fastest) * 4 > all ? 0 : allowed & ~fastest;
+        }
+        case CompileCores::kSlow: return allowed & slowest;
+    }
+    return 0;
+}
+
 // ---- Which thread ----------------------------------------------------------------------------------------------------
 enum class Role : uint8_t { kFree, kFrame, kHelper, kBackground };
 

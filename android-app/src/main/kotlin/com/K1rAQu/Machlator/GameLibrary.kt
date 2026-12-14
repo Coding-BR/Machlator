@@ -270,14 +270,22 @@ object GameLibrary {
         ctx.getSharedPreferences(LogStorage.PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LAST_GAME, null)
 
     /**
-     * Games the player confirmed playable on the phone (2026-12-07: Cyberpunk 2077, Lies of P, Control), by bundle id;
-     * Cyberpunk 2077 in its GOG copy. Others are shown as experimental.
+     * Games the player confirmed playable on the phone (2026-12-07: Cyberpunk 2077, Lies of P, Control; 2026-12-10:
+     * Civilization VI; 2026-12-14: the others), by bundle id; Cyberpunk 2077 in its GOG copy. The README's table names the
+     * same games. Others are shown as experimental.
      */
     val CONFIRMED: Set<String> = setOf(
         "com.cdprojektred.Cyberpunk2077",
         CP2077_ID,
         "com.neowiz.game.lop",          // Lies of P
         "com.remedygames.control-ue",   // Control Ultimate Edition
+        "com.aspyr.civ6.steam",         // Sid Meier's Civilization VI
+        "com.cornfox.oceanhorn3",       // Oceanhorn 3
+        "unity.Team-Cherry.Silksong",   // Hollow Knight: Silksong
+        "com.Hinterland.The-Long-Dark", // The Long Dark
+        "com.Hinterland.TheLongDark",   // its WINTERMUTE episodes 1-4
+        "com.zaumstudio.discoelysium",  // Disco Elysium
+        "com.Realm-Archive.Death-Must-Die",
     )
 
     fun isConfirmed(e: GameEntry): Boolean = e.bundleId in CONFIRMED

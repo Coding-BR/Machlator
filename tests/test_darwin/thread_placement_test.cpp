@@ -69,6 +69,33 @@ static void masks() {
     CHECK(pick_masks({}, all, 2) == Masks{});
 }
 
+static void compile_threads() {
+    const CoreMask all = 0xFF;
+    const std::vector<CoreClass> k4x4 = {{2000000, cores({0, 1, 2, 3})}, {2600000, cores({4, 5, 6, 7})}};
+    CHECK(compile_cores(CompileCores::kMiddle, k8sGen4, all) == cores({2, 3, 4, 5, 6}));
+    CHECK(compile_cores(CompileCores::kFast, k8sGen4, all) == cores({2, 3, 4, 5, 6, 7}));
+    CHECK(compile_cores(CompileCores::kBulk, k8sGen4, all) == cores({0, 1, 2, 3, 4, 5, 6}));
+    CHECK(compile_cores(CompileCores::kSlow, k8sGen4, all) == cores({0, 1}));
+    CHECK(compile_cores(CompileCores::kMiddle, k8Gen2, all) == cores({3, 4, 5, 6}));
+    CHECK(compile_cores(CompileCores::kFast, k8Gen2, all) == cores({3, 4, 5, 6, 7}));
+    CHECK(compile_cores(CompileCores::kSlow, k8Gen2, all) == cores({0, 1, 2}));
+    // Two classes: there is no middle, and two prime cores are too few for what is urgent.
+    CHECK(compile_cores(CompileCores::kMiddle, k8Elite, all) == 0);
+    CHECK(compile_cores(CompileCores::kFast, k8Elite, all) == 0);
+    CHECK(compile_cores(CompileCores::kBulk, k8Elite, all) == cores({0, 1, 2, 3, 4, 5}));
+    CHECK(compile_cores(CompileCores::kSlow, k8Elite, all) == cores({0, 1, 2, 3, 4, 5}));
+    CHECK(compile_cores(CompileCores::kFast, k4x4, all) == cores({4, 5, 6, 7}));
+    CHECK(compile_cores(CompileCores::kBulk, k4x4, all) == 0);  // without its faster half it would take twice as long
+    CHECK(compile_cores(CompileCores::kSlow, k4x4, all) == cores({0, 1, 2, 3}));
+    // The player's own choice of cores is never left; nothing of a class in it = every core it has.
+    CHECK(compile_cores(CompileCores::kMiddle, k8sGen4, cores({2, 3, 4, 7})) == cores({2, 3, 4}));
+    CHECK(compile_cores(CompileCores::kSlow, k8sGen4, cores({2, 3, 4, 7})) == 0);
+    for (const auto which : {CompileCores::kMiddle, CompileCores::kFast, CompileCores::kBulk, CompileCores::kSlow}) {
+        CHECK(compile_cores(which, {{2000000, 0xFF}}, all) == 0);
+        CHECK(compile_cores(which, {}, all) == 0);
+    }
+}
+
 static ThreadInfo thread(int tid, const char* name, double share) {
     ThreadInfo t;
     t.tid = tid;
@@ -217,6 +244,7 @@ static void boost() {
 
 int main() {
     masks();
+    compile_threads();
     roles();
     boost();
     std::printf("thread_placement_test: %d checks, %d failed\n", g_checks, g_failed);

@@ -414,7 +414,13 @@ public:
     // Uniform texel buffers in an update-after-bind, dynamically / non-uniformly indexed bindless array (native
     // texture-buffer reads, metal_shaders.hpp kTexelBufferBinding).
     bool texel_buffer_views() const { return texel_buffer_views_; }
-    VkDeviceSize min_texel_buffer_align() const { return min_texel_buffer_align_; }
+    // Storage texel buffers likewise, read and written without a format in the shader (kStorageTexelBufferBinding).
+    bool storage_texel_buffers() const { return storage_texel_buffers_; }
+    // What the offset of a texel-buffer view of `bpp`-byte elements must be a multiple of.
+    VkDeviceSize texel_buffer_align(uint32_t bpp) const {
+        return texel_buffer_align_single_ && bpp != 0 ? std::min<VkDeviceSize>(min_texel_buffer_align_, bpp)
+                                                      : std::max<VkDeviceSize>(1, min_texel_buffer_align_);
+    }
     uint32_t max_texel_buffer_elems() const { return max_texel_buffer_elems_; }
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_set() const { return push_descriptor_set_; }
 
@@ -550,6 +556,8 @@ private:
     bool ubo_cbuffers_requested_ = true;
     bool clip_distance_emulated_ = false;
     bool texel_buffer_views_ = false;
+    bool storage_texel_buffers_ = false;
+    bool texel_buffer_align_single_ = false;
     VkDeviceSize min_texel_buffer_align_ = 256;
     uint32_t max_texel_buffer_elems_ = 0;
     bool robust_image_off_ = false;

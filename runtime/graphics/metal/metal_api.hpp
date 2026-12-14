@@ -37,14 +37,14 @@ void get_perf_stats(MetalPerfStats& out);
 struct PipelineHudStats {
     int32_t building_gfx = 0;      // threads inside a graphics pipeline / library compile now
     int32_t building_cs = 0;       // threads inside a compute pipeline compile now
-    uint32_t queue_urgent = 0;     // compute pipelines a dispatch is skipping until built
-    uint32_t queue_background = 0; // built ahead of use (compute ahead of first dispatch, full compiles) + render PSO pool
+    uint32_t queue_urgent = 0;     // render pipelines a draw has asked for already
+    uint32_t queue_background = 0; // built ahead of use (compute ahead of first dispatch, full compiles, other render pipelines)
     uint64_t done_cached = 0;      // pipelines the driver had in its cache
     uint64_t done_compiled = 0;    // pipelines compiled from scratch
     uint64_t translated = 0;       // AIR -> SPIR-V translations done this run (new to the shader cache)
     uint64_t waits = 0;            // times a game thread waited for a pipeline (compiled at a dispatch, waited for the pool)
     uint64_t wait_ns = 0;          // their waiting time
-    uint64_t skips = 0;            // dispatches skipped while their compute pipeline was built in the background
+    uint64_t skips = 0;            // draws left out while their pipeline was built in the background
     int64_t last_ms_x10 = 0;       // compile time of the last pipeline compiled from scratch, 0.1 ms
     char last_name[96] = {};       // its shader name ("gfx <fragment fn>" / "cs <kernel>")
 };
@@ -101,7 +101,7 @@ struct MetalDebugOptions {
     bool perf_diagnostics = false;  // launcher Debug tab (2026-12-08: off unless asked)
 
     // PSO library (empty = off): every pipeline state the game creates is recorded here, version independent,
-    // so warm_up_pipelines() can rebuild them into the VkPipelineCache before the game starts.
+    // so build_before_start() can rebuild them into the VkPipelineCache before the game starts.
     std::string pso_library_dir;
     // Measurement only (marker file machlator_gbuffer_null_fs): G-buffer pipelines (depth + >= 3 colors, the first
     // A2R10G10B10_UNORM)
@@ -154,14 +154,6 @@ struct MetalDebugOptions {
     // the cache entry for that compile (fn_module_for_compile). false = the marker file machlator_keep_shader_modules
     // (every function keeps its module).
     bool shader_modules_on_disk = true;
-    // newRenderPipelineStateWithDescriptor: returns at once and a pool of compile threads builds the VkPipeline; the
-    // first draw with the PSO waits for it, or compiles it itself when no pool thread has started it yet. The game asks
-    // for PSOs one at a time from one loader thread, so new areas compiled on one core (log 102856: 27 windows of 10 s
-    // with ~10 s of compiling). Off by default since 0.1.269 (the marker file machlator_async_pso_compile turns it on):
-    // the game creates PSOs on its loader thread ahead of their use and waits for each, so a compile inside the call
-    // never reached the render thread; with the pool the game handed PSOs to the render thread before they were
-    // compiled and that thread waited instead (hitches while driving, 0.1.267 / 0.1.268).
-    bool async_render_pso = false;
     // 0.1.270 (metal_runtime_pso_gpl.inl): a render PSO whose full pipeline is not in the pipeline cache (asked with
     // FAIL_ON_PIPELINE_COMPILE_REQUIRED) is linked from per-stage pipeline libraries (VK_EXT_graphics_pipeline_library:
     // each shader compiled once, the link takes milliseconds) and the full, optimised pipeline is compiled by a
@@ -172,10 +164,6 @@ struct MetalDebugOptions {
     // for the function (or the most common size of this run), so the first dispatch finds them ready instead of
     // compiling on the render thread. false = the marker file machlator_no_compute_precompile.
     bool compute_precompile = true;
-    // A/B (marker file machlator_compute_skip, 0.1.87): with set_async_compute on, a dispatch whose pipeline is still
-    // compiling in the background is skipped (the behaviour up to 0.1.86). Off by default: every dispatch waits for its
-    // pipeline (metal_runtime_pso_library.inl, compute_variant).
-    bool compute_skip = false;
     // 0.1.105: newFunctionWithName:constantValues: specialises the function with the MTLFunctionConstantValues
     // (lib_new_function_with_constants). false = the marker file machlator_no_function_constants (A/B: the values are
     // dropped and the plain function is returned, every function constant undefined, as up to 0.1.104).
@@ -222,6 +210,7 @@ struct MetalDebugOptions {
     // DIAGNOSTIC (marker file machlator_shader_quirks): translate shaders as for Qualcomm's driver on any driver.
     // Bits as in the shader cache suffix "_q<mask>": 1 = SIMD-group reductions without clustered subgroup operations,
     // 2 = u64 split by OpUConvert + shift instead of OpBitcast, 8 = broadcasts never read a lane that is not running.
+    // 512 / 1024 = texture-buffer reads / writes as before 0.3.87 (metal_shaders.hpp set_texel_buffer_level).
     // Fog and lighting are wrong on Turnip and right on Qualcomm (2026-11-26); this tells whether Turnip's variant of
     // the translation is the cause. 0 = what the driver needs (Turnip: none of them).
     uint32_t force_shader_quirks = 0;
@@ -269,6 +258,10 @@ struct MetalDebugOptions {
 };
 void set_debug_options(const MetalDebugOptions& opts);
 
+// What build_before_start() did (metal_runtime_particles.hpp): it builds the pipelines recorded in the PSO library that
+// the persisted VkPipelineCache does not contain yet, then saves the cache (so the game's own vkCreate*Pipelines calls are
+// cache hits, not render-thread stalls). Call it after register_metal_framework() and before the game creates its first
+// pipeline. Blocks; progress is logged ("PSO warm-up: ...") every 1.5 s.
 struct PipelineWarmupResult {
     uint32_t recorded = 0;  // pipeline states in the PSO library
     uint32_t pending = 0;   // states not yet in the current VkPipelineCache
@@ -277,11 +270,6 @@ struct PipelineWarmupResult {
     uint32_t skipped = 0;   // a shader of the state is missing from the library
     double seconds = 0.0;
 };
-// Builds every pipeline recorded in the PSO library that the persisted VkPipelineCache does not contain yet,
-// then saves the cache (so the game's own vkCreate*Pipelines calls are cache hits, not render-thread stalls).
-// Call after register_metal_framework() and before the game creates its first pipeline. Blocks; progress is
-// logged ("PSO warm-up: ...") every 1.5 s.
-PipelineWarmupResult warm_up_pipelines();
 
 // Ahead-of-time shader translation (0.1.292): one background thread (mlr-pretrans, nice 19) translates every function
 // of the given metallib container files (the game's shader caches, read only) into the SPIR-V disk cache, so a shader
@@ -329,16 +317,13 @@ bool hdr_output_on();
 // 204159 / 204758: ~6 fps). Any thread, before or while the game runs; takes effect at the next frame.
 void set_low_latency(bool on);
 
-// "Do not wait for pipeline compiles" (launcher switch, off by default; 2026-12-08). On: render pipelines are compiled
-// by background threads, and a draw of a recurring scene pass whose pipeline is not ready yet is skipped instead of
-// stopping the frame for the compile (150-1300 ms each on a cold cache). The object shows up a few frames later.
-// Full-screen passes, passes without a depth attachment, passes seen for the first time and compute dispatches wait as
-// before. Any thread, before the game starts (a change while it runs applies to pipelines created afterwards).
+// "Do not wait for shader compiles" (on; a switch on the launcher's Debug tab; metal_runtime_pso_compile_pool.inl).
+// On: render pipelines are built by background threads, newRenderPipelineState returns before its pipeline is there when
+// a frame is waiting for it, and a draw whose pipeline is not ready is left out if its pass draws the same scene again in
+// the next frame: the object shows up a moment later and the frame does not stop for the compile (20 ms to seconds each).
+// The other draws are put off to the end of their pass, which waits there for all the pipelines it lacks at once. Compute
+// dispatches wait. Any thread, before or while the game runs.
 void set_render_pipelines_no_wait(bool on);
-// "Do not wait for shader compiles": a compute pipeline that is not built yet compiles on a background thread and the
-// dispatches that need it are skipped until it is ready (no stall of the frame; what the shader computes appears a
-// moment late the first time). A per-game setting of the launcher; before or while the game runs.
-void set_async_compute(bool on);
 
 // The game's own frame generation (its "MetalFX" Frame Generation setting; docs/metalfx_frame_interpolation.md,
 // section 9), launcher / in-game panel, any thread, before or while the game runs; takes effect at the next frame.
@@ -397,18 +382,18 @@ bool present_fg_lsfg_standing_in();
 std::string game_fg_status_text();
 
 
-// The game's MetalFX temporal upscaler (its "MetalFX" resolution scaling) has three implementations (0.1.237):
-// 0 = ours (TAAU + RCAS, shaders/mtlfx_upscale.comp + mtlfx_rcas.comp), 1 = Snapdragon Game Super Resolution 2
-// (shaders/sgsr2_*.comp), 2 = AMD FSR 3.1 (runtime/third_party/fsr3, shaders/fsr3_*.spv.inc), 3 = FSR 4: FSR 3.1 followed
-// by the port's INT8 network (graphics/nn/nn_vk.hpp; FSR 3.1 alone when it cannot run). Launcher / in-game panel,
-// any thread, before or while the game runs; the next encode switches and starts the new implementation's history
-// afresh.
+// What runs the game's MetalFX temporal upscaler (its "MetalFX" resolution scaling): 2 = AMD FSR 3.1
+// (runtime/third_party/fsr3, shaders/fsr3_*.spv.inc), the default and what any other value means; 1 = Snapdragon Game
+// Super Resolution 2 (shaders/sgsr2_*.comp); 3 = FSR 4: FSR 3.1 followed by the port's INT8 network (graphics/nn/nn_vk.hpp;
+// FSR 3.1 alone when it cannot run). Launcher / in-game panel, any thread, before or while the game runs; the next encode
+// switches and starts the new implementation's history afresh.
 void set_mtlfx_upscaler(uint32_t impl);
 struct MtlfxUpscaleState {
     uint32_t chosen = 0;     // set_mtlfx_upscaler
     bool active = false;     // a temporal encode within the last 2 s (the game uses the MetalFX upscaler)
-    uint32_t impl = 0;       // implementation of the last temporal encode (SGSR 2 / FSR 3 fall back to ours when they
-                             // cannot run: no vectors; for FSR 3 also no depth)
+    uint32_t impl = 0;       // what ran at the last temporal encode: as set_mtlfx_upscaler, 0 = the port's basic passes
+                             // (TAAU + RCAS). FSR 3.1 that cannot run (no depth, vectors at output resolution) gives
+                             // way to SGSR 2; without motion vectors only the basic passes are left
     uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;  // its frame -> output size
 };
 void get_mtlfx_upscale_state(MtlfxUpscaleState& out);

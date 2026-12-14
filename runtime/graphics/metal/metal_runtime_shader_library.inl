@@ -301,6 +301,7 @@ std::vector<uint32_t> build_null_vs_spirv() {
 // --- Shader diagnostics: fallback tagging and SPIR-V / AIR dumps ---
 bool psolib_load_fn(const std::string& dir, uint64_t key, MetallibFunction& out);  // PSO library, below
 void drop_fn_sources(MlrMTLFunction* fn);
+namespace particles { void recognise(MlrMTLFunction* fn, const MetallibFunction& f); }
 // Whether pipelines can be compiled from the function: it has a VkShaderModule, or one can be made from the SPIR-V
 // disk cache for each compile (MlrMTLFunction::module_on_disk).
 inline bool fn_has_module(const MlrMTLFunction* fn) {

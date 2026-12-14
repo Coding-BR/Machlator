@@ -106,8 +106,8 @@ object MachlatorJni {
         tuDebug: String,
         // GPU Turbo mode: LiveSettings.TURBO_OFF / TURBO_MAX_CLOCK / TURBO_KEEP_AWAKE.
         gpuTurbo: Int,
-        // Normal launch: build missing recorded PSOs first (false = start the game at once).
-        psoWarmup: Boolean,
+        // Normal launch: what is compiled before the game starts, LiveSettings.START_*.
+        startupBuild: Int,
         // GPU profiling, driver shader statistics and ir3 dumps in the log.
         perfDiagnostics: Boolean,
 
@@ -228,10 +228,10 @@ object MachlatorJni {
     external fun nativeGetPerfStats(outStats: LongArray)
 
     /**
-     * Full-HUD "Pipelines" row. out (11): [0] graphics compiles running, [1] compute compiles running, [2] urgent queue,
+     * Full-HUD "Pipelines" row. out (12): [0] graphics compiles running, [1] compute compiles running, [2] urgent queue,
      * [3] background queue, [4] done from the driver's cache, [5] compiled from scratch, [6] AIR->SPIR-V translations,
-     * [7] waits of game threads, [8] their time in ns, [9] skipped dispatches, [10] last compile time in 0.1 ms; all
-     * counts since start. Returns the last pipeline compiled from scratch ("gfx name" / "cs name", empty before one).
+     * [7] waits of game threads, [8] their time in ns, [9] draws left out, [10] last compile time in 0.1 ms, [11] game
+     * threads that stand still for a pipeline now; all other counts since start. Returns the last pipeline compiled from scratch ("gfx name" / "cs name", empty before one).
      */
     @JvmStatic
     external fun nativeGetPipelineStats(out: LongArray): String
@@ -316,8 +316,8 @@ object MachlatorJni {
     // --- In-game settings panel: changed while the game runs ---
 
 
-    // Implementation of the game's MetalFX temporal upscaler: LiveSettings.MTLFX_OURS / MTLFX_SGSR2 / MTLFX_FSR3 /
-    // MTLFX_FSR4. Before or while the game runs; the switch restarts the upscaler's history.
+    // What runs the game's MetalFX temporal upscaler: an id of MtlfxUpscaler. Before or while the game runs; the switch
+    // restarts the upscaler's history.
     @JvmStatic
     external fun nativeSetMtlfxUpscaler(impl: Int)
 
@@ -337,7 +337,7 @@ object MachlatorJni {
     external fun nativeGetFsr4Reason(): String
 
     // out (6 or 9 ints): [0] 1 = the game used the MetalFX temporal upscaler in the last 2 s, [1] implementation that ran
-    // (0 ours, 1 SGSR 2, 2 FSR 3.1, 3 FSR 4), [2..5] its frame w, h -> output w, h; [6] FSR 4 state (0 not running,
+    // (0 the runtime's simple passes, else an id of MtlfxUpscaler), [2..5] its frame w, h -> output w, h; [6] FSR 4 state (0 not running,
     // 1 the network runs, 2 fell back to FSR 3.1), [7] the network's GPU time in µs (0 = not measured yet), [8] conv
     // path (0 calibrating, 1 dot, 2 plain) + 16 with the benchmark's random weights.
     @JvmStatic
@@ -376,8 +376,6 @@ object MachlatorJni {
     // _OFF / _ON. Before nativeRunGame.
     @JvmStatic
     external fun nativeSetIndexedDrawSplit(mode: Int)
-    // Switch "Do not wait for pipeline compiles" (gfx::metal::set_render_pipelines_no_wait), before nativeRunGame.
-    external fun nativeSetPipelinesNoWait(on: Boolean)
     const val SPLIT_DRAWS_AUTO = 0
     const val SPLIT_DRAWS_OFF = 1
     const val SPLIT_DRAWS_ON = 2
@@ -409,10 +407,10 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetLowLatency(on: Boolean)
 
-    // "Do not wait for shader compiles": compute pipelines compile in the background and their dispatches are skipped
-    // until they are ready (gfx::metal::set_async_compute). Before or while the game runs.
+    // Render pipelines are built in the background and the frame does not wait for them
+    // (gfx::metal::set_render_pipelines_no_wait). Off: LiveSettings.waitForShaders. Before or while the game runs.
     @JvmStatic
-    external fun nativeSetAsyncCompute(on: Boolean)
+    external fun nativeSetPipelinesNoWait(on: Boolean)
 
     // Arguments the game's store gives a game it starts (Epic's sign-in code ...), for the next nativeRunGame only.
     external fun nativeSetStoreArgs(args: Array<String>)
@@ -443,8 +441,13 @@ object MachlatorJni {
     external fun nativeSetAdpf(mode: Int)
 
     // What the runtime does before the first frame: out[0] = stage (1 warm-up shaders, 2 warm-up pipelines,
-    // 3 loading the game, 4 the game starts), out[1] = done, out[2] = total.
+    // 3 loading the game, 4 the game starts, 5 particle effects built ahead, 6 the shaders and pipelines the game would
+    // stand still for), out[1] = done, out[2] = total. In the order 6, 5, 1, 2, 3, 4.
     external fun nativeGetStartupProgress(out: IntArray)
+
+    // Ends stages 1 and 2: what is being compiled is finished, the game starts, the rest is compiled while it runs. In
+    // another stage, or a second time, the call does nothing.
+    external fun nativeSkipStartupCompiling()
 
     // The game's config variables (GameGraphics). type: 1 bool, 2 int, 3 float; mode: 0 = the value itself,
     // 1 = the game's own value multiplied by `value`. Set / Get return false while the variable is not available.

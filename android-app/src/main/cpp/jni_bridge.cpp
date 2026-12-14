@@ -21,6 +21,7 @@
 #include "graphics/framegen/lsfg_host.hpp"
 #include "graphics/metal/compile_governor.hpp"
 #include "graphics/metal/metal_api.hpp"
+#include "graphics/metal/metal_runtime_particles.hpp"
 #include "graphics/nn/nn_vk.hpp"
 #include "graphics/vulkan/gpu_turbo.hpp"
 #include "graphics/vulkan/perf_hint.hpp"
@@ -273,7 +274,7 @@ void host_http_impl(const machlator::frameworks::HostHttpRequest& req, machlator
     jobject r = env->CallStaticObjectMethod(
         g_hostnet_cls, g_hostnet_perform, to_bytes(env, req.method), to_bytes(env, req.url), to_byte_arrays(env, names),
         to_byte_arrays(env, values), req.body.empty() ? nullptr : to_bytes(env, req.body.data(), req.body.size()),
-        static_cast<jint>(req.timeout_ms));
+        static_cast<jint>(req.timeout_ms), static_cast<jboolean>(req.follow_redirects ? JNI_TRUE : JNI_FALSE));
     if (env->ExceptionCheck() || !r) {
         const std::string exc = take_jni_exception(env);
         if (!exc.empty()) MLR_LOGW("MLR_NET", "HostNet.perform exception: %s", exc.c_str());
@@ -363,7 +364,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetHostNet(JNIEnv* env, jclass /*cl
         jclass rc = env->FindClass("com/K1rAQu/Machlator/HostNet$Result");
         if (c && rc) {
             g_hostnet_perform = env->GetStaticMethodID(
-                c, "perform", "([B[B[[B[[B[BI)Lcom/K1rAQu/Machlator/HostNet$Result;");
+                c, "perform", "([B[B[[B[[B[BIZ)Lcom/K1rAQu/Machlator/HostNet$Result;");
             g_hostnet_verify = env->GetStaticMethodID(c, "verifyChain", "([[B[B[[BZ)Ljava/lang/String;");
             g_res_status = env->GetFieldID(rc, "status", "I");
             g_res_url = env->GetFieldID(rc, "url", "Ljava/lang/String;");
@@ -410,11 +411,6 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetMacAddress(JNIEnv* env, jclass /
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetIndexedDrawSplit(JNIEnv* /*env*/, jclass /*clazz*/, jint mode) {
     g_split_indexed_draws = (mode == 1 || mode == 2) ? static_cast<uint32_t>(mode) : 0;
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetPipelinesNoWait(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
-    machlator::gfx::metal::set_render_pipelines_no_wait(on == JNI_TRUE);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -474,7 +470,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
     jstring vk_driver_lib,
     jstring tu_debug,
     jint gpu_turbo,
-    jboolean pso_warmup,
+    jint startup_build,
     jboolean perf_diagnostics,
     jstring tu_autotune_algo,
     jstring ir3_shader_debug,
@@ -516,7 +512,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
     cfg.gpu_turbo = (gpu_turbo >= machlator::gfx::vk::kGpuTurboOff && gpu_turbo <= machlator::gfx::vk::kGpuTurboKeepAwake)
                         ? static_cast<int>(gpu_turbo)
                         : machlator::gfx::vk::kGpuTurboOff;
-    cfg.pso_warmup = (pso_warmup == JNI_TRUE);
+    cfg.startup_build = startup_build;
     cfg.perf_diagnostics = (perf_diagnostics == JNI_TRUE);
     cfg.gpu_breadcrumbs = (gpu_breadcrumbs == JNI_TRUE);
     cfg.discord_stub = g_discord_stub;
@@ -586,12 +582,13 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetPipelineStats(JNIEnv* env, jclas
     machlator::gfx::metal::PipelineHudStats s{};
     machlator::gfx::metal::get_pipeline_hud_stats(s);
     const jsize n = out ? env->GetArrayLength(out) : 0;
-    jlong vals[11] = {
+    jlong vals[12] = {
         s.building_gfx, s.building_cs, static_cast<jlong>(s.queue_urgent), static_cast<jlong>(s.queue_background),
         static_cast<jlong>(s.done_cached), static_cast<jlong>(s.done_compiled), static_cast<jlong>(s.translated),
         static_cast<jlong>(s.waits), static_cast<jlong>(s.wait_ns), static_cast<jlong>(s.skips), s.last_ms_x10,
+        static_cast<jlong>(machlator::gfx::metal::pipelines_holding_frame()),
     };
-    if (n > 0) env->SetLongArrayRegion(out, 0, n < 11 ? n : 11, vals);
+    if (n > 0) env->SetLongArrayRegion(out, 0, n < 12 ? n : 12, vals);
     return env->NewStringUTF(s.last_name);
 }
 
@@ -761,11 +758,11 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeShutdown(JNIEnv* /*env*/, jclass /*
 // --- In-game settings panel: values changed while the game runs ---------------------------------------------------
 
 
-// Implementation of the game's MetalFX temporal upscaler: 0 = ours, 1 = SGSR 2, 2 = FSR 3.1, 3 = FSR 4 (FSR 3.1 + the
-// INT8 network). Before or while the game runs.
+// What runs the game's MetalFX temporal upscaler: 1 = SGSR 2, 2 = FSR 3.1 (also for any other value), 3 = FSR 4
+// (FSR 3.1 + the INT8 network). Before or while the game runs.
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetMtlfxUpscaler(JNIEnv* /*env*/, jclass /*clazz*/, jint impl) {
-    machlator::gfx::metal::set_mtlfx_upscaler(impl >= 1 && impl <= 3 ? static_cast<uint32_t>(impl) : 0u);
+    machlator::gfx::metal::set_mtlfx_upscaler(static_cast<uint32_t>(impl));
 }
 
 // The present-time spatial upscaler of a game without a MetalFX upscaler: 0 = bilinear, 1 = AMD FSR 1, 2 = SGSR 1;
@@ -800,7 +797,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetFsr4Reason(JNIEnv* env, jclass /
 }
 
 // out[0] = 1 when the game used the MetalFX temporal upscaler within the last 2 s, out[1] = implementation that ran
-// (0 ours, 1 SGSR 2, 2 FSR 3.1, 3 FSR 4), out[2..5] = its frame width, height -> output width, height. With room for 9:
+// (0 basic passes, 1 SGSR 2, 2 FSR 3.1, 3 FSR 4), out[2..5] = its frame width, height -> output width, height. With room for 9:
 // out[6] = FSR 4 state (0 not running, 1 the network runs, 2 fell back to FSR 3.1: nativeGetFsr4Reason), out[7] = the
 // network's GPU time in microseconds (recent average, 0 = not measured yet), out[8] = conv path (0 not chosen yet /
 // calibrating, 1 dot = OpSDot, 2 plain); + 16 when the weights are the benchmark's random ones.
@@ -907,10 +904,10 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetLaunchScript(JNIEnv* env, jclass
     machlator::game::set_launch_script(read(args), std::move(kv), jstring_to_std(env, cwd));
 }
 
-// "Do not wait for shader compiles" (gfx::metal::set_async_compute); before or while the game runs.
+// "Do not wait for shader compiles" (gfx::metal::set_render_pipelines_no_wait); before or while the game runs.
 extern "C" JNIEXPORT void JNICALL
-Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetAsyncCompute(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
-    machlator::gfx::metal::set_async_compute(on == JNI_TRUE);
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetPipelinesNoWait(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
+    machlator::gfx::metal::set_render_pipelines_no_wait(on == JNI_TRUE);
 }
 
 // Low latency without frame generation (gfx::metal::set_low_latency); before or while the game runs.
@@ -943,7 +940,14 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetAdpf(JNIEnv* /*env*/, jclass /*c
     machlator::gfx::vk::perf_hint::configure(mode > 0, mode == 2);
 }
 
-// out[0] = stage (gfx::metal::StartupStage), out[1] = done, out[2] = total (0 for stages without a count).
+// The start screen's "Skip compiling" (metal_runtime_particles.hpp). Nothing outside the stages 1 and 2, nor twice.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSkipStartupCompiling(JNIEnv* /*env*/, jclass /*clazz*/) {
+    machlator::gfx::metal::skip_startup_compiling();
+}
+
+// out[0] = stage (gfx::metal::StartupStage, kStartupStageParticles or kStartupStageFirst), out[1] = done, out[2] = total (0 for stages
+// without a count).
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetStartupProgress(JNIEnv* env, jclass /*clazz*/, jintArray out) {
     if (!out || env->GetArrayLength(out) < 3) return;

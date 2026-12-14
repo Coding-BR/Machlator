@@ -332,14 +332,17 @@ std::mutex g_bindless_mtx;
 std::atomic<uint64_t> g_present_count{0};
 std::atomic<void (*)(uint64_t)> g_present_observers[4]{};  // add_present_observer, filled in order
 std::atomic<int64_t> g_last_present_ns{0};       // steady_clock ns of the last present (stall sampler)
+std::atomic<uint64_t> g_drawable_size{0};        // the picture the game presents: width << 32 | height (nextDrawable)
 std::atomic<int32_t> g_pipeline_compile_depth{0};  // threads currently inside vkCreate*Pipelines
 
 // Full-HUD "Pipelines" row (0.1.60, get_pipeline_hud_stats): what is being built, what waits, what is done. Atomics only,
 // read every 0.5 s by the launcher. A pipeline counts as "from the cache" when the driver found it by module identifier
 // or answered in under kHudCachedNs (a cache hit takes 0.1-2 ms here, a real compile 20-470 ms).
 std::atomic<int32_t> g_hud_building_gfx{0}, g_hud_building_cs{0};
+std::atomic<bool> g_skip_compiling{false};  // the player wants the game now (skip_startup_compiling)
+std::atomic<int32_t> g_cs_game_waits{0};  // threads of the game whose dispatch waits for its pipeline (compute_variant)
 std::atomic<uint64_t> g_hud_done_cached{0}, g_hud_done_compiled{0};
-std::atomic<uint32_t> g_hud_q_urgent{0}, g_hud_q_background{0}, g_hud_q_pool{0};
+std::atomic<uint32_t> g_hud_q_background{0};
 std::atomic<int64_t> g_hud_last_ms_x10{0};
 constexpr int64_t kHudCachedNs = 3'000'000;
 // The last compiled pipeline's name: two slots, the writer fills the one readers are not pointed at, then flips.
@@ -538,9 +541,11 @@ struct TexBufEntry {
 vk::VkAllocatedBuffer g_tbuf_table{};
 uint64_t g_tbuf_table_bda = 0;
 // Native texel-buffer views (metal_shaders.hpp kTexelBufferBinding): per slot the VkBufferView written to binding 8
-// (VK_NULL_HANDLE = none, the entry has no kTexBufViewFlag and shaders take the device-address path). Unused slots
-// point at g_tbuf_fallback_view (one R32_UINT element of the null buffer). Guarded by g_bindless_mtx.
-bool g_texel_views_on = false;
+// (VK_NULL_HANDLE = none, the entry has no kTexBufViewFlag and shaders take the device-address path; with
+// texel_views_complete() there is no such path and the entry of a slot without a view says it has no elements). Unused
+// slots point at g_tbuf_fallback_view (one R32_UINT element of the null buffer). Guarded by g_bindless_mtx.
+// g_texel_writes_on: the same views also sit in binding kStorageTexelBufferBinding (texel_buffer_writes()).
+bool g_texel_views_on = false, g_texel_writes_on = false;
 std::vector<VkBufferView> g_tbuf_views;
 VkBufferView g_tbuf_fallback_view = VK_NULL_HANDLE;
 std::atomic<uint32_t> g_stat_tbuf_views{0}, g_stat_tbuf_no_view{0};
@@ -1183,6 +1188,10 @@ constexpr int64_t kCacheSaveBulkNs = 120'000'000'000LL;
 constexpr int64_t kCacheSaveIdleNs = 600'000'000'000LL;
 constexpr uint64_t kCacheSaveBulkPipelines = 256;
 
+// Saves the cache, then lists the pipelines it got during this run as built, so that the next warm-up leaves them out
+// (metal_runtime_pso_library.inl).
+bool save_pipeline_cache_and_list(const std::string& path);
+
 // `force`: save whenever a pipeline is new. `wait`: on the calling thread (shutdown), else on a worker thread.
 void save_pipeline_cache_now(bool force, bool wait) {
     const std::string& path = g_debug_opts.pipeline_cache_path;
@@ -1212,14 +1221,15 @@ void save_pipeline_cache_now(bool force, bool wait) {
     g_pipelines_at_last_save.store(created, std::memory_order_relaxed);
     g_last_cache_save_ns.store(now, std::memory_order_relaxed);
     if (wait) {
-        g_vk->save_pipeline_cache(path);
+        save_pipeline_cache_and_list(path);
         g_cache_save_busy.store(false, std::memory_order_release);
         return;
     }
     std::thread([path] {
         pthread_setname_np(pthread_self(), "mlr-pcache-save");
-        darwin::apply_compile_thread_policy("mlr-pcache-save", 19);  // serialising + writing 300+ MiB: not urgent
-        g_vk->save_pipeline_cache(path);
+        // Serialising and writing 300+ MiB: not urgent.
+        darwin::apply_compile_thread_policy(CompileCores::kSlow, "mlr-pcache-save", 19);
+        save_pipeline_cache_and_list(path);
         g_cache_save_busy.store(false, std::memory_order_release);
     }).detach();
 }

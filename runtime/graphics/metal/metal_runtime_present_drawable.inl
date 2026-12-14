@@ -292,6 +292,7 @@ void* layer_next_drawable(MlrCAMetalLayer* l, objc::SEL) {
     const VkExtent2D sc_ext = from.extent;
     const uint32_t lw = (l && l->width) ? l->width : sc_ext.width;
     const uint32_t lh = (l && l->height) ? l->height : sc_ext.height;
+    g_drawable_size.store(uint64_t{lw} << 32 | lh, std::memory_order_relaxed);
     // Frame generation reads the game's frame as a texture and presents several swapchain images per frame: it
     // needs the offscreen drawable even when the sizes match (one copy into the swapchain per presented image). So
     // does a pre-rotated swapchain (portrait images holding the picture turned: the present pass turns it), and an

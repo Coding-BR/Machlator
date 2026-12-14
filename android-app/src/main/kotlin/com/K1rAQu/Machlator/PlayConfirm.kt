@@ -133,14 +133,14 @@ class PlayConfirm(
             val p = Properties()
             val f = File(GameLibrary.gameDir(activity, e.id), "live_settings.properties")
             if (f.isFile) f.inputStream().use { p.load(it) }
-            p.getProperty("mtlfx_upscaler")?.trim()?.toIntOrNull() ?: LiveSettings.MTLFX_OURS
-        }.getOrDefault(LiveSettings.MTLFX_OURS)
+            p.getProperty("mtlfx_upscaler")?.trim()?.toIntOrNull()
+        }.getOrNull()
         // FSR 4 is Debug-only: outside debug mode a saved FSR 4 starts as FSR 3.1.
-        val inUse = LiveSettings.upscalerInUse(upscaler, prefs.getBoolean(LogStorage.KEY_DEBUG_MODE, false))
-        val upLabel = LiveSettings.MTLFX_LABELS.getOrElse(inUse) { LiveSettings.MTLFX_LABELS[0] }
-        // Only for a game whose files name a MetalFX upscaler (what the game's page found, MetalFxProbe): for any other
-        // game the choice does nothing, and its page hides it too.
-        val hasUpscaler = MetalFxProbe.cached(File(GameLibrary.dataDir(activity, e.id), "metalfx.txt"))?.upscaler == true
+        val upLabel = MtlfxUpscaler.label(MtlfxUpscaler.inUse(MtlfxUpscaler.stored(upscaler),
+            prefs.getBoolean(LogStorage.KEY_DEBUG_MODE, false)))
+        // Only for a game that has run its MetalFX upscaler (MetalFxProbe): for any other game the choice does nothing,
+        // and its page hides it too.
+        val hasUpscaler = MetalFxProbe.hasRun(GameLibrary.dataDir(activity, e.id))
         return listOf(
             tr("Driver: ", "Драйвер: ", "Драйвер: ") + driver,
             if (hasUpscaler) tr("MetalFX upscaler: ", "Апскейлер MetalFX: ", "Апскейлер MetalFX: ") + upLabel else "",

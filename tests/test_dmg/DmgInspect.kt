@@ -141,7 +141,8 @@ fun main(args: Array<String>) {
         for (f in com.K1rAQu.Machlator.DmgInstaller(File(image.parentFile, "unused")).bundlesIn(image)) {
             println("to install ${f.name}: ${f.bytes / (1024 * 1024)} MiB free with the image kept; " +
                 "${if (f.consumeRoom < 0) "?" else (f.consumeRoom / (1024 * 1024)).toString()} MiB free with the image used up " +
-                "(image ${f.imageBytes / (1024 * 1024)} MiB); links ${f.links}, left out ${f.skipped.size}, publisher's hashes ${f.sealed}")
+                "(image ${f.imageBytes / (1024 * 1024)} MiB); links ${f.links}, left out ${f.skipped.size}, publisher's hashes ${f.sealed}, " +
+                "processors: ${f.foreignCpu?.let { "$it only" } ?: "arm64 or not known"}")
         }
         if (args.contains("crc")) {
             val tc = System.nanoTime()

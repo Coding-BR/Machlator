@@ -295,8 +295,8 @@ internal object ControlsPage {
 
 /** Service things, away from the settings a player needs. */
 internal object DebugPage {
-    val builders: Map<String, OverlayBuilder> = mapOf("hud_pipelines" to ::hudPipelines, "frame_probe" to ::frameProbe,
-        "log_tail" to ::logTail, "run_info" to ::runInfo)
+    val builders: Map<String, OverlayBuilder> = mapOf("hud_pipelines" to ::hudPipelines, "wait_for_shaders" to ::waitForShaders,
+        "frame_probe" to ::frameProbe, "log_tail" to ::logTail, "run_info" to ::runInfo)
 
     private const val LOG_LINES = 14
 
@@ -311,6 +311,20 @@ internal object DebugPage {
             h.live.hudPipelines = on
             h.save()
             h.onHudChanged()
+        }
+    }
+
+    /** Render pipelines as before 0.3.81 (LiveSettings.waitForShaders), to compare. */
+    @Suppress("UNUSED_PARAMETER")
+    private fun waitForShaders(h: OverlayHost, item: OverlayItem) {
+        h.switchRow(tr("Wait for shader compiles", "Ждать сборки шейдеров", "Чекати збирання шейдерів"),
+            tr("The frame stands still until what it draws is compiled. Off: it is compiled in the background and appears a moment later.",
+                "Кадр стоит, пока не соберётся то, что он рисует. Выкл — собирается в фоне и появляется чуть позже.",
+                "Кадр стоїть, доки не збереться те, що він малює. Вимк — збирається у фоні й з'являється трохи пізніше."),
+            h.live.waitForShaders) { on ->
+            h.live.waitForShaders = on
+            MachlatorJni.nativeSetPipelinesNoWait(!on)
+            h.save()
         }
     }
 
@@ -368,11 +382,17 @@ internal object DebugPage {
         row(tr("Vulkan driver", "Драйвер Vulkan", "Драйвер Vulkan"), f.driver.ifEmpty { tr("system", "системный", "системний") })
         if (f.gameRamMb > 0) row(tr("Memory told to the game", "Память, сообщаемая игре", "Пам'ять, яку повідомлено грі"), tr("${f.gameRamMb / 1024} GB", "${f.gameRamMb / 1024} ГБ",
             "${f.gameRamMb / 1024} ГБ"))
+        val mfx = listOfNotNull(
+            when {
+                f.mfxUpscaler -> tr("upscaler", "апскейлер", "апскейлер")
+                f.mfxNamed -> tr("upscaler (in the files, never run)", "апскейлер (есть в файлах, не запускался)",
+                    "апскейлер (є у файлах, не запускався)")
+                else -> null
+            },
+            if (f.mfxFrameGen) tr("frame generation", "генерация кадров", "генерація кадрів") else null)
         row(tr("MetalFX in the game", "MetalFX в игре", "MetalFX у грі"), when {
+            mfx.isNotEmpty() -> mfx.joinToString(", ")
             !f.mfxKnown -> tr("not searched yet", "ещё не проверено", "ще не перевірено")
-            f.mfxUpscaler && f.mfxFrameGen -> tr("upscaler, frame generation", "апскейлер, генерация кадров", "апскейлер, генерація кадрів")
-            f.mfxUpscaler -> tr("upscaler", "апскейлер", "апскейлер")
-            f.mfxFrameGen -> tr("frame generation", "генерация кадров", "генерація кадрів")
             else -> tr("none", "нет", "немає")
         })
         row("LSFG", if (f.frameGenLaunched) tr("Lossless.dll handed over", "Lossless.dll передан", "Lossless.dll передано") else tr("no Lossless.dll", "нет Lossless.dll",

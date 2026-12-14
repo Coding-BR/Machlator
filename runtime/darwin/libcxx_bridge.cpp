@@ -1,4 +1,5 @@
 #include "libcxx_bridge.hpp"
+#include "libcxx_layout.hpp"
 
 #include <pthread.h>
 #include <unistd.h>
@@ -105,90 +106,18 @@ DeleteFn guest_delete_fn() {
     return fn;
 }
 
+}  // namespace
+
 void* guest_alloc(size_t sz) { return guest_new_fn()(sz); }
 
 void guest_free(void* p) {
     if (p) guest_delete_fn()(p);
 }
 
+namespace {
+
 // Log-line budget for messages that can come once per call: the first 16, then the 32nd, 64th, ... (n = 1-based).
 bool log_this_occurrence(uint64_t n) { return n <= 16 || (n & (n - 1)) == 0; }
-
-// Exact Apple ARM64 std::__1::basic_string<char> layout (_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT, 24 bytes)
-struct alignas(8) DarwinString {
-    static constexpr size_t kShortCap = 22;
-    static constexpr uint64_t kLongFlag64 = 1ULL << 63;
-    static constexpr uint8_t kLongFlagByte = 0x80u;
-
-    union {
-        struct {
-            char data[23];
-            uint8_t size;
-        } s;
-        struct {
-            char* data;
-            size_t size;
-            size_t cap;  // MSB = 1 when long
-        } l;
-    };
-
-    bool is_long() const { return (s.size & kLongFlagByte) != 0; }
-    size_t size() const { return is_long() ? l.size : static_cast<size_t>(s.size); }
-    // libc++ keeps the allocated element count in the long form's cap field, so the usable capacity is one less
-    // (the terminator). Up to 0.1.132 this returned the count itself: a string the game had allocated and a bridge
-    // call then filled to exactly that many characters got its terminator written one byte past the allocation.
-    size_t capacity() const { return is_long() ? (l.cap & ~kLongFlag64) - 1 : kShortCap; }
-    const char* data() const { return is_long() ? l.data : s.data; }
-    char* mutable_data() { return is_long() ? l.data : s.data; }
-
-    void set_short_size(size_t n) { s.size = static_cast<uint8_t>(n); }
-
-    void init_empty() {
-        std::memset(this, 0, sizeof(*this));
-    }
-
-    void assign_bytes(const char* src, size_t n) {
-        if (n <= capacity()) {
-            char* dst = mutable_data();
-            if (n > 0 && src) std::memmove(dst, src, n);
-            dst[n] = '\0';
-            if (is_long()) l.size = n;
-            else set_short_size(n);
-            return;
-        }
-        size_t new_cap = std::max(n, capacity() * 2);
-        new_cap = (new_cap + 15) & ~size_t{15};
-        char* buf = static_cast<char*>(guest_alloc(new_cap + 1));
-        if (n > 0 && src) std::memcpy(buf, src, n);
-        buf[n] = '\0';
-        if (is_long() && l.data) guest_free(l.data);
-        l.data = buf;
-        l.size = n;
-        l.cap = (new_cap + 1) | kLongFlag64;
-    }
-
-    void reserve(size_t req) {
-        if (req <= capacity()) return;
-        size_t new_cap = std::max(req, capacity() * 2);
-        new_cap = (new_cap + 15) & ~size_t{15};
-        char* buf = static_cast<char*>(guest_alloc(new_cap + 1));
-        size_t cur_sz = size();
-        if (cur_sz > 0) std::memcpy(buf, data(), cur_sz);
-        buf[cur_sz] = '\0';
-        if (is_long() && l.data) guest_free(l.data);
-        l.data = buf;
-        l.size = cur_sz;
-        l.cap = (new_cap + 1) | kLongFlag64;
-    }
-
-    void destroy() {
-        if (is_long() && l.data) {
-            guest_free(l.data);
-            l.data = nullptr;
-        }
-    }
-};
-static_assert(sizeof(DarwinString) == 24);
 
 // The bytes given to append / insert / replace may be part of the string itself (s.append(s)): they move or are freed
 // when it grows. Then a copy of them is used.
@@ -418,6 +347,12 @@ std::string_view dpath_stem(const DarwinPath* p) {
     return std::string_view(fn.data(), r.size());
 }
 
+std::string_view dpath_extension(const DarwinPath* p) {
+    const std::string_view fn = dpath_filename(p);
+    const std::string_view stem = dpath_stem(p);
+    return fn.empty() ? std::string_view{} : fn.substr(stem.size());
+}
+
 int dpath_compare(const DarwinPath* p, std::string_view sv) {
     std::filesystem::path fp(std::string_view(p->pn.data(), p->pn.size()));
     return fp.compare(std::filesystem::path(sv));
@@ -491,6 +426,21 @@ uint64_t d_fs_file_size(const DarwinPath* p, DarwinErrorCode* ec) {
     const uint64_t sz = static_cast<uint64_t>(std::filesystem::file_size(dpath_to_host(p), lec));
     fs_write_ec(ec, lec);
     return sz;
+}
+
+// file_time_type counts nanoseconds in an __int128 from the Unix epoch in both libc++ builds (_FilesystemClock).
+std::filesystem::file_time_type d_fs_last_write_time(const DarwinPath* p, DarwinErrorCode* ec) {
+    std::error_code lec;
+    const auto t = std::filesystem::last_write_time(dpath_to_host(p), lec);
+    fs_write_ec(ec, lec);
+    return t;
+}
+
+std::filesystem::space_info d_fs_space(const DarwinPath* p, DarwinErrorCode* ec) {
+    std::error_code lec;
+    const std::filesystem::space_info info = std::filesystem::space(dpath_to_host(p), lec);
+    fs_write_ec(ec, lec);
+    return info;
 }
 
 bool d_fs_create_directories(const DarwinPath* p, DarwinErrorCode* ec) {
@@ -1095,10 +1045,8 @@ void* _ZNSt6__ndk16localeC1ERKS0_(void*, const void*);
 void* _ZNSt6__ndk16localeD1Ev(void*);
 void* _ZNSt6__ndk16localeaSERKS0_(void*, const void*);
 bool _ZNKSt6__ndk16locale9has_facetERNS0_2idE(const void*, void*);
-const void* _ZNKSt6__ndk16locale9use_facetERNS0_2idE(const void*, void*);
 void _ZNSt6__ndk16locale5facet16__on_zero_sharedEv(void*);
 void* _ZNSt6__ndk16locale5facetD2Ev(void*);
-void* _ZNSt6__ndk16locale14__install_ctorERKS0_PNS0_5facetEl(void*, const void*, void*, long);
 long _ZNSt6__ndk16locale2id5__getEv(void*);
 const void* _ZNSt6__ndk16locale7classicEv();
 bool _ZNKSt6__ndk16localeeqERKS0_(const void*, const void*);
@@ -1109,8 +1057,6 @@ extern void* _ZNSt6__ndk18numpunctIcE2idE[];
 extern void* _ZNSt6__ndk18time_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE[];
 void _ZNKSt6__ndk18time_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE3getES4_S4_RNS_8ios_baseERjP2tmPKcSC_(
     const void*, void*, void*, void*, void*, unsigned int&, void*, const char*, const char*);
-int _ZNSt6__ndk115__get_classnameEPKcb(const char*, bool);
-int _ZNSt6__ndk120__get_collation_nameEPKc(const char*);
 uint32_t _ZNKSt6__ndk123__match_any_but_newlineIcE6__execERNS_7__stateIcEE(const void*, void*);
 void* _ZNSt6__ndk111regex_errorC1ENS_15regex_constants10error_typeE(void*, int);
 void* _ZNSt6__ndk111regex_errorD1Ev(void*);
@@ -1415,23 +1361,6 @@ struct DarwinStrPod {
     char* data_mut() noexcept { return is_long() ? l.data : s.data; }
 };
 
-struct DarwinFpos {
-    uint8_t st[128];
-    int64_t off;
-};
-static_assert(sizeof(DarwinFpos) == 136, "Darwin fpos<__mbstate_t> must be 136 bytes");
-
-DarwinFpos d_streambuf_seekoff(void*, int64_t, int, unsigned int) {
-    DarwinFpos res{};
-    res.off = -1;
-    return res;
-}
-DarwinFpos d_streambuf_seekpos(void*, DarwinFpos, unsigned int) {
-    DarwinFpos res{};
-    res.off = -1;
-    return res;
-}
-
 std::string_view dpath_root_directory(const DarwinStrPod* p) {
     if (!p) return {};
     const char* s = p->c_str();
@@ -1652,18 +1581,6 @@ void dstr_init_fill(DarwinString* self, size_t n, char c) {
     self->init_empty();
     dstr_resize_c(self, n, c);
 }
-// DarwinFpos (above): passed and returned through memory. Only the offset carries anything for the byte streams the
-// game seeks in; the state is zero.
-// The game's std::istream objects are libc++ objects with the NDK's layout (as the other istream members bridged here).
-DarwinFpos d_istream_tellg(void* self) {
-    DarwinFpos r{};
-    r.off = static_cast<int64_t>(reinterpret_cast<std::istream*>(self)->tellg());
-    return r;
-}
-void* d_istream_seekg_pos(void* self, DarwinFpos pos) {
-    reinterpret_cast<std::istream*>(self)->seekg(static_cast<std::streamoff>(pos.off), std::ios_base::beg);
-    return self;
-}
 void dstr_init_n(DarwinString* self, const char* s, size_t n) {
     self->init_empty();
     self->assign_bytes(s, n);
@@ -1703,113 +1620,6 @@ void dstr_ctor_sub(DarwinString* self, const DarwinString* other, size_t pos, si
 DarwinString d_to_string_d(double v) { return darwin_to_string_fmt("%f", v); }
 char g_placeholder_1 = 0;  // std::placeholders::_1: an empty object, only its address is used
 
-// Apple's std::wstring: the same 24-byte alternate layout as std::string with 4-byte characters. Short form: 5
-// characters (4 + terminator), 3 bytes of padding, size in byte 23; long form: pointer, size, allocated count with
-// the top bit set.
-struct alignas(8) DarwinWString {
-    static constexpr size_t kShortCap = 4;
-    static constexpr uint64_t kLongFlag64 = 1ULL << 63;
-    union {
-        struct {
-            wchar_t data[5];
-            uint8_t pad[3];
-            uint8_t size;
-        } s;
-        struct {
-            wchar_t* data;
-            size_t size;
-            size_t cap;
-        } l;
-    };
-    bool is_long() const { return (s.size & 0x80u) != 0; }
-    size_t size() const { return is_long() ? l.size : static_cast<size_t>(s.size); }
-    size_t capacity() const { return is_long() ? (l.cap & ~kLongFlag64) - 1 : kShortCap; }
-    const wchar_t* data() const { return is_long() ? l.data : s.data; }
-    // Replaces the contents; `src` may point into the current buffer.
-    void set(const wchar_t* src, size_t n) {
-        if (n <= capacity()) {
-            wchar_t* dst = is_long() ? l.data : s.data;
-            if (n) std::memmove(dst, src, n * sizeof(wchar_t));
-            dst[n] = L'\0';
-            if (is_long()) l.size = n;
-            else s.size = static_cast<uint8_t>(n);
-            return;
-        }
-        const size_t count = (n + 1 + 3) & ~size_t{3};
-        auto* buf = static_cast<wchar_t*>(guest_alloc(count * sizeof(wchar_t)));
-        if (n) std::memcpy(buf, src, n * sizeof(wchar_t));
-        buf[n] = L'\0';
-        if (is_long() && l.data) guest_free(l.data);
-        l.data = buf;
-        l.size = n;
-        l.cap = count | kLongFlag64;
-    }
-};
-static_assert(sizeof(DarwinWString) == 24 && sizeof(wchar_t) == 4);
-
-// ~basic_string<wchar_t>() (Civilization VI 1.4.6 at exit: a static wstring's destructor was unresolved).
-void dwstr_dtor(DarwinWString* self) {
-    if (self && self->is_long() && self->l.data) {
-        guest_free(self->l.data);
-        self->l.data = nullptr;
-    }
-}
-
-void dwstr_ctor_copy(DarwinWString* self, const DarwinWString* other) {
-    std::memset(self, 0, sizeof(*self));
-    self->set(other->data(), other->size());
-}
-DarwinWString* dwstr_append_n(DarwinWString* self, const wchar_t* s, size_t n) {
-    std::wstring all(self->data(), self->size());
-    all.append(s, n);
-    self->set(all.data(), all.size());
-    return self;
-}
-void dwstr_resize(DarwinWString* self, size_t n, wchar_t c) {
-    std::wstring all(self->data(), self->size());
-    all.resize(n, c);
-    self->set(all.data(), all.size());
-}
-// libc++'s __grow_by: a larger buffer with the first n_copy characters kept, a gap of n_add, then the tail that
-// followed the n_del removed ones. The caller writes the gap and the new size.
-void dwstr_grow_by(DarwinWString* self, size_t old_cap, size_t delta_cap, size_t old_sz, size_t n_copy, size_t n_del,
-                   size_t n_add) {
-    const size_t want = std::max(old_cap + delta_cap, 2 * old_cap);
-    const size_t count = (want + 1 + 3) & ~size_t{3};
-    auto* buf = static_cast<wchar_t*>(guest_alloc(count * sizeof(wchar_t)));
-    const wchar_t* old = self->data();
-    if (n_copy) std::memcpy(buf, old, n_copy * sizeof(wchar_t));
-    const size_t tail = old_sz - n_del - n_copy;
-    if (tail) std::memcpy(buf + n_copy + n_add, old + n_copy + n_del, tail * sizeof(wchar_t));
-    const size_t keep_size = self->size();
-    if (self->is_long() && self->l.data) guest_free(self->l.data);
-    self->l.data = buf;
-    self->l.size = keep_size;
-    self->l.cap = count | DarwinWString::kLongFlag64;
-}
-
-// Apple's arm64 C++ ABI (clang's AppleARM64 ABI, an ARM C++ ABI variant) makes constructors and non-deleting
-// destructors (C1 / C2 / D1 / D2) return `this` in x0, and Mach-O callers use it: libGalaxy's inlined
-// basic_filebuf<char>::basic_filebuf() stores its vtable through the x0 that basic_streambuf<char>'s C2 returns
-// (libGalaxy+0xeac24..0xeac34). The NDK's functions follow the generic AArch64 C++ ABI and return nothing, so x0
-// held garbage (SIGSEGV addr=0x10 in log 20261125_101111, GOG services on). Every constructor / destructor the
-// bridge registers goes through this wrapper, which calls the native function and hands `this` back.
-template <auto F>
-struct ThisReturning;
-template <typename R, typename Self, typename... A, R (*F)(Self, A...)>
-struct ThisReturning<F> {
-    static void* call(Self self, A... args) {
-        F(self, args...);
-        return (void*)self;  // NOLINT: Self is the object pointer, possibly const-qualified
-    }
-};
-template <typename R, R (*F)()>
-struct ThisReturning<F> {  // declared without parameters (the object pointer still arrives in x0)
-    static void* call(void* self) {
-        reinterpret_cast<void (*)(void*)>(F)(self);
-        return self;
-    }
-};
 
 // --- Streams with Apple's object layout (Control, 0.1.67 log 174258) ------------------------------------------------
 // Game code builds std::stringstream / std::ofstream / std::ifstream objects inline, against Apple's headers, and only
@@ -1995,9 +1805,7 @@ void* ndk_set_new_handler(void*) __asm__("_ZSt15set_new_handlerPFvvE");
 void* ndk_cxa_get_exception_ptr(void*) __asm__("__cxa_get_exception_ptr");
 int ndk_istream_peek(void*) __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE4peekEv");
 void* ndk_istream_unget(void*) __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE5ungetEv");
-void* ndk_istream_seekg_off(void*, long long, int) __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE5seekgExNS_8ios_base7seekdirE");
 void* ndk_istream_rs_llong(void*, long long&) __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEErsERx");
-void* ndk_ostream_ls_ldouble(void*, long double) __asm__("_ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEElsEe");
 long darwin_sysconf(int);
 }
 
@@ -2136,9 +1944,6 @@ void d_ofstream_open(void* self, const char* path, unsigned mode) {
     }
 }
 
-// operator<<(long double): Apple's arm64 long double is a double (d0); the NDK's is 128 bits (q0).
-void* d_ostream_ls_ldouble(void* os, double v) { return ndk_ostream_ls_ldouble(os, static_cast<long double>(v)); }
-
 // std::string pieces Control's shader compilers use.
 const char* dstr_at_const(const DarwinString* self, size_t i) {
     if (i >= self->size()) std::__throw_out_of_range("basic_string");
@@ -2168,25 +1973,6 @@ long long d_stoll(const DarwinString* s, size_t* idx, int base) {
 unsigned long d_stoul(const DarwinString* s, size_t* idx, int base) {
     return std::stoul(std::string(s->data(), s->size()), idx, base);
 }
-DarwinWString* dwstr_append_cstr(DarwinWString* self, const wchar_t* s) { return dwstr_append_n(self, s, std::wcslen(s)); }
-DarwinWString* dwstr_assign_cstr(DarwinWString* self, const wchar_t* s) {
-    const std::wstring copy(s);
-    self->set(copy.data(), copy.size());
-    return self;
-}
-void dwstr_reserve(DarwinWString* self, size_t n) {
-    if (n <= self->capacity()) return;
-    const std::wstring keep(self->data(), self->size());
-    const size_t count = (n + 1 + 3) & ~size_t{3};
-    auto* buf = static_cast<wchar_t*>(guest_alloc(count * sizeof(wchar_t)));
-    std::memcpy(buf, keep.data(), keep.size() * sizeof(wchar_t));
-    buf[keep.size()] = L'\0';
-    if (self->is_long() && self->l.data) guest_free(self->l.data);
-    self->l.data = buf;
-    self->l.size = keep.size();
-    self->l.cap = count | DarwinWString::kLongFlag64;
-}
-
 // std::filesystem::__current_path(error_code*): the working directory as Apple's path (returned through x8).
 DarwinPath d_fs_current_path(DarwinErrorCode* ec) {
     DarwinPath out;
@@ -2458,6 +2244,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNKSt3__14__fs10filesystem4path10__filenameEv", &dpath_filename);
     reg("__ZNKSt3__14__fs10filesystem4path13__parent_pathEv", &dpath_parent);
     reg("__ZNKSt3__14__fs10filesystem4path6__stemEv", &dpath_stem);
+    reg("__ZNKSt3__14__fs10filesystem4path11__extensionEv", &dpath_extension);
     reg("__ZNKSt3__14__fs10filesystem4path16__root_directoryEv", &dpath_root_directory);
     reg("__ZNKSt3__14__fs10filesystem4path9__compareENS_17basic_string_viewIcNS_11char_traitsIcEEEE", &dpath_compare);
     reg("__ZNSt3__14__fs10filesystem8__statusERKNS1_4pathEPNS_10error_codeE", &d_fs_status);
@@ -2570,8 +2357,6 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6setbufEPcl", &_ZNSt6__ndk115basic_streambufIcNS_11char_traitsIcEEE6setbufEPcl);
     reg("__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl", &_ZNSt6__ndk115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl);
     reg("__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsputnEPKcl", &_ZNSt6__ndk115basic_streambufIcNS_11char_traitsIcEEE6xsputnEPKcl);
-    reg("__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE7seekoffExNS_8ios_base7seekdirEj", &d_streambuf_seekoff);
-    reg("__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE7seekposENS_4fposI11__mbstate_tEEj", &d_streambuf_seekpos);
     reg("__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE8overflowEi", &_ZNSt6__ndk115basic_streambufIcNS_11char_traitsIcEEE8overflowEi);
     reg("__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9pbackfailEi", &_ZNSt6__ndk115basic_streambufIcNS_11char_traitsIcEEE9pbackfailEi);
     reg("__ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9showmanycEv", &_ZNSt6__ndk115basic_streambufIcNS_11char_traitsIcEEE9showmanycEv);
@@ -2597,10 +2382,8 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__16localeD1Ev", &ThisReturning<&_ZNSt6__ndk16localeD1Ev>::call);
     reg("__ZNSt3__16localeaSERKS0_", &_ZNSt6__ndk16localeaSERKS0_);
     reg("__ZNKSt3__16locale9has_facetERNS0_2idE", &_ZNKSt6__ndk16locale9has_facetERNS0_2idE);
-    reg("__ZNKSt3__16locale9use_facetERNS0_2idE", &_ZNKSt6__ndk16locale9use_facetERNS0_2idE);
     reg("__ZNSt3__16locale5facet16__on_zero_sharedEv", &_ZNSt6__ndk16locale5facet16__on_zero_sharedEv);
     reg("__ZNSt3__16locale5facetD2Ev", &ThisReturning<&_ZNSt6__ndk16locale5facetD2Ev>::call);
-    reg("__ZNSt3__16locale14__install_ctorERKS0_PNS0_5facetEl", &_ZNSt6__ndk16locale14__install_ctorERKS0_PNS0_5facetEl);
     reg("__ZNSt3__16locale2id5__getEv", &_ZNSt6__ndk16locale2id5__getEv);
     reg("__ZNSt3__16locale7classicEv", &_ZNSt6__ndk16locale7classicEv);
     reg("__ZNKSt3__16localeeqERKS0_", &_ZNKSt6__ndk16localeeqERKS0_);
@@ -2610,8 +2393,6 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__18numpunctIcE2idE", _ZNSt6__ndk18numpunctIcE2idE);
     reg("__ZNSt3__18time_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE", _ZNSt6__ndk18time_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE);
     reg("__ZNKSt3__18time_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE3getES4_S4_RNS_8ios_baseERjP2tmPKcSC_", &_ZNKSt6__ndk18time_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE3getES4_S4_RNS_8ios_baseERjP2tmPKcSC_);
-    reg("__ZNSt3__115__get_classnameEPKcb", &_ZNSt6__ndk115__get_classnameEPKcb);
-    reg("__ZNSt3__120__get_collation_nameEPKc", &_ZNSt6__ndk120__get_collation_nameEPKc);
     reg("__ZNKSt3__123__match_any_but_newlineIcE6__execERNS_7__stateIcEE", &_ZNKSt6__ndk123__match_any_but_newlineIcE6__execERNS_7__stateIcEE);
     reg("__ZNSt3__111regex_errorC1ENS_15regex_constants10error_typeE", &ThisReturning<&_ZNSt6__ndk111regex_errorC1ENS_15regex_constants10error_typeE>::call);
     reg("__ZNSt3__111regex_errorD1Ev", &ThisReturning<&_ZNSt6__ndk111regex_errorD1Ev>::call);
@@ -2839,8 +2620,6 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcm", &dstr_init_n);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcmm", &dstr_init_reserve);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEmc", &dstr_init_fill);
-    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE5tellgEv", &d_istream_tellg);
-    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE5seekgENS_4fposI11__mbstate_tEE", &d_istream_seekg_pos);
     reg("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEl", &_ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEElsEl);
     reg("__ZNSt3__15mutexD2Ev", &ThisReturning<&d_mutex_dtor>::call);
     reg("__ZTIi", ndk_zti_int);
@@ -2863,12 +2642,6 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__19to_stringEd", &d_to_string_d);
     reg("__ZNSt3__112placeholders2_1E", &g_placeholder_1);
 
-    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEEC1ERKS5_", &ThisReturning<&dwstr_ctor_copy>::call);
-    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE6appendEPKwm", &dwstr_append_n);
-    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEED1Ev", &dwstr_dtor);
-    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEED2Ev", &dwstr_dtor);
-    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE6resizeEmw", &dwstr_resize);
-    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm", &dwstr_grow_by);
 
     // Control (0.1.67 log 174258; the importing images in docs/control_unresolved_imports.txt).
     init_apple_stream_vtables();
@@ -2888,9 +2661,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTVNSt3__118basic_stringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", g_stringstream_vt);
     reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE4peekEv", &ndk_istream_peek);
     reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE5ungetEv", &ndk_istream_unget);
-    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE5seekgExNS_8ios_base7seekdirE", &ndk_istream_seekg_off);
     reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERx", &ndk_istream_rs_llong);
-    reg("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEe", &d_ostream_ls_ldouble);
     reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm", &dstr_at_const);
     reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKc", &dstr_compare_pos_cstr);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmPKc", &dstr_replace_pos_cstr);
@@ -2901,13 +2672,12 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__15stoulERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", &d_stoul);
     reg("__ZNSt3__15stollERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", &d_stoll);
     reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4copyEPcmm", &dstr_copy);
-    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE6appendEPKw", &dwstr_append_cstr);
-    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE6assignEPKw", &dwstr_assign_cstr);
-    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE7reserveEm", &dwstr_reserve);
     reg("__ZNSt3__14__fs10filesystem14__current_pathEPNS_10error_codeE", &d_fs_current_path);
     reg("__ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE", &d_fs_absolute);
     reg("__ZNSt3__14__fs10filesystem11__copy_fileERKNS1_4pathES4_NS1_12copy_optionsEPNS_10error_codeE", &d_fs_copy_file);
     reg("__ZNSt3__14__fs10filesystem11__file_sizeERKNS1_4pathEPNS_10error_codeE", &d_fs_file_size);
+    reg("__ZNSt3__14__fs10filesystem17__last_write_timeERKNS1_4pathEPNS_10error_codeE", &d_fs_last_write_time);
+    reg("__ZNSt3__14__fs10filesystem7__spaceERKNS1_4pathEPNS_10error_codeE", &d_fs_space);
     reg("__ZNSt3__14__fs10filesystem20__create_directoriesERKNS1_4pathEPNS_10error_codeE", &d_fs_create_directories);
     reg("__ZNSt3__14__fs10filesystem18directory_iteratorC1ERKNS1_4pathEPNS_10error_codeENS1_17directory_optionsE",
         &d_fs_dir_iter_ctor);
@@ -2928,6 +2698,9 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt9exceptionD1Ev", &ThisReturning<&ndk_exception_d1>::call);
     reg("__ZSt15set_new_handlerPFvvE", &ndk_set_new_handler);
     reg("___cxa_get_exception_ptr", &ndk_cxa_get_exception_ptr);
+    // std::wstring, the wchar_t streams, locales and facets, stream positions.
+    add_host_streambuf_vtable(apple_stringbuf_vtable() + 2);
+    register_libcxx_wide_symbols(resolver);
     g_assoc_sub_state_ti.vptr = &ndk_vtv_si_ti[2];
     g_assoc_sub_state_ti.base = ndk_zti_shared_count;
     g_assoc_sub_state_vtable[1] = &g_assoc_sub_state_ti;

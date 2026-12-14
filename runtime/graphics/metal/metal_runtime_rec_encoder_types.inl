@@ -81,6 +81,11 @@ struct VisQuery {
     uint32_t query;  // index in the pass's pool, or kVisNoQuery
 };
 
+// Debug: looks at what every draw reads before it is recorded (draw_bounds_check).
+std::atomic<bool> g_draw_bounds_check{false};
+struct PostponedDraws;     // metal_runtime_rec_postponed.inl
+struct PushConstantsData;  // metal_runtime_core_state.inl
+
 struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     MlrMTLCommandBuffer* cmd_buf = nullptr;
     // Where draws and state are recorded (cmd, raster_owner, bound descriptor set, topology): cmd_buf itself, or
@@ -234,12 +239,19 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     // encoder ends: a draw only touches its own encoder.
     uint32_t vsrc_draws_vin = 0, vsrc_draws_pulled = 0;
     uint64_t vsrc_verts_vin = 0, vsrc_verts_pulled = 0;
-    // "Do not wait for pipeline compiles" (metal_runtime_pso_compile_pool.inl). pass_recurring: a pass with these
-    // attachments was rendered in earlier frames too (note_recurring_pass), so a draw left out of it is drawn again
-    // next frame. pso_pending: the active PSO's pipeline was still being compiled when it was set; draws are skipped
-    // until it is ready.
-    bool pass_recurring = false;
+    // "Do not wait for shader compiles" (metal_runtime_pso_compile_pool.inl). pass_redrawn: this pass draws the same
+    // scene again in the next frame (PassHistory), so a draw left out of it comes a moment later. pso_pending: the
+    // active PSO's pipeline was still being built when it was set. Its draws are put off to the end of the pass when
+    // pso_slot names where the pipeline will be (pso_why: a DrawWait, why they cannot be left out), else left out.
+    // draws_wait: none is put off in this encoder, a draw waits for its pipeline where it stands.
+    bool pass_redrawn = false;
     bool pso_pending = false;
+    bool draws_wait = false;
+    uint8_t pso_why = 0;
+    CompileSlot<VkPipeline>* pso_slot = nullptr;
+    PostponedDraws* postponed = nullptr;         // null: none, and every draw is recorded at once
+    const PushConstantsData* draw_pc = nullptr;  // arguments of the put-off draw that is being recorded
+    uint32_t pass_w = 0, pass_h = 0;  // the pass's size, for the log (note_draw_wait)
 };
 
 struct MlrMTLComputeCommandEncoder : objc::ObjcObject {

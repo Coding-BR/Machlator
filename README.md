@@ -38,17 +38,23 @@ and changes between versions.
 | Lies of P | Unreal Engine 4 | **Supported** |
 | Control | Northlight | **Supported** |
 | Sid Meier's Civilization VI | Firaxis (Aspyr port) | **Supported** |
+| Oceanhorn 3 | Unreal Engine 5 | **Supported** |
+| Hollow Knight: Silksong | Unity | **Supported** |
+| The Long Dark | Unity | **Supported** |
+| Disco Elysium | Unity | **Supported** |
+| Death Must Die | Unity | **Supported** |
 | Resident Evil Village | RE Engine | Experimental |
 | Stray | Unreal Engine 4 | Experimental |
 | Palworld | Unreal Engine 5 | Experimental |
 | Frostpunk 2 | Unreal Engine 5 | Experimental |
-| Unity games | Unity | Partial, needs testing |
+| Most other Unity games | Unity | Start without problems; performance not verified |
 
 "Supported" means the game is playable on the test phone; some features, such as online multiplayer, may not work.
 "Experimental" means it starts but has known problems.
 
-**Unity games** are partially supported since 0.3.10 and need testing: some may start, others may stop on something that
-is not implemented yet. If you try one, please report how it went and attach the log, even if the game works.
+**Unity games:** most of them already start without problems, but their performance has not been verified. Some may still
+stop on something that is not implemented yet. If you try one, please report how it went and attach the log, even if the
+game works.
 
 Other arm64 Mac games may or may not start: there is no general compatibility yet. Reports with logs are welcome.
 
@@ -65,9 +71,10 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
   phone from Valve's servers (never shipped in the APK).
 - **Saves.** Export and import a game's saves as a `.zip`, and browse them in the system **Files** app (the
   "Machlator" location; read-only while a game is running).
-- **Upscaling and frame generation.** The game's own MetalFX upscaler runs on Machlator's implementation, on **AMD
-  FSR 3.1** or on **Snapdragon GSR**; output upscaling and a render-resolution setting; **LSFG** frame generation using
-  the shaders from *your own* `Lossless.dll` (Lossless Scaling). FSR 4 is experimental (Debug tab).
+- **Upscaling and frame generation.** The game's own MetalFX upscaler runs as **AMD FSR 3.1** (the default) or
+  **Snapdragon GSR 2**; output upscaling (FSR 1 or Snapdragon GSR 1) for games without it, and a render-resolution
+  setting; **LSFG** frame generation using the shaders from *your own* `Lossless.dll` (Lossless Scaling). FSR 4 is
+  experimental (Debug tab).
 - **Per-game settings.** Graphics, upscaler, FPS limit, CPU cores, memory budget and controls are kept per game.
 - **Controls.** An on-screen layout editor (gamepad, keyboard and mouse, or mixed, per game), gyro aiming, and USB /
   Bluetooth controllers.
@@ -105,8 +112,8 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
    installs from your browser or file manager.
 2. Open Machlator and grant **All files access** when asked: the runtime needs it to read game files and write logs.
 3. Add a game: tap **+** in the library and choose a game folder or a `.dmg`, or sign in to a store and download one.
-4. Tap the game, then **Start**. The first start compiles a large number of shaders and can take several minutes. Later
-   starts reuse the cache.
+4. Tap the game, then **Start**. Shaders are compiled on the first starts and kept for later ones. What is built before
+   the game starts, and what while it runs, is a setting of each game (the **Game** tab).
 
 **Three APKs, one app.** Releases after 0.3.58 also carry the same build under two other package names:
 

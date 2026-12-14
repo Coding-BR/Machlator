@@ -286,6 +286,11 @@ void reset_bindless_slot(uint32_t slot) {
             tw.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
             tw.pTexelBufferView = &g_tbuf_fallback_view;
             vkUpdateDescriptorSets(g_vk->device(), 1, &tw, 0, nullptr);
+            if (g_texel_writes_on) {
+                tw.dstBinding = kStorageTexelBufferBinding;
+                tw.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+                vkUpdateDescriptorSets(g_vk->device(), 1, &tw, 0, nullptr);
+            }
         }
         vkDestroyBufferView(g_vk->device(), g_tbuf_views[slot], nullptr);
         g_tbuf_views[slot] = VK_NULL_HANDLE;
@@ -872,7 +877,7 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                 // Any buffer may back a texture buffer (newTextureWithDescriptor:offset:bytesPerRow:), read through a
                 // native texel-buffer view (register_texture_buffer).
-                VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
+                VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
             mem,
             buf->vk_buf,
             heapmem::t_heap ? &placer : nullptr,
@@ -1478,7 +1483,7 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
         // 1D element array: shaders access the memory directly (texture-buffer table), no VkImage
         // (widths routinely exceed maxImageDimension2D).
         if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return tex;
-        const uint32_t bpp = std::max<uint32_t>(1, texture_buffer_layout(desc->pixel_format).first);
+        const uint32_t bpp = std::max<uint32_t>(1, texture_buffer_bpp(desc->pixel_format));
         MlrMTLBuffer* backing = t_tbuf_backing;
         uint64_t off = t_tbuf_backing_off;
         if (!backing) {

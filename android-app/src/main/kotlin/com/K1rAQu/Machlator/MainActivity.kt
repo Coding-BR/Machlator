@@ -142,9 +142,7 @@ class MainActivity : Activity() {
     private var shaderDebug = false
     private var gpuBreadcrumbs = false
     private var splitDraws = MachlatorJni.SPLIT_DRAWS_AUTO  // Debug: split large indexed draws (Auto / Off / On)
-    private var pipelinesNoWait = false  // do not wait for pipeline compiles: draws are skipped until the pipeline is ready
     private var perfDiag = false
-    private var psoWarmup = true
     private var abFlags = 0  // MachlatorJni.AB_*: old code paths for A/B runs (debug mode only)
     /** Memory the game is told the machine has, MiB; 0 = the device's real RAM. */
     private var gameRamMb = 0
@@ -220,11 +218,13 @@ class MainActivity : Activity() {
     private lateinit var permStatusText: TextView
     private lateinit var permButton: Button
     /**
-     * What the game's files say about MetalFX (MetalFxProbe; user, 2026-12-09: the upscaler choice and FSR 3.1 frame
-     * generation only for games that have it). null until known: those choices stay hidden. [mfxSync] repaints the
-     * blocks that depend on it when the search ends.
+     * What the game's files say about MetalFX (MetalFxProbe); null until known. [mfxRan]: the game has run its upscaler
+     * (user, 2026-12-14: the choice of its implementation and FSR 3.1 frame generation only then, not for a game that
+     * merely carries an engine's MetalFX code). [mfxSync] repaints the blocks that depend on these when the search ends
+     * or a run of the game changed the answer.
      */
     private var mfx: MetalFxProbe.Support? = null
+    private var mfxRan = false
     private val mfxSync = ArrayList<() -> Unit>()
     private var mfxProbeStarted = false
 
@@ -233,6 +233,7 @@ class MainActivity : Activity() {
     /** The cached answer at once, then a search on a worker thread (seconds for a large game, once per file change). */
     private fun startMfxProbe() {
         if (mfx == null) mfx = MetalFxProbe.cached(mfxCacheFile())
+        mfxRan = MetalFxProbe.hasRun(dataDir())
         if (mfxProbeStarted || !::game.isInitialized) return
         mfxProbeStarted = true
         val app = File(game.appDir)
@@ -247,7 +248,6 @@ class MainActivity : Activity() {
         }, "mlr-metalfx-probe").start()
     }
 
-    private val mfxUpscaler: Boolean get() = mfx?.upscaler == true
     private val mfxFrameGen: Boolean get() = mfx?.frameInterpolation == true
 
     private lateinit var startButton: Button
@@ -409,6 +409,12 @@ class MainActivity : Activity() {
         live = LiveSettings.load(this)
         live.debugMode = debugMode
         liveSync.forEach { it() }
+        // The game may have run its MetalFX upscaler for the first time meanwhile.
+        val ran = MetalFxProbe.hasRun(dataDir())
+        if (ran != mfxRan) {
+            mfxRan = ran
+            mfxSync.forEach { it() }
+        }
         // A game that starts with Steam: the host signs in while the player looks at this screen, so "Start" does not
         // wait for the whole sign-in (user, 2026-12-08: the wait was too long). Nothing when it already runs.
         if (steamMode && canUseSteamMode() && SteamRuntime.installedVersion(this) != null && SteamHost.signedIn(this) &&
@@ -449,8 +455,6 @@ class MainActivity : Activity() {
         gpuBreadcrumbs = p.getBoolean(LogStorage.KEY_GPU_BREADCRUMBS, false)
         splitDraws = p.getInt(LogStorage.KEY_SPLIT_DRAWS, MachlatorJni.SPLIT_DRAWS_AUTO)
             .let { if (it == MachlatorJni.SPLIT_DRAWS_OFF || it == MachlatorJni.SPLIT_DRAWS_ON) it else MachlatorJni.SPLIT_DRAWS_AUTO }
-        pipelinesNoWait = p.getBoolean(LogStorage.KEY_PIPELINES_NO_WAIT, false)
-        psoWarmup = p.getBoolean(LogStorage.KEY_PSO_WARMUP, true)
         abFlags = p.getInt(LogStorage.KEY_AB_FLAGS, 0).let { f ->
             // A CPU count above this phone's cores (settings carried over from another phone) falls back to "System".
             val count = (f and MachlatorJni.EXP_CPU_COUNT_MASK) ushr MachlatorJni.EXP_CPU_COUNT_SHIFT
@@ -510,8 +514,6 @@ class MainActivity : Activity() {
             .putBoolean(LogStorage.KEY_PERF_DIAG, perfDiag)
             .putBoolean(LogStorage.KEY_GPU_BREADCRUMBS, gpuBreadcrumbs)
             .putInt(LogStorage.KEY_SPLIT_DRAWS, splitDraws)
-            .putBoolean(LogStorage.KEY_PIPELINES_NO_WAIT, pipelinesNoWait)
-            .putBoolean(LogStorage.KEY_PSO_WARMUP, psoWarmup)
             .putInt(LogStorage.KEY_AB_FLAGS, abFlags)
             .putInt(LogStorage.KEY_GAME_RAM_MB, gameRamMb)
             .putBoolean(LogStorage.KEY_DISCORD_STUB, discordStub)
@@ -871,16 +873,23 @@ class MainActivity : Activity() {
 
         val pso = ui.panel(Ui.ACCENT)
         pso.addView(ui.header("03", tr("Shaders", "Шейдеры", "Шейдери"), "PSO"))
-        pso.addView(ui.toggle(
-            tr("PSO warm-up at start", "Прогрев PSO при запуске", "Прогрів PSO під час запуску"),
-            tr("Recorded PSOs that are still missing are compiled first: fewer hitches in the game.",
-                "Сначала докомпилируются недостающие записанные PSO — меньше фризов в игре.",
-                "Спочатку докомпілюються відсутні записані PSO — менше фризів у грі."),
-            psoWarmup,
-        ) { psoWarmup = it; savePrefs() }.first)
+        // What the game drew before is recorded and compiled again after an update or a change of driver; this is when.
+        pso.addView(ui.label(tr("What to compile before the game starts", "Что собирать до запуска игры", "Що збирати до запуску гри"), top = 0))
+        val startText = ui.body(LiveSettings.startupBuildText(live.startupBuild), Ui.DIM, 11f)
+        val (startSeg, setStartSeg) = ui.segmented(LiveSettings.START_LABELS, live.startupBuild) {
+            live.startupBuild = it
+            live.save(this)
+            startText.text = LiveSettings.startupBuildText(it)
+        }
+        pso.addView(startSeg)
+        pso.addView(startText)
+        liveSync += {
+            setStartSeg(live.startupBuild)
+            startText.text = LiveSettings.startupBuildText(live.startupBuild)
+        }
         // How hard the compiles may heat the phone (compile_gov in the runtime): all cores while cool, then fewer
         // threads with rests between jobs as the CPU warms up; the modes differ in where that starts.
-        pso.addView(ui.body(tr("Shader compiling", "Компиляция шейдеров", "Компіляція шейдерів"), Ui.TEXT, 13f))
+        pso.addView(ui.label(tr("Compiling speed and heat", "Скорость сборки и нагрев", "Швидкість збирання і нагрів")))
         val (compileSeg, setCompileSeg) = ui.segmented(LiveSettings.COMPILE_LABELS, live.compileMode) {
             live.compileMode = it
             live.save(this)
@@ -1016,25 +1025,38 @@ class MainActivity : Activity() {
             Ui.MUTED, 11.5f,
         ))
         // The game's MetalFX upscaler: which implementation runs it (0.1.237); also in the in-game panel. Only for a game
-        // whose files name a MetalFX scaler (user, 2026-12-09): elsewhere the choice changes nothing and stays hidden.
+        // that has run one (user, 2026-12-14): elsewhere the choice changes nothing and stays hidden.
         startMfxProbe()
         val mfxBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         gfx.addView(mfxBox)
-        val mfxAbsent = ui.body(tr("The game has no MetalFX upscaler: the choice of its implementation is not needed.",
-            "У игры нет апскейлера MetalFX: выбор его реализации не нужен.",
-            "У гри немає апскейлера MetalFX: вибір його реалізації не потрібен."), Ui.DIM, 11f)
+        val mfxAbsent = ui.body("", Ui.DIM, 11f)
         gfx.addView(mfxAbsent)
         fun paintMfxBox() {
-            mfxBox.visibility = if (mfxUpscaler) View.VISIBLE else View.GONE
-            mfxAbsent.visibility = if (mfx != null && !mfxUpscaler) View.VISIBLE else View.GONE
+            val named = mfx?.upscalerNamed
+            mfxBox.visibility = if (mfxRan) View.VISIBLE else View.GONE
+            mfxAbsent.visibility = if (named != null && !mfxRan) View.VISIBLE else View.GONE
+            mfxAbsent.text = if (named == true)
+                tr("The game's files have a MetalFX upscaler, but the game has not been seen using it. The choice between " +
+                    "FSR 3.1 and SGSR 2 comes here once the game runs MetalFX: turn it on in the game's graphics settings " +
+                    "if it has it.",
+                    "В файлах игры есть апскейлер MetalFX, но игра пока не замечена за его использованием. Выбор между " +
+                        "FSR 3.1 и SGSR 2 появится здесь, когда игра запустит MetalFX: включите его в её настройках " +
+                        "графики, если он там есть.",
+                    "У файлах гри є апскейлер MetalFX, але гра поки не помічена за його використанням. Вибір між FSR 3.1 і " +
+                        "SGSR 2 з'явиться тут, коли гра запустить MetalFX: увімкніть його в її налаштуваннях графіки, " +
+                        "якщо він там є.")
+            else tr("The game has no MetalFX upscaler: the choice of its implementation is not needed.",
+                "У игры нет апскейлера MetalFX: выбор его реализации не нужен.",
+                "У гри немає апскейлера MetalFX: вибір його реалізації не потрібен.")
         }
         mfxSync += { paintMfxBox() }
         paintMfxBox()
         mfxBox.addView(ui.label(tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)", "Апскейлер MetalFX (гри)"), top = 8))
         // FSR 4 and its speed test are in the Debug tab (0.2.26); here FSR 4 shows as the FSR 3.1 it builds on, with a note.
-        fun mfxIndex() = live.mtlfxUpscaler.coerceAtMost(LiveSettings.MTLFX_FSR3)
-        val (mfxSeg, setMfx) = ui.segmented(LiveSettings.MTLFX_PLAIN_LABELS, mfxIndex(), Ui.ACCENT2) { i ->
-            live.mtlfxUpscaler = i
+        val mfxChoices = MtlfxUpscaler.choices(debugMode = false)
+        fun mfxIndex() = mfxChoices.indexOf(MtlfxUpscaler.inUse(live.mtlfxUpscaler, debugMode = false)).coerceAtLeast(0)
+        val (mfxSeg, setMfx) = ui.segmented(mfxChoices.map { MtlfxUpscaler.label(it) }, mfxIndex(), Ui.ACCENT2) { i ->
+            live.mtlfxUpscaler = mfxChoices[i]
             live.save(this)
             liveSync.forEach { it() }
         }
@@ -1043,24 +1065,22 @@ class MainActivity : Activity() {
             "Увімкнено FSR 4 (вкладка «Налагодження»): FSR 3.1 плюс мережа."), Ui.MUTED, 11f)
         fun paintMfx() {
             setMfx(mfxIndex())
-            fsr4Note.visibility = if (live.upscalerInUse() == LiveSettings.MTLFX_FSR4) View.VISIBLE else View.GONE
+            fsr4Note.visibility = if (live.upscalerInUse() == MtlfxUpscaler.FSR4) View.VISIBLE else View.GONE
         }
         liveSync += { paintMfx() }
         mfxBox.addView(mfxSeg, ui.full(mfxSeg, 8))
         mfxBox.addView(fsr4Note)
         paintMfx()
         mfxBox.addView(ui.body(
-            tr("When MetalFX is the upscaler chosen in the game's graphics menu. Ours: Machlator's temporal upscaler " +
-                "with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 (Qualcomm), built for phone GPUs, no " +
-                "sharpening. FSR 3.1: AMD FidelityFX Super Resolution 3.1, the highest quality and the heaviest, " +
-                "with sharpening. Also switchable in the game.",
-                "Когда в графическом меню игры выбран апскейлер MetalFX. «Наш» — временной апскейлер Machlator с резкостью. " +
-                "SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm), сделан для GPU телефонов, без резкости. " +
-                "FSR 3.1 — AMD FidelityFX Super Resolution 3.1, самый качественный и самый тяжёлый, с резкостью. " +
-                "Переключается и в игре.",
-                "Коли в графічному меню гри вибрано апскейлер MetalFX. «Наш» — часовий апскейлер Machlator із різкістю. " +
-                "SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm), зроблений для GPU телефонів, без різкості. FSR " +
-                "3.1 — AMD FidelityFX Super Resolution 3.1, найякісніший і найважчий, із різкістю. Перемикається і в грі."),
+            tr("When MetalFX is the upscaler chosen in the game's graphics menu. FSR 3.1: AMD FidelityFX Super Resolution " +
+                "3.1, the higher quality and the heavier one, with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 " +
+                "(Qualcomm), built for phone GPUs, lighter, no sharpening. Also switchable in the game.",
+                "Когда в графическом меню игры выбран апскейлер MetalFX. FSR 3.1 — AMD FidelityFX Super Resolution 3.1: " +
+                "качественнее и тяжелее, с резкостью. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm): сделан для " +
+                "GPU телефонов, легче, без резкости. Переключается и в игре.",
+                "Коли в графічному меню гри вибрано апскейлер MetalFX. FSR 3.1 — AMD FidelityFX Super Resolution 3.1: " +
+                "якісніший і важчий, із різкістю. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm): зроблений для " +
+                "GPU телефонів, легший, без різкості. Перемикається і в грі."),
             Ui.DIM, 11f,
         ))
         val oldIni = File(dataDir(), "config_overrides/user.ini")
@@ -1086,26 +1106,6 @@ class MainActivity : Activity() {
 
         // Low latency and ADPF: launcher settings since 0.1.198 (the markers machlator_no_low_latency / machlator_adpf
         // are gone), also in the in-game panel, applied while the game runs.
-        val shaders = ui.panel(Ui.ACCENT)
-        shaders.addView(ui.header("", tr("Shaders", "Шейдеры", "Шейдери")))
-        val (asyncRow, asyncSw) = ui.toggle(
-            tr("Do not wait for shader compiles", "Не ждать сборки шейдеров", "Не чекати збирання шейдерів"),
-            tr("A compute shader the game uses for the first time compiles in the background: no stutter in a new " +
-                "place, but what it draws appears a moment late (brief flicker is possible). Off: the picture is " +
-                "always complete and the frame waits for the compile. On by default for Unreal Engine games. Also " +
-                "switchable in the game.",
-                "Вычислительный шейдер, который игра использует впервые, собирается в фоне: в новом месте нет рывка, но " +
-                    "то, что он рисует, появляется чуть позже (возможно короткое мерцание). Выкл — картинка всегда полная, " +
-                    "а кадр ждёт сборки. Для игр на Unreal Engine включено по умолчанию. Переключается и в игре.",
-                "Обчислювальний шейдер, який гра використовує вперше, збирається у фоні: у новому місці немає ривка, але " +
-                "те, що він малює, з'являється трохи пізніше (можливе коротке мерехтіння). Вимк — картинка завжди повна, а " +
-                "кадр чекає збирання. Для ігор на Unreal Engine увімкнено за замовчуванням. Перемикається і в грі."),
-            live.asyncCompute,
-        ) { live.asyncCompute = it; live.save(this) }
-        liveSync += { if (asyncSw.isChecked != live.asyncCompute) asyncSw.isChecked = live.asyncCompute }
-        shaders.addView(asyncRow)
-        col.addView(shaders, ui.panelLp())
-
         val pace = ui.panel(Ui.ACCENT)
         pace.addView(ui.header("05", tr("Latency and power", "Задержка и энергия", "Затримка й енергія"), "LATENCY / ADPF"))
         val (latRow, latSw) = ui.toggle(
@@ -1224,8 +1224,8 @@ class MainActivity : Activity() {
                 "MetalFX (звідти беруться вектори руху)."),
             Ui.MUTED, 11.5f,
         ))
-        // The engine choice only for a game with a MetalFX upscaler (FSR 3.1 needs its motion vectors); any other game
-        // gets LSFG and no choice (user, 2026-12-09). LSFG's own settings show only while it is on.
+        // The engine choice only for a game that has run its MetalFX upscaler (FSR 3.1 needs its motion vectors); any other
+        // game gets LSFG and no choice (user, 2026-12-09 and 2026-12-14). LSFG's own settings show only while it is on.
         startMfxProbe()
         val engineBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fg.addView(engineBox)
@@ -1274,8 +1274,8 @@ class MainActivity : Activity() {
         }
         lsfgBox.addView(perf)
         paintFg = {
-            engineBox.visibility = if (mfxUpscaler) View.VISIBLE else View.GONE
-            val lsfg = !mfxUpscaler || live.fgEngine == LiveSettings.FG_ENGINE_LSFG
+            engineBox.visibility = if (mfxRan) View.VISIBLE else View.GONE
+            val lsfg = LiveSettings.effectiveFgEngine(live.fgEngine, mfxRan) == LiveSettings.FG_ENGINE_LSFG
             lsfgBox.visibility = if (lsfg && live.frameGen != 0) View.VISIBLE else View.GONE
         }
         mfxSync += { paintFg() }
@@ -1805,19 +1805,18 @@ class MainActivity : Activity() {
             gpuBreadcrumbs) {
             gpuBreadcrumbs = it; savePrefs(); refreshStatus()
         }.first)
-        diag.addView(ui.toggle(tr("Do not wait for pipeline compiles", "Не ждать компиляцию конвейеров", "Не чекати компіляцію конвеєрів"),
-            tr("Against freezes when a shader is used for the first time: pipelines compile in the background and an " +
-                "object is not drawn until its pipeline is ready, so it appears a few frames late. Full-screen passes " +
-                "and compute still wait. Experimental: something drawn only once (a cached shadow) may stay missing.",
-                "Против фризов при первом использовании шейдера: конвейеры компилируются в фоне, а объект не рисуется, " +
-                "пока его конвейер не готов, и появляется на несколько кадров позже. Полноэкранные проходы и compute " +
-                "по-прежнему ждут. Экспериментально: то, что рисуется один раз (кэшированная тень), может не появиться.",
-                "Проти фризів під час першого використання шейдера: конвеєри компілюються у фоні, а об'єкт не малюється, " +
-                "доки його конвеєр не готовий, і з'являється на кілька кадрів пізніше. Повноекранні проходи й compute, як " +
-                "і раніше, чекають. Експериментально: те, що малюється один раз (кешована тінь), може не з'явитися."),
-            pipelinesNoWait) {
-            pipelinesNoWait = it; savePrefs(); refreshStatus()
-        }.first)
+        val (waitRow, waitSw) = ui.toggle(tr("Wait for shader compiles", "Ждать сборки шейдеров", "Чекати збирання шейдерів"),
+            tr("Normally what the game draws for the first time is compiled in the background and appears a moment later. On: the " +
+                "frame stands still until it is compiled. To compare, or if something stays missing. Also switchable in the game.",
+                "Обычно то, что игра рисует впервые, собирается в фоне и появляется чуть позже. Вкл — кадр стоит, пока оно не " +
+                    "соберётся. Для сравнения, или если что-то так и не появилось. Переключается и в игре.",
+                "Зазвичай те, що гра малює вперше, збирається у фоні й з'являється трохи пізніше. Увімк — кадр стоїть, доки воно " +
+                    "не збереться. Для порівняння, або якщо щось так і не з'явилося. Перемикається і в грі."),
+            live.waitForShaders) {
+            live.waitForShaders = it; live.save(this); refreshStatus()
+        }
+        diag.addView(waitRow)
+        liveSync += { if (waitSw.isChecked != live.waitForShaders) waitSw.isChecked = live.waitForShaders }
         diag.addView(ui.label(tr("Split large indexed draws", "Разбивать большие indexed draw", "Розбивати великі indexed draw")))
         val splitModes = listOf(MachlatorJni.SPLIT_DRAWS_AUTO, MachlatorJni.SPLIT_DRAWS_OFF, MachlatorJni.SPLIT_DRAWS_ON)
         val (splitSeg, _) = ui.segmented(listOf(tr("Auto", "Авто", "Авто"), tr("Off", "Выкл", "Вимк"), tr("On", "Вкл", "Увімк")),
@@ -2087,7 +2086,7 @@ class MainActivity : Activity() {
                 "тест скорости; если сеть не может работать, остаётся FSR 3.1. Выкл — FSR 3.1.",
                 "FSR 3.1 збільшує кадр, потім мережа INT8 порту доопрацьовує картинку на GPU. Потрібен пакет (нижче) або " +
                 "тест швидкості; якщо мережа не може працювати, залишається FSR 3.1. Вимк — FSR 3.1."),
-            live.mtlfxUpscaler == LiveSettings.MTLFX_FSR4,
+            live.mtlfxUpscaler == MtlfxUpscaler.FSR4,
         ) { on ->
             if (syncing) return@toggle
             if (on && !Components.fsr4Available(this, live)) {
@@ -2095,7 +2094,7 @@ class MainActivity : Activity() {
                 syncing = true; useSw.isChecked = false; syncing = false
                 return@toggle
             }
-            live.mtlfxUpscaler = if (on) LiveSettings.MTLFX_FSR4 else LiveSettings.MTLFX_FSR3
+            live.mtlfxUpscaler = if (on) MtlfxUpscaler.FSR4 else MtlfxUpscaler.FSR3
             live.save(this)
             liveSync.forEach { it() }
             refreshStatus()
@@ -2120,7 +2119,7 @@ class MainActivity : Activity() {
         p.addView(benchRow)
         liveSync += {
             syncing = true
-            val fsr4 = live.mtlfxUpscaler == LiveSettings.MTLFX_FSR4
+            val fsr4 = live.mtlfxUpscaler == MtlfxUpscaler.FSR4
             if (useSw.isChecked != fsr4) useSw.isChecked = fsr4
             if (benchSw.isChecked != live.fsr4Benchmark) benchSw.isChecked = live.fsr4Benchmark
             syncing = false
@@ -2186,11 +2185,11 @@ class MainActivity : Activity() {
         if (debugLog) parts += tr("debug log", "debug-лог", "debug-лог")
         if (shaderDebug) parts += tr("shader debugging", "отладка шейдеров", "налагодження шейдерів")
         if (gpuBreadcrumbs) parts += "GPU breadcrumbs"
+        if (live.waitForShaders) parts += tr("waits for shaders", "ждёт шейдеры", "чекає шейдери")
         if (splitDraws == MachlatorJni.SPLIT_DRAWS_ON) parts += tr("draw split on", "разбиение draw вкл", "розбиття draw увімк")
         if (splitDraws == MachlatorJni.SPLIT_DRAWS_OFF) parts += tr("draw split off", "разбиение draw выкл", "розбиття draw вимк")
-        if (pipelinesNoWait) parts += tr("pipelines not waited for", "без ожидания конвейеров", "без очікування конвеєрів")
         if (abFlags != 0) parts += "A/B 0x" + Integer.toHexString(abFlags)
-        if (live.mtlfxUpscaler == LiveSettings.MTLFX_FSR4) parts += "FSR 4"
+        if (live.mtlfxUpscaler == MtlfxUpscaler.FSR4) parts += "FSR 4"
         if (live.fsr4Benchmark) parts += tr("FSR 4 speed test", "тест скорости FSR 4", "тест швидкості FSR 4")
         return parts.joinToString(" · ")
     }
@@ -2283,7 +2282,7 @@ class MainActivity : Activity() {
         playStatusBox.addView(ui.stat(tr("Render", "Рендер", "Рендер"), resolutionLabel(), Ui.TEXT))
         playStatusBox.addView(ui.stat(tr("Driver", "Драйвер", "Драйвер"), driver?.name ?: tr("System", "Системный", "Системний"), if (driver != null) Ui.ACCENT2 else Ui.TEXT))
         if (live.frameGen != 0) {
-            if (LiveSettings.effectiveFgEngine(live.fgEngine, mfx) == LiveSettings.FG_ENGINE_FSR) {
+            if (LiveSettings.effectiveFgEngine(live.fgEngine, mfxRan) == LiveSettings.FG_ENGINE_FSR) {
                 // Built in; one generated frame per game frame whatever the multiplier.
                 playStatusBox.addView(ui.stat(tr("Frame generation", "Генерация кадров", "Генерація кадрів"), "FSR 3.1 x2", Ui.ACCENT2))
             } else {
@@ -2553,11 +2552,9 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_TU_AUTOTUNE, if (dbg && mesa) tuAutotune else "")
             putExtra(GameActivity.EXTRA_IR3_DEBUG, if (dbg && mesa) ir3Debug else "")
             putExtra(GameActivity.EXTRA_GPU_TURBO, live.gpuTurbo)
-            putExtra(GameActivity.EXTRA_PSO_WARMUP, psoWarmup)
             putExtra(GameActivity.EXTRA_PERF_DIAG, dbg && perfDiag)
             putExtra(GameActivity.EXTRA_GPU_BREADCRUMBS, dbg && gpuBreadcrumbs)
             putExtra(GameActivity.EXTRA_SPLIT_DRAWS, if (dbg) splitDraws else MachlatorJni.SPLIT_DRAWS_AUTO)
-            putExtra(GameActivity.EXTRA_PIPELINES_NO_WAIT, dbg && pipelinesNoWait)
             putExtra(GameActivity.EXTRA_AB_FLAGS, if (dbg) abFlags else 0)
             putExtra(GameActivity.EXTRA_LSFG_DLL, lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, gameRamMb)

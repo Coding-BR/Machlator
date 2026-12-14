@@ -77,6 +77,31 @@ bool cf_dict_retains(const CFDictObj* d) {
     std::lock_guard lock(g_retaining_dicts_mtx);
     return g_retaining_dicts.count(d) != 0;
 }
+// The copy holds its values as the source does (it was made with the same callbacks).
+void* cf_dict_create_mutable_copy(void*, long, const void* source) {
+    if (!source || cf_kind_of(source) != CfKind::kDictionary) return nullptr;
+    const auto* s = static_cast<const CFDictObj*>(source);
+    const bool retains = s->owns_values || cf_dict_retains(s);
+    auto* d = static_cast<CFDictObj*>(cf_dict_create_mutable(nullptr, 0, nullptr, retains ? source : nullptr));
+    d->kv = s->kv;
+    if (retains) {
+        for (auto& kv : d->kv) {
+            if (kv.second) objc::retain_object(static_cast<objc::ObjcObject*>(kv.second));
+        }
+    }
+    return d;
+}
+// A message box of the system (no window of the game needed): like NSAlert, its text goes to the log and the answer is
+// the default button. The last two arguments come on the stack in both ABIs.
+int32_t cf_user_notification_display_alert(double, uint64_t flags, void*, void*, void*, void* header, void* message,
+                                           void* button, void* alternate, void* other, uint64_t* response) {
+    MLR_LOGW(kTag, "CFUserNotificationDisplayAlert (flags 0x%llx, not shown on the phone): '%s' | '%s' | buttons: '%s' '%s' "
+             "'%s' -> the first one", static_cast<unsigned long long>(flags), cf_string_utf8(header).c_str(),
+             cf_string_utf8(message).c_str(), cf_string_utf8(button).c_str(), cf_string_utf8(alternate).c_str(),
+             cf_string_utf8(other).c_str());
+    if (response) *response = 0;  // kCFUserNotificationDefaultResponse
+    return 0;
+}
 void cf_dict_put(void* dict, const void* key, const void* value, bool replace) {
     if (!dict || !key) return;
     if (cf_kind_of(dict) != CfKind::kDictionary) {
@@ -179,6 +204,12 @@ bool cf_equal(const void* a, const void* b) {
 
 
 std::string ns_describe(const void* obj);
+// frameworks_app_extra.inl
+void register_app_extras(loader::SymbolResolver& resolver);
+std::string nib_path(const std::string& name);
+void* new_view_of_nib(const std::string& nib);
+std::mutex g_vc_nib_mtx;
+std::unordered_map<const void*, std::string> g_vc_nibs;  // view controller -> the nib its view comes from
 
 void append_utf32(std::string& out, uint32_t cp) {
     if (cp < 0x80) {
@@ -3530,7 +3561,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             return s;
         });
     }
-    // NSViewController: -initWithNibName:bundle: (no nib is decoded: a nil nib is what RE passes, 0x10826ae60), -view
+    // NSViewController: -initWithNibName:bundle: (no nib is decoded, see new_view_of_nib; a nil nib is what RE passes), -view
     // loads the view once through -loadView (the game's MetalViewController2 makes its MetalView2 there) and then
     // -viewDidLoad, as AppKit does. The view is kept in a side table (the game's subclass lays out its own ivars after
     // NSViewController's, which this runtime does not know), retained like AppKit's ivar.
@@ -3540,13 +3571,22 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     {
         ObjcClass* vc = cls_or_new("NSViewController", objc::lookup_class("NSResponder") ? objc::lookup_class("NSResponder") : nsobj);
         M(vc, "initWithNibName:bundle:", +[](ObjcObject* self, SEL, void* nib, void*) -> void* {
-            if (nib) MLR_LOGW(kTag, "-[NSViewController initWithNibName:'%s' bundle:]: nibs are not decoded (the view comes from -loadView)", cf_string_utf8(nib).c_str());
+            if (self && nib) {
+                std::lock_guard l(g_vc_nib_mtx);
+                g_vc_nibs[self] = nib_path(cf_string_utf8(nib));
+            }
             return self;
         });
         M(vc, "initWithCoder:", +[](ObjcObject* self, SEL, void*) -> void* { return self; });
         M(vc, "loadView", +[](ObjcObject* self, SEL) {
-            // AppKit's default without a nib: an empty view the size of the screen.
-            void* v = fw_msg(fw_msg(objc::lookup_class("NSView"), "alloc"), "initWithFrame:", NSRect{0.0, 0.0, view_w(), view_h()});
+            // The nib it was given, else the one named after the class, else an empty view.
+            std::string nib;
+            {
+                std::lock_guard l(g_vc_nib_mtx);
+                if (const auto it = g_vc_nibs.find(self); it != g_vc_nibs.end()) nib = it->second;
+            }
+            if (nib.empty()) nib = nib_path(objc_class_name(self));
+            void* v = new_view_of_nib(nib);
             fw_msg<void>(self, "setView:", v);
             if (v) objc::release_object(static_cast<ObjcObject*>(v));
         });
@@ -3615,8 +3655,10 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (!vc) return;
             void* v = fw_msg(vc, "view");
             fw_msg<void>(w, "setContentView:", v);
-            fw_msg<void>(vc, "viewWillAppear");
-            fw_msg<void>(vc, "viewDidAppear");
+            if (!window_waits_to_show(w)) {
+                fw_msg<void>(vc, "viewWillAppear");
+                fw_msg<void>(vc, "viewDidAppear");
+            }
             MLR_LOGI(kTag, "-[NSWindow setContentViewController:%p]: content view %p", vc, v);
         });
         M(win, "contentViewController", +[](ObjcObject* w, SEL) -> void* {
@@ -4306,10 +4348,14 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
 
 void register_foundation_extras(loader::SymbolResolver& resolver) {
     register_foundation_extras_impl(resolver);
+    register_app_extras(resolver);
     auto reg_cf = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("CoreFoundation", name, reinterpret_cast<void*>(ptr));
     };
     reg_cf("_CFDictionaryCreateMutable", &cf_dict_create_mutable);
+    reg_cf("_CFDictionaryCreateMutableCopy", &cf_dict_create_mutable_copy);
+    reg_cf("_CFAbsoluteTimeGetCurrent", &reference_date_now);
+    reg_cf("_CFUserNotificationDisplayAlert", &cf_user_notification_display_alert);
     reg_cf("_CFDictionarySetValue", &cf_dict_set_value);
     reg_cf("_CFDictionaryAddValue", &cf_dict_add_value);
     reg_cf("_CFDictionaryContainsKey", &cf_dict_contains_key);

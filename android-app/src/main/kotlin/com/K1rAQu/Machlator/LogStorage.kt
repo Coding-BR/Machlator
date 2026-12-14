@@ -21,7 +21,6 @@ object LogStorage {
     const val KEY_PERF_DIAG = "perf_diagnostics"      // GPU profiling / driver stats / ir3 dumps in the log
     const val KEY_GPU_BREADCRUMBS = "gpu_breadcrumbs" // forensic GPU breadcrumbs every run (DEVICE_LOST hunting)
     const val KEY_SPLIT_DRAWS = "split_indexed_draws" // MachlatorJni.SPLIT_DRAWS_*: split large indexed draws (Debug)
-    const val KEY_PIPELINES_NO_WAIT = "pipelines_no_wait" // do not wait for pipeline compiles: draws skipped meanwhile
     const val KEY_AB_FLAGS = "ab_flags"               // MachlatorJni.AB_* bits: old code paths of the runtime audit (A/B)
     const val KEY_HUD_LOG = "hud_log_rows"            // last log lines in the in-game HUD
     const val KEY_DEBUG_MODE = "debug_mode"           // the debug tab's switch: off = none of its values is applied
@@ -32,7 +31,7 @@ object LogStorage {
     const val KEY_MAC_ADDRESS = "mac_address"         // Mac App Store game: en0 address of the Mac it came from ("" = none)
     const val KEY_LAST_MAC_ADDRESS = "last_mac_address" // global prefs: last valid Mac en0 address entered, reused for new games
     const val KEY_APP_STORE_CHECK = "app_store_check" // true if Mac App Store receipt check (exit 173) was observed
-    const val KEY_PSO_WARMUP = "pso_warmup"           // build missing PSOs before a normal launch
+    const val KEY_PSO_WARMUP = "pso_warmup"           // up to 0.3.86, now LiveSettings.startupBuild
     const val KEY_TU_DEBUG = "tu_debug_flags"         // checked TU_DEBUG flags, comma separated
     const val KEY_TU_DEBUG_EXTRA = "tu_debug_extra"   // free-form extra TU_DEBUG flags
     const val KEY_TU_AUTOTUNE = "tu_autotune_algo"    // TU_AUTOTUNE_ALGO value, "" = driver default

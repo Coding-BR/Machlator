@@ -1188,6 +1188,8 @@ std::atomic<bool> g_ubo_cbuffers{false};
 std::atomic<bool> g_clip_emulated{false};
 std::atomic<bool> g_aligned_word_loads{false};
 std::atomic<bool> g_texel_views{true};
+std::atomic<bool> g_texel_views_complete{true};
+std::atomic<bool> g_texel_writes{true};
 std::atomic<bool> g_rbuf_views{false};
 std::atomic<uint32_t> g_translator_ab{0};  // kTranslatorAb* bits (machlator_translator_ab)
 
@@ -1196,7 +1198,9 @@ std::string disk_cache_variant_suffix() {
     // "_q<mask>": 1 = no clustered subgroup operations, 2 = no u64 -> uvec2 bitcast, 8 = broadcasts never name a
     // lane that is not running (4 was a withdrawn experiment of 0.1.121), 16 = constant buffers through UBOs (0.1.272,
     // EXP bit), 32 = clip distances emulated (driver without shaderClipDistance), 64 = no native texel-buffer views,
-    // 128 = read-only buffers through texel views (rbuf_views, 0.1.58), 256 = aligned word loads (Mali, 2026-12-09).
+    // 128 = read-only buffers through texel views (rbuf_views, 0.1.58), 256 = aligned word loads (Mali, 2026-12-09),
+    // 512 = texture-buffer reads keep the address decode next to the view, 1024 = texture-buffer writes through
+    // addresses (both 2026-12-14; they mean something only with the views on).
     // No suffix = none of them (Turnip).
     // "_e<mask>": translator_env_switches() (developer environment switches; none in a normal run).
     const int quirks = (g_subgroup_clustered.load(std::memory_order_relaxed) ? 0 : 1) |
@@ -1206,7 +1210,9 @@ std::string disk_cache_variant_suffix() {
                        (g_clip_emulated.load(std::memory_order_relaxed) ? 32 : 0) |
                        (g_texel_views.load(std::memory_order_relaxed) ? 0 : 64) |
                        (g_rbuf_views.load(std::memory_order_relaxed) ? 128 : 0) |
-                       (g_aligned_word_loads.load(std::memory_order_relaxed) ? 256 : 0);
+                       (g_aligned_word_loads.load(std::memory_order_relaxed) ? 256 : 0) |
+                       (texel_buffer_views() && !texel_views_complete() ? 512 : 0) |
+                       (texel_buffer_views() && !texel_buffer_writes() ? 1024 : 0);
     // "_a<mask>": translator A/B switches (kTranslatorAb*, marker machlator_translator_ab).
     const uint32_t env = translator_env_switches();
     const uint32_t ab = g_translator_ab.load(std::memory_order_relaxed) & kTranslatorAbCacheBits;
@@ -1531,6 +1537,16 @@ uint32_t translator_ab() { return g_translator_ab.load(std::memory_order_relaxed
 void set_texel_buffer_views(bool on) { g_texel_views.store(on, std::memory_order_relaxed); }
 
 bool texel_buffer_views() { return g_texel_views.load(std::memory_order_relaxed); }
+
+void set_texel_buffer_level(bool views_complete, bool storage_writes) {
+    g_texel_views_complete.store(views_complete, std::memory_order_relaxed);
+    g_texel_writes.store(storage_writes, std::memory_order_relaxed);
+}
+
+bool texel_views_complete() { return texel_buffer_views() && g_texel_views_complete.load(std::memory_order_relaxed); }
+
+// The storage path has no fallback of its own, so it needs the complete views too.
+bool texel_buffer_writes() { return texel_views_complete() && g_texel_writes.load(std::memory_order_relaxed); }
 
 void set_rbuf_views(bool on) { g_rbuf_views.store(on, std::memory_order_relaxed); }
 

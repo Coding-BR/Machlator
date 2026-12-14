@@ -45,10 +45,15 @@ class OverlayFacts(
     val gameName: String = "",
     /** The launcher's debug mode is on for this run: Debug-only tools (frame probe, FSR 4) are offered. */
     val debugMode: Boolean = false,
-    /** The launcher searched the game's files for MetalFX (MetalFxProbe); false = not yet, the next three stay false. */
+    /** The launcher searched the game's files for MetalFX (MetalFxProbe); false = not yet. */
     val mfxKnown: Boolean = false,
-    /** The game has a MetalFX upscaler: the choice of its implementation and FSR 3.1 frame generation are offered. */
-    val mfxUpscaler: Boolean = false,
+    /** The game's files name a MetalFX upscaler. It may still never use it (an engine's code). */
+    val mfxNamed: Boolean = false,
+    /**
+     * The game has run its MetalFX upscaler, in an earlier run or in this one (then GameActivity sets it on the way): the
+     * choice of its implementation and FSR 3.1 frame generation are offered.
+     */
+    var mfxUpscaler: Boolean = false,
     /** The game has MetalFX frame generation: the choice of its generator is offered. */
     val mfxFrameGen: Boolean = false,
 )
@@ -93,8 +98,8 @@ object OverlayModel {
         OverlayItem("hud_mode", G),
         OverlayItem("hud_place", G),
         OverlayItem("panel", G),
-        // The picture. The upscaler: the implementation of the game's MetalFX upscaler when it has one, otherwise the
-        // present-time FSR 1 / SGSR 1 (user, 2026-12-10).
+        // The picture. The upscaler: the implementation of the game's MetalFX upscaler once the game has run it, until
+        // then the present-time FSR 1 / SGSR 1 (user, 2026-12-10 and 2026-12-14).
         OverlayItem("upscaler", P),
         // Live in any run that shows the game.
         OverlayItem("frame_gen", P, appliesBy = { if (it.warmupRun) OverlayApply.NEXT_START else OverlayApply.LIVE }),
@@ -124,6 +129,7 @@ object OverlayModel {
         OverlayItem("population", X, shown = { it.profileId == PROFILE_CP2077 }),
         // Service things.
         OverlayItem("hud_pipelines", D),
+        OverlayItem("wait_for_shaders", D, shown = { it.debugMode }),
         // The frame probe works only with performance diagnostics or shader debugging (runtime): debug mode only.
         OverlayItem("frame_probe", D, shown = { it.debugMode }),
         OverlayItem("log_tail", D),
@@ -140,7 +146,7 @@ object OverlayModel {
 
     /**
      * The choices of the frame generation select, in order (user, 2026-12-10): off, LSFG, and FSR 3.1 only for a game
-     * whose files have a MetalFX upscaler (FSR 3.1 needs its motion vectors).
+     * that has run its MetalFX upscaler (FSR 3.1 needs its motion vectors).
      */
     fun frameGenChoices(f: OverlayFacts): List<FrameGenChoice> =
         if (f.mfxUpscaler) listOf(FrameGenChoice.OFF, FrameGenChoice.LSFG, FrameGenChoice.FSR)
@@ -157,8 +163,8 @@ object OverlayModel {
     }
 
     /**
-     * The upscaler select (user, 2026-12-10): a game with a MetalFX upscaler chooses its implementation (FSR 4 only in
-     * debug mode); any other game the present-time spatial upscalers, which are not offered when MetalFX is there.
+     * The upscaler select (user, 2026-12-10): a game that runs a MetalFX upscaler chooses its implementation
+     * (MtlfxUpscaler.choices); any other game the present-time spatial upscalers, which are not offered beside MetalFX.
      */
     fun spatialUpscalers(f: OverlayFacts): Boolean = !f.mfxUpscaler
     fun items(section: OverlaySection, f: OverlayFacts): List<OverlayItem> = ITEMS.filter { it.section == section && it.shown(f) }

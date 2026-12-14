@@ -261,15 +261,34 @@ class DmgInstallUi(
                         tr("${image.name} holds no .app folder with Contents/Info.plist.",
                             "В ${image.name} нет папки .app с Contents/Info.plist.",
                             "У ${image.name} немає папки .app із Contents/Info.plist."))
-                    list.size == 1 -> confirm(image, list[0])
+                    list.size == 1 -> chosen(image, list[0])
                     else -> AlertDialog.Builder(activity)
                         .setTitle(tr("Which one to install?", "Что установить?", "Що встановити?"))
-                        .setItems(list.map { "${it.name} · ${mib(it.bytes)}" }.toTypedArray()) { _, i -> confirm(image, list[i]) }
+                        .setItems(list.map { "${it.name} · ${mib(it.bytes)}" }.toTypedArray()) { _, i -> chosen(image, list[i]) }
                         .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
                         .show()
                 }
             }
         }.start()
+    }
+
+    /**
+     * Before anything is asked about the installation: a game with no arm64 program cannot run here, and installing it
+     * would use its image up for nothing.
+     */
+    private fun chosen(image: File, found: DmgInstaller.Found) {
+        val cpu = found.foreignCpu ?: return confirm(image, found)
+        AlertDialog.Builder(activity)
+            .setTitle(tr("This game will not run", "Эта игра не запустится", "Ця гра не запуститься"))
+            .setMessage(tr("${found.name} in this image is built for $cpu only (Macs with Intel processors). Machlator runs games built " +
+                "for Apple Silicon (arm64). The image has not been changed.",
+                "${found.name} в этом образе собрана только под $cpu (Mac с процессорами Intel). Machlator запускает игры, собранные " +
+                    "для Apple Silicon (arm64). Образ не изменён.",
+                "${found.name} у цьому образі зібрано лише під $cpu (Mac із процесорами Intel). Machlator запускає ігри, зібрані " +
+                "для Apple Silicon (arm64). Образ не змінено."))
+            .setPositiveButton("OK", null)
+            .setNeutralButton(tr("Install anyway", "Всё равно установить", "Усе одно встановити")) { _, _ -> confirm(image, found) }
+            .show()
     }
 
     private fun problem(title: String, text: String) {

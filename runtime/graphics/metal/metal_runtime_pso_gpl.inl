@@ -12,113 +12,119 @@
 //     runs); the link without link-time optimisation compiles nothing (Turnip: "goto done").
 //  3. A low-priority background thread compiles the full, optimised pipeline and publishes it in pso->optimized;
 //     render_pso_main_pipeline() prefers it from then on, and the pipeline cache has it for the next run.
-// The game's call still returns a finished, usable PSO: its loader / render thread contract is unchanged (the 0.1.267
-// pool broke it). Background queue jobs also precompile compute pipelines (dev_new_compute_pso).
+// Background queue jobs also precompile compute pipelines (dev_new_compute_pso).
 // Rollback: marker file machlator_no_pipeline_library (MetalDebugOptions::pipeline_library).
 
 // --- Background queue -------------------------------------------------------------------------------------------
-// Two priorities: "high" = compute pipelines a dispatch will soon need; "low" = full compiles that replace linked
-// pipelines and cache fills. At most one low job runs at a time (heat: the loader thread compiles libraries too).
-// Each job has an owner (a PSO, or null); bg_cancel_owner() drops the owner's queued jobs and waits for its running
-// ones, so a job never touches a released PSO.
+// What nobody waits for yet, by rank. The threads run on the middle cores for the first and on the slowest class for the
+// others, of which one runs at a time (heat) and none begins while pipelines the game has asked for are being built
+// (pso_pool_busy): those come first.
+// Each job has an owner (a compute PSO, a render PSO's FullCompileTicket, or null); bg_cancel_owner() drops the owner's
+// queued jobs and waits for its running ones, so a job never touches a released PSO.
+enum class BgRank : uint8_t {
+    kDispatch,  // compute pipelines a dispatch will soon need
+    kReplace,   // full compiles that replace linked pipelines, and cache fills
+    kRest,      // recorded pipelines the start has left for the running game (StartupBuild::kRestInGame)
+    kCount
+};
 struct BgJob {
     const void* owner = nullptr;
-    bool high = false;
+    BgRank rank = BgRank::kDispatch;
     std::function<void()> run;
 };
+constexpr size_t kBgRanks = static_cast<size_t>(BgRank::kCount);
 
 namespace {
 std::mutex g_bg_mtx;
 std::condition_variable g_bg_work_cv;
 std::condition_variable g_bg_done_cv;
-// Compute pipelines a dispatch is skipping right now (bg_submit_urgent): taken before everything else.
-std::deque<BgJob> g_bg_urgent MLR_GUARDED_BY(g_bg_mtx);
-std::deque<BgJob> g_bg_high MLR_GUARDED_BY(g_bg_mtx);
-std::deque<BgJob> g_bg_low MLR_GUARDED_BY(g_bg_mtx);
+std::deque<BgJob> g_bg_queues[kBgRanks] MLR_GUARDED_BY(g_bg_mtx);
 std::unordered_multiset<const void*> g_bg_running_owners MLR_GUARDED_BY(g_bg_mtx);
 uint32_t g_bg_running MLR_GUARDED_BY(g_bg_mtx) = 0;
-uint32_t g_bg_running_low MLR_GUARDED_BY(g_bg_mtx) = 0;
+bool g_bg_slow_job MLR_GUARDED_BY(g_bg_mtx) = false;  // one of the ranks after kDispatch is running
 bool g_bg_started MLR_GUARDED_BY(g_bg_mtx) = false;
 bool g_bg_stopped MLR_GUARDED_BY(g_bg_mtx) = false;
 thread_local bool t_bg_worker = false;
-// "Do not wait for shader compiles" (set_async_compute; a per-game switch of the launcher, on by default for Unreal
-// Engine games): a compute pipeline that is not built yet is compiled by the background threads and the dispatches
-// that need it are skipped until it is ready, instead of compiling on the game's thread. Lies of P (UE4 4.27, log of
-// 0.1.22): 164 compute pipelines built at their first dispatch in 3.5 minutes, 16.5 s of stalled frames, gaps of up
-// to 1.3 s between frames; UE4 creates a compute PSO and dispatches it at once, with a threadgroup size known only
-// then, so nothing can be built ahead on the first encounter. The cost: what such a shader computes appears a
-// fraction of a second late the first time it is seen.
-std::atomic<bool> g_async_compute{false};
-std::atomic<uint64_t> g_cs_async_skips{0};
-// Set by compute_variant when it returned no pipeline for that reason (the dispatch is skipped, not an error).
-thread_local bool t_cs_async_skip = false;
-std::atomic<uint64_t> g_bg_jobs_high{0}, g_bg_jobs_low{0}, g_bg_done_high{0}, g_bg_done_low{0};
+std::atomic<uint64_t> g_bg_jobs[kBgRanks]{}, g_bg_done[kBgRanks]{};
 std::atomic<uint64_t> g_bg_busy_ns{0}, g_bg_cancelled{0}, g_bg_max_queue{0};
 
-// Queue lengths for the HUD (g_hud_q_*): copied after every change, under g_bg_mtx.
+// Queue length for the HUD (g_hud_q_background): copied after every change, under g_bg_mtx.
 void bg_publish_sizes_locked() MLR_REQUIRES(g_bg_mtx) {
-    g_hud_q_urgent.store(static_cast<uint32_t>(g_bg_urgent.size()), std::memory_order_relaxed);
-    g_hud_q_background.store(static_cast<uint32_t>(g_bg_high.size() + g_bg_low.size()), std::memory_order_relaxed);
+    size_t n = 0;
+    for (const auto& q : g_bg_queues) n += q.size();
+    g_hud_q_background.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
 }
 
+// The queue a free thread takes its next job from; null = there is none for it.
+std::deque<BgJob>* bg_next_locked() MLR_REQUIRES(g_bg_mtx) {
+    for (auto& q : g_bg_queues) {
+        if (!q.empty() && (q.front().rank == BgRank::kDispatch || !g_bg_slow_job)) return &q;
+    }
+    return nullptr;
+}
+
+}  // namespace
+bool pso_pool_busy();  // metal_runtime_pso_compile_pool.inl
+namespace {
 void bg_worker(uint32_t index) {
     char name[16];
     std::snprintf(name, sizeof(name), "mlr-bgpso-%u", index);
     pthread_setname_np(pthread_self(), name);
-    // Below the game's threads (these compiles only replace pipelines that already work), on the middle cores.
-    darwin::apply_compile_thread_policy(name, 10);
     t_bg_worker = true;
+    const auto set_policy = [&name](BgRank rank) {  // all below the game's threads
+        darwin::apply_compile_thread_policy(rank == BgRank::kDispatch ? CompileCores::kMiddle : CompileCores::kSlow, name,
+                                            rank == BgRank::kRest ? 19 : 10);
+    };
+    BgRank policy = BgRank::kDispatch;
+    set_policy(policy);
     for (;;) {
         BgJob job;
         {
             UniqueLock lock(g_bg_mtx);
-            g_bg_work_cv.wait(lock.std_lock(), []() MLR_NO_THREAD_SAFETY_ANALYSIS {
-                return g_bg_stopped || !g_bg_urgent.empty() || !g_bg_high.empty() ||
-                       (!g_bg_low.empty() && g_bg_running_low == 0);
-            });
-            if (g_bg_stopped) return;
-            if (!g_bg_urgent.empty()) {
-                job = std::move(g_bg_urgent.front());
-                g_bg_urgent.pop_front();
-            } else if (!g_bg_high.empty()) {
-                job = std::move(g_bg_high.front());
-                g_bg_high.pop_front();
-            } else {
-                job = std::move(g_bg_low.front());
-                g_bg_low.pop_front();
-                ++g_bg_running_low;
+            std::deque<BgJob>* from = nullptr;
+            for (;;) {
+                g_bg_work_cv.wait(lock.std_lock(), []() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_bg_stopped || bg_next_locked(); });
+                if (g_bg_stopped) return;
+                from = bg_next_locked();
+                if (from->front().rank == BgRank::kDispatch || !pso_pool_busy()) break;
+                g_bg_work_cv.wait_for(lock.std_lock(), std::chrono::milliseconds(50));  // nobody says when it is idle
             }
+            job = std::move(from->front());
+            from->pop_front();
+            if (job.rank != BgRank::kDispatch) g_bg_slow_job = true;
             ++g_bg_running;
             g_bg_running_owners.insert(job.owner);
             bg_publish_sizes_locked();
         }
+        const bool dispatch = job.rank == BgRank::kDispatch;
+        if (job.rank != policy) set_policy(policy = job.rank);
         const int64_t t0 = steady_now_ns();
-        if (job.high) {
+        if (dispatch) {
             job.run();
         } else {
-            // A full compile that only replaces a working pipeline: it waits for the compile governor when the phone
-            // is hot (compile_governor.hpp). Compute jobs a dispatch may wait for never do.
+            // It waits for the compile governor when the phone is hot (compile_governor.hpp). Compute jobs a dispatch may
+            // wait for never do.
             compile_gov::Slot slot;
             job.run();
         }
         g_bg_busy_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
-        (job.high ? g_bg_done_high : g_bg_done_low).fetch_add(1, std::memory_order_relaxed);
+        g_bg_done[static_cast<size_t>(job.rank)].fetch_add(1, std::memory_order_relaxed);
+        job.run = nullptr;  // what it holds goes here, under no lock, and before its owner may go on
         {
             std::lock_guard lock(g_bg_mtx);
             --g_bg_running;
-            if (!job.high) --g_bg_running_low;
+            if (!dispatch) g_bg_slow_job = false;
             g_bg_running_owners.erase(g_bg_running_owners.find(job.owner));
-            job.run = nullptr;  // captured references go here, under no other lock
         }
         g_bg_done_cv.notify_all();
-        g_bg_work_cv.notify_all();  // a low job may start now
+        g_bg_work_cv.notify_all();  // the next of those that run one at a time
     }
 }
 }  // namespace
 
-namespace {
-// Queues `run` on `q` (`high` = counted as a compute job); false = the queue is stopped.
-bool bg_submit_to(std::deque<BgJob>& q, const void* owner, bool high, std::function<void()> run) {
+// Queues `run`; false = the queue is stopped (the caller does without).
+bool bg_submit(const void* owner, BgRank rank, std::function<void()> run) {
+    const auto r = static_cast<size_t>(rank);
     size_t depth = 0;
     {
         std::lock_guard lock(g_bg_mtx);
@@ -126,76 +132,67 @@ bool bg_submit_to(std::deque<BgJob>& q, const void* owner, bool high, std::funct
         if (!g_bg_started) {
             g_bg_started = true;
             for (uint32_t i = 0; i < 2; ++i) std::thread(bg_worker, i).detach();
-            MLR_LOGI(kTag, "Background pipeline compiles: 2 threads at nice 10 (compute pipelines a dispatch waits for "
-                     "first, then those ahead of their first dispatch; full compiles that replace pipelines linked from "
-                     "libraries, one at a time)");
+            MLR_LOGI(kTag, "Background pipeline compiles: 2 threads (compute pipelines ahead of their first "
+                     "dispatch; on the slowest cores, one at a time: full compiles that replace pipelines linked from "
+                     "libraries, then what the start has left)");
         }
-        q.push_back(BgJob{owner, high, std::move(run)});
-        depth = g_bg_urgent.size() + g_bg_high.size() + g_bg_low.size();
+        g_bg_queues[r].push_back(BgJob{owner, rank, std::move(run)});
         bg_publish_sizes_locked();
+        depth = g_hud_q_background.load(std::memory_order_relaxed);
     }
-    (high ? g_bg_jobs_high : g_bg_jobs_low).fetch_add(1, std::memory_order_relaxed);
+    g_bg_jobs[r].fetch_add(1, std::memory_order_relaxed);
     uint64_t m = g_bg_max_queue.load(std::memory_order_relaxed);
     while (depth > m && !g_bg_max_queue.compare_exchange_weak(m, depth, std::memory_order_relaxed)) {
     }
     g_bg_work_cv.notify_one();
     return true;
 }
-}  // namespace
 
-// Queues `run`; false = the queue is stopped (the caller does without).
-bool bg_submit(const void* owner, bool high, std::function<void()> run) {
-    return bg_submit_to(high ? g_bg_high : g_bg_low, owner, high, std::move(run));
-}
-
-// A compute pipeline a dispatch is skipping until it exists: ahead of every other queued job.
-// (The queue is only named here; bg_submit_to takes the lock before it touches it.)
-MLR_NO_THREAD_SAFETY_ANALYSIS bool bg_submit_urgent(const void* owner, std::function<void()> run) {
-    return bg_submit_to(g_bg_urgent, owner, true, std::move(run));
-}
-
-// The owner goes away: its queued jobs are dropped, its running ones finish first. Free when it has none.
-void bg_cancel_owner(const void* owner) {
+// The owner goes away: its queued jobs are dropped, its running ones finish first (unless `wait` is off: they do not
+// touch the owner). Free when it has none.
+void bg_cancel_owner(const void* owner, bool wait = true) {
     if (!owner) return;
+    std::vector<BgJob> dropped;  // destroyed after the lock: they release what they hold
     UniqueLock lock(g_bg_mtx);
     if (!g_bg_started) return;
-    auto drop = [owner](std::deque<BgJob>& q) {
-        const size_t before = q.size();
+    for (auto& q : g_bg_queues) {
+        for (BgJob& j : q) {
+            if (j.owner == owner) dropped.push_back(std::move(j));
+        }
         std::erase_if(q, [owner](const BgJob& j) { return j.owner == owner; });
-        g_bg_cancelled.fetch_add(before - q.size(), std::memory_order_relaxed);
-    };
-    drop(g_bg_urgent);
-    drop(g_bg_high);
-    drop(g_bg_low);
+    }
+    g_bg_cancelled.fetch_add(dropped.size(), std::memory_order_relaxed);
     bg_publish_sizes_locked();
+    if (!wait) return;
     g_bg_done_cv.wait(lock.std_lock(), [owner]() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_bg_running_owners.count(owner) == 0; });
 }
 
+// What the game has asked for, not what the start has left.
 size_t bg_queued() {
     std::lock_guard lock(g_bg_mtx);
-    return g_bg_urgent.size() + g_bg_high.size() + g_bg_low.size();
+    return g_bg_queues[static_cast<size_t>(BgRank::kDispatch)].size() + g_bg_queues[static_cast<size_t>(BgRank::kReplace)].size();
 }
 
 // shutdown_flush: no new jobs, queued ones dropped, running ones waited for (at most 5 s), so no background thread is
 // inside the driver when the device goes away.
 void bg_stop() {
+    std::deque<BgJob> dropped;  // destroyed after the lock: they release what they hold
     UniqueLock lock(g_bg_mtx);
     if (g_bg_stopped) return;
     g_bg_stopped = true;
-    const size_t dropped = g_bg_urgent.size() + g_bg_high.size() + g_bg_low.size();
-    g_bg_urgent.clear();
-    g_bg_high.clear();
-    g_bg_low.clear();
+    for (auto& q : g_bg_queues) {
+        std::move(q.begin(), q.end(), std::back_inserter(dropped));
+        q.clear();
+    }
     bg_publish_sizes_locked();
     g_bg_work_cv.notify_all();
     g_bg_done_cv.wait_for(lock.std_lock(), std::chrono::seconds(5), []() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_bg_running == 0; });
     if (g_bg_started) {
-        MLR_LOGI(kTag, "Background pipeline compiles stopped: %llu compute + %llu full compiles done, %llu cancelled "
-                 "with their PSO, %zu queued dropped, %.1f s busy in all",
-                 static_cast<unsigned long long>(g_bg_done_high.load()),
-                 static_cast<unsigned long long>(g_bg_done_low.load()),
-                 static_cast<unsigned long long>(g_bg_cancelled.load()), dropped,
-                 static_cast<double>(g_bg_busy_ns.load()) * 1e-9);
+        MLR_LOGI(kTag, "Background pipeline compiles stopped: %llu compute + %llu full compiles + %llu left by the start done, "
+                 "%llu cancelled with their PSO, %zu queued dropped, %.1f s busy in all",
+                 static_cast<unsigned long long>(g_bg_done[0].load()), static_cast<unsigned long long>(g_bg_done[1].load()),
+                 static_cast<unsigned long long>(g_bg_done[2].load()), static_cast<unsigned long long>(g_bg_cancelled.load()),
+                 dropped.size(), static_cast<double>(g_bg_busy_ns.load()) * 1e-9);
     }
 }
 
@@ -203,6 +200,10 @@ void bg_stop() {
 namespace {
 std::mutex g_gpl_mtx;
 std::unordered_map<std::string, VkPipeline> g_gpl_libs MLR_GUARDED_BY(g_gpl_mtx);
+// Parts a thread is making right now. Another pipeline that needs the same part waits for it instead of compiling the
+// shader a second time next to it (one vertex shader goes with many fragment shaders, and several threads build).
+std::unordered_set<std::string> g_gpl_making MLR_GUARDED_BY(g_gpl_mtx);
+std::condition_variable g_gpl_made_cv;
 constexpr size_t kGplMaxLibs = 6000;  // then the map starts over (linked pipelines stay valid without their libraries)
 // Library parts dropped when the map started over. Another thread inside gpl_link may still hold one of them (it took
 // the raw handle from the map and links with it after building the other parts, which can take long), so they go to
@@ -257,16 +258,36 @@ std::string gpl_fn_key(MlrMTLFunction* fn) {
     return b;
 }
 
-// The library part `key`, made by `fill` when this run has none yet. Created outside the lock; a race keeps one.
+// Is another thread making the part right now?
+bool gpl_part_being_made(const std::string& key) {
+    std::lock_guard lock(g_gpl_mtx);
+    return g_gpl_making.count(key) != 0;
+}
+
+// The library part `key`, made by `fill` when this run has none yet. Created outside the lock.
 template <typename Fill>
 VkPipeline gpl_lib(const std::string& key, VkGraphicsPipelineLibraryFlagsEXT part, Fill&& fill) {
     {
-        std::lock_guard lock(g_gpl_mtx);
-        if (auto it = g_gpl_libs.find(key); it != g_gpl_libs.end()) {
-            g_gpl_libs_reused.fetch_add(1, std::memory_order_relaxed);
-            return it->second;
+        UniqueLock lock(g_gpl_mtx);
+        for (;;) {
+            if (auto it = g_gpl_libs.find(key); it != g_gpl_libs.end()) {
+                g_gpl_libs_reused.fetch_add(1, std::memory_order_relaxed);
+                return it->second;
+            }
+            if (g_gpl_making.insert(key).second) break;  // not there, or the other thread failed: made here
+            g_gpl_made_cv.wait(lock.std_lock());
         }
     }
+    struct Making {  // until this returns
+        const std::string& key;
+        ~Making() {
+            {
+                std::lock_guard lock(g_gpl_mtx);
+                g_gpl_making.erase(key);
+            }
+            g_gpl_made_cv.notify_all();
+        }
+    } making{key};
     VkGraphicsPipelineLibraryCreateInfoEXT li{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
     li.flags = part;
     VkGraphicsPipelineCreateInfo g{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
@@ -307,6 +328,14 @@ VkPipeline gpl_lib(const std::string& key, VkGraphicsPipelineLibraryFlagsEXT par
     const int64_t dt = steady_now_ns() - t0;
     g_gpl_libs_ns.fetch_add(static_cast<uint64_t>(dt), std::memory_order_relaxed);
     g_pipeline_compile_ns.fetch_add(static_cast<uint64_t>(dt), std::memory_order_relaxed);
+    if (dt >= kSlowPipelineNs && note_slow_pipeline()) {
+        char thread[32] = "?";
+        pthread_getname_np(pthread_self(), thread, sizeof(thread));
+        MLR_LOGI(kTag, "Slow pipeline compile: %.0f ms, the %s part of a render pipeline, on thread '%s'", static_cast<double>(dt) * 1e-6,
+                 part & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT ? "fragment"
+                 : part & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT ? "vertex" : "fixed",
+                 thread);
+    }
     if (lib == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     g_gpl_libs_made.fetch_add(1, std::memory_order_relaxed);
     size_t dropped = 0;
@@ -335,7 +364,7 @@ VkPipeline gpl_lib(const std::string& key, VkGraphicsPipelineLibraryFlagsEXT par
 VkPipeline gpl_link(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, const RtSignature& sig,
                     const BlendStates& blend, VkPipelineLayout layout, VkRenderPass rp, const VertexInputState* vin,
                     bool depth_clamp) {
-    // States this path does not take compile in full on the calling thread. Counted by reason and logged at 1, 2, 4,
+    // States this path does not take compile in full. Counted by reason and logged at 1, 2, 4,
     // 8... of each: with Lies of P (UE4) nearly every new pipeline went this way and stalled the frame (log of
     // 0.1.17: 4517 new pipelines, 100 s of compile stalls in 8 minutes, 3 linked), and the log did not say why.
     auto not_taken = [&](int reason) -> VkPipeline {
@@ -344,8 +373,8 @@ VkPipeline gpl_link(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, c
         static std::atomic<uint64_t> s_n[4];
         const uint64_t n = s_n[reason].fetch_add(1, std::memory_order_relaxed) + 1;
         if ((n & (n - 1)) == 0) {
-            MLR_LOGI(kTag, "Pipeline libraries: not used, %s: %llu so far (vs=%s fs=%s); compiled in full on the game's "
-                     "thread", kWhy[reason], static_cast<unsigned long long>(n), fn_name_or(vs_fn, "none"), fn_name_or(fs_fn, "none"));
+            MLR_LOGI(kTag, "Pipeline libraries: not used, %s: %llu so far (vs=%s fs=%s); compiled in full",
+                     kWhy[reason], static_cast<unsigned long long>(n), fn_name_or(vs_fn, "none"), fn_name_or(fs_fn, "none"));
         }
         return VK_NULL_HANDLE;
     };
@@ -373,7 +402,8 @@ VkPipeline gpl_link(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, c
                                           return true;
                                       });
     const std::string pr_key = "P|" + gpl_fn_key(vs_fn) + "|" + rpb + (depth_clamp ? "|c" : "");
-    const VkPipeline pr_lib = gpl_lib(pr_key, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,
+    const auto make_pr = [&] {
+        return gpl_lib(pr_key, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,
                                       [&](VkGraphicsPipelineCreateInfo& g, std::vector<VkShaderModule>& temp,
                                           bool by_id) -> int {
                                           static thread_local VkPipelineShaderStageCreateInfo s;
@@ -397,11 +427,13 @@ VkPipeline gpl_link(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, c
                                           g.renderPass = rp;
                                           return by_id ? 2 : 1;
                                       });
+    };
     // The multisample state (alphaToCoverage) is part of both the fragment-shader and the fragment-output parts, and
     // the two must agree: both keys carry it.
     const char* const a2c = fx.ms.alphaToCoverageEnable ? "|a2c" : "";
     const std::string fs_key = "F|" + gpl_fn_key(fs_fn) + "|" + rpb + a2c;
-    const VkPipeline fs_lib = gpl_lib(fs_key, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,
+    const auto make_fs = [&] {
+        return gpl_lib(fs_key, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,
                                       [&](VkGraphicsPipelineCreateInfo& g, std::vector<VkShaderModule>& temp,
                                           bool by_id) -> int {
                                           static thread_local VkPipelineShaderStageCreateInfo s;
@@ -426,6 +458,17 @@ VkPipeline gpl_link(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, c
                                           g.renderPass = rp;
                                           return by_id ? 2 : 1;
                                       });
+    };
+    // One vertex shader goes with many fragment shaders, and their pipelines are asked for together: while another thread
+    // compiles the vertex shader this one compiles its own fragment shader instead of standing by.
+    VkPipeline pr_lib = VK_NULL_HANDLE, fs_lib = VK_NULL_HANDLE;
+    if (gpl_part_being_made(pr_key)) {
+        fs_lib = make_fs();
+        pr_lib = make_pr();
+    } else {
+        pr_lib = make_pr();
+        fs_lib = make_fs();
+    }
     std::string fo_key = std::string("O|") + rpb + a2c + "|";
     fo_key.append(reinterpret_cast<const char*>(fx.cbas.data()),
                   fx.n_color * sizeof(VkPipelineColorBlendAttachmentState));
@@ -474,64 +517,81 @@ VkPipeline gpl_link(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, c
     return pipe;
 }
 
-// A pipeline for this state without a full compile on the calling thread: the full pipeline when the cache has it
+// A pipeline for this build without a full compile on the calling thread: the full pipeline when the cache has it
 // (*linked = false), else one linked from libraries (*linked = true; the caller queues the full compile). Null = the
-// path is off or failed: the caller compiles in full as before.
-VkPipeline gpl_fast_pipeline(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, const RtSignature& sig,
-                             const BlendStates& blend, VkPipelineLayout layout, VkRenderPass rp,
-                             const VertexInputState* vin, bool depth_clamp, bool* linked) {
+// path is off or failed: the caller compiles in full.
+VkPipeline gpl_fast_pipeline(const GfxBuild& b, bool* linked) {
     *linked = false;
     if (!gpl_on()) return VK_NULL_HANDLE;
-    const int64_t t0 = steady_now_ns();
-    VkPipeline p = compile_graphics_pipeline_for_rp(vs_fn, fs_fn, raster, sig, blend, layout, rp, vin, false,
-                                                    depth_clamp, /*cache_only=*/true);
-    g_gpl_cache_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
-    if (p != VK_NULL_HANDLE) {
-        g_gpl_cache_hits.fetch_add(1, std::memory_order_relaxed);
-        return p;
+    if (!b.not_cached) {
+        const int64_t t0 = steady_now_ns();
+        const VkPipeline p = gfx_build_full(b, /*cache_only=*/true, false);
+        g_gpl_cache_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
+        if (p != VK_NULL_HANDLE) {
+            g_gpl_cache_hits.fetch_add(1, std::memory_order_relaxed);
+            return p;
+        }
     }
-    p = gpl_link(vs_fn, fs_fn, raster, sig, blend, layout, rp, vin, depth_clamp);
+    const VkPipeline p = gpl_link(b.vs.fn, b.fs.fn, b.raster, b.sig, b.blend, b.layout, b.rp, b.vin, b.clamp);
     if (p != VK_NULL_HANDLE) {
         *linked = true;
-        // Recorded now: the full compile below records it too, but may be cancelled with its PSO.
-        psolib_record_graphics(vs_fn, fs_fn, raster, sig, blend, vin, depth_clamp && g_vk->depth_clamp_enabled());
+        // Recorded now: the full compile below records it too, but may be dropped with its PSO.
+        psolib_record_graphics(b.vs.fn, b.fs.fn, b.raster, b.sig, b.blend, b.vin, b.clamp && g_vk->depth_clamp_enabled(),
+                               /*in_cache=*/false);
     }
     return p;
 }
 
+// Where the full compile of a PSO's linked pipeline goes. The job and the PSO share it: the PSO can go away while the
+// compile runs (gpl_forget_pso), and nobody waits. Until 0.3.80 releasing a pipeline state waited for its full compile,
+// up to seconds on the game's thread.
+struct FullCompileTicket {
+    std::mutex mtx;
+    MlrMTLRenderPipelineState* pso MLR_GUARDED_BY(mtx) = nullptr;
+};
+
 // The full compile of a PSO that got a linked pipeline; published in pso->optimized.
-void gpl_queue_full_compile(MlrMTLRenderPipelineState* pso) {
-    bg_submit(pso, false, [pso] {
+void gpl_queue_full_compile(MlrMTLRenderPipelineState* pso, const GfxBuild& b) {
+    auto ticket = std::make_shared<FullCompileTicket>();
+    {
+        std::lock_guard lock(ticket->mtx);
+        ticket->pso = pso;
+    }
+    pso->full_compile = new std::shared_ptr<FullCompileTicket>(ticket);
+    bg_submit(ticket.get(), BgRank::kReplace, [ticket, b] {
         const int64_t t0 = steady_now_ns();
-        const VkPipeline p = compile_graphics_pipeline_for_rp(
-            pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, pso->sig, pso->blend, pso->pipeline_layout,
-            pso->render_pass, pso->vertex_input, false, false, false, /*no_stub_retry=*/true);
+        const VkPipeline p = gfx_build_full(b, false, /*no_stub_retry=*/true);
         g_gpl_opt_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
         if (p == VK_NULL_HANDLE) return;  // the linked pipeline stays
-        pso->optimized.store(p, std::memory_order_release);
-        g_gpl_optimized.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard lock(ticket->mtx);
+            if (ticket->pso) {
+                ticket->pso->optimized.store(p, std::memory_order_release);
+                g_gpl_optimized.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+        vkDestroyPipeline(g_vk->device(), p, nullptr);  // the PSO is gone; the cache entry stays for the next one
     });
 }
 
+// The PSO goes away: its full compile is dropped if it has not begun, and left to itself if it has.
+void gpl_forget_pso(MlrMTLRenderPipelineState* pso) {
+    if (!pso->full_compile) return;
+    {
+        std::lock_guard lock((*pso->full_compile)->mtx);
+        (*pso->full_compile)->pso = nullptr;
+    }
+    bg_cancel_owner(pso->full_compile->get(), /*wait=*/false);
+    delete pso->full_compile;
+    pso->full_compile = nullptr;
+}
+
 // A pass-format / depth-clamp variant that got a linked pipeline: it keeps it for this run, and the full compile only
-// fills the pipeline cache for the next one. The job holds its functions.
-void gpl_queue_cache_fill(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, const RtSignature& sig,
-                          const BlendStates& blend, VkPipelineLayout layout, VkRenderPass rp,
-                          const VertexInputState* vin, bool depth_clamp) {
-    struct Args {
-        MlrMTLFunction* vs = nullptr;
-        MlrMTLFunction* fs = nullptr;
-        ~Args() {
-            hold_function(vs, nullptr);
-            hold_function(fs, nullptr);
-        }
-    };
-    auto a = std::make_shared<Args>();
-    hold_function(a->vs, vs_fn);
-    hold_function(a->fs, fs_fn);
-    bg_submit(nullptr, false, [a, raster, sig, blend, layout, rp, vin, depth_clamp] {
-        const VkPipeline p = compile_graphics_pipeline_for_rp(a->vs, a->fs, raster, sig, blend, layout, rp, vin, false,
-                                                              depth_clamp, false, /*no_stub_retry=*/true);
+// fills the pipeline cache for the next one.
+void gpl_queue_cache_fill(const GfxBuild& b) {
+    bg_submit(nullptr, BgRank::kReplace, [b] {
+        const VkPipeline p = gfx_build_full(b, false, /*no_stub_retry=*/true);
         if (p != VK_NULL_HANDLE) {
             vkDestroyPipeline(g_vk->device(), p, nullptr);  // never bound: only the cache entry is wanted
             g_gpl_variant_fills.fetch_add(1, std::memory_order_relaxed);
@@ -543,30 +603,31 @@ void gpl_queue_cache_fill(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool ras
 void log_gpl_window(double secs) {
     struct Snap {
         uint64_t hits, hit_ns, linked, link_ns, made, made_ns, reused, failed, opt, opt_ns, fills;
-        uint64_t jh, jl, dh, dl, busy;
+        uint64_t jh, jl, dh, dl, rest, busy;
     };
     static Snap prev{};
     const Snap cur{g_gpl_cache_hits.load(), g_gpl_cache_ns.load(), g_gpl_linked.load(), g_gpl_link_ns.load(),
                    g_gpl_libs_made.load(), g_gpl_libs_ns.load(), g_gpl_libs_reused.load(), g_gpl_failed.load(),
                    g_gpl_optimized.load(), g_gpl_opt_ns.load(), g_gpl_variant_fills.load(),
-                   g_bg_jobs_high.load(), g_bg_jobs_low.load(), g_bg_done_high.load(), g_bg_done_low.load(),
+                   g_bg_jobs[0].load(), g_bg_jobs[1].load(), g_bg_done[0].load(), g_bg_done[1].load(), g_bg_done[2].load(),
                    g_bg_busy_ns.load()};
     const Snap d{cur.hits - prev.hits, cur.hit_ns - prev.hit_ns, cur.linked - prev.linked, cur.link_ns - prev.link_ns,
                  cur.made - prev.made, cur.made_ns - prev.made_ns, cur.reused - prev.reused, cur.failed - prev.failed,
                  cur.opt - prev.opt, cur.opt_ns - prev.opt_ns, cur.fills - prev.fills, cur.jh - prev.jh,
-                 cur.jl - prev.jl, cur.dh - prev.dh, cur.dl - prev.dl, cur.busy - prev.busy};
+                 cur.jl - prev.jl, cur.dh - prev.dh, cur.dl - prev.dl, cur.rest - prev.rest, cur.busy - prev.busy};
     prev = cur;
-    if (d.hits + d.linked + d.made + d.opt + d.jh + d.jl + d.dh + d.dl == 0) return;
+    if (d.hits + d.linked + d.made + d.opt + d.jh + d.jl + d.dh + d.dl + d.rest == 0) return;
     auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
     MLR_LOGI(kTag,
              "Pipeline libraries %.1fs: %llu PSOs from the cache (%.0f ms), %llu linked (%.0f ms) from %llu new parts "
              "(%.0f ms; %llu parts reused), %llu failed -> full | background: %llu full compiles published (%.0f ms), "
-             "%llu variant cache fills, compute queued %llu done %llu, full queued %llu done %llu, busy %.0f ms, "
-             "queued now %zu",
+             "%llu variant cache fills, compute queued %llu done %llu, full queued %llu done %llu, left by the start done "
+             "%llu, busy %.0f ms, queued now %u",
              secs, static_cast<unsigned long long>(d.hits), ms(d.hit_ns), static_cast<unsigned long long>(d.linked),
              ms(d.link_ns), static_cast<unsigned long long>(d.made), ms(d.made_ns),
              static_cast<unsigned long long>(d.reused), static_cast<unsigned long long>(d.failed),
              static_cast<unsigned long long>(d.opt), ms(d.opt_ns), static_cast<unsigned long long>(d.fills),
              static_cast<unsigned long long>(d.jh), static_cast<unsigned long long>(d.dh),
-             static_cast<unsigned long long>(d.jl), static_cast<unsigned long long>(d.dl), ms(d.busy), bg_queued());
+             static_cast<unsigned long long>(d.jl), static_cast<unsigned long long>(d.dl),
+             static_cast<unsigned long long>(d.rest), ms(d.busy), g_hud_q_background.load(std::memory_order_relaxed));
 }

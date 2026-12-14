@@ -22,7 +22,7 @@ import javax.net.ssl.X509TrustManager
 
 /**
  * The network of the game's Foundation and Security (runtime/frameworks/host_net.hpp), called by the runtime from
- * jni_bridge.cpp in the ":game" process: an HTTP(S) request of NSURLConnection, and the check of a TLS chain for
+ * jni_bridge.cpp in the ":game" process: an HTTP(S) request of NSURLConnection or libcurl, and the check of a TLS chain for
  * SecTrust. Both use Android's own stack: its HTTP client, the phone's TLS and the certificate authorities the phone
  * trusts. Nothing is logged here (the runtime logs each request's method, host and path, never its query, headers or
  * body), and nothing is kept.
@@ -76,7 +76,8 @@ object HostNet {
     }
 
     @JvmStatic
-    fun perform(method: ByteArray, url: ByteArray, names: Array<ByteArray>, values: Array<ByteArray>, body: ByteArray?, timeoutMs: Int): Result {
+    fun perform(method: ByteArray, url: ByteArray, names: Array<ByteArray>, values: Array<ByteArray>, body: ByteArray?, timeoutMs: Int,
+                followRedirects: Boolean): Result {
         val m = String(method, Charsets.UTF_8).uppercase()
         val u = String(url, Charsets.UTF_8)
         if (!u.startsWith("https://", true) && !u.startsWith("http://", true)) return fail(-1002, "not an http(s) URL")
@@ -85,7 +86,7 @@ object HostNet {
             val timeout = timeoutMs.coerceIn(1000, 600_000)
             conn.connectTimeout = timeout
             conn.readTimeout = timeout
-            conn.instanceFollowRedirects = true
+            conn.instanceFollowRedirects = followRedirects
             conn.useCaches = false
             conn.requestMethod = m
             for (i in names.indices) {

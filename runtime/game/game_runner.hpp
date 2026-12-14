@@ -39,9 +39,8 @@ struct RunnerConfig {
     // Build the recorded PSO library into the pipeline cache and return without starting the game
     // (launcher button "compile PSO"). A normal launch runs the same warm-up for whatever is missing.
     bool pso_warmup_only = false;
-    // Launcher switch: build missing recorded PSOs before a normal launch (off = start the game at once; the
-    // game then compiles what it needs on its render thread).
-    bool pso_warmup = true;
+    // Launcher setting: how many of the missing recorded PSOs are built before a normal launch (gfx::metal::StartupBuild).
+    int startup_build = 2;
     // Launcher switch: GPU profiling, driver shader statistics, ir3 dumps (MetalDebugOptions::perf_diagnostics).
     bool perf_diagnostics = false;  // launcher Debug tab (2026-12-08: off unless asked)
     // Launcher switch (Debug tab): forensic GPU breadcrumbs for DEVICE_LOST hunting, every run while it is on

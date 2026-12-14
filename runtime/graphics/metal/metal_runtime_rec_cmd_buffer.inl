@@ -112,54 +112,87 @@ void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
     return cb;
 }
 
-struct PsoVariantKey {
-    MlrMTLRenderPipelineState* pso = nullptr;
+// A pipeline of a PSO for something else than its descriptor's formats: the pass it is used in has others, the encoder
+// clamps depth on a driver without that dynamic state, or it draws points or lines. In the PSO's `variants` list.
+struct PsoVariant {
     RtSignature sig;
-    VkPipeline pipe = VK_NULL_HANDLE;
     bool debug_vs = false;  // built with the fullscreen debug vertex stub
     bool clamp = false;     // static depthClampEnable (g_static_depth_clamp)
     VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;  // points / lines: PrimitiveClassScope
+    PsoPool::Slot slot{};
+    PsoVariant* next = nullptr;
 };
-std::vector<PsoVariantKey> g_pso_variant_list;
 
-// Render PSO released by the game: drop its functions and its pass-format variants (a later PSO allocated at the
-// same address must not inherit them). Its VkPipelines go once command buffers in flight are done with them.
+// Render PSO released by the game: its functions and its variants go; its VkPipelines once command buffers in flight are
+// done with them. Nothing here waits for a build: what has begun ends by itself and is thrown away.
 void render_pso_dtor(objc::ObjcObject* o) {
     auto* pso = static_cast<MlrMTLRenderPipelineState*>(o);
-    render_pso_cancel_compile(pso);  // a queued compile is dropped, a running one finishes first
-    bg_cancel_owner(pso);            // the same for its background full compile (metal_runtime_pso_gpl.inl)
-    std::vector<VkPipeline> pipes{pso->pipeline};
-    pso->pipeline = VK_NULL_HANDLE;
+    g_pso_pool.cancel(pso->main);
+    gpl_forget_pso(pso);  // its full compile (metal_runtime_pso_gpl.inl); after the cancel, which may have asked for it
+    std::vector<VkPipeline> pipes{pso->main.value};
+    pso->main.value = VK_NULL_HANDLE;
     if (const VkPipeline opt = pso->optimized.exchange(VK_NULL_HANDLE, std::memory_order_acq_rel)) pipes.push_back(opt);
-    {
-        std::lock_guard lock(g_pso_variant_mtx);
-        std::erase_if(g_pso_variant_list, [pso, &pipes](const PsoVariantKey& v) {
-            if (v.pso != pso) return false;
-            pipes.push_back(v.pipe);
-            return true;
-        });
+    for (PsoVariant* v = pso->variants.exchange(nullptr, std::memory_order_acq_rel); v;) {
+        g_pso_pool.cancel(v->slot);
+        pipes.push_back(v->slot.value);
+        delete std::exchange(v, v->next);
     }
     retire_pipelines(std::move(pipes));
     hold_function(pso->vertex_fn, nullptr);
     hold_function(pso->fragment_fn, nullptr);
 }
 
-// Pipeline of `pso` for the open pass's attachment signature. Metal requires PSO and pass formats to match; a
-// mismatch (e.g. an sRGB PSO on a UNORM drawable) gets a variant built for the pass. Pass slots the PSO leaves
-// unused get no writes (writeMask 0), like Metal. `clamp`: the static depth-clamp variant (g_static_depth_clamp).
-VkPipeline resolve_pso_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso, bool debug_vs,
-                               bool clamp, VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
-    const RtSignature sig = (enc->active_render_pass != VK_NULL_HANDLE) ? enc->active_sig : pso->sig;
-    {
-        std::lock_guard lock(g_pso_variant_mtx);
-        for (const auto& v : g_pso_variant_list) {
-            if (v.pso == pso && v.sig == sig && v.debug_vs == debug_vs && v.clamp == clamp && v.topo == topo) return v.pipe;
-        }
-    }
-    BlendStates blend = pso->blend;
+// "Do not wait for shader compiles": why a draw with `pso` cannot be left out while its pipeline is being built, or kNo
+// when it can. Left out only where the missing draw mends itself: a pass that draws the same scene again in the next
+// frame (PassHistory), and no occlusion query, whose answer "nothing visible" the game would act on.
+DrawWait draw_waits_because(const MlrMTLRenderCommandEncoder* enc, const MlrMTLRenderPipelineState* pso) {
+    if (!gfx_no_wait()) return DrawWait::kSwitch;
+    if (pso->fetch) return DrawWait::kFetch;
+    if (!pso->rasterization_enabled) return DrawWait::kBuffersOnly;
+    if (enc->vis_active != 0) return DrawWait::kQuery;
+    if (enc->is_swapchain_pass) return DrawWait::kScreen;
+    if (enc->active_sig.ds == VK_FORMAT_UNDEFINED) return DrawWait::kNoDepth;
+    if (!enc->pass_redrawn) return DrawWait::kKept;
+    return DrawWait::kNo;
+}
+
+void note_draw_wait(const MlrMTLRenderCommandEncoder* enc, const MlrMTLRenderPipelineState* pso, DrawWait why, int64_t ns,
+                    size_t pipelines, size_t draws) {
+    const auto i = static_cast<size_t>(why);
+    g_draw_waits[i].fetch_add(1, std::memory_order_relaxed);
+    g_draw_wait_ns[i].fetch_add(static_cast<uint64_t>(std::max<int64_t>(ns, 0)), std::memory_order_relaxed);
+    if (ns < 30'000'000) return;
+    static std::atomic<uint64_t> s_n{0};
+    const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n > 64 && (ns < 100'000'000 || n > 1000) && (n & (n - 1)) != 0) return;
+    const RtSignature& sig = enc->active_sig;
+    char put_off[64] = "";
+    if (draws) std::snprintf(put_off, sizeof(put_off), ", with %zu draws put off to its end", draws);
+    MLR_LOGW(kTag, "A %s waited %.0f ms for %zu pipeline(s) (#%llu)%s: %s | pass %ux%u, %u colours (first format %d), depth "
+             "format %d, vs=%s fs=%s", draws ? "pass" : "draw", static_cast<double>(ns) * 1e-6, pipelines,
+             static_cast<unsigned long long>(n), put_off, kDrawWaitWhy[i], enc->pass_w, enc->pass_h, sig.color_count(),
+             static_cast<int>(sig.color[0]), static_cast<int>(sig.ds), pso ? fn_name_or(pso->vertex_fn, "-") : "-",
+             pso ? fn_name_or(pso->fragment_fn, "-") : "-");
+}
+
+// The PSO's pipeline for its own formats (gfx_slot_pipeline). Free when it is built.
+VkPipeline render_pso_main_pipeline(const MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso, DrawWait why) {
+    // The full compile that replaced a pipeline linked from libraries (metal_runtime_pso_gpl.inl).
+    if (const VkPipeline opt = pso->optimized.load(std::memory_order_acquire)) return opt;
+    return gfx_slot_pipeline(pso->main, enc, why);
+}
+
+// Adds the variant to the PSO and gives it a build: in the background when its draws do not wait for it where they stand.
+PsoVariant* add_pso_variant(MlrMTLRenderPipelineState* pso, const RtSignature& sig, bool debug_vs, bool clamp,
+                            VkPrimitiveTopology topo, bool background, PsoVariant* (*find)(const MlrMTLRenderPipelineState*,
+                            const RtSignature&, bool, bool, VkPrimitiveTopology)) {
+    GfxBuild b = gfx_build_of(pso, sig);
     for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
-        if (pso->sig.color[i] == VK_FORMAT_UNDEFINED) blend[i] = VkPipelineColorBlendAttachmentState{};
+        if (pso->sig.color[i] == VK_FORMAT_UNDEFINED) b.blend[i] = VkPipelineColorBlendAttachmentState{};
     }
+    b.debug_vs = debug_vs;
+    b.clamp = clamp;
+    b.topo = topo;
     static std::atomic<uint32_t> s_log{0};
     if (topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
         static std::atomic<uint64_t> s_topo{0};
@@ -181,39 +214,48 @@ VkPipeline resolve_pso_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipe
                  "(fs=%s)", pso->sig.color[0], pso->sig.color[1], pso->sig.color[2], pso->sig.color[3], pso->sig.ds,
                  sig.color[0], sig.color[1], sig.color[2], sig.color[3], sig.ds, fn_name_or(pso->fragment_fn, "none"));
     }
-    // Built on the render thread at its first use: from the cache, or linked from libraries (0.1.270,
-    // metal_runtime_pso_gpl.inl; the full compile then only fills the cache for the next run), else compiled in full.
-    VkPipeline built = VK_NULL_HANDLE;
-    if (pso->tess) {
-        built = compile_tess_pipeline(pso->vertex_fn, pso->fragment_fn, sig, blend, pso->pipeline_layout,
-                                      compat_render_pass(sig), pso->vertex_input, clamp, pso->tess_cfg);
-    } else if (!debug_vs && topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
-        bool linked = false;
-        built = gpl_fast_pipeline(pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, sig, blend,
-                                  pso->pipeline_layout, compat_render_pass(sig), pso->vertex_input, clamp, &linked);
-        if (linked) {
-            gpl_queue_cache_fill(pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, sig, blend,
-                                 pso->pipeline_layout, compat_render_pass(sig), pso->vertex_input, clamp);
-        }
-    }
-    if (built == VK_NULL_HANDLE && !pso->tess) {
-        t_variant_topology = topo;
-        built = compile_graphics_pipeline_for_rp(pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, sig,
-                                                 blend, pso->pipeline_layout, compat_render_pass(sig),
-                                                 pso->vertex_input, debug_vs, clamp);
-        t_variant_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    }
+    const VkPipeline cached = background ? gfx_build_from_cache(b) : VK_NULL_HANDLE;
     std::lock_guard lock(g_pso_variant_mtx);
-    for (const auto& v : g_pso_variant_list) {
-        if (v.pso == pso && v.sig == sig && v.debug_vs == debug_vs && v.clamp == clamp && v.topo == topo) {
-            if (built != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {
-                vkDestroyPipeline(g_vk->device(), built, nullptr);
-            }
-            return v.pipe;
-        }
+    if (PsoVariant* v = find(pso, sig, debug_vs, clamp, topo)) {  // another recording thread was first
+        gfx_build_discard(cached);
+        return v;
     }
-    g_pso_variant_list.push_back({pso, sig, built, debug_vs, clamp, topo});
-    return built;
+    auto* v = new PsoVariant;
+    v->sig = sig;
+    v->debug_vs = debug_vs;
+    v->clamp = clamp;
+    v->topo = topo;
+    if (cached != VK_NULL_HANDLE) {
+        v->slot.value = cached;
+    } else {
+        g_pso_pool.submit(v->slot, std::move(b), nullptr, background);
+    }
+    v->next = pso->variants.load(std::memory_order_relaxed);
+    pso->variants.store(v, std::memory_order_release);
+    return v;
+}
+
+// Pipeline of `pso` for the open pass's attachment signature. Metal requires PSO and pass formats to match; a
+// mismatch (e.g. an sRGB PSO on a UNORM drawable) gets a variant built for the pass. Pass slots the PSO leaves
+// unused get no writes (writeMask 0), like Metal. `clamp`: the static depth-clamp variant (g_static_depth_clamp).
+// Null as gfx_slot_pipeline.
+VkPipeline resolve_pso_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso, bool debug_vs,
+                               bool clamp, VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
+    const RtSignature& sig = (enc->active_render_pass != VK_NULL_HANDLE) ? enc->active_sig : pso->sig;
+    constexpr auto find = [](const MlrMTLRenderPipelineState* p, const RtSignature& s, bool dvs, bool cl,
+                             VkPrimitiveTopology t) -> PsoVariant* {
+        for (PsoVariant* v = p->variants.load(std::memory_order_acquire); v; v = v->next) {
+            if (v->clamp == cl && v->topo == t && v->debug_vs == dvs && v->sig == s) return v;
+        }
+        return nullptr;
+    };
+    const DrawWait waits = debug_vs ? DrawWait::kDebugVs : draw_waits_because(enc, pso);
+    PsoVariant* v = find(pso, sig, debug_vs, clamp, topo);
+    if (!v) {
+        const bool background = waits == DrawWait::kNo || (can_be_put_off(waits) && !enc->draws_wait);
+        v = add_pso_variant(pso, sig, debug_vs, clamp, topo, background, find);
+    }
+    return gfx_slot_pipeline(v->slot, enc, waits);
 }
 
 VkPipeline resolve_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso) {
@@ -249,15 +291,7 @@ VkPipeline resolve_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPip
     }
     if (clamp) return resolve_pso_variant(enc, pso, false, true);
     if (enc->active_render_pass == VK_NULL_HANDLE || enc->active_sig == pso->sig) {
-        // "Do not wait for pipeline compiles": only where a missing draw heals by itself - a scene pass (depth
-        // attachment, rasterizing pipeline) that recurs frame after frame (pass_recurring: the same attachments were
-        // rendered to in earlier frames). A pass seen for the first time may be rendered once and kept (a LUT, a
-        // cached shadow map, a capture): its draws wait for their pipeline, as full-screen passes do.
-        if (gfx_no_wait() && enc->in_render_pass && enc->pass_recurring && !enc->is_swapchain_pass &&
-            enc->active_sig.ds != VK_FORMAT_UNDEFINED && pso->rasterization_enabled && !t_psolib_warmup) {
-            return render_pso_pipeline_nowait(pso);
-        }
-        return render_pso_main_pipeline(pso);
+        return render_pso_main_pipeline(enc, pso, draw_waits_because(enc, pso));
     }
     return resolve_pso_variant(enc, pso, false, false);
 }
@@ -266,24 +300,20 @@ void enc_bind_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipeline
 
 // The pipeline a draw uses when the encoder has none bound: the PSO's main pipeline, except for a framebuffer fetch
 // PSO (resolve_pso_pipeline refused it for this pass: no input attachments or no set), whose draws are dropped.
-// An encoder whose pipeline was still being compiled when it was set (pso_pending, "do not wait for pipeline
-// compiles") asks again: ready now = it is bound by this draw; not ready = this draw is skipped.
+// An encoder whose pipeline was still being built when it was set (pso_pending) asks again: ready now = it is bound by
+// this draw; not ready = this draw is left out, or put off (pso_slot, draw_pipeline).
 VkPipeline draw_fallback_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso) {
-    if (!pso || pso->fetch) return VK_NULL_HANDLE;
+    if (!pso) return VK_NULL_HANDLE;
     if (enc->pso_pending) {
         enc_bind_pso_pipeline(enc, pso);
-        if (enc->bound_pipeline == VK_NULL_HANDLE && enc->pso_pending) {
-            const uint64_t n = g_gfx_skipped_draws.fetch_add(1, std::memory_order_relaxed) + 1;
-            if ((n & (n - 1)) == 0) {
-                MLR_LOGI(kTag, "Render pipeline still compiling in the background: draw skipped (%llu so far; vs=%s "
-                         "fs=%s)", static_cast<unsigned long long>(n), fn_name_or(pso->vertex_fn, "none"),
-                         fn_name_or(pso->fragment_fn, "none"));
-            }
+        if (enc->bound_pipeline != VK_NULL_HANDLE) return enc->bound_pipeline;
+        if (enc->pso_pending) {
+            if (!enc->pso_slot) note_skipped_draw(pso);
             return VK_NULL_HANDLE;
         }
-        if (enc->bound_pipeline != VK_NULL_HANDLE) return enc->bound_pipeline;
     }
-    return render_pso_main_pipeline(pso);
+    if (pso->fetch) return VK_NULL_HANDLE;
+    return render_pso_main_pipeline(enc, pso, DrawWait::kNoVariant);
 }
 
 // Sets the primitive type of one draw (cmd_set_primitive_type) and, for points and lines, binds the pipeline's variant of
@@ -299,7 +329,15 @@ struct PrimitiveClassScope {
         if (!ok || no_raster || prim > 2 || !pso) return;
         const bool clamp = g_static_depth_clamp && enc->raster.depth_clip_mode == 1 &&
                            g_depth_clamp_allowed.load(std::memory_order_relaxed);
+        t_gfx_pending = {};
+        const bool waits = std::exchange(enc->draws_wait, true);  // too late to put the draw off
         const VkPipeline p = pso->tess ? VK_NULL_HANDLE : resolve_pso_variant(enc, pso, false, clamp, primitive_topology(prim));
+        enc->draws_wait = waits;
+        if (p == VK_NULL_HANDLE && t_gfx_pending.missing) {
+            note_skipped_draw(pso);
+            ok = false;
+            return;
+        }
         if (p == VK_NULL_HANDLE) {
             static std::atomic<uint64_t> s_failed{0};
             const uint64_t n = s_failed.fetch_add(1, std::memory_order_relaxed) + 1;

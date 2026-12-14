@@ -122,6 +122,12 @@ def for_pc(download: bool = True) -> list[Path]:
     return [p for p in fetch(download) if p.suffix == ".jar"]
 
 
+def one(artifact: str, download: bool = True) -> Path:
+    """One library's jar, for a PC test that needs no other."""
+    names = {name for _, a, _, name, _, _ in LIBS if a == artifact and name.endswith(".jar")}
+    return next(p for p in fetch(download) if p.name in names)
+
+
 def _from_aar(member: str, out: Path) -> Path:
     import zipfile
     aar = DEPS / ANDROID_AAR

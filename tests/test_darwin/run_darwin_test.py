@@ -68,6 +68,7 @@ def main() -> int:
         ROOT / "runtime" / "darwin" / "darwin_signals.cpp",
         ROOT / "runtime" / "darwin" / "darwin_sync.cpp",
         ROOT / "runtime" / "darwin" / "libcxx_bridge.cpp",
+        ROOT / "runtime" / "darwin" / "libcxx_wide.cpp",
         ROOT / "runtime" / "objc" / "objc_runtime.cpp",
         ROOT / "runtime" / "frameworks" / "frameworks_core.cpp",
         ROOT / "runtime" / "audio" / "audio_shim.cpp",

@@ -8,6 +8,7 @@
 // The runner picks the module whose matches() recognises the game's bundle; at most one is active.
 
 #include <string>
+#include <vector>
 
 namespace machlator::loader {
 class SymbolResolver;
@@ -33,6 +34,10 @@ public:
     // Host implementations of what games of this engine import beyond the core's. Called after every core shim is
     // registered: a module only fills names nobody else provides.
     virtual void register_host_symbols(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) = 0;
+
+    // The game's shader libraries (.metallib) that lie in the bundle as files of their own, for what the runtime builds
+    // before the game starts. Read only.
+    virtual std::vector<std::string> shader_libraries(const std::string& /*app_bundle_dir*/) const { return {}; }
 };
 
 void register_engine(EngineModule* engine);

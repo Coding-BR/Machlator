@@ -522,7 +522,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                 // a lost device). Done after the log fsync: a driver crash here must not cost the log.
                 bool idle = false;
                 if (!g_debug_opts.pipeline_cache_path.empty() && g_cache_save_busy.compare_exchange_strong(idle, true)) {
-                    g_vk->save_pipeline_cache(g_debug_opts.pipeline_cache_path);
+                    save_pipeline_cache_and_list(g_debug_opts.pipeline_cache_path);
                     flush_log();
                     if (log_fd >= 0) ::fsync(log_fd);
                 }
@@ -1143,6 +1143,7 @@ void present_after_commit(const PendingPresent& pp) {
             last_draws = cur_d;
             last_fps_ns.store(now_ns, std::memory_order_relaxed);
         }
+        note_frame_gap(now_ns, g_last_present_ns.load(std::memory_order_relaxed), fnum);  // pso_compile_pool.inl
         g_last_present_ns.store(now_ns, std::memory_order_relaxed);
         alloc_log::on_present(fnum, vk::VkContext::now_ns());
         machlator::darwin::placement::note_present(now_ns, g_stat_gpu_busy_ns.load(std::memory_order_relaxed),

@@ -5,13 +5,13 @@
 // --- MetalFX (MTLFXTemporalScaler / MTLFXSpatialScaler) -----------------------------------------------------------
 // The game renders the world at a reduced resolution and upscales it with MetalFX ("ApplyMetalFXUpscaling"): the
 // scaler's output texture is the only writer of the full-resolution scene color that motion blur, exposure, bloom
-// and tonemapping read. Implemented as a two-pass Vulkan compute pipeline:
+// and tonemapping read. The temporal scaler runs as AMD FSR 3.1 (namespace mtlfx::fsr3, the default) or as Snapdragon
+// Game Super Resolution 2 (namespace mtlfx::sgsr2), the player's choice (set_mtlfx_upscaler). The spatial scaler, and a
+// temporal one that neither can run for, go through a two-pass Vulkan compute pipeline of the port:
 //   Pass 1 (shaders/mtlfx_upscale.comp): dynamic-resolution-clamped Blackman-Harris jittered reconstruction,
 //          3x3 closest-depth velocity dilation (depthTexture + motionTexture), 5-tap Jimenez Catmull-Rom history,
 //          Karis-tonemapped YCoCg variance ray-clipping, and reactiveMaskTexture modulation -> clean RGBA16F history.
 //   Pass 2 (shaders/mtlfx_rcas.comp): HDR-safe AMD RCAS contrast-adaptive sharpening with denoise -> outputTexture.
-// Since 0.1.237 the temporal scaler has a second implementation the player can pick: Snapdragon Game Super
-// Resolution 2 (namespace mtlfx::sgsr2, set_mtlfx_upscaler); a third is AMD FSR 3.1 (namespace mtlfx::fsr3).
 namespace mtlfx::fsr3 {
 struct State;
 }
@@ -47,7 +47,7 @@ struct MlrMTLFXScaler : objc::ObjcObject {
     uint32_t hist_cur = 0;
     bool hist_valid = false;
     uint64_t encodes = 0;
-    // Implementation of the last encode (mtlfx::kImplOurs / kImplSgsr2 / kImplFsr3 / kImplFsr4): a change restarts the
+    // The choice at the last encode (mtlfx::kImplSgsr2 / kImplFsr3 / kImplFsr4; 0 = none yet): a change restarts the
     // history (FSR 3.1 <-> FSR 4 keeps FSR 3.1's).
     uint32_t impl = 0;
     // SGSR 2 (mtlfx::sgsr2), made on its first encode: history (RGBA16F, output size, ping-pong), pass 1 images
@@ -96,18 +96,19 @@ constexpr uint32_t kSetRing = 64;     // descriptor sets reused round-robin with
 constexpr float kHistoryWeight = 0.90f;
 constexpr float kRcasSharp = 0.80f;   // exp2(-0.32 stops): crisp detail recovery without HDR edge ringing
 
-// Implementation of the temporal scaler (set_mtlfx_upscaler; the spatial scaler always uses ours).
-constexpr uint32_t kImplOurs = 0;
+// Implementation of the temporal scaler (set_mtlfx_upscaler). kImplBasic is no choice: the port's two passes, which the
+// spatial scaler always uses and a temporal one only when neither FSR 3.1 nor SGSR 2 can run for it.
+constexpr uint32_t kImplBasic = 0;
 constexpr uint32_t kImplSgsr2 = 1;
 constexpr uint32_t kImplFsr3 = 2;
 // FSR 3.1 followed by the port's INT8 network (runtime/graphics/nn, nn_vk.hpp); FSR 3.1 alone when the network cannot run.
 constexpr uint32_t kImplFsr4 = 3;
-constexpr const char* kImplNames[4] = {"ours (TAAU + RCAS)", "SGSR 2", "FSR 3.1", "FSR 4 (FSR 3.1 + network)"};
+constexpr const char* kImplNames[4] = {"basic passes (TAAU + RCAS)", "SGSR 2", "FSR 3.1", "FSR 4 (FSR 3.1 + network)"};
 constexpr bool is_fsr3_based(uint32_t impl) { return impl == kImplFsr3 || impl == kImplFsr4; }
-std::atomic<uint32_t> g_impl{kImplOurs};
+std::atomic<uint32_t> g_impl{kImplFsr3};
 // What the last temporal encode did, for the in-game panel (get_mtlfx_upscale_state).
 std::atomic<int64_t> g_last_temporal_ns{0};
-std::atomic<uint32_t> g_last_impl{kImplOurs};
+std::atomic<uint32_t> g_last_impl{kImplBasic};
 std::atomic<uint64_t> g_last_sizes{0};  // content w << 48 | h << 32 | output w << 16 | h
 // set_mtlfx_temporal_hook: told the sizes of every temporal encode (the runner: FSR 3 frame generation sizes).
 std::atomic<MtlfxTemporalHook> g_temporal_hook{nullptr};
@@ -506,13 +507,14 @@ void note_temporal(uint32_t impl, uint32_t cw, uint32_t ch, uint32_t out_w, uint
     g_last_temporal_ns.store(steady_now_ns(), std::memory_order_relaxed);
 }
 
-// --- SGSR 2: the second implementation of the temporal scaler (0.1.237) --------------------------------------------
+// --- SGSR 2: an implementation of the temporal scaler (0.1.237) ----------------------------------------------------
 // Snapdragon Game Super Resolution 2 (Qualcomm, BSD-3-Clause, THIRD_PARTY_NOTICES.md), its two-pass compute variant:
 // shaders/sgsr2_convert.comp (input size: dilated motion, depth clip, simple tonemap, packed YCoCg) and
 // shaders/sgsr2_upscale.comp (output size: 5-sample reconstruction, history clamp and blend); the changes made for the
 // game are listed in their headers. Qualcomm's compute variant is the one built for HDR input (the game's colour is
 // linear HDR); the fragment variant clamps with fixed offsets meant for 0..1 colour. No sharpening pass follows.
-// The player picks it in the launcher or the in-game panel (set_mtlfx_upscaler); ours stays the default. Per scaler
+// The player picks it in the launcher or the in-game panel (set_mtlfx_upscaler); it also stands in for an FSR 3.1 that
+// cannot run (no depth, motion vectors at output resolution). Per scaler
 // its images are made on the first SGSR 2 encode and kept, so switching back and forth costs nothing; images replaced
 // after a size change go to the deferred release four SGSR 2 encodes later.
 namespace sgsr2 {
@@ -655,7 +657,7 @@ bool ensure() {
         ok = vkAllocateDescriptorSets(dev, &dsai, g_sets[i]) == VK_SUCCESS;
     }
     if (!ok) {
-        MLR_LOGE(kTag, "MTLFX SGSR 2: Vulkan pipeline / descriptor setup failed; the temporal scaler stays ours");
+        MLR_LOGE(kTag, "MTLFX SGSR 2: Vulkan pipeline / descriptor setup failed");
         return false;
     }
     g_failed = false;
@@ -776,7 +778,7 @@ void to_general(VkCommandBuffer cmd, vk::VkAllocatedImage& img) {
 }
 
 // Records SGSR 2 for a temporal scaler with motion vectors. False = nothing recorded (pipeline or images could not be
-// made): the caller then runs ours for this frame.
+// made): the caller then runs the basic passes for this frame.
 bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, MlrMTLTexture* depth, bool direct_out,
             uint32_t cw, uint32_t ch, uint32_t out_w, uint32_t out_h) {
     if (!ensure()) return false;
@@ -916,7 +918,7 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     cb->compute_desc_bound = false;
     if (!direct_out) copy_to_output(cmd, s->sg_out.image, s->output, out_w, out_h);
     cenc_finish_dispatch(cmd);
-    // Its own row in the GPU profile ("GPU top"), apart from ours.
+    // Its own row in the GPU profile ("GPU top"), apart from the other implementations.
     if (bc_wanted(cb)) {
         char d[96];
         std::snprintf(d, sizeof(d), "MetalFX temporal upscale SGSR 2 %ux%u->%ux%u", cw, ch, out_w, out_h);
@@ -930,7 +932,7 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
 
 }  // namespace sgsr2
 
-// --- FSR 3.1: the third implementation of the temporal scaler ------------------------------------------------------
+// --- FSR 3.1: the default implementation of the temporal scaler ----------------------------------------------------
 // AMD FidelityFX Super Resolution 3.1.4 upscaler (MIT; runtime/third_party/fsr3, THIRD_PARTY_NOTICES.md): AMD's own
 // compute passes, compiled by tools/build_fsr3_shaders.py into shaders/fsr3_*.spv.inc, recorded the way AMD's host code
 // records them (ffx_fsr3upscaler.cpp, fsr3upscalerDispatch): prepare inputs -> luma pyramid (SPD) -> shading change
@@ -1446,7 +1448,7 @@ void depth_params(Constants& c, bool standard, uint32_t cw, uint32_t ch) {
 }
 
 // Records FSR 3.1 for a temporal scaler with motion vectors and depth. False = nothing recorded (see the log): the caller
-// then runs ours for this frame. want_nn (FSR 4): the network (nn::record) runs on FSR 3.1's result before it reaches
+// then tries SGSR 2 for this frame. want_nn (FSR 4): the network (nn::record) runs on FSR 3.1's result before it reaches
 // the output; *nn_ran says whether it did (FSR 3.1 alone otherwise, the reason is in the log and nn::status()).
 bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, MlrMTLTexture* depth, bool direct_out,
             uint32_t cw, uint32_t ch, uint32_t out_w, uint32_t out_h, bool want_nn = false, bool* nn_ran = nullptr) {
@@ -1741,12 +1743,15 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     }
 
     // The player's choice of implementation (set_mtlfx_upscaler). Each keeps its own history, valid only while it
-    // runs without the other in between.
+    // runs without the other in between. A choice that cannot run for this scaler: SGSR 2 (it needs the motion vectors
+    // alone, at either resolution), then the basic passes below.
     if (s->temporal) {
         const uint32_t impl = g_impl.load(std::memory_order_relaxed);
         if (impl != s->impl) {
-            MLR_LOGI(kTag, "MTLFX temporal scaler (encode %llu): %s -> %s, history restarts",
-                     static_cast<unsigned long long>(s->encodes), kImplNames[s->impl], kImplNames[impl]);
+            if (s->encodes != 0) {
+                MLR_LOGI(kTag, "MTLFX temporal scaler (encode %llu): %s -> %s, history restarts",
+                         static_cast<unsigned long long>(s->encodes), kImplNames[s->impl], kImplNames[impl]);
+            }
             // FSR 3.1 <-> FSR 4: the same FSR 3.1 history goes on (the network works on its output only).
             const bool keep_fsr3 = is_fsr3_based(impl) && is_fsr3_based(s->impl);
             s->impl = impl;
@@ -1761,43 +1766,45 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
                          "output; FSR 3.1 alone when the network cannot run");
             }
         }
-        if (impl == kImplSgsr2 || is_fsr3_based(impl)) {
-            const auto frame_dim = [](float content, uint64_t tex) {
-                return static_cast<uint32_t>(std::clamp<uint64_t>(static_cast<uint64_t>(content), 1, std::max<uint64_t>(tex, 1)));
-            };
-            const uint32_t icw = frame_dim(cw, s->color->width), ich = frame_dim(chh, s->color->height);
-            // FSR 3 also needs depth, and reads the vectors at input resolution only (its LOW_RESOLUTION_MOTION_VECTORS
-            // permutation): a motion texture of the output's size (SGSR 2's "full size" case) leaves it to ours.
-            const bool mv_fullres = use_motion && motion->width == out_w && motion->height == out_h &&
-                                    motion->width != s->color->width;
-            const bool fsr = is_fsr3_based(impl);
-            const char* why = !use_motion ? "the game set no motion texture"
-                              : fsr && !use_depth ? "the game set no depth texture"
-                              : fsr && mv_fullres ? "motion vectors at output resolution"
-                                                  : "pipeline or images unavailable, see above";
-            const bool can = use_motion && (impl == kImplSgsr2 || (use_depth && !mv_fullres));
+        const auto frame_dim = [](float content, uint64_t tex) {
+            return static_cast<uint32_t>(std::clamp<uint64_t>(static_cast<uint64_t>(content), 1, std::max<uint64_t>(tex, 1)));
+        };
+        const uint32_t icw = frame_dim(cw, s->color->width), ich = frame_dim(chh, s->color->height);
+        // FSR 3 also needs depth, and reads the vectors at input resolution only (its LOW_RESOLUTION_MOTION_VECTORS
+        // permutation): a motion texture of the output's size (SGSR 2's "full size" case) leaves it to SGSR 2.
+        const bool mv_fullres = use_motion && motion->width == out_w && motion->height == out_h &&
+                                motion->width != s->color->width;
+        // Records the frame with one implementation; nullptr = done, else why it could not (nothing recorded).
+        const auto run = [&](uint32_t which) -> const char* {
+            const bool fsr = is_fsr3_based(which);
+            if (!use_motion) return "the game set no motion texture";
+            if (fsr && !use_depth) return "the game set no depth texture";
+            if (fsr && mv_fullres) return "motion vectors at output resolution";
             bool nn_ran = false;
-            if (can && (impl == kImplSgsr2 ? sgsr2::encode(s, cb, motion, depth, direct_out, icw, ich, out_w, out_h)
-                                           : fsr3::encode(s, cb, motion, depth, direct_out, icw, ich, out_w, out_h,
-                                                          impl == kImplFsr4, &nn_ran))) {
-                s->hist_valid = false;
-                if (impl == kImplSgsr2 && s->fsr3) s->fsr3->history = false;
-                if (fsr) s->sg_hist_valid = false;
-                // FSR 4 whose network could not run counts as FSR 3.1 (the panel then says FSR 4 is not possible).
-                note_temporal(impl == kImplFsr4 && !nn_ran ? kImplFsr3 : impl, icw, ich, out_w, out_h);
-                return;
+            if (!(fsr ? fsr3::encode(s, cb, motion, depth, direct_out, icw, ich, out_w, out_h, which == kImplFsr4, &nn_ran)
+                      : sgsr2::encode(s, cb, motion, depth, direct_out, icw, ich, out_w, out_h))) {
+                return "pipeline or images unavailable, see above";
             }
-            if (impl == kImplFsr4) {
-                ::machlator::gfx::nn::note_fallback(
-                    can ? "FSR 3.1 itself could not run (see the MTLFX lines); our upscaler runs"
-                        : (std::string("FSR 3.1 cannot run: ") + why + "; our upscaler runs").c_str());
-            }
-            static std::atomic<uint32_t> s_fallback{0};
-            if (s_fallback.fetch_add(1, std::memory_order_relaxed) < 8) {
-                MLR_LOGW(kTag, "MTLFX %s chosen but not possible for encode %llu (%s): ours runs", kImplNames[impl],
-                         static_cast<unsigned long long>(s->encodes), why);
-            }
+            s->hist_valid = false;
+            if (fsr) s->sg_hist_valid = false;
+            else if (s->fsr3) s->fsr3->history = false;
+            // FSR 4 whose network could not run counts as FSR 3.1 (the panel then says FSR 4 is not possible).
+            note_temporal(which == kImplFsr4 && !nn_ran ? kImplFsr3 : which, icw, ich, out_w, out_h);
+            return nullptr;
+        };
+        const char* why = run(impl);
+        if (!why) return;
+        const bool sgsr2_runs = impl != kImplSgsr2 && run(kImplSgsr2) == nullptr;
+        if (impl == kImplFsr4) {
+            ::machlator::gfx::nn::note_fallback(
+                (std::string("FSR 3.1 cannot run: ") + why + (sgsr2_runs ? "; SGSR 2 runs" : "; a basic upscaler runs")).c_str());
         }
+        static std::atomic<uint32_t> s_fallback{0};
+        if (s_fallback.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGW(kTag, "MTLFX %s chosen but not possible for a scaler of %ux%u -> %ux%u (%s): %s instead", kImplNames[impl],
+                     icw, ich, out_w, out_h, why, kImplNames[sgsr2_runs ? kImplSgsr2 : kImplBasic]);
+        }
+        if (sgsr2_runs) return;
         s->sg_hist_valid = false;
         if (s->fsr3) s->fsr3->history = false;
     }
@@ -1956,13 +1963,13 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     s->hist_cur = wr;
     s->hist_valid = true;
     s->reset = false;
-    if (s->temporal) note_temporal(kImplOurs, static_cast<uint32_t>(cw), static_cast<uint32_t>(chh), out_w, out_h);
+    if (s->temporal) note_temporal(kImplBasic, static_cast<uint32_t>(cw), static_cast<uint32_t>(chh), out_w, out_h);
 }
 
 }  // namespace mtlfx
 
 void set_mtlfx_upscaler(uint32_t impl) {
-    if (impl > mtlfx::kImplFsr4) impl = mtlfx::kImplOurs;
+    if (impl < mtlfx::kImplSgsr2 || impl > mtlfx::kImplFsr4) impl = mtlfx::kImplFsr3;
     const uint32_t prev = mtlfx::g_impl.exchange(impl, std::memory_order_relaxed);
     if (prev != impl) {
         MLR_LOGI(kTag, "MetalFX temporal upscaler: %s -> %s (from the next encode)", mtlfx::kImplNames[prev],

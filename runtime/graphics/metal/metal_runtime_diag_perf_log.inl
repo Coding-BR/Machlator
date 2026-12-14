@@ -871,6 +871,36 @@ void log_window(double secs, uint64_t frames) {
 }
 }  // namespace alloc_log
 
+// What the game's threads stood for since the frame before, said at a present that comes late: which of it was building
+// pipelines, and which was something else. Called for every frame, under the present statistics' lock.
+void note_frame_gap(int64_t now, int64_t prev_present, uint64_t frame) {
+    struct Snap {
+        uint64_t stood, cs_ns, cs, create_ns, translate_ns, translated, skipped, built;
+    };
+    static Snap prev{};
+    constexpr auto r = std::memory_order_relaxed;
+    g_pso_pool.hurry(false);  // a picture: the game is no longer loading (pso_create_in_background)
+    const auto& s = g_pso_pool.stats;
+    const Snap cur{s.stood_ns.load(r),          g_cs_dispatch_compile_ns.load(r), g_cs_dispatch_compiles.load(r),
+                   g_pso_create_wait_ns.load(r), g_shader_translate_ns.load(r),    shader_translation_total(),
+                   g_gfx_skipped_draws.load(r),  s.by_pool.load(r) + s.by_caller.load(r)};
+    const Snap d{cur.stood - prev.stood,               cur.cs_ns - prev.cs_ns,           cur.cs - prev.cs,
+                 cur.create_ns - prev.create_ns,       cur.translate_ns - prev.translate_ns,
+                 cur.translated - prev.translated,     cur.skipped - prev.skipped,       cur.built - prev.built};
+    prev = cur;
+    if (prev_present == 0 || now - prev_present < 100'000'000) return;
+    static uint64_t s_n = 0;
+    if (++s_n > 100 && (s_n & (s_n - 1)) != 0) return;
+    auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
+    MLR_LOGW(kTag, "Late frame #%llu: %.0f ms after the one before (frame %llu). In that time: draws stood %.0f ms for render "
+             "pipelines, %llu compute pipelines built at their dispatch in %.0f ms, creating calls waited %.0f ms, %llu shaders "
+             "translated in %.0f ms (several threads together) | %llu render pipelines built, %llu draws left out",
+             static_cast<unsigned long long>(s_n), ms(static_cast<uint64_t>(now - prev_present)),
+             static_cast<unsigned long long>(frame), ms(d.stood), static_cast<unsigned long long>(d.cs), ms(d.cs_ns),
+             ms(d.create_ns), static_cast<unsigned long long>(d.translated), ms(d.translate_ns),
+             static_cast<unsigned long long>(d.built), static_cast<unsigned long long>(d.skipped));
+}
+
 // Every ~10 s of presenting: where the frame time goes (called after a present, outside g_vk_cmd_mtx, serialised by
 // present_after_commit).
 void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
@@ -1203,9 +1233,9 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  static_cast<double>(big_bytes - s_prev_big_bytes) / (1024.0 * 1024.0) / static_cast<double>(df),
                  static_cast<unsigned long long>(big_n));
         if (g_texel_views_on) {
-            MLR_LOGI(kTag, "Texture buffers in the run: %u with a native texel-buffer view, %u read through their "
-                     "address (no view)", g_stat_tbuf_views.load(std::memory_order_relaxed),
-                     g_stat_tbuf_no_view.load(std::memory_order_relaxed));
+            MLR_LOGI(kTag, "Texture buffers in the run: %u with a native texel-buffer view, %u without (%s)",
+                     g_stat_tbuf_views.load(std::memory_order_relaxed), g_stat_tbuf_no_view.load(std::memory_order_relaxed),
+                     texel_views_complete() ? "read as zeros" : "read through their address");
         }
         if (g_rbuf_on) {
             uint64_t elig = 0, shaders = 0, loads = 0;
@@ -1220,33 +1250,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                      static_cast<unsigned long long>(hot_sum(kHotRbufFar)), static_cast<unsigned long long>(elig),
                      static_cast<unsigned long long>(shaders), static_cast<unsigned long long>(loads));
         }
-        // Render PSO compile pool (pso_compile_pool.inl), only for windows in which the game asked for PSOs.
-        {
-            static uint64_t s_jobs = 0, s_pool = 0, s_caller = 0, s_waits = 0, s_wait_ns = 0, s_queue_ns = 0;
-            const uint64_t jobs = g_pso_pool_jobs.load(std::memory_order_relaxed);
-            const uint64_t pool = g_pso_pool_by_pool.load(std::memory_order_relaxed);
-            const uint64_t caller = g_pso_pool_by_caller.load(std::memory_order_relaxed);
-            const uint64_t waits = g_pso_pool_waits.load(std::memory_order_relaxed);
-            const uint64_t wait_ns = g_pso_pool_wait_ns.load(std::memory_order_relaxed);
-            const uint64_t queue_ns = g_pso_pool_queue_ns.load(std::memory_order_relaxed);
-            if (jobs != s_jobs) {
-                size_t queued = 0;
-                {
-                    std::lock_guard plock(g_pso_pool_mtx);
-                    queued = g_pso_pool_queue.size();
-                }
-                const uint64_t dp = pool - s_pool;
-                MLR_LOGI(kTag, "PSO compile pool %.1fs: %llu new render PSOs, %llu compiled by %u pool threads (queued "
-                         "avg %.0f ms), %llu by the draw that needed them first, %llu draws waited %.0f ms in all | "
-                         "%zu queued now, deepest queue %llu",
-                         secs, static_cast<unsigned long long>(jobs - s_jobs), static_cast<unsigned long long>(dp),
-                         g_pso_pool_threads, dp ? static_cast<double>(queue_ns - s_queue_ns) * 1e-6 / dp : 0.0,
-                         static_cast<unsigned long long>(caller - s_caller),
-                         static_cast<unsigned long long>(waits - s_waits), static_cast<double>(wait_ns - s_wait_ns) * 1e-6,
-                         queued, static_cast<unsigned long long>(g_pso_pool_max_queue.load(std::memory_order_relaxed)));
-            }
-            s_jobs = jobs, s_pool = pool, s_caller = caller, s_waits = waits, s_wait_ns = wait_ns, s_queue_ns = queue_ns;
-        }
+        // Render pipelines built in the background (pso_compile_pool.inl).
+        log_pso_pool_window(secs);
         // Pipeline libraries and background compiles (pso_gpl.inl), only for windows with new pipelines.
         log_gpl_window(secs);
         // Compute pipelines built at a dispatch on the game's thread vs ahead of it in the background.
@@ -1263,6 +1268,14 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                          static_cast<unsigned long long>(pre - s_pre), static_cast<unsigned long long>(pre_used - s_pre_used));
             }
             s_disp = disp, s_disp_ns = disp_ns, s_pre = pre, s_pre_used = pre_used;
+            static uint64_t s_pack = 0;
+            if (const uint64_t pack = particles::g_used.load(std::memory_order_relaxed); pack != s_pack) {
+                s_pack = pack;
+                MLR_LOGI(kTag, "Particle kernels: %llu of the game's pipelines came from those built ahead, %.1f ms in all (%llu "
+                         "not found again by the driver)", static_cast<unsigned long long>(pack),
+                         static_cast<double>(particles::g_used_ns.load(std::memory_order_relaxed)) * 1e-6,
+                         static_cast<unsigned long long>(particles::g_missed.load(std::memory_order_relaxed)));
+            }
         }
         // Who holds that memory, once a minute and off this thread (the present path): reading /proc/self/smaps
         // takes tens of milliseconds here.

@@ -26,6 +26,7 @@ struct HostHttpRequest {
     HttpHeaders headers;
     std::vector<uint8_t> body;
     int timeout_ms = 60000;
+    bool follow_redirects = true;  // Foundation does; libcurl is told by its caller (curl_shims.cpp follows them itself)
 };
 
 struct HostHttpResponse {
@@ -48,6 +49,9 @@ struct HostTrustQuery {
 
 using HostHttpFn = void (*)(const HostHttpRequest& req, HostHttpResponse& resp);
 using HostTrustFn = bool (*)(const HostTrustQuery& q, std::string& why);
+
+// One request on the calling thread, logged under MLR_NET (method, host and path only).
+void host_http_request(const HostHttpRequest& req, HostHttpResponse& resp);
 
 // Set by the launcher before the game starts (nullptr = no provider).
 void set_host_net(HostHttpFn http, HostTrustFn trust);

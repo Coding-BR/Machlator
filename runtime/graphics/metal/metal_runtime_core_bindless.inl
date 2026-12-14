@@ -120,6 +120,34 @@ void run_driver_selftest() {
     }
 }
 
+std::pair<uint32_t, uint32_t> texture_buffer_layout(uint64_t mtl_fmt);
+void vk_format_block_info(VkFormat fmt, uint32_t& out_block_bytes, uint32_t& out_block_dim);
+
+// Whether the device takes every texture-buffer format through views: reads (uniform texel buffers) and, with `storage`,
+// reads and writes without a format in the shader (storage texel buffers). What is missing goes to the log: one format
+// the device cannot do keeps the decode from addresses in every shader, as the shader does not know the format.
+bool texel_formats_complete(bool storage) {
+    std::string missing;
+    for (uint64_t f = 1; f < 160; ++f) {
+        if (texture_buffer_layout(f).second == 0) continue;
+        const VkFormat vf = mtl_pixel_format_to_vk(f);
+        VkFormatProperties3 p3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+        VkFormatProperties2 p2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
+        p2.pNext = &p3;
+        if (vf != VK_FORMAT_UNDEFINED) vkGetPhysicalDeviceFormatProperties2(g_vk->physical_device(), vf, &p2);
+        const bool ok = !storage ? (p2.formatProperties.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) != 0
+                                 : (p2.formatProperties.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT) != 0 &&
+                                       (p3.bufferFeatures & VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT) != 0 &&
+                                       (p3.bufferFeatures & VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT) != 0;
+        if (!ok) missing += std::string(missing.empty() ? "" : ", ") + mtl_pixel_format_name(f);
+    }
+    if (!missing.empty()) {
+        MLR_LOGW(kTag, "Texture buffers: the device has no %s texel buffers of %s", storage ? "storage" : "uniform",
+                 missing.c_str());
+    }
+    return missing.empty();
+}
+
 bool ensure_bindless_infra() {
     if (g_bindless_ready.load(std::memory_order_acquire)) return true;
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return false;
@@ -168,6 +196,18 @@ bool ensure_bindless_infra() {
                            !(g_force_shader_quirks.load(std::memory_order_relaxed) & 64u);
         if (g_texel_views_on) g_tbuf_views.assign(kMaxBindlessTextures, VK_NULL_HANDLE);
         set_texel_buffer_views(g_texel_views_on);
+        // Every format through views, writes through storage views of the same slots (texel_views_complete /
+        // texel_buffer_writes, metal_shaders.hpp). Storage texel buffers count against the storage-image limits.
+        const uint32_t quirks = g_force_shader_quirks.load(std::memory_order_relaxed);
+        const uint64_t stlim = std::min(dip.maxPerStageDescriptorUpdateAfterBindStorageImages,
+                                        dip.maxDescriptorSetUpdateAfterBindStorageImages);
+        const uint64_t stused = uint64_t{g_max_bindless_storage} + std::min(g_max_bindless_storage, g_max_bindless_extra);
+        const bool complete = g_texel_views_on && !(quirks & 512u) && texel_formats_complete(false);
+        g_texel_writes_on = complete && !(quirks & 1024u) && g_vk->storage_texel_buffers() &&
+                            stlim >= stused + kMaxBindlessTextures && texel_formats_complete(true);
+        set_texel_buffer_level(complete, g_texel_writes_on);
+        MLR_LOGI(kTag, "Texture buffers: reads %s, writes %s", complete ? "through views alone" : "with the decode from addresses",
+                 g_texel_writes_on ? "through storage views" : "through addresses");
         MLR_LOGI(kTag, "Texture buffers: native texel-buffer views %s (binding %u, %u slots; sampled-image limit %llu, "
                  "used %llu)", g_texel_views_on ? "ON" : "off (device-address reads)", kTexelBufferBinding,
                  g_texel_views_on ? kMaxBindlessTextures : 0u, static_cast<unsigned long long>(slim),
@@ -188,8 +228,8 @@ bool ensure_bindless_infra() {
         }
         set_rbuf_views(g_rbuf_on);
     }
-    const uint32_t binding_count = g_rbuf_on ? 10 : g_texel_views_on ? 9 : 8;
-    VkDescriptorSetLayoutBinding bindings[10]{};
+    uint32_t binding_count = g_rbuf_on ? 10 : g_texel_views_on ? 9 : 8;
+    VkDescriptorSetLayoutBinding bindings[11]{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     bindings[0].descriptorCount = kMaxBindlessTextures;
@@ -230,13 +270,19 @@ bool ensure_bindless_infra() {
     bindings[9].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
     bindings[9].descriptorCount = kMaxRbufViews;
     bindings[9].stageFlags = VK_SHADER_STAGE_ALL;
+    if (g_texel_writes_on) {  // after the last binding in use: the array has no gaps, the numbers may
+        VkDescriptorSetLayoutBinding& b = bindings[binding_count++];
+        b.binding = kStorageTexelBufferBinding;
+        b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        b.descriptorCount = kMaxBindlessTextures;
+        b.stageFlags = VK_SHADER_STAGE_ALL;
+    }
 
     const VkDescriptorBindingFlags kBindlessFlags =
         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
         (g_vk->update_unused_while_pending() ? VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT : 0u);
-    VkDescriptorBindingFlags bflags[10] = {kBindlessFlags, kBindlessFlags, kBindlessFlags, kBindlessFlags,
-                                           kBindlessFlags, kBindlessFlags, kBindlessFlags, kBindlessFlags,
-                                           kBindlessFlags, kBindlessFlags};
+    VkDescriptorBindingFlags bflags[11];
+    std::fill(std::begin(bflags), std::end(bflags), kBindlessFlags);
     VkDescriptorSetLayoutBindingFlagsCreateInfo bfci{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
     bfci.bindingCount = binding_count;
@@ -252,7 +298,7 @@ bool ensure_bindless_infra() {
         return false;
     }
 
-    VkDescriptorPoolSize pool_sizes[4]{};
+    VkDescriptorPoolSize pool_sizes[5]{};
     pool_sizes[0] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                      kMaxBindlessTextures + 2 * g_max_bindless_extra + g_max_bindless_depth};
     pool_sizes[1] = {VK_DESCRIPTOR_TYPE_SAMPLER, 2 * kMaxBindlessSamplers};
@@ -262,7 +308,8 @@ bool ensure_bindless_infra() {
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     dpci.maxSets = 1;
     pool_sizes[3] = {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, kMaxBindlessTextures + (g_rbuf_on ? kMaxRbufViews : 0u)};
-    dpci.poolSizeCount = g_texel_views_on ? 4 : 3;
+    pool_sizes[4] = {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, kMaxBindlessTextures};
+    dpci.poolSizeCount = g_texel_writes_on ? 5 : g_texel_views_on ? 4 : 3;
     dpci.pPoolSizes = pool_sizes;
     if (vkCreateDescriptorPool(dev, &dpci, nullptr, &g_bindless_pool) != VK_SUCCESS) {
         MLR_LOGE(kTag, "vkCreateDescriptorPool (bindless) failed");
@@ -307,11 +354,13 @@ bool ensure_bindless_infra() {
         set_subgroup_clustered_supported(clustered && !(forced & 1u));
         set_subgroup_inactive_source_unsafe(!g_vk->is_mesa_turnip() || (forced & 8u) != 0);
         if (forced != 0) {
-            MLR_LOGW(kTag, "SHADER QUIRKS forced (machlator_shader_quirks, mask %u): %s%s%s -- shaders are translated as "
-                     "for Qualcomm's driver (own cache variant, the first start translates them again); diagnostic, "
-                     "remove the file afterwards", forced, (forced & 1u) ? "no clustered subgroup ops; " : "",
+            MLR_LOGW(kTag, "SHADER QUIRKS forced (machlator_shader_quirks, mask %u): %s%s%s%s%s -- shaders are translated "
+                     "as for a driver that needs this (own cache variant, the first start translates them again); "
+                     "diagnostic, remove the file afterwards", forced, (forced & 1u) ? "no clustered subgroup ops; " : "",
                      (forced & 2u) ? "u64 split by OpUConvert; " : "",
-                     (forced & 8u) ? "broadcasts never read a lane that is not running" : "");
+                     (forced & 8u) ? "broadcasts never read a lane that is not running; " : "",
+                     (forced & 512u) ? "texture-buffer reads with the decode from addresses; " : "",
+                     (forced & 1024u) ? "texture-buffer writes through addresses" : "");
         }
         constexpr VkSubgroupFeatureFlags kUsed =
             VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
@@ -428,7 +477,8 @@ bool ensure_bindless_infra() {
     constexpr VkDeviceSize kNullBufAlign = 1024 * 1024;
     if (g_vk->create_buffer(kNullBufBytes + kNullBufAlign, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                                                VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
+                                                VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+                                                VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, g_null_buf) &&
         g_null_buf.mapped && g_null_buf.device_address) {
         std::memset(g_null_buf.mapped, 0, kNullBufBytes + kNullBufAlign);
@@ -657,6 +707,12 @@ bool ensure_bindless_infra() {
                 w.pTexelBufferView = views.data();
                 vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
                 filled += kMaxBindlessTextures;
+                if (g_texel_writes_on) {  // never written through: the table entry of an unused slot has no elements
+                    w.dstBinding = kStorageTexelBufferBinding;
+                    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+                    vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+                    filled += kMaxBindlessTextures;
+                }
             }
         }
         if (g_rbuf_on) {
@@ -884,14 +940,27 @@ std::pair<uint32_t, uint32_t> texture_buffer_layout(uint64_t mtl_fmt) {
 // Frame probe (defined with cenc_dispatch); true = drop the draw (machlator_skip_passes).
 bool probe_log_draw(MlrMTLRenderCommandEncoder* enc, const char* what);
 
+// Bytes per element of a texture-buffer pixel format; the formats the translated decode does not know (RGB10A2, BGRA8,
+// RG8, ...) have views where they are complete. 0 = not a texture buffer's format.
+uint32_t texture_buffer_bpp(uint64_t mtl_fmt) {
+    if (const auto [bpp, kind] = texture_buffer_layout(mtl_fmt); kind != 0) return bpp;
+    const VkFormat vf = mtl_pixel_format_to_vk(mtl_fmt);
+    if (!texel_views_complete() || vf == VK_FORMAT_UNDEFINED) return 0;
+    uint32_t bytes = 0, dim = 0;
+    vk_format_block_info(vf, bytes, dim);
+    return dim == 1 ? bytes : 0;
+}
+
 // Publishes texture buffer `tex` (backed by GPU memory at `addr`, `bytes` long) in the table.
 void register_texture_buffer(MlrMTLTexture* tex, uint64_t addr, uint8_t* host, uint64_t bytes) {
-    auto [bpp, kind] = texture_buffer_layout(tex->mtl_pixel_format);
+    const uint32_t kind = texture_buffer_layout(tex->mtl_pixel_format).second;
+    const bool views_only = texel_views_complete();  // no shader reads a texture buffer without its view
+    const uint32_t bpp = texture_buffer_bpp(tex->mtl_pixel_format);
     tex->tbuf_addr = addr;
     tex->tbuf_host = host;
     tex->tbuf_bytes = bytes;
     tex->tbuf_bpp = bpp;
-    if (kind == 0) {
+    if (kind == 0 && !(views_only && bpp != 0)) {
         MLR_LOGW(kTag, "Texture buffer format %s(%llu) has no shader access path: reads return 0, writes dropped",
                  mtl_pixel_format_name(tex->mtl_pixel_format), static_cast<unsigned long long>(tex->mtl_pixel_format));
     }
@@ -905,13 +974,22 @@ void register_texture_buffer(MlrMTLTexture* tex, uint64_t addr, uint8_t* host, u
         }
         return;
     }
-    const uint64_t elems = (bpp && kind) ? std::min<uint64_t>(bytes / bpp, tex->width) : 0;
+    uint64_t elems = bpp != 0 && (kind != 0 || views_only) ? std::min<uint64_t>(bytes / bpp, tex->width) : 0;
+    if (views_only && elems > g_vk->max_texel_buffer_elems()) {
+        static std::atomic<uint32_t> s_long{0};
+        if (s_long.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGW(kTag, "Texture buffer id=0x%llx %s x%llu: longer than maxTexelBufferElements %u, the rest reads 0",
+                     static_cast<unsigned long long>(tex->gpu_id), mtl_pixel_format_name(tex->mtl_pixel_format),
+                     static_cast<unsigned long long>(elems), g_vk->max_texel_buffer_elems());
+        }
+        elems = g_vk->max_texel_buffer_elems();
+    }
     TexBufEntry e{addr, static_cast<uint32_t>(std::min<uint64_t>(elems, 0xFFFFFFFFu)), bpp | (kind << 8)};
     // Native view (binding 8) where the device reads the format as a uniform texel buffer and the element range sits
     // at an aligned offset: shaders then fetch through the texture cache with hardware format decode.
-    if (g_texel_views_on && kind != 0 && elems != 0 && tex->tbuf_vk != VK_NULL_HANDLE) {
+    if (g_texel_views_on && elems != 0 && tex->tbuf_vk != VK_NULL_HANDLE) {
         const VkFormat vf = mtl_pixel_format_to_vk(tex->mtl_pixel_format);
-        const VkDeviceSize align = std::max<VkDeviceSize>(1, g_vk->min_texel_buffer_align());
+        const VkDeviceSize align = g_vk->texel_buffer_align(bpp);
         const char* why = nullptr;
         if (vf == VK_FORMAT_UNDEFINED) {
             why = "no Vulkan format";
@@ -923,6 +1001,10 @@ void register_texture_buffer(MlrMTLTexture* tex, uint64_t addr, uint8_t* host, u
             VkFormatProperties fp{};
             vkGetPhysicalDeviceFormatProperties(g_vk->physical_device(), vf, &fp);
             if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT)) why = "format not a uniform texel buffer";
+            // The view serves both tables. The formats of the decode's list all pass (texel_formats_complete).
+            if (g_texel_writes_on && !(fp.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT)) {
+                why = "format not a storage texel buffer";
+            }
         }
         VkBufferView view = VK_NULL_HANDLE;
         if (!why) {
@@ -951,7 +1033,10 @@ void register_texture_buffer(MlrMTLTexture* tex, uint64_t addr, uint8_t* host, u
             w.descriptorCount = 1;
             w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
             w.pTexelBufferView = &view;
-            vkUpdateDescriptorSets(g_vk->device(), 1, &w, 0, nullptr);
+            VkWriteDescriptorSet ws[2] = {w, w};
+            ws[1].dstBinding = kStorageTexelBufferBinding;
+            ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+            vkUpdateDescriptorSets(g_vk->device(), g_texel_writes_on ? 2 : 1, ws, 0, nullptr);
             e.meta |= kTexBufViewFlag;
             g_stat_tbuf_views.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -959,12 +1044,16 @@ void register_texture_buffer(MlrMTLTexture* tex, uint64_t addr, uint8_t* host, u
             static std::atomic<uint32_t> s_nv{0};
             if (s_nv.fetch_add(1, std::memory_order_relaxed) < 16) {
                 MLR_LOGW(kTag, "Texture buffer id=0x%llx %s x%llu: no texel-buffer view (%s, offset %llu, align %llu); "
-                         "shaders read it through its address",
+                         "shaders %s",
                          static_cast<unsigned long long>(tex->gpu_id), mtl_pixel_format_name(tex->mtl_pixel_format),
                          static_cast<unsigned long long>(elems), why ? why : "?",
-                         static_cast<unsigned long long>(tex->tbuf_vk_off), static_cast<unsigned long long>(align));
+                         static_cast<unsigned long long>(tex->tbuf_vk_off), static_cast<unsigned long long>(align),
+                         views_only ? "read zeros from it" : "read it through its address");
             }
+            if (views_only) e.elems = 0;
         }
+    } else if (views_only) {
+        e.elems = 0;
     }
     std::memcpy(static_cast<uint8_t*>(g_tbuf_table.mapped) + sizeof(TexBufEntry) * slot, &e, sizeof(e));
     static std::atomic<uint32_t> s_logs{0};
@@ -973,7 +1062,7 @@ void register_texture_buffer(MlrMTLTexture* tex, uint64_t addr, uint8_t* host, u
                  static_cast<unsigned long long>(tex->gpu_id), slot, mtl_pixel_format_name(tex->mtl_pixel_format),
                  static_cast<unsigned long long>(elems), static_cast<unsigned long long>(addr),
                  static_cast<unsigned long long>(bytes), kind,
-                 (e.meta & kTexBufViewFlag) ? "native view" : "address reads");
+                 (e.meta & kTexBufViewFlag) ? "native view" : views_only ? "no view" : "address reads");
     }
 }
 

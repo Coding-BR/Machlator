@@ -13,13 +13,16 @@ Usage: python tests/test_dmg/run_dmg_test.py [mode]
                         stopped three ways and continued; the result compared with the unpacked game, every byte
   --links-only          only the links test (no image needed)
   --lzfse-only          only the LZFSE decoder on real LZFSE streams
+  --lzma-only           only LZMA-packed images made by udif_images.py (no image needed)
   --inspect IMAGE [hash] [crc]
                         what the readers make of an image that has no unpacked reference; "hash" compares every file
                         with the SHA-256 list of the bundle's code signature, "crc" the partition with its checksum
+  --install-lzma        the installer, as with --install, on the reference image packed again with LZMA (a few minutes
+                        more, and room for that copy)
   --install-copy IMAGE  the consuming installer on a copy of such an image (the copy is used up; needs room for the
                         image and the game), stopped three ways; the result compared with the code signature's list
 
-The modes --links-only, --lzfse-only and --inspect change nothing but their own jar and work in work/test_dmg_ro; the
+The modes --links-only, --lzfse-only, --lzma-only and --inspect change nothing but their own jar and work in work/test_dmg_ro; the
 others work in work/test_dmg. A run empties its work folder first. Two runs must never share one: on 2026-12-06 a second run emptied the folder
 under an installer test that was twenty minutes in. So a run holds a lock on its folder for as long as it lives, and
 a run that finds the lock held stops before it touches anything.
@@ -32,17 +35,21 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import steam_libs  # noqa: E402
 import toolchain  # noqa: E402
+import udif_images  # noqa: E402
 
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
 HERE = Path(__file__).resolve().parent
 SOURCES = [KT / "Plist.kt", KT / "Lzfse.kt", KT / "DmgImage.kt", KT / "ApfsVolume.kt", KT / "ImageFs.kt", KT / "DmgInstaller.kt",
+           KT / "MacBundle.kt", KT / "LaunchScript.kt", HERE / "XzImageTest.kt",
            HERE / "DmgTest.kt", HERE / "DmgInstallTest.kt", HERE / "LzfseTest.kt", HERE / "DmgInspect.kt", HERE / "LinkTest.kt"]
 # Real LZFSE data for the decoder test (read-only): an asset catalogue with LZFSE-packed images.
 LZFSE_SAMPLES = [Path(r"F:\CP2077\Cyberpunk2077.app\Contents\Resources\Assets.car")]
 # (image, folder that holds the unpacked .app) on the developer's machine, both read-only.
 IMAGES = [(Path(r"D:\Ports\Stray\Stray.v1.5.MacOS-ARM.dmg"), Path(r"D:\Ports\Stray\game"))]
-KNOWN_MODES = {"--full", "--install", "--links-only", "--lzfse-only", "--inspect", "--install-copy"}
+KNOWN_MODES = {"--full", "--install", "--links-only", "--lzfse-only", "--lzma-only", "--inspect", "--install-copy", "--install-lzma"}
 
 
 def lock_folder(work: Path):
@@ -81,7 +88,7 @@ def main() -> int:
     links_only = "--links-only" in sys.argv
     # Modes that change nothing but their own jar (links, the decoder, inspecting an image) work in a folder of their
     # own, so they can run beside a long installer test in work/test_dmg.
-    read_only = links_only or "--lzfse-only" in sys.argv or "--inspect" in sys.argv
+    read_only = links_only or "--lzfse-only" in sys.argv or "--lzma-only" in sys.argv or "--inspect" in sys.argv
     work = ROOT / "work" / ("test_dmg_ro" if read_only else "test_dmg")
     lock = lock_folder(work)
     if lock is None:
@@ -91,21 +98,25 @@ def main() -> int:
         shutil.rmtree(work)
     work.mkdir(parents=True)
     jar = work / "dmg_test.jar"
-    cmd = [str(tc.kotlinc), "-jvm-target", "17", "-nowarn", "-d", str(jar), *[str(s) for s in SOURCES]]
+    xz_jar = steam_libs.one("xz")
+    cmd = [str(tc.kotlinc), "-jvm-target", "17", "-nowarn", "-cp", str(xz_jar), "-d", str(jar), *[str(s) for s in SOURCES]]
     print(">>", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, env=tc.env())
     java = Path(tc.env()["JAVA_HOME"]) / "bin" / ("java.exe" if sys.platform == "win32" else "java")
-    classpath = f"{jar}{';' if sys.platform == 'win32' else ':'}{tc.kotlin_stdlib}"
+    classpath = os.pathsep.join(str(p) for p in (jar, tc.kotlin_stdlib, xz_jar))
 
     def run(main_class: str, *args: str, heap: str = "1g") -> int:
         line = [str(java), f"-Xmx{heap}", "-cp", classpath, main_class, *args]
         print(">>", " ".join(line), flush=True)
         return subprocess.run(line).returncode
 
-    def install(image: Path, reference: str) -> int:
+    def install(image: Path, reference: str, lzma: bool = False) -> int:
         copy = work / "copy.dmg"
-        print(f">> copying {image} to {copy} (the installer uses the copy up)", flush=True)
-        shutil.copyfile(image, copy)
+        print(f">> {'packing again with LZMA' if lzma else 'copying'}: {image} to {copy} (the installer uses the copy up)", flush=True)
+        if lzma:
+            udif_images.repack(image, copy)
+        else:
+            shutil.copyfile(image, copy)
         (work / "installed").mkdir()
         return run("DmgInstallTestKt", str(copy), str(work / "installed"), str(work / "journal"), reference, heap="2g")
 
@@ -114,8 +125,13 @@ def main() -> int:
     if "--install-copy" in sys.argv:
         return install(Path(sys.argv[sys.argv.index("--install-copy") + 1]), "-")
 
+    (work / "lzma").mkdir()
+    udif_images.write_samples(work / "lzma")
+    rc = run("XzImageTestKt", str(work / "lzma")) if not links_only else 0
+    if "--lzma-only" in sys.argv:
+        return rc
     (work / "links").mkdir()
-    rc = run("LinkTestKt", str(work / "links"))
+    rc |= run("LinkTestKt", str(work / "links"))
     if links_only:
         return rc
     for sample in LZFSE_SAMPLES:
@@ -130,8 +146,8 @@ def main() -> int:
         print("-- no reference disk image on this machine: reader and installer tests skipped")
     for image, ref in present:
         rc |= run("DmgTestKt", str(image), str(ref), *(["full"] if "--full" in sys.argv else []))
-        if "--install" in sys.argv:
-            rc |= install(image, str(ref))
+        if "--install" in sys.argv or "--install-lzma" in sys.argv:
+            rc |= install(image, str(ref), lzma="--install-lzma" in sys.argv)
     return rc
 
 

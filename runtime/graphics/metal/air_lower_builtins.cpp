@@ -121,6 +121,12 @@ void AirLowering::emit_aux_functions() {
     }
     if (rbuf_on) note_rbuf_translation(rbuf_loads);
     if (tb_write_fn != 0) emit_tb_write_fn();
+    for (uint32_t k = 0; k < 3; ++k) {
+        for (uint32_t st = 0; st < 2; ++st) {
+            if (tb_view_read_fn[st][k] != 0) emit_tb_view_read_fn(st != 0, k);
+        }
+        if (tb_view_write_fn[k] != 0) emit_tb_view_write_fn(k);
+    }
     emit_wg_store_fns();
     if (demote_fn == 0) return;
     spv.begin_function(t_void, demote_fn, demote_fn_t);

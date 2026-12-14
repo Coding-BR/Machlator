@@ -15,6 +15,7 @@
 
 #include "../../core/logger.hpp"
 #include "constexpr_sampler.hpp"
+#include "spirv_undef.hpp"
 
 namespace machlator::gfx::metal::air {
 
@@ -721,6 +722,7 @@ bool AirLowering::finish() {
         emit_aux_functions();
         spv.insert_function_words(entry_var_pos, entry_var_words);
         out_spirv = spv.finalize();
+        zero_undef_operands(out_spirv);
         return true;
     }
     // Patch all OpPhi incoming value IDs and predecessor block labels now that all blocks are lowered.
@@ -744,6 +746,7 @@ bool AirLowering::finish() {
     spv.end_function();
     emit_aux_functions();
     out_spirv = spv.finalize();
+    zero_undef_operands(out_spirv);
     return true;
 }
 

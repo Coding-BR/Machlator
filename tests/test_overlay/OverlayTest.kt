@@ -1,6 +1,7 @@
 // PC test of the in-game overlay's model (OverlayModel.kt): the sections and what stands in each, what needs a
 // restart, the choices of the upscaler, frame generation and HUD selects, the panel's own settings and their keys, the two-tap confirmation, the swipe that shuts
-// the sheet. Compiled with OverlayModel.kt by run_overlay_test.py; no Android class is involved.
+// the sheet, the implementations of the game's MetalFX upscaler (MtlfxUpscaler.kt) and when they are offered
+// (MetalFxProbe.kt). Compiled with those files by run_overlay_test.py; no Android class is involved.
 package com.K1rAQu.Machlator
 
 import kotlin.system.exitProcess
@@ -53,6 +54,10 @@ private fun testCatalogue() {
     check(ids0.none { it in listOf("game_ram", "driver", "resolution") }, "no separate fact blocks")
     // 0.2.26: the frame probe is a debugging tool, offered only while the launcher's debug mode is on.
     check(OverlayModel.items(OverlaySection.DEBUG, OTHER).none { it.id == "frame_probe" }, "no frame probe outside debug mode")
+    check(OverlayModel.ITEMS.filter { it.id == "wait_for_shaders" }.all { it.section == OverlaySection.DEBUG } &&
+        OverlayModel.items(OverlaySection.DEBUG, OTHER).none { it.id == "wait_for_shaders" } &&
+        OverlayModel.items(OverlaySection.DEBUG, OverlayFacts(debugMode = true)).any { it.id == "wait_for_shaders" },
+        "waiting for shader compiles is offered in debug mode only")
     check(OverlayModel.items(OverlaySection.DEBUG, OverlayFacts(debugMode = true)).any { it.id == "frame_probe" }, "frame probe in debug mode")
     // The upscaler row is always there (MetalFX's implementation or FSR 1 / SGSR 1); the generator only with MetalFX FG.
     val pic = { f: OverlayFacts -> OverlayModel.items(OverlaySection.PICTURE, f).map { it.id } }
@@ -69,6 +74,15 @@ private fun testChoices() {
     // Spatial upscalers only where MetalFX is not.
     check(!OverlayModel.spatialUpscalers(mfx), "a MetalFX game chooses MetalFX's implementation")
     check(OverlayModel.spatialUpscalers(plain), "another game gets FSR 1 / SGSR 1")
+    // 2026-12-14: an engine's MetalFX code in the files is not enough, the game must have run it; the first pass seen in
+    // a run brings the choices while the panel is in use.
+    val named = OverlayFacts(mfxKnown = true, mfxNamed = true, frameGenLaunched = true)
+    check(OverlayModel.spatialUpscalers(named), "MetalFX only named in the files: FSR 1 / SGSR 1")
+    eq(OverlayModel.frameGenChoices(named), listOf(FrameGenChoice.OFF, FrameGenChoice.LSFG), "and no FSR 3.1 frame generation")
+    eq(OverlayModel.frameGenChoice(2, true, named), FrameGenChoice.LSFG, "a saved FSR 3.1 reads as LSFG until then")
+    named.mfxUpscaler = true
+    check(!OverlayModel.spatialUpscalers(named), "once it ran: MetalFX's implementation")
+    eq(OverlayModel.frameGenChoice(2, true, named), FrameGenChoice.FSR, "and the saved FSR 3.1 is back")
     // Frame generation: FSR 3.1 only with a MetalFX upscaler; LSFG greyed out without a Lossless.dll.
     eq(OverlayModel.frameGenChoices(mfx), listOf(FrameGenChoice.OFF, FrameGenChoice.LSFG, FrameGenChoice.FSR), "all three with MetalFX")
     eq(OverlayModel.frameGenChoices(plain), listOf(FrameGenChoice.OFF, FrameGenChoice.LSFG), "no FSR 3.1 without MetalFX")
@@ -84,6 +98,37 @@ private fun testChoices() {
     eq(OverlayModel.nextHudMode(1), 2, "compact → detailed")
     eq(OverlayModel.nextHudMode(2), 0, "detailed → off")
     eq(OverlayModel.nextHudMode(7), 0, "a log mode steps back to off")
+}
+
+private fun testMtlfxUpscaler() {
+    eq(MtlfxUpscaler.choices(false).map { MtlfxUpscaler.label(it) }, listOf("FSR 3.1", "SGSR 2"), "FSR 3.1 first, no upscaler of the port's own")
+    eq(MtlfxUpscaler.choices(true).map { MtlfxUpscaler.label(it) }, listOf("FSR 3.1", "SGSR 2", "FSR 4"), "FSR 4 in debug mode")
+    // The stored ids are the runtime's and stay what they were.
+    eq(listOf(MtlfxUpscaler.SGSR2, MtlfxUpscaler.FSR3, MtlfxUpscaler.FSR4), listOf(1, 2, 3), "the runtime's ids")
+    eq(MtlfxUpscaler.stored(null), MtlfxUpscaler.FSR3, "nothing stored: FSR 3.1")
+    eq(MtlfxUpscaler.stored(0), MtlfxUpscaler.FSR3, "the port's own upscaler, no longer offered: FSR 3.1")
+    eq(MtlfxUpscaler.stored(1), MtlfxUpscaler.SGSR2, "a stored SGSR 2 stays")
+    eq(MtlfxUpscaler.stored(9), MtlfxUpscaler.FSR3, "an unknown id: FSR 3.1")
+    eq(MtlfxUpscaler.inUse(MtlfxUpscaler.FSR4, false), MtlfxUpscaler.FSR3, "FSR 4 outside debug mode runs as FSR 3.1")
+    eq(MtlfxUpscaler.inUse(MtlfxUpscaler.FSR4, true), MtlfxUpscaler.FSR4, "and as itself in debug mode")
+    for (debug in listOf(false, true)) for (saved in -1..4) {
+        check(MtlfxUpscaler.inUse(MtlfxUpscaler.stored(saved), debug) in MtlfxUpscaler.choices(debug), "what runs ($saved, $debug) is a choice on screen")
+    }
+}
+
+private fun testMetalFxRun() {
+    val dir = java.io.File(System.getProperty("java.io.tmpdir"), "mlr_metalfx_${System.nanoTime()}")
+    check(!MetalFxProbe.hasRun(dir), "a game without a data folder has not run MetalFX")
+    MetalFxProbe.noteRun(dir)
+    check(MetalFxProbe.hasRun(dir), "the first run is kept")
+    MetalFxProbe.noteRun(dir)
+    check(MetalFxProbe.hasRun(dir), "a second note changes nothing")
+    dir.deleteRecursively()
+    // The names in the files are searched across the read buffer's borders.
+    val text = ByteArray((4 shl 20) + 64) { 'x'.code.toByte() }
+    val name = "MTLFXTemporalScaler".toByteArray()
+    System.arraycopy(name, 0, text, (4 shl 20) + 10, name.size)
+    eq(MetalFxProbe.search(text.inputStream(), true, true), true to false, "the scaler's name, and no interpolator")
 }
 
 private fun testApply() {
@@ -214,6 +259,8 @@ fun main() {
     testCatalogue()
     testApply()
     testChoices()
+    testMtlfxUpscaler()
+    testMetalFxRun()
     testTexts()
     testPrefs()
     testState()

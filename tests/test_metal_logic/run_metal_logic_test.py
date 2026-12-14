@@ -10,6 +10,9 @@ from pathlib import Path, PureWindowsPath
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = {
     "open_cmdbufs": ["tests/test_metal_logic/open_cmdbufs_test.cpp"],
+    "particles": ["tests/test_metal_logic/particles_test.cpp"],
+    "pso_wait": ["tests/test_metal_logic/pso_wait_test.cpp"],
+    "spirv_undef": ["tests/test_metal_logic/spirv_undef_test.cpp"],
 }
 OUT = "/tmp/mlr_metal_logic_test"
 

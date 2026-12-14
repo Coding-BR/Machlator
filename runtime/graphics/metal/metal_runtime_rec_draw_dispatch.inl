@@ -89,7 +89,6 @@ void flush_vertex_source(MlrMTLRenderCommandEncoder* enc) {
 // PSO's vertex input, the index buffer, the indirect arguments) and compares it with the bound buffers' sizes. Indices
 // are read from the index buffer when the CPU can see it (results cached per buffer range: the check reports what was
 // there when the draw was recorded). Works on any GPU. Off by default; costs CPU time while on.
-std::atomic<bool> g_draw_bounds_check{false};
 std::atomic<uint64_t> g_dbc_draws{0}, g_dbc_bad{0}, g_dbc_no_indices{0};
 
 // Bytes one vertex attribute of format `f` reads (the formats MTLVertexFormat maps to; others are 4 bytes).
@@ -306,8 +305,8 @@ void enc_draw_primitives_impl(
     uint64_t base_inst) {
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass) return;
     if (vcount == 0 || inst_count == 0) return;  // draws nothing (up to 0.3.7: one instance)
-    VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : draw_fallback_pipeline(enc, enc->active_pso);
-    if (pipe == VK_NULL_HANDLE) return;
+    if (!draw_pipeline(enc, {.kind = DrawCall::kDirect, .prim = prim, .first = vstart, .count = vcount, .instances = inst_count,
+                             .base_instance = base_inst})) return;
     bool ready = ensure_bindless_infra();
     PushConstantsData pc{};
     if (ready) {
@@ -390,7 +389,8 @@ void enc_draw_patches_impl(MlrMTLRenderCommandEncoder* enc, uint64_t ncp, uint64
     if (cp_idx_buf && (cp_idx_buf->vk_buf.buffer == VK_NULL_HANDLE || pso->tess_cp_index_type == 0)) {
         return drop("control-point index buffer without a buffer or an index type");
     }
-    VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : draw_fallback_pipeline(enc, pso);
+    const VkPipeline pipe = draw_pipeline(enc, {.kind = DrawCall::kPatches});
+    if (pipe == VK_NULL_HANDLE && enc->pso_pending) return;  // still being built
     if (pipe == VK_NULL_HANDLE) return drop("no tessellation pipeline");
     if (enc->vs_args.grid_size[2] != static_cast<uint32_t>(start)) {
         enc->vs_args.grid_size[2] = static_cast<uint32_t>(start);
@@ -551,8 +551,9 @@ void enc_draw_indexed_impl(
     uint64_t base_inst) {
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
         !idx_buf || idx_buf->vk_buf.buffer == VK_NULL_HANDLE || idx_count == 0 || inst_count == 0) return;
-    VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : draw_fallback_pipeline(enc, enc->active_pso);
-    if (pipe == VK_NULL_HANDLE) return;
+    if (!draw_pipeline(enc, {.kind = DrawCall::kIndexed, .prim = prim, .count = idx_count, .instances = inst_count,
+                             .base_instance = base_inst, .base_vertex = base_vertex, .indices = idx_buf, .index_type = idx_type,
+                             .indices_at = idx_off})) return;
     bool ready = ensure_bindless_infra();
     PushConstantsData pc{};
     if (ready) {
@@ -619,6 +620,86 @@ void enc_draw_indexed_impl(
                  enc->is_swapchain_pass ? 1 : 0);
     }
 }
+
+// drawPrimitives:indirectBuffer:indirectBufferOffset:
+void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuffer* ibuf, uint64_t ioff) {
+    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
+        !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE) return;
+    if (!draw_pipeline(enc, {.kind = DrawCall::kIndirect, .prim = prim, .args = ibuf, .args_at = ioff})) return;
+    bool ready = ensure_bindless_infra();
+    PushConstantsData pc{};
+    if (ready) {
+        resolve_draw_push_constants(enc, pc);
+    }
+    if (probe_log_draw(enc, "drawIndirect")) return;  // machlator_skip_passes
+    if (g_draw_bounds_check.load(std::memory_order_relaxed)) {
+        draw_bounds_check(enc, prim, 0, UINT64_MAX, UINT64_MAX, 0, nullptr, 0, false, 0, ibuf, ioff);
+    }
+    RecGuard rg(enc->rec);
+    if (ready) {
+        bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
+    }
+    PrimitiveClassScope prim_class(enc, prim, enc->active_pso && !enc->active_pso->rasterization_enabled);
+    if (!prim_class.ok) return;
+    apply_raster_state_locked(enc);
+    bind_vertex_buffers_locked(enc);
+    if (enc->dp_pass) frame_probe::dp_draw_begin(enc, "drawIndirect", 0);
+    vkCmdDrawIndirect(enc->rec->cmd, ibuf->vk_buf.buffer, ioff, 1, 16);
+    frame_probe::dp_draw_end(enc);
+    draw_breadcrumb_locked(enc, "drawIndirect", 0, 0, 0, 0, nullptr, 0, 0, ibuf->vk_buf.device_address + ioff);
+    ++enc->prof_draws;
+}
+
+// drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:
+void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, uint64_t itype, MlrMTLBuffer* ibuf, uint64_t ioff,
+                               MlrMTLBuffer* indbuf, uint64_t indoff) {
+    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
+        !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE ||
+        !indbuf || indbuf->vk_buf.buffer == VK_NULL_HANDLE) return;
+    if (!draw_pipeline(enc, {.kind = DrawCall::kIndexedIndirect, .prim = prim, .indices = ibuf, .index_type = itype,
+                             .indices_at = ioff, .args = indbuf, .args_at = indoff})) return;
+    bool ready = ensure_bindless_infra();
+    PushConstantsData pc{};
+    if (ready) {
+        resolve_draw_push_constants(enc, pc);
+    }
+    VkIndexType vk_it = (itype == 0) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    if (probe_log_draw(enc, "drawIndexedIndirect")) return;  // machlator_skip_passes
+    if (g_draw_bounds_check.load(std::memory_order_relaxed)) {
+        draw_bounds_check(enc, prim, 0, UINT64_MAX, UINT64_MAX, 0, ibuf, ioff, vk_it == VK_INDEX_TYPE_UINT16, 0,
+                          indbuf, indoff);
+    }
+    RecGuard rg(enc->rec);
+    if (ready) {
+        bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
+    }
+    PrimitiveClassScope prim_class(enc, prim, enc->active_pso && !enc->active_pso->rasterization_enabled);
+    if (!prim_class.ok) return;
+    apply_raster_state_locked(enc);
+    bind_index_buffer_locked(enc, ibuf->vk_buf.buffer, ioff, vk_it);
+    bind_vertex_buffers_locked(enc);
+    if (enc->dp_pass) {
+        // The arguments as the CPU sees them while recording (what the GPU wrote there last, usually the
+        // previous frame's): "args n x i @first+vtx inst" in the PIXELS line, "args ?" when not mappable.
+        char label[96] = "drawIndexedIndirect args ?";
+        void* base = indbuf->vk_buf.mapped ? indbuf->vk_buf.mapped
+                     : indbuf->vk_buf.host_mappable ? g_vk->map_lazily(indbuf->vk_buf) : nullptr;
+        if (base && indoff + 20 <= indbuf->vk_buf.size) {
+            uint32_t a[5];
+            std::memcpy(a, static_cast<const uint8_t*>(base) + indoff, sizeof(a));
+            std::snprintf(label, sizeof(label), "drawIndexedIndirect args %ux%u @%u%+d i%u", a[0], a[1], a[2],
+                          static_cast<int32_t>(a[3]), a[4]);
+        }
+        frame_probe::dp_draw_begin(enc, label, 0);
+    }
+    vkCmdDrawIndexedIndirect(enc->rec->cmd, indbuf->vk_buf.buffer, indoff, 1, 20);
+    frame_probe::dp_draw_end(enc);
+    // Count 0: the counts are in the indirect arguments, which the DEVICE_LOST dump reads from their buffer.
+    draw_breadcrumb_locked(enc, "drawIndexedIndirect", 0, 0, 0, 0, ibuf, ioff,
+                           vk_it == VK_INDEX_TYPE_UINT16 ? 2u : 4u, indbuf->vk_buf.device_address + indoff);
+    ++enc->prof_draws;
+}
+
 // Occlusion queries. Metal: draws after setVisibilityResultMode:(Boolean 1 | Counting 2) offset: accumulate into the
 // 8-byte slot at `offset` of the pass's visibilityResultBuffer; UE4 (FMetalQueryBuffer) reads it on the CPU after the
 // command buffer completes and culls what it finds occluded. 0.1.38 had no setter: every slot stayed 0 (everything
@@ -697,6 +778,7 @@ void enc_set_visibility_result_mode(MlrMTLRenderCommandEncoder* enc, objc::SEL, 
         }
         return;
     }
+    record_postponed(enc);  // what was drawn before may hide what the query looks at, and is not counted itself
     RecGuard rg(enc->rec);
     vis_end_active_locked(enc);
     uint32_t q = kVisNoQuery;
@@ -892,6 +974,7 @@ void vis_stats_line(double secs) {
 
 void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
     if (enc && enc->cmd_buf && enc->in_render_pass) {
+        record_postponed(enc);
         flush_vertex_source(enc);
         std::string pass_desc;
         // R10: only an encoder that has an entry (pass_traced) takes g_trace_mtx; all of them with legacy_record_paths.
@@ -1084,8 +1167,6 @@ VkPipeline cenc_prepare_dispatch_args(MlrMTLComputeCommandEncoder* enc, MTLSize 
         trace_cb(enc->cmd_buf, trace_fn_tag(enc->active_pso->fn));
     }
     VkPipeline pipe = compute_variant(enc->active_pso, tg);
-    // Its pipeline is still being compiled in the background (the "do not wait" setting): skipped, not an error.
-    if (pipe == VK_NULL_HANDLE && t_cs_async_skip) return VK_NULL_HANDLE;
     if (pipe == VK_NULL_HANDLE) {
         if (s_drop_warn.fetch_add(1, std::memory_order_relaxed) < 32) {
             MLR_LOGE(kTag, "Dispatch DROPPED at frame %llu: no pipeline for %s tg=%llux%llux%llu",

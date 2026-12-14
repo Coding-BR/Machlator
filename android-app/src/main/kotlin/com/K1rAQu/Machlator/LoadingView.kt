@@ -106,6 +106,14 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
     }
     private val bar = Bar(ctx)
 
+    // What [set] remembers between its calls: the stage shown, since when and with what count, and the skip button.
+    private enum class SkipState { NONE, OFFERED, TAKEN }
+    private var shownStage = 0
+    private var stageSince = 0L
+    private var stageDone = 0
+    private var skippableSince = 0L
+    private var skipState = SkipState.NONE
+
     /** The buttons of a choice (a sign-in that failed); hidden otherwise. */
     private val actions = LinearLayout(ctx).apply {
         orientation = HORIZONTAL
@@ -238,6 +246,7 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
     private fun showChoices(choices: List<Pair<String, () -> Unit>>) {
         actions.removeAllViews()
         actions.visibility = if (choices.isEmpty()) GONE else VISIBLE
+        actions.setPadding(0, dp(18), 0, 0)
         choices.forEachIndexed { i, (label, act) ->
             val main = i == 0 && choices.size > 1
             actions.addView(TextView(context).apply {
@@ -263,35 +272,111 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
     }
 
     /**
-     * [stage]: what MachlatorJni.nativeGetStartupProgress reports (1 warm-up shaders, 2 warm-up pipelines, 3 loading
-     * the game, 4 the game starts, else starting); [done] of [total] for the stages that count; [secs] since start.
+     * The button that ends the compiling before the start, in the part the game can also do while it runs (the stages 1
+     * and 2, which come after what it would stand still for and the particle effects). It answers one tap: the tap puts a line that takes no touches
+     * in its place, until what is being compiled is finished and the next stage comes (and the runtime takes the request
+     * once as well). Closer to the hint than the buttons of a choice, so that [core] keeps its place on a low screen.
      */
-    fun set(stage: Int, done: Int, total: Int, secs: Long, heat: Int = 0) {
+    private fun offerSkip(skip: () -> Unit) {
+        skipState = SkipState.OFFERED
+        showChoices(listOf(tr("Skip compiling", "Пропустить компиляцию", "Пропустити компіляцію") to {
+            if (skipState == SkipState.OFFERED) {
+                skipState = SkipState.TAKEN
+                actions.addView(TextView(context).apply {
+                    text = tr("Skipping…", "Пропускаю…", "Пропускаю…")
+                    textSize = 14f
+                    typeface = Ui.MEDIUM
+                    gravity = Gravity.CENTER
+                    minWidth = dp(150)
+                    minimumHeight = dp(46)
+                    setPadding(dp(20), dp(12), dp(20), dp(12))
+                    setTextColor(Ui.DIM)
+                }, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+                actions.visibility = VISIBLE
+                actions.setPadding(0, dp(8), 0, 0)
+                skip()
+            }
+        }))
+        actions.setPadding(0, dp(8), 0, 0)
+    }
+
+    /**
+     * [stage]: what MachlatorJni.nativeGetStartupProgress reports (first 6, the shaders and pipelines the game would
+     * stand still for, and 5, particle effects built ahead; then 1 other shaders, 2 other pipelines, 3 loading the game,
+     * 4 the game starts, else starting); [done] of [total] for the stages that count; [secs] since start. [skip]: what the
+     * button of the stages 1 and 2 does, null = no button (and no game after the compiling).
+     */
+    fun set(stage: Int, done: Int, total: Int, secs: Long, heat: Int = 0, skip: (() -> Unit)? = null) {
         if (closing) return
-        val counted = (stage == 1 || stage == 2) && total > 0
-        stageText.text = when (stage) {
+        val skippable = stage == 1 || stage == 2
+        val now = SystemClock.elapsedRealtime()
+        if (skippable && skippableSince == 0L) skippableSince = now
+        // Not for a compile that is over in a moment: a button that flashes by is pressed by accident.
+        if (skippable && skip != null && skipState == SkipState.NONE && now - skippableSince >= 2000) offerSkip(skip)
+        if (!skippable && skipState != SkipState.NONE) {
+            showChoices(emptyList())
+            skipState = SkipState.NONE
+        }
+        val ending = skippable && skipState == SkipState.TAKEN
+        val counted = (skippable || stage == 5 || stage == 6) && total > 0 && !ending
+        if (stage != shownStage) {
+            shownStage = stage
+            stageSince = now
+            stageDone = done
+        }
+        stageText.text = if (ending) tr("Finishing what is in work", "Завершение начатой сборки", "Завершення початої збірки") else when (stage) {
             1 -> tr("Preparing shaders", "Подготовка шейдеров", "Підготовка шейдерів")
-            2 -> tr("Compiling pipelines", "Компиляция пайплайнов", "Компіляція пайплайнів")
+            2, 6 -> tr("Compiling pipelines", "Компиляция пайплайнов", "Компіляція пайплайнів")
+            5 -> tr("Preparing effects", "Подготовка эффектов", "Підготовка ефектів")
             3 -> tr("Loading the game", "Загрузка игры", "Завантаження гри")
             4 -> tr("The game is starting", "Игра запускается", "Гра запускається")
             else -> tr("Starting", "Запуск", "Запуск")
         }
         bar.fraction = if (counted) done.toFloat() / total else -1f
-        val time = if (secs >= 60) tr("${secs / 60} min ${secs % 60} s", "${secs / 60} мин ${secs % 60} с", "${secs / 60} хв ${secs % 60} с") else tr("$secs s", "$secs с", "$secs с")
+        val time = duration(secs)
         // No "0 s": the first second looks exactly like the launcher's own picture of the start ([starting]).
-        detailText.text = if (counted) "${done * 100L / total} % · $done / $total · $time" else if (secs > 0) time else ""
-        hintText.text = when (stage) {
+        detailText.text = if (stage == 5 && counted) "${done * 100L / total} % · $done / $total" + timeLeft(done, total)
+            else if (counted) "${done * 100L / total} % · $done / $total · $time" else if (secs > 0) time else ""
+        hintText.text = if (ending) tr("The game starts as soon as the current shaders and pipelines are done.",
+            "Игра запустится, как только достроятся текущие шейдеры и пайплайны.",
+            "Гра запуститься, щойно добудуються поточні шейдери та пайплайни.")
+        else when (stage) {
             // heat: the compile governor's level (compile_gov): 2+ = fewer compile threads and rests between jobs.
-            1, 2 -> if (heat >= 2) tr("The phone is hot: compiling slower so it can cool down (setting: Game → Shaders).",
+            1, 2, 5, 6 -> if (heat >= 2) tr("The phone is hot: compiling slower so it can cool down (setting: Game → Shaders).",
                 "Телефон нагрелся: компиляция замедлена, чтобы он остыл (настройка: Игра → Шейдеры).",
                 "Телефон нагрівся: компіляцію сповільнено, щоб він охолов (налаштування: Гра → Шейдери).")
-            else tr("Done once for what the game has shown so far: afterwards it runs without these stutters.",
+            else if (stage == 6) tr("First what the game would stand still for. Done once.",
+                "Сначала то, ради чего игра бы останавливалась. Делается один раз.",
+                "Спочатку те, заради чого гра б зупинялася. Робиться один раз.")
+            else if (stage == 5) tr("Done once, so that fire, smoke and sparks do not stop the game when they first appear.",
+                "Делается один раз, чтобы огонь, дым и искры не останавливали игру при первом появлении.",
+                "Робиться один раз, щоб вогонь, дим та іскри не зупиняли гру під час першої появи.") +
+                if (skip != null) tr(" Five minutes per start at most, the rest later.", " Не дольше 5 минут за один запуск, остальное потом.",
+                    " Не довше 5 хвилин за один запуск, решта потім.") else ""
+            else if (skip == null) tr("Done once for what the game has shown so far: afterwards it runs without these stutters.",
                 "Делается один раз для того, что игра уже показывала: дальше она идёт без этих рывков.",
                 "Робиться один раз для того, що гра вже показувала: далі вона йде без цих ривків.")
+            else tr("Done once, for a game without stutters. It can be skipped: the rest is compiled while you play.",
+                "Делается один раз, чтобы в игре не было рывков. Можно пропустить: остальное соберётся во время игры.",
+                "Робиться один раз, щоб у грі не було ривків. Можна пропустити: решта збереться під час гри.")
             3, 4 -> if (secs >= 20) tr("A large game takes a minute or two to start.", "Большая игра запускается минуту-две.",
                 "Велика гра запускається хвилину-дві.") else ""
             else -> ""
         }
+    }
+
+    private fun duration(secs: Long) =
+        if (secs >= 60) tr("${secs / 60} min ${secs % 60} s", "${secs / 60} мин ${secs % 60} с", "${secs / 60} хв ${secs % 60} с")
+        else tr("$secs s", "$secs с", "$secs с")
+
+    /** " · about 2 min left", from the pace of this stage so far; "" in its first seconds, when that says little yet. */
+    private fun timeLeft(done: Int, total: Int): String {
+        val ms = SystemClock.elapsedRealtime() - stageSince
+        val made = done - stageDone
+        if (ms < 5000 || made < 5) return ""
+        val secs = ms * (total - done) / made / 1000
+        val left = if (secs >= 90) tr("${(secs + 30) / 60} min", "${(secs + 30) / 60} мин", "${(secs + 30) / 60} хв") else duration((secs / 10 + 1) * 10)
+        return tr(" · about $left left", " · осталось около $left", " · залишилося близько $left")
     }
 
     /** The launcher's picture of a start that has just been asked for: the stage line and the empty bar, nothing moving. */

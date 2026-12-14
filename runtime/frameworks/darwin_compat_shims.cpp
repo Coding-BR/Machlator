@@ -55,6 +55,7 @@
 #include "../darwin/darwin_commoncrypto.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "carbon_keylayout.hpp"
+#include "curl_shims.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "frameworks_core.hpp"
 #include "steam_bridge.hpp"
@@ -1068,7 +1069,7 @@ int ue4_task_info(uint32_t, int flavor, uint32_t* info, uint32_t* count) {
         put(&bi, sizeof(bi), 12);
         return kKernSuccess;
     }
-    if (flavor == 5) {  // TASK_BASIC_INFO_64 (packed 4)
+    if (flavor == 5 || flavor == 18) {  // TASK_BASIC_INFO_64, TASK_BASIC_INFO_64_2 (what arm64 code asks for); packed 4
 #pragma pack(push, 4)
         struct {
             int32_t suspend_count;
@@ -3218,6 +3219,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         resolver.register_host_library_symbol(lib, name, reinterpret_cast<void*>(fn));
     };
     const char* sys = "libSystem.B.dylib";
+    register_curl_shims(resolver);
 
     // --- Data imports (run 0.1.2: bound to function stubs, so the game read code bytes as values) --------------------
     // FMacPlatformMemory::GetConstants reads vm_page_size: a stub address there made BinnedPageSize ~0x72a0..., the
@@ -4594,6 +4596,21 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sec, "_SecStaticCodeCreateWithPath", &ue4_sec_code_create);
     reg(sec, "_SecRequirementCreateWithString", &ue4_sec_code_create);
     reg(sec, "_SecStaticCodeCheckValidityWithErrors", &ue4_sec_check_validity);
+    // The running program's own signature (Path of Exile: SecCodeCopySelf, its designated requirement, then a check of
+    // another file against it). There is no signing service here: every step fails as one, never as "valid".
+    reg(sec, "_SecCodeCopySelf", +[](uint32_t, void** out) -> int32_t {
+        UE4_ONCE("SecCodeCopySelf", "code signing is not available here: errSecCSUnimplemented");
+        if (out) *out = nullptr;
+        return kErrSecCSUnimplemented;
+    });
+    reg(sec, "_SecCodeCopyDesignatedRequirement", +[](void*, uint32_t, void** out) -> int32_t {
+        if (out) *out = nullptr;
+        return kErrSecCSUnimplemented;
+    });
+    reg(sec, "_SecStaticCodeCheckValidity", +[](void*, uint32_t, void*) -> int32_t {
+        UE4_ONCE("SecStaticCodeCheckValidity", "code signing is not available here: errSecCSUnimplemented");
+        return kErrSecCSUnimplemented;
+    });
     reg(sec, "_SecKeyCopyAttributes", &ue4_sec_null1);
     reg(sec, "_SecKeyCopyExternalRepresentation", &ue4_sec_null2);
     reg(sec, "_SecPolicyCreateBasicX509", &ue4_sec_policy_basic);

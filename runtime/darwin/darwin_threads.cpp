@@ -512,10 +512,6 @@ std::atomic<bool> g_policy_logged{false};
 struct CpuLayout {
     int cpus = 0;             // cpuN directories present (cpu0 .. cpu(N-1))
     std::vector<placement::CoreClass> by_speed;  // slowest first; cores whose speed cannot be read are left out
-    cpu_set_t mid{};          // every core of a class between the slowest and the fastest (empty with < 3 classes)
-    int mid_count = 0;
-    cpu_set_t top{};          // every core of the fastest class (empty with a single class)
-    int top_count = 0;
     bool by_khz = true;     // classes by cpuinfo_max_freq; false = by cpu_capacity (the clock files are closed)
     char classes[256] = "";  // "0-1 2.02 GHz, 5-6 2.80 GHz, 2-4 3.01 GHz, 7 3.21 GHz" (slowest first)
 };
@@ -562,8 +558,6 @@ const CpuLayout& cpu_layout() {
     static std::once_flag s_once;
     std::call_once(s_once, [] {
         CpuLayout& l = s_layout;
-        CPU_ZERO(&l.mid);
-        CPU_ZERO(&l.top);
         std::vector<std::pair<int, uint64_t>> cpus;  // (cpu, key)
         char path[96];
         for (int c = 0; c < 64; ++c) {
@@ -614,15 +608,7 @@ const CpuLayout& cpu_layout() {
                 for (int c : members) cls.cores |= placement::CoreMask{1} << c;
                 l.by_speed.push_back(cls);
             }
-            if (key != 0 && key != keys.front() && key != keys.back()) {
-                for (int c : members) CPU_SET(c, &l.mid);
-            }
-            if (key != 0 && keys.size() >= 2 && key == keys.back()) {
-                for (int c : members) CPU_SET(c, &l.top);
-            }
         }
-        l.mid_count = CPU_COUNT(&l.mid);
-        l.top_count = CPU_COUNT(&l.top);
     });
     return s_layout;
 }
@@ -712,90 +698,44 @@ bool reported_cpu_count_is_override() { return g_cpu_count_override.load(std::me
 
 extern "C" int darwin_reported_cpu_count() { return reported_cpu_count(); }
 
-int compile_core_count() {
-    cpu_set_t base, mid;
-    base_mask(&base);
-    CPU_AND(&mid, &base, &cpu_layout().mid);
-    return CPU_COUNT(&mid);
-}
-
-const char* apply_compile_thread_policy(const char* role, int nice) {
-    static char s_cores[64] = "unbound";
-    const CpuLayout& l = cpu_layout();
-    cpu_set_t base, mid;
-    base_mask(&base);
-    CPU_AND(&mid, &base, &l.mid);
-    const pid_t tid = gettid();
-    setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice);
-    static std::atomic<uint32_t> s_logs{0};
-    if (CPU_COUNT(&mid) == 0) {
-        if (s_logs.fetch_add(1, std::memory_order_relaxed) == 0) {
-            MLR_LOGI("MLR_THR", "Compile threads ('%s'): no middle core class among %s; left unbound, nice %d", role,
-                     l.classes[0] ? l.classes : "unreadable cores", nice);
-        }
-        return s_cores;
-    }
-    const int rc = sched_setaffinity(0, sizeof(mid), &mid);
-    const int err = rc != 0 ? errno : 0;
-    char txt[64];
-    cpu_set_text(mid, txt, sizeof(txt));
-    if (rc == 0) std::snprintf(s_cores, sizeof(s_cores), "%s", txt);
-    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
-        if (rc == 0) {
-            MLR_LOGI("MLR_THR", "Compile thread '%s' (tid %d): cores %s (middle classes of %s), nice %d", role,
-                     static_cast<int>(tid), txt, l.classes, nice);
-        } else {
-            MLR_LOGW("MLR_THR", "Compile thread '%s' (tid %d): sched_setaffinity(cores %s) failed: errno %d %s; unbound",
-                     role, static_cast<int>(tid), txt, err, std::strerror(err));
-        }
-    }
-    return s_cores;
-}
-
 namespace {
-// The cores a bulk compile may use: those the process may use, without the fastest class when that class is a small
-// "prime" group (at most a quarter of the cores: 8s Gen 4 core 7) and something is left. A larger fastest class
-// (4 + 4 phones) stays in: leaving it out would halve the compile speed.
-void bulk_mask(cpu_set_t* out) {
-    const CpuLayout& l = cpu_layout();
-    base_mask(out);
-    if (l.top_count == 0 || l.top_count * 4 > std::max(1, l.cpus)) return;
-    cpu_set_t without = *out;
-    for (int c = 0; c < CPU_SETSIZE; ++c) {
-        if (CPU_ISSET(c, &l.top)) CPU_CLR(c, &without);
+placement::CoreMask compile_mask(placement::CompileCores which) {
+    cpu_set_t base;
+    base_mask(&base);
+    placement::CoreMask allowed = 0;
+    for (int c = 0; c < 64; ++c) {
+        if (CPU_ISSET(c, &base)) allowed |= placement::CoreMask{1} << c;
     }
-    if (CPU_COUNT(&without) > 0) *out = without;
+    const placement::CoreMask m = placement::compile_cores(which, cpu_layout().by_speed, allowed);
+    return m ? m : allowed;
 }
 }  // namespace
 
-int bulk_compile_core_count() {
-    cpu_set_t m;
-    bulk_mask(&m);
-    return std::max(1, CPU_COUNT(&m));
-}
+int bulk_compile_core_count() { return std::max(1, placement::core_count(compile_mask(placement::CompileCores::kBulk))); }
 
-const char* apply_bulk_compile_thread_policy(const char* role, int nice) {
-    static char s_cores[64] = "unbound";
-    cpu_set_t m;
-    bulk_mask(&m);
-    const pid_t tid = gettid();
-    setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice);
-    const int rc = sched_setaffinity(0, sizeof(m), &m);
-    const int err = rc != 0 ? errno : 0;
-    char txt[64];
-    cpu_set_text(m, txt, sizeof(txt));
-    if (rc == 0) std::snprintf(s_cores, sizeof(s_cores), "%s", txt);
-    static std::atomic<uint32_t> s_logs{0};
-    if (s_logs.fetch_add(1, std::memory_order_relaxed) == 0) {
-        if (rc == 0) {
-            MLR_LOGI("MLR_THR", "Bulk compile threads ('%s'): cores %s (all usable but a small fastest class; classes "
-                     "%s), nice %d", role, txt, cpu_layout().classes, nice);
-        } else {
-            MLR_LOGW("MLR_THR", "Bulk compile thread '%s' (tid %d): sched_setaffinity(cores %s) failed: errno %d %s; "
-                     "unbound", role, static_cast<int>(tid), txt, err, std::strerror(err));
-        }
+void apply_compile_thread_policy(placement::CompileCores which, const char* role, int nice) {
+    cpu_set_t cores;
+    CPU_ZERO(&cores);
+    const placement::CoreMask mask = compile_mask(which);
+    for (int c = 0; c < 64; ++c) {
+        if (mask >> c & 1) CPU_SET(c, &cores);
     }
-    return s_cores;
+    const int tid = static_cast<int>(gettid());
+    setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice);
+    const int err = sched_setaffinity(0, sizeof(cores), &cores) != 0 ? errno : 0;
+    static std::atomic<uint32_t> s_logs[4]{};
+    if (s_logs[static_cast<size_t>(which)].fetch_add(1, std::memory_order_relaxed) >= 2) return;
+    static constexpr const char* kWhat[4]{"the middle classes", "all but the slowest class", "all but a small fastest class",
+                                          "the slowest class"};
+    char txt[64];
+    cpu_set_text(cores, txt, sizeof(txt));
+    if (err == 0) {
+        MLR_LOGI("MLR_THR", "Compile thread '%s' (tid %d): cores %s (%s of %s), nice %d", role, tid, txt,
+                 kWhat[static_cast<size_t>(which)], cpu_classes_text(), nice);
+    } else {
+        MLR_LOGW("MLR_THR", "Compile thread '%s' (tid %d): sched_setaffinity(cores %s) failed: errno %d %s; unbound", role, tid,
+                 txt, err, std::strerror(err));
+    }
 }
 
 void apply_runtime_thread_policy(const char* role) {

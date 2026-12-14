@@ -217,7 +217,7 @@ extern "C" int darwin_task_info(uint32_t, int flavor, uint32_t* info, uint32_t* 
         put(&bi, sizeof(bi), 12);
         return kKernSuccess;
     }
-    if (flavor == 5) {  // TASK_BASIC_INFO_64 (packed 4)
+    if (flavor == 5 || flavor == 18) {  // TASK_BASIC_INFO_64, TASK_BASIC_INFO_64_2 (what arm64 code asks for); packed 4
 #pragma pack(push, 4)
         struct {
             int32_t suspend_count;

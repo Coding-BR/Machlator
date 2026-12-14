@@ -1662,7 +1662,7 @@ bool room_for_frame(int64_t now) {
     if (room != s_room) {
         s_room = room;
         MLR_LOGI(kTag, "FSR frame generation: %s (game frame %.1f ms, display refresh %.1f ms)",
-                 room ? "frames are inserted" : "no room for inserted frames: the game is faster than half the display rate",
+                 room ? "there is room for inserted frames" : "no room for inserted frames: the game is faster than half the display rate",
                  s_period_ns / 1e6, static_cast<double>(framegen::display_period_ns()) / 1e6);
     }
     return room;

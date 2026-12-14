@@ -510,6 +510,17 @@ private:
     // the view when the table entry has kTexBufViewFlag and calls tb_read_fn otherwise (in a function: see above).
     uint32_t t_tbuf[3]{}, var_tbuf[3]{}, tb_fetch_fn[3]{}, tb_fetch_fn_t{};
     void emit_tb_fetch_fn(uint32_t k);
+    // Texture buffers through their views alone (texel_views_complete / texel_buffer_writes, metal_shaders.hpp): reads
+    // of access::read textures fetch from the uniform table in every shader; writes and reads of access::read_write
+    // ones go to the storage table (t_sbuf / var_sbuf, the same three element types), which the shader's own writes
+    // are visible through. tb_view_read_fn[storage][k], tb_view_write_fn[k]: the access with its range check.
+    uint32_t t_sbuf[3]{}, var_sbuf[3]{}, tb_view_read_fn[2][3]{}, tb_view_read_fn_t{}, tb_view_write_fn[3]{},
+        tb_view_write_fn_t{};
+    std::unordered_set<uint32_t> tb_written{};  // texture values the shader writes or updates as texture buffers
+    bool is_rw_texbuf_read(const AirInst& ins);
+    void declare_texture_buffers();
+    void emit_tb_view_read_fn(bool storage, uint32_t k);
+    void emit_tb_view_write_fn(uint32_t k);
 
     // --- State set up by begin_entry_function() (or used from there on).
     // Compute shaders with threadgroup barriers need barrier-safe control flow: the grid clip keeps the threads

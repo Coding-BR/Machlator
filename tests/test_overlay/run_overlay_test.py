@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """PC test of the in-game overlay's model: sections, restart marks, quick actions, its settings' keys, the swipe.
 
-Compiles the overlay's Android-free source (OverlayModel.kt: what the panel behind the gear holds and how it behaves,
-as data) with tests/test_overlay/OverlayTest.kt and runs them on this machine's JVM. Run it after any change of that
-file. Whether the whole app still compiles is checked by tests/test_controls/run_controls_test.py --compile-app.
+Compiles the overlay's Android-free sources (OverlayModel.kt: what the panel behind the gear holds and how it behaves,
+as data; MtlfxUpscaler.kt and MetalFxProbe.kt: the choices of the game's MetalFX upscaler and when they are offered) with
+tests/test_overlay/OverlayTest.kt and runs them on this machine's JVM. Run it after any change of those files. Whether the whole app still compiles is checked by tests/test_controls/run_controls_test.py --compile-app.
 
 Usage: python tests/test_overlay/run_overlay_test.py
 Outputs go to work/test_overlay/ (ignored by git).
@@ -21,7 +21,7 @@ import toolchain  # noqa: E402
 
 WORK = ROOT / "work" / "test_overlay"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
-SOURCES = [KT / "OverlayModel.kt", Path(__file__).resolve().parent / "OverlayTest.kt"]
+SOURCES = [KT / "OverlayModel.kt", KT / "MtlfxUpscaler.kt", KT / "MetalFxProbe.kt", Path(__file__).resolve().parent / "OverlayTest.kt"]
 
 
 def main() -> int:

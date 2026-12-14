@@ -2434,11 +2434,22 @@ void run_pending_loads() {
     }
 }
 
+namespace {
+void (*g_constant_array_hook)(void*, size_t) = nullptr;
+}  // namespace
+void set_constant_array_hook(void (*fn)(void* first, size_t count)) { g_constant_array_hook = fn; }
+
 void register_macho_objc_metadata(const loader::LoadedImage& img) {
     if (img.parsed.header.filetype == macho::kMhExecute) {
         g_main_slide.store(img.slide, std::memory_order_relaxed);
         g_main_span_end.store(img.span_start + img.span_size, std::memory_order_relaxed);
         g_main_span_start.store(img.span_start, std::memory_order_relaxed);
+    }
+
+    for (const char* seg_name : {"__DATA", "__DATA_CONST"}) {
+        if (const auto* sec = img.parsed.find_section(seg_name, "__objc_arrayobj"); sec && g_constant_array_hook) {
+            g_constant_array_hook(reinterpret_cast<void*>(img.vm_to_host(sec->addr)), sec->size / 24);
+        }
     }
 
     // Intern all __objc_selrefs pointers so selector comparisons work

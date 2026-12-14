@@ -13,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
+import steam_libs  # noqa: E402
 import toolchain  # noqa: E402
 import host_load  # noqa: E402
 
@@ -30,11 +31,12 @@ def main() -> int:
         shutil.rmtree(WORK)
     WORK.mkdir(parents=True)
     jar = WORK / "store_files_test.jar"
-    subprocess.run([str(tc.kotlinc), "-jvm-target", "17", "-nowarn", "-d", str(jar), *[str(s) for s in SOURCES]],
+    xz_jar = steam_libs.one("xz")  # DmgImage.kt unpacks LZMA chunks with it
+    subprocess.run([str(tc.kotlinc), "-jvm-target", "17", "-nowarn", "-cp", str(xz_jar), "-d", str(jar), *[str(s) for s in SOURCES]],
                    check=True, env=tc.env())
     java = Path(tc.env()["JAVA_HOME"]) / "bin" / ("java.exe" if sys.platform == "win32" else "java")
     sep = ";" if sys.platform == "win32" else ":"
-    return subprocess.run([str(java), "-cp", f"{jar}{sep}{tc.kotlin_stdlib}", "StoreFilesTestKt", str(WORK / "data")]).returncode
+    return subprocess.run([str(java), "-cp", f"{jar}{sep}{tc.kotlin_stdlib}{sep}{xz_jar}", "StoreFilesTestKt", str(WORK / "data")]).returncode
 
 
 if __name__ == "__main__":

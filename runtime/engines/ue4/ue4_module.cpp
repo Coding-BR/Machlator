@@ -13,7 +13,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -390,6 +392,35 @@ public:
         }
         closedir(d);
         return !contents.empty() && (has_dir_any_case(contents, "UE4") || has_dir_any_case(contents, "UE"));
+    }
+
+    // <bundle>/Contents/UE or UE4/<project>/Content/*.metallib: the engine opens its native libraries by path, so a game
+    // packed for that has them next to its .pak.
+    std::vector<std::string> shader_libraries(const std::string& app_bundle_dir) const override {
+        namespace fs = std::filesystem;
+        auto below = [](const std::vector<fs::path>& dirs, auto&& wanted) {
+            std::vector<fs::path> out;
+            for (const fs::path& dir : dirs) {
+                std::error_code ec;
+                for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+                    if (wanted(it->path())) out.push_back(it->path());
+                }
+            }
+            return out;
+        };
+        auto named = [](const char* a, const char* b) {
+            return [a, b](const fs::path& p) {
+                return strcasecmp(p.filename().c_str(), a) == 0 || strcasecmp(p.filename().c_str(), b) == 0;
+            };
+        };
+        const auto engines = below(below({app_bundle_dir}, named("Contents", "Contents")), named("UE", "UE4"));
+        const auto projects = below(engines, [](const fs::path&) { return true; });
+        const auto files = below(below(projects, named("Content", "Content")),
+                                 [](const fs::path& p) { return strcasecmp(p.extension().c_str(), ".metallib") == 0; });
+        std::vector<std::string> out;
+        for (const fs::path& p : files) out.push_back(p.string());
+        std::sort(out.begin(), out.end());
+        return out;
     }
 
     void register_host_symbols(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) override {

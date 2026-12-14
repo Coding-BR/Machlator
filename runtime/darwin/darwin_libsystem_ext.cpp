@@ -55,6 +55,7 @@
 
 namespace machlator::darwin {
 extern "C" FILE* darwin_fopen(const char* path, const char* mode);
+extern "C" ssize_t darwin_read(int fd, void* buf, size_t n);
 extern "C" int darwin_pthread_attr_set_qos_class_np(DarwinPthreadAttr* attr, int qos, int rel);
 extern "C" int darwin_pthread_get_qos_class_np(pthread_t thr, int* qos, int* rel);
 extern "C" void darwin_qos_note_main_thread();
@@ -217,6 +218,11 @@ std::string caller_text(const void* caller) {
     std::snprintf(t, sizeof(t), "%p", caller);
     return t;
 }
+
+struct LaunchData {  // launch_data_t, as far as a message to launchd needs it
+    int type;
+    std::string text;
+};
 
 // One line per name for a call that answers with a refusal or a partial result.
 void log_once(const char* name, const void* caller, const char* what) {
@@ -1222,6 +1228,42 @@ int fsctl_impl(const char* path, unsigned long request, void*, unsigned int) {
 
 // clonefile(src, dst, flags): a copy-on-write clone (FICLONE) where the file system has it; Android's ext4 / f2fs do
 // not, and macOS answers ENOTSUP for a volume without clones -- LLVM's copy_file then copies with copyfile.
+// A Mac's extended attributes (com.apple.quarantine and the like): no file here has one, so a name is always "not found"
+// (ENOATTR) for a file that exists.
+int no_xattr(const char* path) {
+    struct stat st{};
+    if (!path || ::stat(remap_darwin_path(path).c_str(), &st) != 0) return fail_host();
+    set_err(kDarwinENOATTR);
+    return -1;
+}
+
+// Through darwin_read for every part, so that a network game's file reads through its cache; ends at a short read.
+ssize_t readv_impl(int fd, const iovec* iov, int count) {
+    if (count < 0 || count > 1024 || (count > 0 && !iov)) {
+        set_err(22);  // EINVAL
+        return -1;
+    }
+    ssize_t total = 0;
+    for (int i = 0; i < count; ++i) {
+        if (iov[i].iov_len == 0) continue;
+        const ssize_t r = darwin_read(fd, iov[i].iov_base, iov[i].iov_len);
+        if (r < 0) return total > 0 ? total : -1;
+        total += r;
+        if (static_cast<size_t>(r) < iov[i].iov_len) break;
+    }
+    return total;
+}
+
+int mkfifo_impl(const char* path, uint32_t mode) {
+    if (!path) {
+        set_err(14);  // EFAULT
+        return -1;
+    }
+    const std::string host = remap_darwin_path(path);
+    note_host_path_changed(host);
+    return ::mkfifo(host.c_str(), mode & 07777) == 0 ? 0 : fail_host();
+}
+
 int clonefile_impl(const char* src, const char* dst, uint32_t) {
     const std::string hs = remap_darwin_path(src);
     // A network game's file (runtime/vfs): the source is fetched whole, the copy lands in the overlay.
@@ -2575,6 +2617,12 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_copyfile", &copyfile_impl);
     reg(sys, "_fcopyfile", &fcopyfile_impl);
     reg(sys, "_fopen$DARWIN_EXTSN", &darwin_fopen);
+    reg(sys, "_readv", &readv_impl);  // struct iovec is the same on both systems
+    reg(sys, "_mkfifo", &mkfifo_impl);
+    reg(sys, "_getxattr", +[](const char* path, const char*, void*, size_t, uint32_t, int) -> ssize_t {
+        return no_xattr(path);
+    });
+    reg(sys, "_removexattr", +[](const char* path, const char*, int) -> int { return no_xattr(path); });
 
     // System, users, time
     reg(sys, "_uname", &uname_impl);
@@ -2652,6 +2700,32 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_posix_spawnp", &posix_spawnp_impl);
     reg(sys, "_posix_spawn_file_actions_addopen", +[](void*, int, const char*, int, mode_t) -> int { return 0; });
     reg(sys, "_posix_spawn_file_actions_addclose", +[](void*, int) -> int { return 0; });
+    // libproc: which processes have a file open, and what a descriptor of a process is. An app sees only itself here.
+    reg(sys, "_proc_listpidspath", +[](uint32_t, uint32_t, const char*, uint32_t, void*, int) -> int {
+        SYS_ONCE("proc_listpidspath", "other processes are not visible to an app: none");
+        return 0;
+    });
+    reg(sys, "_proc_pidfdinfo", +[](int, int, int, void*, int) -> int {
+        SYS_ONCE("proc_pidfdinfo", "no descriptor information: 0 bytes, ESRCH");
+        set_err(kDarwinESRCH);
+        return 0;
+    });
+    // launchd (libsteam_api asks it about the Steam client's port): there is none here, so no message gets an answer.
+    reg(sys, "_launch_data_alloc", +[](int type) -> void* { return new LaunchData{type, {}}; });
+    reg(sys, "_launch_data_new_string", +[](const char* text) -> void* {
+        return new LaunchData{9 /* LAUNCH_DATA_STRING */, text ? text : ""};
+    });
+    // The dictionary would own what is put in; nobody reads it back, so the value is freed at once.
+    reg(sys, "_launch_data_dict_insert", +[](LaunchData* dict, LaunchData* value, const char*) -> bool {
+        if (value != dict) delete value;
+        return dict != nullptr;
+    });
+    reg(sys, "_launch_data_free", +[](LaunchData* d) { delete d; });
+    reg(sys, "_launch_msg", +[](const LaunchData*) -> void* {
+        SYS_ONCE("launch_msg", "there is no launchd here: NULL, ECONNREFUSED");
+        set_err(61);
+        return nullptr;
+    });
 
     // ncurses (libdxcompiler: LLVM's Process::FileHasColors / terminal width). There is no terminal and no terminfo
     // database for the game: setupterm fails with *errret = 0 ("terminal not found"), which LLVM reads as "no colours".

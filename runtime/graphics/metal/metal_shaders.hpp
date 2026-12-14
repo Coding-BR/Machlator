@@ -207,6 +207,20 @@ constexpr uint32_t kTexBufKindR8Sint = 23, kTexBufKindRGBA8Sint = 24, kTexBufKin
 constexpr uint32_t kTexBufViewFlag = 0x10000u;  // TexBufEntry meta bit: the slot has a native view
 void set_texel_buffer_views(bool on);
 bool texel_buffer_views();
+// How far those views go (2026-12-14), set once from what the device can do (metal_runtime_core_bindless.inl):
+//   texel_views_complete(): every texture-buffer format has a view and the runtime gives each texture buffer one, so a
+//     read is the fetch alone. Without it each read also carries the decode of 25 formats from the device address,
+//     which the driver inlines at every read: 10-15 ms of compile time per read on the phone's Turnip (a Palworld
+//     vertex shader with 48 reads took 0.8 s instead of 0.05 s), for a branch no run has ever taken.
+//   texel_buffer_writes(): writes, and reads of an access::read_write texture, go through storage texel buffers
+//     (binding kStorageTexelBufferBinding, the same slots): the hardware packs the format, and a byte or half-word
+//     element takes one store instead of two atomics. Off: device addresses, as before.
+// Cache variants of their own (_q512 = reads not complete, _q1024 = writes through addresses), also as marker
+// machlator_shader_quirks for an A/B.
+constexpr uint32_t kStorageTexelBufferBinding = 10;
+void set_texel_buffer_level(bool views_complete, bool storage_writes);
+bool texel_views_complete();
+bool texel_buffer_writes();
 // Read-only buffers through the texture cache (0.1.58, marker machlator_rbuf_views; needs texel_buffer_views()): every
 // MTLBuffer bound to a render stage gets an RGBA32_UINT uniform texel buffer view of its whole VkBuffer, in bindless
 // binding kRbufBinding at a slot of its own. The encoder passes a view word per [[buffer(n)]]: slot | (byte offset / 16)
@@ -422,6 +436,8 @@ bool translate_air_to_spirv(
 //      negative base, rint; constant-expression operators; popcount / reverse_bits of 8 / 16 / 64-bit values; negative
 //      32-bit GEP indices; threads_per_grid of dispatchThreads; threads outside the grid no longer write threadgroup
 //      memory; fragment [[primitive_id]]; [[point_size]]; 16-bit [[vertex_id]] / [[instance_id]].
+// Texture buffers through views only (2026-12-14, texel_views_complete): no bump, the translator id empties the modules
+//      and keeps the compiled pipelines of the shaders that did not change.
 // v67 (2026-12-13): a kernel's [[stage_in]] reads 8- and 16-bit attribute formats (normalized, integer, half): Unity's
 //      hull kernels fetch the mesh's own vertex streams.
 constexpr uint32_t kShaderCacheVersion = 67;

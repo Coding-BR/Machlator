@@ -344,6 +344,11 @@ controls: () -> ControlProfiles,
         tick()
     }
 
+    /** What the pages are built from changed while the game runs ([OverlayFacts]): the page on screen is built again. */
+    fun factsChanged() {
+        if (open) buildPage()
+    }
+
     private fun tick() {
         for (t in host.ticks.toList()) t()
     }

@@ -248,6 +248,9 @@ const ObjcClass* object_class(const void* obj);
 // executable it also records the image range (call sites in log lines are given as game vm addresses) and arms the
 // autorelease checkpoint above.
 void register_macho_objc_metadata(const loader::LoadedImage& img);
+// Called with the array literals (@[...] of constants) of every image registered from then on: the objects of its
+// __objc_arrayobj section, 24 bytes each {isa = NSConstantArray, count, objects}.
+void set_constant_array_hook(void (*fn)(void* first, size_t count));
 // Sends the +load of the classes and categories registered since the last call. Once the images' import stubs are
 // executable, before their static initializers.
 void run_pending_loads();

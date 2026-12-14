@@ -27,6 +27,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <string_view>
@@ -1746,7 +1747,46 @@ std::string info_plist_xml_string(const std::string& text, const char* key) {
 bool class_implements_itself(const objc::ObjcClass* cls, const char* sel) {
     return cls && cls->methods.find(std::string_view(sel)) != cls->methods.end();
 }
+// The files of a compiled nib: <path> itself, or a folder's keyedobjects*.nib.
+void add_nib_files(const std::string& path, std::vector<std::string>& files) {
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) return;
+    if (!S_ISDIR(st.st_mode)) {
+        files.push_back(path);
+        return;
+    }
+    for (const char* f : {"/keyedobjects.nib", "/keyedobjects-101300.nib", "/keyedobjects-110000.nib",
+                          "/objects.nib", "/designable.nib"}) {
+        if (stat((path + f).c_str(), &st) == 0) files.push_back(path + f);
+    }
+}
+// A resource of the app, looked for in Resources and the usual .lproj folders; "" when it is in none.
+std::string find_ui_resource(const std::string& name) {
+    struct stat st{};
+    for (const char* dir : {"/", "/Base.lproj/", "/English.lproj/", "/en.lproj/"}) {
+        std::string path = g_bundle_dir + "/Contents/Resources" + dir + name;
+        if (stat(path.c_str(), &st) == 0) return path;
+    }
+    return {};
+}
+std::vector<std::string> list_nibs(const std::string& dir) {
+    std::vector<std::string> out;
+    if (DIR* d = opendir(dir.c_str())) {
+        while (const dirent* e = readdir(d)) {
+            const std::string_view n = e->d_name;
+            if (n.size() > 4 && n.substr(n.size() - 4) == ".nib") out.emplace_back(n);
+        }
+        closedir(d);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
 }  // namespace
+// Makes and shows the first window of the main storyboard (frameworks_app_extra.inl).
+void show_initial_controller(const std::string& storyboard_dir);
+// A window is ordered to the front: one of a storyboard tells its content's controller so (there too).
+void window_shown(void* window);
+bool window_waits_to_show(const void* window);
 
 int ns_application_main(int argc, const char** argv) {
     (void)argv;  // the program arguments are already the runtime's (darwin_set_program_args, _NSGetArgv)
@@ -1759,6 +1799,7 @@ int ns_application_main(int argc, const char** argv) {
     }
     const std::string principal = info_plist_xml_string(plist, "NSPrincipalClass");
     const std::string nib = info_plist_xml_string(plist, "NSMainNibFile");
+    const std::string storyboard = info_plist_xml_string(plist, "NSMainStoryboardFile");
 
     objc::ObjcClass* app_cls = principal.empty() ? nullptr : objc::lookup_class(principal.c_str());
     if (!principal.empty() && !app_cls) {
@@ -1768,27 +1809,18 @@ int ns_application_main(int argc, const char** argv) {
     if (!app_cls) app_cls = g_cls_nsapp;
     static const objc::SEL s_shared = objc::register_selector("sharedApplication");
     void* app = objc::mlr_objc_msgSend(app_cls, s_shared);
-    MLR_LOGI(kTag, "NSApplicationMain: principal class %s, NSApp %p, main nib '%s'", app_cls->name ? app_cls->name : "?",
-             app, nib.c_str());
+    MLR_LOGI(kTag, "NSApplicationMain: principal class %s, NSApp %p, main nib '%s', main storyboard '%s'",
+             app_cls->name ? app_cls->name : "?", app, nib.c_str(), storyboard.c_str());
 
-    if (!nib.empty() && !g_app_delegate) {
+    // A storyboard is a folder of nibs: the application scene's (MainMenu.nib, with the delegate in it) and one or two
+    // per controller. The delegate is looked for in all of them, like in a nib.
+    const std::string storyboard_dir = storyboard.empty() ? std::string() : find_ui_resource(storyboard + ".storyboardc");
+    const bool plist_unread = principal.empty() && nib.empty() && storyboard.empty();
+    if (!g_app_delegate && (!nib.empty() || !storyboard.empty() || plist_unread)) {
         // <name>.nib is a file, or a folder with keyedobjects*.nib; looked for in Resources and the usual .lproj.
         std::vector<std::string> files;
-        for (const char* dir : {"/Resources/", "/Resources/Base.lproj/", "/Resources/English.lproj/",
-                                "/Resources/en.lproj/"}) {
-            const std::string path = contents + dir + nib + ".nib";
-            struct stat st{};
-            if (stat(path.c_str(), &st) != 0) continue;
-            if (S_ISDIR(st.st_mode)) {
-                for (const char* f : {"/keyedobjects.nib", "/keyedobjects-101300.nib", "/keyedobjects-110000.nib",
-                                      "/objects.nib", "/designable.nib"}) {
-                    if (stat((path + f).c_str(), &st) == 0) files.push_back(path + f);
-                }
-            } else {
-                files.push_back(path);
-            }
-            break;
-        }
+        if (!nib.empty()) add_nib_files(find_ui_resource(nib + ".nib"), files);
+        for (const std::string& n : list_nibs(storyboard_dir)) add_nib_files(storyboard_dir + "/" + n, files);
         std::vector<objc::ObjcClass*> candidates;
         std::unordered_set<std::string> seen;
         std::string classes_found;
@@ -1837,11 +1869,12 @@ int ns_application_main(int argc, const char** argv) {
             }
         }
         if (files.empty()) {
-            MLR_LOGW(kTag, "NSApplicationMain: main nib '%s' not found under %s/Resources: no delegate from it",
-                     nib.c_str(), contents.c_str());
+            MLR_LOGW(kTag, "NSApplicationMain: main nib '%s' / storyboard '%s' not found under %s/Resources: no delegate from it",
+                     nib.c_str(), storyboard.c_str(), contents.c_str());
         } else {
             MLR_LOGI(kTag, "NSApplicationMain: nib '%s' (%zu file(s), %s bytes) names game classes: %s; other classes: %s",
-                     nib.c_str(), files.size(), sizes.c_str(), classes_found.empty() ? "none" : classes_found.c_str(),
+                     nib.empty() ? storyboard.c_str() : nib.c_str(), files.size(), sizes.c_str(),
+                     classes_found.empty() ? "none" : classes_found.c_str(),
                      classes_other.empty() ? "none" : classes_other.c_str());
         }
         // Nothing usable from the nib (not found, not read, or no class of it is a delegate): the game's own classes
@@ -1872,6 +1905,7 @@ int ns_application_main(int argc, const char** argv) {
                      candidates.size());
         }
     }
+    if (!storyboard_dir.empty()) show_initial_controller(storyboard_dir);
     static const objc::SEL s_run = objc::register_selector("run");
     objc::mlr_objc_msgSend(app, s_run);
     MLR_LOGI(kTag, "NSApplicationMain: -run returned");
@@ -3462,6 +3496,7 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 
 #include "frameworks_core_extra.inl"
 #include "frameworks_net.inl"
+#include "frameworks_app_extra.inl"
 
 void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
@@ -3588,6 +3623,22 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsmutable_array, "addObject:", reinterpret_cast<objc::IMP>(&nsarr_addObject));
     objc::register_method(g_cls_nsmutable_array, "removeObject:", reinterpret_cast<objc::IMP>(&nsarr_removeObject));
     objc::register_method(g_cls_nsmutable_array, "removeAllObjects", reinterpret_cast<objc::IMP>(&nsarr_removeAll));
+    // @[...] of constants, laid out by the compiler in the image (-fobjc-constant-literals): {isa, count, objects}.
+    // Rewritten in place to what the array methods read of a CFArrayObj, {isa, first, last + 1}; such an array is never
+    // changed or freed, so nothing looks at what would follow (the next literal).
+    resolver.register_host_symbol("_OBJC_CLASS_$_NSConstantArray",
+                                  objc::register_class("NSConstantArray", g_cls_nsarray, sizeof(CFArrayObj)));
+    objc::set_constant_array_hook(+[](void* first, size_t count) {
+        struct Literal {
+            void* isa;
+            uint64_t words[2];
+        };
+        for (auto* a = static_cast<Literal*>(first); count > 0; ++a, --count) {
+            const uint64_t n = a->words[0], objects = a->words[1];
+            a->words[0] = objects;
+            a->words[1] = objects + n * sizeof(void*);
+        }
+    });
 
     g_cls_nsdict = objc::register_class("NSDictionary", nsobj, sizeof(CFDictObj));
     objc::register_class_method(g_cls_nsdict, "dictionary", reinterpret_cast<objc::IMP>(&nsdict_cls_dict));
@@ -3854,6 +3905,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         g_key_window_pending.store(w, std::memory_order_release);
         wake_main_run_loop();
         MLR_LOGI(kTag, "NSWindow makeKeyAndOrderFront: window=%p (becomes key on next run loop tick)", w);
+        window_shown(w);
     }));
     // NSWindowOcclusionStateVisible = 1 << 1.
     objc::register_method(g_cls_nswindow, "occlusionState", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> uint64_t {
@@ -3876,7 +3928,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         wake_main_run_loop();
         MLR_LOGI(kTag, "NSWindow makeKeyWindow: window=%p (becomes key on next run loop tick)", w);
     }));
-    objc::register_method(g_cls_nswindow, "orderFront:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_nswindow, "orderFront:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) { window_shown(w); }));
+    objc::register_method(g_cls_nswindow, "orderFrontRegardless", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) { window_shown(w); }));
     // A closed window is no longer key or main (a splash window closed and released must not stay the window of the
     // key events).
     objc::register_method(g_cls_nswindow, "close", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) {
@@ -3896,8 +3949,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
     objc::register_method(g_cls_nswindow, "setIsVisible:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, bool v) {
         if (!w) return;
-        std::lock_guard lock(AppKitState::mtx());
-        AppKitState::windows()[w].visible = v;
+        {
+            std::lock_guard lock(AppKitState::mtx());
+            AppKitState::windows()[w].visible = v;
+        }
+        if (v) window_shown(w);
     }));
     objc::register_method(g_cls_nswindow, "isVisible", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> bool {
         if (!w) return true;
@@ -6091,6 +6147,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_kCFAllocatorDefault", &g_cf_allocator_default);
     reg_cf("_kCFBooleanTrue", &g_cf_boolean_true_ptr);
     reg_cf("_kCFBooleanFalse", &g_cf_boolean_false_ptr);
+    // The objects themselves: what a constant @YES / @NO literal (-fobjc-constant-literals) is bound to.
+    reg_cf("___kCFBooleanTrue", g_cf_boolean_true_ptr);
+    reg_cf("___kCFBooleanFalse", g_cf_boolean_false_ptr);
     reg_cf("_CFAllocatorGetDefault", +[]() -> void* { return &g_cf_allocator_default; });
     reg_cf("_CFStringCreateWithCString", &cf_string_create_cstr);
     reg_cf("_CFStringCreateWithBytes", &cf_string_create_bytes);

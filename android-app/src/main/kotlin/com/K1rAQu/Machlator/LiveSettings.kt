@@ -13,13 +13,10 @@ import java.util.Properties
  * replace atomically (write + rename) when they change it.
  */
 class LiveSettings {
+    /** What runs the game's own MetalFX upscaler (its "MetalFX" resolution scaling): an id of [MtlfxUpscaler]. */
+    var mtlfxUpscaler = MtlfxUpscaler.FSR3
     /**
-     * Implementation of the game's own MetalFX upscaler (its "MetalFX" resolution scaling; 0.1.237): MTLFX_OURS (the
-     * port's TAAU + RCAS), MTLFX_SGSR2 (Snapdragon Game Super Resolution 2) or MTLFX_FSR3 (AMD FidelityFX FSR 3.1).
-     */
-    var mtlfxUpscaler = MTLFX_OURS
-    /**
-     * FSR 4 (MTLFX_FSR4) speed test: the network runs with random weights at strength 0 (the picture stays FSR 3.1's),
+     * FSR 4 (MtlfxUpscaler.FSR4) speed test: the network runs with random weights at strength 0 (the picture stays FSR 3.1's),
      * so its cost can be seen without an installed package.
      */
     var fsr4Benchmark = false
@@ -32,7 +29,7 @@ class LiveSettings {
     var debugMode = false
 
     /** The upscaler that actually runs: [mtlfxUpscaler], with FSR 4 as FSR 3.1 outside debug mode. */
-    fun upscalerInUse(): Int = upscalerInUse(mtlfxUpscaler, debugMode)
+    fun upscalerInUse(): Int = MtlfxUpscaler.inUse(mtlfxUpscaler, debugMode)
 
     /** The FSR 4 speed test as it applies: only in debug mode. */
     fun fsr4BenchmarkInUse(): Boolean = debugMode && fsr4Benchmark
@@ -52,11 +49,12 @@ class LiveSettings {
      */
     var lowLatency = false
     /**
-     * Do not wait for shader compiles: a compute shader seen for the first time compiles in the background and what it
-     * computes appears a moment late, instead of the frame standing still. On by default for Unreal Engine games
-     * (they make such shaders at the moment of use: Lies of P stalled for 16.5 s in 3.5 minutes), off for the others.
+     * Debug: the frame stands still until what it draws is compiled, as before 0.3.81, when render pipelines were not yet
+     * built in the background (gfx::metal::set_render_pipelines_no_wait). To compare, or to see whether something that
+     * stays missing comes from there. For the player it is never on (user, 2026-12-14).
      */
-    var asyncCompute = false
+    var waitForShaders = false
+    fun waitsForShaders(): Boolean = debugMode && waitForShaders
     /** Presents do not wait for the display's refresh (swapchain MAILBOX): lifts the FSR 3 frame generation cap (0.1.271). */
     var unlockRefresh = false
     /** On-screen controller: shown at all, seconds without a touch before it fades out (0 = never), opacity %. */
@@ -150,6 +148,11 @@ class LiveSettings {
      * at start) may heat the phone. COMPILE_FAST / COMPILE_BALANCED (default) / COMPILE_QUIET.
      */
     var compileMode = COMPILE_BALANCED
+    /**
+     * How much of what the game is known to need is compiled before it starts (gfx::metal::StartupBuild): START_LEAST,
+     * START_EFFECTS, START_REST_IN_GAME (default) or START_ALL.
+     */
+    var startupBuild = START_REST_IN_GAME
     /**
      * The shape of the screen the game gets (user, 2026-12-09): ASPECT_16_9 (the launcher's sizes), ASPECT_SCREEN (the
      * device's own, wider or narrower than 16:9: no bars), ASPECT_21_9, ASPECT_16_10, ASPECT_4_3. The height is the chosen render height; the
@@ -246,7 +249,7 @@ class LiveSettings {
         p.setProperty(K_ADPF, adpf.toString())
         p.setProperty(K_LOW_LATENCY, lowLatency.toString())
         p.setProperty(K_UNLOCK_REFRESH, unlockRefresh.toString())
-        p.setProperty(K_ASYNC_COMPUTE, asyncCompute.toString())
+        p.setProperty(K_WAIT_FOR_SHADERS, waitForShaders.toString())
         p.setProperty(K_PAD_ENABLED, padEnabled.toString())
         p.setProperty(K_PAD_AUTOHIDE, padAutoHideSec.toString())
         p.setProperty(K_PAD_OPACITY, padOpacity.toString())
@@ -281,6 +284,7 @@ class LiveSettings {
         p.setProperty(K_THERMAL_GUARD, thermalGuard.toString())
         p.setProperty(K_HDR_OUTPUT, hdrOutput.toString())
         p.setProperty(K_COMPILE_MODE, compileMode.toString())
+        p.setProperty(K_STARTUP_BUILD, startupBuild.toString())
         p.setProperty(K_WIDESCREEN, widescreen.toString())
         p.setProperty(K_ASPECT, aspectMode.toString())
         for ((id, label) in gfxLevels) p.setProperty(K_GFX_PREFIX + id, label)
@@ -338,26 +342,14 @@ class LiveSettings {
         val FG_ENGINE_LABELS get() = listOf("LSFG", "FSR 3.1")
 
         /**
-         * The engine that really runs: FSR 3.1 needs the game's MetalFX upscaler (its motion vectors), so a game whose
-         * files have none ([mfx] false = MetalFxProbe found no scaler) gets LSFG; null = not searched yet, the choice stands.
+         * The engine that really runs: FSR 3.1 needs the motion vectors of the game's MetalFX upscaler, so a game that has
+         * never run it ([mfxRan] = MetalFxProbe.hasRun) gets LSFG; the choice stands and counts from its first pass.
          */
-        fun effectiveFgEngine(chosen: Int, mfx: MetalFxProbe.Support?): Int =
-            if (mfx != null && !mfx.upscaler) FG_ENGINE_LSFG else chosen
+        fun effectiveFgEngine(chosen: Int, mfxRan: Boolean): Int = if (mfxRan) chosen else FG_ENGINE_LSFG
         const val ADPF_OFF = 0
         const val ADPF_ON = 1
         const val ADPF_EFFICIENT = 2
         val ADPF_LABELS get() = listOf(tr("Off", "Выкл", "Вимк"), tr("On", "Вкл", "Увімк"), tr("Eco", "Эконом", "Економ"))
-        const val MTLFX_OURS = 0
-        const val MTLFX_SGSR2 = 1
-        const val MTLFX_FSR3 = 2
-        /** FSR 3.1 followed by the port's INT8 network (runtime/graphics/nn); needs a package or the speed test. */
-        const val MTLFX_FSR4 = 3
-        val MTLFX_LABELS get() = listOf(tr("Ours", "Наш", "Наш"), "SGSR 2", "FSR 3.1", "FSR 4")
-        /** The choices outside debug mode (FSR 4 is in the Debug tab). */
-        val MTLFX_PLAIN_LABELS get() = MTLFX_LABELS.take(MTLFX_FSR4)
-        /** FSR 4 is Debug-only: outside debug mode a saved FSR 4 runs as FSR 3.1. */
-        fun upscalerInUse(saved: Int, debugMode: Boolean): Int =
-            if (saved == MTLFX_FSR4 && !debugMode) MTLFX_FSR3 else saved
         /** The hint of an FSR 4 that cannot be chosen (no package, speed test off). */
         val FSR4_NEEDS_PACKAGE get() = tr("Install the FSR 4 package (Debug tab, FSR 4) or turn on its speed test",
             "Установите пакет FSR 4 (вкладка «Отладка», FSR 4) или включите его тест скорости",
@@ -393,7 +385,7 @@ class LiveSettings {
         private const val K_ADPF = "adpf"
         private const val K_LOW_LATENCY = "low_latency"
         private const val K_UNLOCK_REFRESH = "unlock_refresh"
-        private const val K_ASYNC_COMPUTE = "async_compute"
+        private const val K_WAIT_FOR_SHADERS = "wait_for_shaders"
         private const val K_PAD_ENABLED = "pad_enabled"
         private const val K_PAD_AUTOHIDE = "pad_autohide_sec"
         private const val K_PAD_OPACITY = "pad_opacity"
@@ -444,6 +436,39 @@ class LiveSettings {
         const val COMPILE_FAST = 0
         const val COMPILE_BALANCED = 1
         const val COMPILE_QUIET = 2
+        private const val K_STARTUP_BUILD = "startup_build"
+        const val START_LEAST = 0         // what it would stand still for; the rest when the game asks for it
+        const val START_EFFECTS = 1       // that and Unreal Engine's particle effects
+        const val START_REST_IN_GAME = 2  // those two, then the rest while the game runs, on the slowest cores
+        const val START_ALL = 3           // everything before the game
+        val START_LABELS get() = listOf(tr("Minimum", "Минимум", "Мінімум"), tr("Effects", "Эффекты", "Ефекти"),
+            tr("Background", "В фоне", "У фоні"), tr("All", "Всё", "Усе"))
+        fun startupBuildText(choice: Int): String = when (choice) {
+            START_LEAST -> tr("Before the game: only what it would stand still for. The rest is compiled when the game needs it: " +
+                "the fastest start, but some things appear a moment later, and an effect can stop the game when it first plays.",
+                "До игры — только то, ради чего она бы остановилась. Остальное собирается, когда понадобится: самый быстрый " +
+                    "запуск, но часть объектов появляется чуть позже, а новый эффект может остановить игру.",
+                "До гри — лише те, заради чого вона б зупинилася. Решта збирається, коли знадобиться: найшвидший запуск, " +
+                    "але частина об'єктів з'являється трохи пізніше, а новий ефект може зупинити гру.")
+            START_EFFECTS -> tr("The same and fire, smoke and sparks of Unreal Engine games: they do not stop the game when they first " +
+                "appear. The rest is compiled when the game needs it.",
+                "То же и огонь, дым, искры игр на Unreal Engine: они не остановят игру при первом появлении. Остальное " +
+                    "собирается, когда понадобится.",
+                "Те саме й вогонь, дим, іскри ігор на Unreal Engine: вони не зупинять гру під час першої появи. Решта " +
+                    "збирається, коли знадобиться.")
+            START_REST_IN_GAME -> tr("Recommended. The same as Effects; everything else the game has shown before is compiled while you " +
+                "play, on the slow cores, after what the game asks for itself.",
+                "Рекомендуется. То же, что «Эффекты», а всё остальное, что игра уже показывала, собирается во время игры на слабых " +
+                    "ядрах, после того, что она просит сама.",
+                "Рекомендовано. Те саме, що «Ефекти», а все інше, що гра вже показувала, збирається під час гри на слабких " +
+                    "ядрах, після того, що вона просить сама.")
+            else -> tr("Everything the game has shown before is compiled before it starts. The longest start after an update or a " +
+                "change of driver; nothing is left for the game. It can be skipped on the start screen.",
+                "Всё, что игра уже показывала, собирается до её запуска. Самый долгий запуск после обновления или смены " +
+                    "драйвера, зато во время игры ничего не остаётся. На экране запуска это можно пропустить.",
+                "Усе, що гра вже показувала, збирається до її запуску. Найдовший запуск після оновлення чи зміни драйвера, " +
+                    "зате під час гри нічого не залишається. На екрані запуску це можна пропустити.")
+        }
         val COMPILE_LABELS get() = listOf(tr("Fast", "Быстро", "Швидко"), tr("Balanced", "Сбалансированно", "Збалансовано"), tr("Quiet", "Тихо", "Тихо"))
         private const val K_GFX_PREFIX = "gfx."
         private const val K_POPULATION = "gfx_population"
@@ -517,7 +542,7 @@ class LiveSettings {
             fun int(key: String, fallback: Int): Int = p.getProperty(key)?.trim()?.toIntOrNull() ?: fallback
             fun bool(key: String, fallback: Boolean): Boolean =
                 p.getProperty(key)?.trim()?.let { it == "true" } ?: fallback
-            s.mtlfxUpscaler = int(K_MTLFX_UPSCALER, MTLFX_OURS).let { if (it in MTLFX_SGSR2..MTLFX_FSR4) it else MTLFX_OURS }
+            s.mtlfxUpscaler = MtlfxUpscaler.stored(int(K_MTLFX_UPSCALER, 0))
             s.fsr4Benchmark = bool(K_FSR4_BENCHMARK, false)
             // Up to 0.1.235 the value was "true" / "false" (on = what is KEEP AWAKE now).
             s.gpuTurbo = when (val v = p.getProperty(K_GPU_TURBO)?.trim()) {
@@ -529,7 +554,7 @@ class LiveSettings {
             s.adpf = int(K_ADPF, ADPF_ON).coerceIn(ADPF_OFF, ADPF_EFFICIENT)
             s.lowLatency = bool(K_LOW_LATENCY, false)
             s.unlockRefresh = bool(K_UNLOCK_REFRESH, false)
-            s.asyncCompute = bool(K_ASYNC_COMPUTE, GameLibrary.current?.engine?.startsWith("UE") == true)
+            s.waitForShaders = bool(K_WAIT_FOR_SHADERS, false)
             s.padEnabled = bool(K_PAD_ENABLED, true)
             s.padAutoHideSec = int(K_PAD_AUTOHIDE, 5).let { if (it in AUTO_HIDE_SECONDS) it else 5 }
             s.padOpacity = int(K_PAD_OPACITY, 80).coerceIn(20, 100)
@@ -575,6 +600,9 @@ class LiveSettings {
             s.thermalGuard = bool(K_THERMAL_GUARD, true)
             s.hdrOutput = bool(K_HDR_OUTPUT, false)
             s.compileMode = int(K_COMPILE_MODE, COMPILE_BALANCED).coerceIn(COMPILE_FAST, COMPILE_QUIET)
+            // Up to 0.3.86 a switch in the launcher's preferences: compile before the start, or not.
+            s.startupBuild = int(K_STARTUP_BUILD, if (LogStorage.gamePrefs(ctx).getBoolean(LogStorage.KEY_PSO_WARMUP, true))
+                START_REST_IN_GAME else START_LEAST).coerceIn(START_LEAST, START_ALL)
             // (0.1.102 / 0.1.103 kept this switch in the launcher's preferences.)
             s.widescreen = bool(K_WIDESCREEN, old.getBoolean(LogStorage.KEY_WIDESCREEN, false))
             // The ratio (0.2.45); a file from before it has only the widescreen switch, read just above.

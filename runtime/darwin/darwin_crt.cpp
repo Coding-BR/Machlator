@@ -395,6 +395,12 @@ DarwinRuneLocale init_rune_locale() {
 
 DarwinRuneLocale g_default_rune_locale = init_rune_locale();
 
+}  // namespace
+
+const uint32_t* darwin_rune_types() { return g_default_rune_locale.runetype; }
+
+namespace {
+
 // The game's own log files (macOS keeps them in ~/Library/Logs; Unity's Player.log is one) live in the app's private
 // data on the phone, where the user cannot read them. Lines written to a file opened for writing there are copied
 // into this log (tag MLR_GLOG, the file's name first) - up to kGameLogMaxLines lines in a run. Disco Elysium's
@@ -627,6 +633,14 @@ int mlr_vswprintf_stk(wchar_t* dst, size_t n, const wchar_t* raw_fmt, void* stk)
     va_list ap = make_stack_va(stk);
     return std::vswprintf(dst, n, fmt, ap);
 }
+int mlr_vwprintf_stk(const wchar_t* raw_fmt, void* stk) {
+    const DarwinFormat<wchar_t> fmt(raw_fmt);
+    va_list ap = make_stack_va(stk);
+    wchar_t buf[1024] = {};
+    const int r = std::vswprintf(buf, sizeof(buf) / sizeof(buf[0]), fmt ? fmt : L"", ap);
+    MLR_LOGI("MLR_STDIO", "wprintf: %ls", buf);
+    return r;
+}
 int mlr_vsprintf_chk_stk(char* dst, int /*flag*/, size_t dstlen, const char* raw_fmt, void* stk) {
     const DarwinFormat<char> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
@@ -677,6 +691,7 @@ void mlr_darwin_syslog(int, const char*, ...);
 int mlr_darwin_sprintf_chk(char*, int, size_t, const char*, ...);
 int mlr_darwin_snprintf_chk(char*, size_t, int, size_t, const char*, ...);
 int mlr_darwin_swprintf(wchar_t*, size_t, const wchar_t*, ...);
+int mlr_darwin_wprintf(const wchar_t*, ...);
 int mlr_darwin_asprintf(char**, const char*, ...);
 int mlr_darwin_open(const char*, int, ...);
 int mlr_darwin_fcntl(int, int, ...);
@@ -689,6 +704,10 @@ __asm__(
     "mlr_darwin_printf:\n"
     "  mov x1, sp\n"
     "  b mlr_vprintf_stk\n"
+    ".global mlr_darwin_wprintf\n"
+    "mlr_darwin_wprintf:\n"
+    "  mov x1, sp\n"
+    "  b mlr_vwprintf_stk\n"
     ".global mlr_darwin_fprintf\n"
     "mlr_darwin_fprintf:\n"
     "  mov x2, sp\n"
@@ -1725,6 +1744,8 @@ void register_darwin_symbols(
 #if defined(__aarch64__)
     reg("_printf", &mlr_darwin_printf);
     reg("_vprintf", &mlr_vprintf_stk);
+    reg("_wprintf", &mlr_darwin_wprintf);
+    reg("_vwprintf", &mlr_vwprintf_stk);
     reg("_fprintf", &mlr_darwin_fprintf);
     reg("_vfprintf", &mlr_vfprintf_stk);
     reg("_sprintf", &mlr_darwin_sprintf);
@@ -1798,6 +1819,10 @@ void register_darwin_symbols(
     reg("_strtold", errno_synced<&std::strtod, Fails::kErrnoSet>);
     reg("_strtold_l", errno_synced<&strtod_l, Fails::kErrnoSet>);
     reg("_wcstold", errno_synced<&std::wcstod, Fails::kErrnoSet>);
+    reg("_wcstof", errno_synced<&std::wcstof, Fails::kErrnoSet>);
+    reg("_wcstoul", errno_synced<&std::wcstoul, Fails::kErrnoSet>);
+    reg("_wcstoll", errno_synced<&std::wcstoll, Fails::kErrnoSet>);
+    reg("_wcstoull", errno_synced<&std::wcstoull, Fails::kErrnoSet>);
     reg("_strtof", errno_synced<&std::strtof, Fails::kErrnoSet>);
     reg("_strtol", errno_synced<&std::strtol, Fails::kErrnoSet>);
     reg("_strtoll", errno_synced<&std::strtoll, Fails::kErrnoSet>);
@@ -1835,6 +1860,9 @@ void register_darwin_symbols(
     reg("_putenv", +[](char* s) -> int { return ::putenv(s) == 0 ? 0 : -1; });
     reg("_wcslen", &std::wcslen);
     reg("_wcstombs", &std::wcstombs);
+    // The locale argument is left out: multibyte text is UTF-8 in every locale here, as in a Mac's UTF-8 ones.
+    reg("_wcstombs_l", +[](char* d, const wchar_t* s, size_t n, void*) -> size_t { return std::wcstombs(d, s, n); });
+    reg("_mbstowcs_l", +[](wchar_t* d, const char* s, size_t n, void*) -> size_t { return std::mbstowcs(d, s, n); });
     reg("_wmemset", &std::wmemset);
     reg("_ldiv", +[](long a, long b) -> std::ldiv_t { return std::ldiv(a, b); });
     reg("_fnmatch", &fnmatch);
@@ -1928,6 +1956,7 @@ void register_darwin_symbols(
     reg("_mktime", errno_synced<&std::mktime, Fails::kMinusOne>);
     reg("_timegm", errno_synced<&timegm, Fails::kMinusOne>);
     reg("_strftime", &std::strftime);
+    reg("_wcsftime", &std::wcsftime);  // struct tm is the same on both systems
     reg("_tzset", &tzset);
     reg("_tzname", tzname);
     reg("_timezone", &timezone);
@@ -1964,6 +1993,12 @@ void register_darwin_symbols(
     reg("_pow", static_cast<double (*)(double, double)>(&std::pow));
     reg("_powf", &std::powf);
     reg("_expm1", static_cast<double (*)(double)>(&std::expm1));
+    reg("_expm1f", &::expm1f);
+    reg("_log1pf", &::log1pf);
+    reg("_erf", static_cast<double (*)(double)>(&::erf));
+    reg("_erfc", static_cast<double (*)(double)>(&::erfc));
+    reg("_erff", &::erff);
+    reg("_erfcf", &::erfcf);
     reg("_hypotf", +[](float a, float b) -> float { return std::hypot(a, b); });
     reg("_tanhf", +[](float a) -> float { return std::tanh(a); });
     reg("_logbf", +[](float a) -> float { return std::logb(a); });
@@ -2075,6 +2110,8 @@ void register_darwin_symbols(
     reg("_wctomb", &std::wctomb);
     reg("_mbtowc", &std::mbtowc);
     reg("_mbstowcs", &std::mbstowcs);
+    reg("_wcrtomb", errno_synced<&std::wcrtomb, Fails::kMinusOne>);
+    reg("_mbrtowc", errno_synced<&std::mbrtowc, Fails::kErrnoSet>);
     reg("_mbsrtowcs", +[](wchar_t* d, const char** s, size_t n, mbstate_t* ps) -> size_t { return std::mbsrtowcs(d, s, n, ps); });
     reg("_wcsrtombs", +[](char* d, const wchar_t** s, size_t n, mbstate_t* ps) -> size_t { return std::wcsrtombs(d, s, n, ps); });
     // Control (0.1.60 log 155322): called at start, each was a logging stub answering 0 without writing its result.

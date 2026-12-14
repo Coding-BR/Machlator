@@ -1818,7 +1818,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         sub->active_sig = root->active_sig;
         sub->active_fb = root->active_fb;
         sub->fetch_set = root->fetch_set;
-        sub->pass_recurring = root->pass_recurring;
+        sub->pass_redrawn = root->pass_redrawn;
+        sub->draws_wait = root->draws_wait;
+        sub->pass_w = root->pass_w;
+        sub->pass_h = root->pass_h;
+        note_pass_thread();
         sub->cur_vp = root->cur_vp;
         sub->cur_sc = root->cur_sc;
         // Shared recording mode on pe->cmd_buf: pool list has g_cmd_pool_mtx, g_cmd_handles has g_cmd_book_mtx,
@@ -1889,6 +1893,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             std::vector<VkCommandBuffer> secs;
             secs.reserve(subs->size());
             for (MlrMTLRenderCommandEncoder* sub : *subs) {
+                record_postponed(sub);  // nothing left unless the game did not end it
                 if (root) {
                     root->prof_draws += sub->prof_draws;
                     root->prof_verts += sub->prof_verts;
@@ -3398,32 +3403,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }));
     objc::register_method(g_cls_render_enc, "drawPrimitives:indirectBuffer:indirectBufferOffset:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, MlrMTLBuffer* ibuf, uint64_t ioff) {
-            if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
-                !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE) return;
-            VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : draw_fallback_pipeline(enc, enc->active_pso);
-            if (pipe == VK_NULL_HANDLE) return;
-            bool ready = ensure_bindless_infra();
-            PushConstantsData pc{};
-            if (ready) {
-                resolve_draw_push_constants(enc, pc);
-            }
-            if (probe_log_draw(enc, "drawIndirect")) return;  // machlator_skip_passes
-            if (g_draw_bounds_check.load(std::memory_order_relaxed)) {
-                draw_bounds_check(enc, prim, 0, UINT64_MAX, UINT64_MAX, 0, nullptr, 0, false, 0, ibuf, ioff);
-            }
-            RecGuard rg(enc->rec);
-            if (ready) {
-                bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
-            }
-            PrimitiveClassScope prim_class(enc, prim, enc->active_pso && !enc->active_pso->rasterization_enabled);
-        if (!prim_class.ok) return;
-            apply_raster_state_locked(enc);
-            bind_vertex_buffers_locked(enc);
-            if (enc->dp_pass) frame_probe::dp_draw_begin(enc, "drawIndirect", 0);
-            vkCmdDrawIndirect(enc->rec->cmd, ibuf->vk_buf.buffer, ioff, 1, 16);
-            frame_probe::dp_draw_end(enc);
-            draw_breadcrumb_locked(enc, "drawIndirect", 0, 0, 0, 0, nullptr, 0, 0, ibuf->vk_buf.device_address + ioff);
-            ++enc->prof_draws;
+            enc_draw_indirect(enc, prim, ibuf, ioff);
         }));
     objc::register_method(g_cls_render_enc, "setVisibilityResultMode:offset:", reinterpret_cast<objc::IMP>(&enc_set_visibility_result_mode));
     // Deferred store actions (UE4 FMetalRenderPass and Unity set MTLStoreActionUnknown, then the real one at pass
@@ -3448,51 +3428,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }));
     objc::register_method(g_cls_render_enc, "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, uint64_t itype, MlrMTLBuffer* ibuf, uint64_t ioff, MlrMTLBuffer* indbuf, uint64_t indoff) {
-            if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
-                !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE ||
-                !indbuf || indbuf->vk_buf.buffer == VK_NULL_HANDLE) return;
-            VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : draw_fallback_pipeline(enc, enc->active_pso);
-            if (pipe == VK_NULL_HANDLE) return;
-            bool ready = ensure_bindless_infra();
-            PushConstantsData pc{};
-            if (ready) {
-                resolve_draw_push_constants(enc, pc);
-            }
-            VkIndexType vk_it = (itype == 0) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-            if (probe_log_draw(enc, "drawIndexedIndirect")) return;  // machlator_skip_passes
-            if (g_draw_bounds_check.load(std::memory_order_relaxed)) {
-                draw_bounds_check(enc, prim, 0, UINT64_MAX, UINT64_MAX, 0, ibuf, ioff, vk_it == VK_INDEX_TYPE_UINT16, 0,
-                                  indbuf, indoff);
-            }
-            RecGuard rg(enc->rec);
-            if (ready) {
-                bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
-            }
-            PrimitiveClassScope prim_class(enc, prim, enc->active_pso && !enc->active_pso->rasterization_enabled);
-        if (!prim_class.ok) return;
-            apply_raster_state_locked(enc);
-            bind_index_buffer_locked(enc, ibuf->vk_buf.buffer, ioff, vk_it);
-            bind_vertex_buffers_locked(enc);
-            if (enc->dp_pass) {
-                // The arguments as the CPU sees them while recording (what the GPU wrote there last, usually the
-                // previous frame's): "args n x i @first+vtx inst" in the PIXELS line, "args ?" when not mappable.
-                char label[96] = "drawIndexedIndirect args ?";
-                void* base = indbuf->vk_buf.mapped ? indbuf->vk_buf.mapped
-                             : indbuf->vk_buf.host_mappable ? g_vk->map_lazily(indbuf->vk_buf) : nullptr;
-                if (base && indoff + 20 <= indbuf->vk_buf.size) {
-                    uint32_t a[5];
-                    std::memcpy(a, static_cast<const uint8_t*>(base) + indoff, sizeof(a));
-                    std::snprintf(label, sizeof(label), "drawIndexedIndirect args %ux%u @%u%+d i%u", a[0], a[1], a[2],
-                                  static_cast<int32_t>(a[3]), a[4]);
-                }
-                frame_probe::dp_draw_begin(enc, label, 0);
-            }
-            vkCmdDrawIndexedIndirect(enc->rec->cmd, indbuf->vk_buf.buffer, indoff, 1, 20);
-            frame_probe::dp_draw_end(enc);
-            // Count 0: the counts are in the indirect arguments, which the DEVICE_LOST dump reads from their buffer.
-            draw_breadcrumb_locked(enc, "drawIndexedIndirect", 0, 0, 0, 0, ibuf, ioff,
-                                   vk_it == VK_INDEX_TYPE_UINT16 ? 2u : 4u, indbuf->vk_buf.device_address + indoff);
-            ++enc->prof_draws;
+            enc_draw_indexed_indirect(enc, prim, itype, ibuf, ioff, indbuf, indoff);
         }));
     // Tessellation (metal_tess.hpp). The factor buffer goes into the vertex stage's StageArgs grid words, which the
     // generated control stage reads; patchStart too, per draw.
@@ -3741,6 +3677,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                      l && l->wants_edr ? 1 : 0);
         }
         if (!l) return;
+        l->colorspace = cs;
         l->transfer = t;
         update_layer_hdr(l);
     }));
@@ -4265,6 +4202,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             reg_mtl((std::string("_OBJC_CLASS_$_") + name).c_str(), c);
         }
     }
+
+    devextra::register_classes(resolver, nsobj);
 
     // Autorelease is honoured for the Metal classes: their host code holds what it stores (functions, drawables,
     // events, encoders) and releases resources through the deferred queue, so an autoreleased instance can die

@@ -1,5 +1,9 @@
 package com.K1rAQu.Machlator
 
+import org.tukaani.xz.BasicArrayCache
+import org.tukaani.xz.MemoryLimitException
+import org.tukaani.xz.SingleXZInputStream
+import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -9,18 +13,20 @@ import java.util.zip.Inflater
 
 /**
  * Reading a macOS disk image (.dmg) without mounting it: Android cannot mount one without root, so the launcher reads
- * the image itself and copies the game's .app out of it. No Android classes here: tests/test_dmg runs this file on the PC.
+ * the image itself and copies the game's .app out of it. No Android classes here: tests/test_dmg runs this file on the PC
+ * (LZMA chunks are unpacked by XZ for Java, which the launcher carries for Steam's downloads: tools/steam_libs.py).
  *
  * Two layers, both written from Apple's published formats and checked against a real image (Stray 1.5: UDIF version
  * 4, zlib and raw chunks, one HFS+ volume of 8 GiB):
  *  - [DmgImage]: the UDIF container. A 512-byte "koly" trailer at the end of the file points at an XML property list;
  *    its resource-fork/blkx entries are the partitions, each a table ("mish") of chunks: a run of 512-byte sectors of
- *    the partition and where its bytes are in the file (stored raw, zlib-compressed, or not stored: zeros).
+ *    the partition and where its bytes are in the file (stored raw, packed with zlib, LZFSE or LZMA, or not stored:
+ *    zeros).
  *  - [HfsVolume]: the HFS+ file system inside the largest partition: the volume header, the catalog B-tree (every
  *    folder and file with its data fork's extents) and the extents-overflow B-tree (files in more than 8 pieces).
  *
- * Not read yet, and said so by name instead of producing wrong files: encrypted images, chunks compressed with ADC,
- * bzip2, LZFSE or LZMA, APFS volumes, files stored with HFS+ compression (decmpfs).
+ * Not read yet, and said so by name instead of producing wrong files: encrypted images, chunks compressed with ADC or
+ * bzip2.
  */
 class DmgFormatException(message: String) : IOException(message)
 
@@ -33,6 +39,8 @@ class ChunkReader(private val raf: RandomAccessFile, chunks: List<DmgImage.Chunk
     // One decompressed chunk is kept: reads of a file run through a chunk in order.
     private var cachedChunk: DmgImage.Chunk? = null
     private var cachedData = ByteArray(0)
+    // The LZMA decoder's dictionary (megabytes) goes from one chunk to the next instead of being made anew for each.
+    private val xzArrays = BasicArrayCache()
 
     private fun chunkBytes(c: DmgImage.Chunk): ByteArray {
         if (cachedChunk === c) return cachedData
@@ -42,6 +50,12 @@ class ChunkReader(private val raf: RandomAccessFile, chunks: List<DmgImage.Chunk
         raf.seek(c.offset)
         raf.readFully(comp)
         val out = ByteArray(outLen.toInt())
+        if (c.type == DmgImage.CHUNK_LZMA) {
+            unpackXz(comp, out)
+            cachedChunk = c
+            cachedData = out
+            return out
+        }
         if (c.type == DmgImage.CHUNK_LZFSE) {
             val n = try {
                 Lzfse.decode(comp, 0, comp.size, out)
@@ -71,6 +85,34 @@ class ChunkReader(private val raf: RandomAccessFile, chunks: List<DmgImage.Chunk
         cachedChunk = c
         cachedData = out
         return out
+    }
+
+    /**
+     * An LZMA chunk is an .xz stream (hdiutil's format ULMO; 7-Zip's reader of these images takes it as that too). It is
+     * read to its end, where its own checksums are compared.
+     */
+    private fun unpackXz(comp: ByteArray, out: ByteArray) {
+        val src = ByteArrayInputStream(comp)
+        var n = 0
+        try {
+            while (n < out.size && src.available() > 0) {
+                SingleXZInputStream(src, XZ_MEMORY_KIB, true, xzArrays).use { xz ->
+                    while (n < out.size) {
+                        val k = xz.read(out, n, out.size - n)
+                        if (k < 0) break
+                        n += k
+                    }
+                    if (n == out.size && xz.read() >= 0) throw DmgFormatException("an LZMA chunk holds more than ${out.size} bytes: the image is damaged")
+                }
+            }
+        } catch (e: DmgFormatException) {
+            throw e
+        } catch (e: MemoryLimitException) {
+            throw DmgFormatException("an LZMA chunk needs ${e.memoryNeeded / 1024} MiB of memory to unpack: too much")
+        } catch (e: IOException) {  // the bytes are in memory: only their contents can be at fault
+            throw DmgFormatException("an LZMA chunk is damaged: ${e.message ?: e.javaClass.simpleName}")
+        }
+        if (n != out.size) throw DmgFormatException("an LZMA chunk unpacked to $n bytes instead of ${out.size}: the image is damaged")
     }
 
     /** The chunk that holds byte [pos] of the partition (binary search over the sorted table). */
@@ -113,9 +155,8 @@ class ChunkReader(private val raf: RandomAccessFile, chunks: List<DmgImage.Chunk
                     raf.readFully(buf, o, n)
                 }
                 DmgImage.CHUNK_ZERO, DmgImage.CHUNK_IGNORE -> java.util.Arrays.fill(buf, o, o + n, 0)
-                DmgImage.CHUNK_ZLIB, DmgImage.CHUNK_LZFSE -> System.arraycopy(chunkBytes(c), inChunk.toInt(), buf, o, n)
-                else -> throw DmgFormatException("the image is packed with ${DmgImage.chunkTypeName(c.type)}: not supported yet " +
-                    "(zlib, LZFSE and unpacked images are)")
+                DmgImage.CHUNK_ZLIB, DmgImage.CHUNK_LZFSE, DmgImage.CHUNK_LZMA -> System.arraycopy(chunkBytes(c), inChunk.toInt(), buf, o, n)
+                else -> throw DmgImage.unsupportedPacking(c.type)
             }
             p += n; o += n; left -= n
         }
@@ -123,6 +164,8 @@ class ChunkReader(private val raf: RandomAccessFile, chunks: List<DmgImage.Chunk
 
     private companion object {
         const val MAX_COMPRESSED_CHUNK = 256L * 1024 * 1024
+        /** The LZMA decoder's memory, in KiB: enough for the largest dictionary of the xz tool's levels (64 MiB). */
+        const val XZ_MEMORY_KIB = 96 * 1024
     }
 }
 
@@ -248,9 +291,14 @@ class DmgImage(val file: File) : Closeable {
         const val CHUNK_IGNORE = 2
         const val CHUNK_ZLIB = 0x80000005.toInt()
         const val CHUNK_LZFSE = 0x80000007.toInt()
+        const val CHUNK_LZMA = 0x80000008.toInt()
 
         /** Chunk types whose bytes are in the image file (the others are zeros and take no room there). */
-        fun isStored(type: Int): Boolean = type == CHUNK_RAW || type == CHUNK_ZLIB || type == CHUNK_LZFSE
+        fun isStored(type: Int): Boolean = type == CHUNK_RAW || type == CHUNK_ZLIB || type == CHUNK_LZFSE || type == CHUNK_LZMA
+        /** Every chunk type this reader knows what to do with. */
+        fun isSupported(type: Int): Boolean = isStored(type) || type == CHUNK_ZERO || type == CHUNK_IGNORE
+        fun unsupportedPacking(type: Int) = DmgFormatException("the image is packed with ${chunkTypeName(type)}: not supported yet " +
+            "(zlib, LZFSE, LZMA and unpacked images are)")
         const val CHUNK_COMMENT = 0x7FFFFFFE
         const val CHUNK_END = 0xFFFFFFFF.toInt()
 
@@ -261,8 +309,8 @@ class DmgImage(val file: File) : Closeable {
             0x80000004.toInt() -> "ADC"
             CHUNK_ZLIB -> "zlib"
             0x80000006.toInt() -> "bzip2"
-            0x80000007.toInt() -> "LZFSE"
-            0x80000008.toInt() -> "LZMA"
+            CHUNK_LZFSE -> "LZFSE"
+            CHUNK_LZMA -> "LZMA"
             else -> "chunk type 0x" + Integer.toHexString(type)
         }
 

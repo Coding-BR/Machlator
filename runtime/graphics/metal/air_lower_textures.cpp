@@ -64,6 +64,13 @@ bool AirLowering::is_rw_tex_read_3d(const AirInst& ins, const std::string& n) {
            rw_tex_vals.count(ins.args[0]) != 0;
 }
 
+// air.read_texture_buffer_1d(tex, coord, access): 1 = access::read, 3 = access::read_write.
+bool AirLowering::is_rw_texbuf_read(const AirInst& ins) {
+    if (ins.args.empty()) return false;
+    if (tb_written.count(ins.args[0]) != 0) return true;
+    return ins.args.size() > 2 ? !is_const_u32(ins.args[2], 1 /* access::read */) : !tb_written.empty();
+}
+
 AirLowering::Tex2DView AirLowering::tex2d_view_for(const std::string& callee) {
     if (var_tex_u && callee.find(".u.") != std::string::npos) {
         return {t_img2d_arr_u, var_tex_u, spv.type_vector(t_u32, 4), true};
@@ -1378,6 +1385,11 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
         spv.emit_op(opc, {ty, r, a, b});
         return r;
     };
+    const uint32_t tk = cname.find(".u.") != std::string::npos ? 1u : cname.find(".s.") != std::string::npos ? 2u : 0u;
+    // A shader that writes no texture buffer may read a read_write one like the others (no storage table then).
+    const bool via_storage =
+        is_write || (is_read && is_rw_texbuf_read(inst) && (var_sbuf[tk] != 0 || !tb_written.empty()));
+    const bool through_view = !is_atomic && texel_views_complete() && (via_storage ? var_sbuf[tk] : var_tbuf[tk]) != 0;
     // Table entry.
     uint32_t slot = spv.alloc_id();
     emit_slot64(slot, get_val(inst.args[0]), kTexGpuIdBase);
@@ -1387,7 +1399,10 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
     spv.emit_op(61 /* OpLoad */, {t_u64, tbl, pcp});
     uint32_t ent = op2(128 /* OpIAdd */, t_u64, tbl, op2(132 /* OpIMul */, t_u64, slot, spv.const_u64(16)));
     uint32_t base = 0, elems = 0, meta = 0;
-    if (translator_ab() & kTranslatorAbLegacyTexBufEntry) {
+    if (through_view) {
+        // Only the element count: the view has the address and the format.
+        elems = emit_stage_args_load(t_u32, 4, op2(128 /* OpIAdd */, t_u64, ent, spv.const_u64(8)));
+    } else if (translator_ab() & kTranslatorAbLegacyTexBufEntry) {
         base = emit_phys_load(t_u64, 8, ent);
         elems = emit_phys_load(t_u32, 4, op2(128, t_u64, ent, spv.const_u64(8)));
         meta = emit_phys_load(t_u32, 4, op2(128, t_u64, ent, spv.const_u64(12)));
@@ -1406,8 +1421,11 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
         meta = spv.alloc_id();
         spv.emit_op(81 /* OpCompositeExtract */, {t_u32, meta, ev, 3});
     }
-    uint32_t bpp = op2(199 /* OpBitwiseAnd */, t_u32, meta, u32c(0xFF));
-    uint32_t kind = op2(199, t_u32, op2(194 /* OpShiftRightLogical */, t_u32, meta, u32c(8)), u32c(0xFF));
+    uint32_t bpp = 0, kind = 0;
+    if (!through_view) {
+        bpp = op2(199 /* OpBitwiseAnd */, t_u32, meta, u32c(0xFF));
+        kind = op2(199, t_u32, op2(194 /* OpShiftRightLogical */, t_u32, meta, u32c(8)), u32c(0xFF));
+    }
     // Element address (word aligned) and byte shift.
     uint32_t coord = get_val(coord_vi);
     {
@@ -1420,8 +1438,49 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
         }
     }
     uint32_t inb = op2(176 /* OpULessThan */, t_bool, coord, elems);
-    const uint32_t tk = cname.find(".u.") != std::string::npos ? 1u : cname.find(".s.") != std::string::npos ? 2u : 0u;
-    if (is_read && var_tbuf[tk] != 0) {
+    if (through_view) {
+        uint32_t slot32 = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {t_u32, slot32, slot});
+        if (is_read) {
+            uint32_t& f = tb_view_read_fn[via_storage ? 1 : 0][tk];
+            if (f == 0) f = spv.alloc_id();
+            if (tb_view_read_fn_t == 0) tb_view_read_fn_t = spv.type_function(t_v4u32, {t_u32, t_u32, t_bool});
+            uint32_t res = spv.alloc_id();
+            spv.emit_op(57 /* OpFunctionCall */, {t_v4u32, res, f, slot32, coord, inb});
+            uint32_t carrier = spv.alloc_id();
+            spv.emit_op(124 /* OpBitcast */, {t_v4f32, carrier, res});
+            if (inst.val_idx != ~0u) pack_v4_result(inst, carrier);
+            return true;
+        }
+        // The colour as 32-bit components of the write's own type, handed over as bits.
+        uint32_t bits = get_val(data_vi);
+        const uint32_t dt = mod.values[data_vi].spv_type ? mod.values[data_vi].spv_type
+                                                         : map_type(mod.values[data_vi].type_id);
+        if (dt != t_v4u32) {
+            if (dt != t_v4f32) {
+                const uint32_t wide = spv.alloc_id();
+                spv.emit_op(tk == 0 ? 115 /* OpFConvert */ : tk == 1 ? 113 /* OpUConvert */ : 114 /* OpSConvert */,
+                            {tk == 0 ? t_v4f32 : t_v4u32, wide, bits});
+                bits = wide;
+            }
+            if (tk == 0) {
+                const uint32_t b = spv.alloc_id();
+                spv.emit_op(124 /* OpBitcast */, {t_v4u32, b, bits});
+                bits = b;
+            }
+        }
+        uint32_t ok = inb;
+        if (thread_inactive != 0) {
+            const uint32_t active = spv.alloc_id();
+            spv.emit_op(168 /* OpLogicalNot */, {t_bool, active, thread_inactive});
+            ok = op2(167 /* OpLogicalAnd */, t_bool, inb, active);
+        }
+        if (tb_view_write_fn[tk] == 0) tb_view_write_fn[tk] = spv.alloc_id();
+        if (tb_view_write_fn_t == 0) tb_view_write_fn_t = spv.type_function(t_void, {t_u32, t_u32, t_bool, t_v4u32});
+        spv.emit_op(57 /* OpFunctionCall */, {t_void, spv.alloc_id(), tb_view_write_fn[tk], slot32, coord, ok, bits});
+        return true;
+    }
+    if (is_read && !via_storage && var_tbuf[tk] != 0) {
         // Native view when the entry has one (tb_fetch_fn), the device-address decode otherwise. The element address
         // is computed inside tb_fetch_fn's fallback branch: computed here, the driver kept the 64-bit multiply-add in
         // the native path too (~14 instructions per fetch in the hot G-buffer vertex shaders, v62).
@@ -1544,6 +1603,71 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
     }
     if (ret_carrier != 0 && inst.val_idx != ~0u) pack_v4_result(inst, ret_carrier);
     return true;
+}
+
+// uvec4 tb_view_read(u32 slot, u32 coord, bool inb): element `coord` of the texture buffer in `slot` through its view,
+// as bits: the uniform table (OpImageFetch, the texture cache) or the storage one (OpImageRead). Missing components
+// read 0, alpha 1, as in Metal; out of range reads zeros and never fetches past the view.
+void AirLowering::emit_tb_view_read_fn(bool storage, uint32_t k) {
+    spv.begin_function(t_v4u32, tb_view_read_fn[storage ? 1 : 0][k], tb_view_read_fn_t);
+    const uint32_t slot = spv.alloc_id(), coord = spv.alloc_id(), inb = spv.alloc_id();
+    spv.emit_op(55 /* OpFunctionParameter */, {t_u32, slot});
+    spv.emit_op(55, {t_u32, coord});
+    spv.emit_op(55, {t_bool, inb});
+    spv.add_label_id(spv.alloc_id());
+    const uint32_t t_img = storage ? t_sbuf[k] : t_tbuf[k];
+    const uint32_t ptr = spv.alloc_id(), img = spv.alloc_id();
+    spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, t_img), ptr,
+                                         storage ? var_sbuf[k] : var_tbuf[k], slot});
+    spv.add_decorate(ptr, kSpvDecNonUniform);
+    spv.emit_op(61 /* OpLoad */, {t_img, img, ptr});
+    spv.add_decorate(img, kSpvDecNonUniform);
+    const uint32_t c = spv.alloc_id();
+    spv.emit_op(169 /* OpSelect */, {t_u32, c, inb, coord, spv.const_u32(0)});
+    const uint32_t texel_t = k == 0 ? t_v4f32 : k == 1 ? t_v4u32 : spv.type_vector(t_i32, 4);
+    const uint32_t texel = spv.alloc_id();
+    spv.emit_op(storage ? 98 /* OpImageRead */ : 95 /* OpImageFetch */, {texel_t, texel, img, c});
+    uint32_t bits = texel;
+    if (texel_t != t_v4u32) {
+        bits = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_v4u32, bits, texel});
+    }
+    const uint32_t inb4 = spv.alloc_id(), out = spv.alloc_id();
+    spv.emit_op(80 /* OpCompositeConstruct */, {spv.type_vector(t_bool, 4), inb4, inb, inb, inb, inb});
+    spv.emit_op(169 /* OpSelect */, {t_v4u32, out, inb4, bits, spv.const_null(t_v4u32)});
+    spv.emit_op(254 /* OpReturnValue */, {out});
+    spv.end_function();
+}
+
+// void tb_view_write(u32 slot, u32 coord, bool ok, uvec4 bits): stores the texel (its bits, of element type k) through
+// the storage view of the texture buffer in `slot`; !ok (out of range, thread outside the grid) stores nothing.
+void AirLowering::emit_tb_view_write_fn(uint32_t k) {
+    spv.begin_function(t_void, tb_view_write_fn[k], tb_view_write_fn_t);
+    const uint32_t slot = spv.alloc_id(), coord = spv.alloc_id(), ok = spv.alloc_id(), bits = spv.alloc_id();
+    spv.emit_op(55 /* OpFunctionParameter */, {t_u32, slot});
+    spv.emit_op(55, {t_u32, coord});
+    spv.emit_op(55, {t_bool, ok});
+    spv.emit_op(55, {t_v4u32, bits});
+    spv.add_label_id(spv.alloc_id());
+    const uint32_t l_do = spv.alloc_id(), l_merge = spv.alloc_id();
+    spv.emit_op(247 /* OpSelectionMerge */, {l_merge, 0});
+    spv.emit_op(250 /* OpBranchConditional */, {ok, l_do, l_merge});
+    spv.add_label_id(l_do);
+    const uint32_t ptr = spv.alloc_id(), img = spv.alloc_id();
+    spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, t_sbuf[k]), ptr, var_sbuf[k], slot});
+    spv.add_decorate(ptr, kSpvDecNonUniform);
+    spv.emit_op(61 /* OpLoad */, {t_sbuf[k], img, ptr});
+    spv.add_decorate(img, kSpvDecNonUniform);
+    uint32_t texel = bits;
+    if (k != 1) {
+        texel = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {k == 0 ? t_v4f32 : spv.type_vector(t_i32, 4), texel, bits});
+    }
+    spv.emit_op(99 /* OpImageWrite */, {img, coord, texel});
+    spv.emit_op(249 /* OpBranch */, {l_merge});
+    spv.add_label_id(l_merge);
+    spv.emit_op(253 /* OpReturn */, {});
+    spv.end_function();
 }
 
 // uvec4 tb_fetch_k(u32 slot, u32 coord, u32 meta, u64 base, bool inb, u32 kind, u32 bpp, u64 null_bda,
@@ -1944,6 +2068,80 @@ void AirLowering::emit_tb_write_fn() {
     spv.end_function();
 }
 
+// The bindless tables of texture buffers the shader needs: uniform texel buffers for its reads, storage ones for its
+// writes and for reads of a texture it writes too.
+void AirLowering::declare_texture_buffers() {
+    if (!texel_buffer_views()) return;
+    bool atomics = false;
+    auto name_of = [&](const AirInst& ins) -> const std::string* {
+        if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size() || ins.args.empty()) return nullptr;
+        return &mod.values[ins.callee_val_idx].name;
+    };
+    for (const auto& ins : mod.insts) {
+        const std::string* n = name_of(ins);
+        if (!n) continue;
+        const bool atomic = n->rfind("air.atomic_", 0) == 0 && n->find("_explicit_texture_buffer_1d") != std::string::npos;
+        if (atomic || n->rfind("air.write_texture_buffer_1d", 0) == 0) tb_written.insert(ins.args[0]);
+        atomics |= atomic;
+    }
+    // Atomics stay on device addresses, so every other access of a texture the shader writes stays with them: the two
+    // ways are not ordered against each other within a dispatch.
+    const bool storage = texel_buffer_writes() && !atomics;
+    bool want[3] = {false, false, false}, want_s[3] = {false, false, false}, rw_reads = false;
+    for (const auto& ins : mod.insts) {
+        const std::string* n = name_of(ins);
+        if (!n) continue;
+        const uint32_t k = n->find(".u.") != std::string::npos ? 1 : n->find(".s.") != std::string::npos ? 2 : 0;
+        if (n->rfind("air.read_texture_buffer_1d", 0) == 0) {
+            const bool rw = is_rw_texbuf_read(ins);
+            rw_reads |= rw;
+            (rw ? want_s : want)[k] = true;
+        } else if (n->rfind("air.write_texture_buffer_1d", 0) == 0) {
+            want_s[k] = true;
+        }
+    }
+    // With the decode next to the fetch (tb_fetch_fn) only a shader that writes no texture buffer fetches: the others
+    // use device addresses throughout, as they always did without complete views.
+    if (!texel_views_complete() && !tb_written.empty()) return;
+    const bool coherent = has_tex_fence || rw_reads;
+    if (!storage && tb_written.empty()) {
+        for (uint32_t k = 0; k < 3; ++k) want[k] |= want_s[k];
+    }
+    // access::read textures (want): Metal does not let the shader's own writes reach them, so the texture cache is
+    // right for them in a shader that writes others, too. Niagara's kernels read that way 60 times for each read of
+    // a buffer they write.
+    const uint32_t elem_t[3] = {t_f32, t_u32, t_i32};
+    auto declare = [&](bool st, uint32_t k) {
+        uint32_t& t = st ? t_sbuf[k] : t_tbuf[k];
+        uint32_t& v = st ? var_sbuf[k] : var_tbuf[k];
+        t = spv.type_image(elem_t[k], 5 /* DimBuffer */, 0, 0, 0, st ? 2 /* storage */ : 1 /* sampled */, 0 /* Unknown */);
+        v = spv.add_variable(spv.type_pointer(kSpvStorageUniformConstant, spv.type_runtime_array(t)),
+                             kSpvStorageUniformConstant);
+        spv.add_decorate(v, kSpvDecDescriptorSet, {0});
+        spv.add_decorate(v, kSpvDecBinding, {st ? kStorageTexelBufferBinding : kTexelBufferBinding});
+        if (st && coherent) spv.add_decorate(v, 23 /* Coherent */);
+        iface_vars.push_back(v);
+    };
+    if (want[0] || want[1] || want[2]) {
+        spv.add_capability(46 /* SampledBuffer */);
+        spv.add_capability(5304 /* UniformTexelBufferArrayDynamicIndexing */);
+        spv.add_capability(5311 /* UniformTexelBufferArrayNonUniformIndexing */);
+        for (uint32_t k = 0; k < 3; ++k) {
+            if (want[k]) declare(false, k);
+        }
+    }
+    if (storage && (want_s[0] || want_s[1] || want_s[2])) {
+        spv.add_capability(47 /* ImageBuffer */);
+        spv.add_capability(55 /* StorageImageReadWithoutFormat */);
+        spv.add_capability(56 /* StorageImageWriteWithoutFormat */);
+        spv.add_capability(5305 /* StorageTexelBufferArrayDynamicIndexing */);
+        spv.add_capability(5312 /* StorageTexelBufferArrayNonUniformIndexing */);
+        for (uint32_t k = 0; k < 3; ++k) {
+            if (want_s[k]) declare(true, k);
+        }
+    }
+}
+
 // Storage images, 3D / cube / depth-compare textures and integer views, declared for the texture functions the shader calls.
 void AirLowering::declare_images() {
     for (const auto& ins : mod.insts) {
@@ -2023,38 +2221,7 @@ void AirLowering::declare_images() {
         if (want_u) declare_storage(t_u32, 1 /* 2D */, 1 /* arrayed */, 2, t_simg_u, var_simg_u);
         if (want_s) declare_storage(t_i32, 1 /* 2D */, 1 /* arrayed */, 2, t_simg_s, var_simg_s);
     }
-    if (texel_buffer_views()) {
-        // Native texture-buffer reads (tb_fetch_fn). Not in a shader that also writes or atomically updates texture
-        // buffers: those go through device addresses, and a texture-cache fetch of the same memory in the same
-        // dispatch would not see them (Metal's read_write texture buffers are coherent within the thread).
-        bool want[3] = {false, false, false}, writes = false;
-        for (const auto& ins : mod.insts) {
-            if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size()) continue;
-            const std::string& n = mod.values[ins.callee_val_idx].name;
-            if (n.rfind("air.read_texture_buffer_1d", 0) == 0) {
-                want[n.find(".u.") != std::string::npos ? 1 : n.find(".s.") != std::string::npos ? 2 : 0] = true;
-            } else if (n.rfind("air.write_texture_buffer_1d", 0) == 0 ||
-                       (n.rfind("air.atomic_", 0) == 0 && n.find("_explicit_texture_buffer_1d") != std::string::npos)) {
-                writes = true;
-            }
-        }
-        if (!writes && (want[0] || want[1] || want[2])) {
-            spv.add_capability(46 /* SampledBuffer */);
-            spv.add_capability(5304 /* UniformTexelBufferArrayDynamicIndexing */);
-            spv.add_capability(5311 /* UniformTexelBufferArrayNonUniformIndexing */);
-            const uint32_t elem_t[3] = {t_f32, t_u32, t_i32};
-            for (uint32_t k = 0; k < 3; ++k) {
-                if (!want[k]) continue;
-                t_tbuf[k] = spv.type_image(elem_t[k], 5 /* DimBuffer */, 0, 0, 0, 1 /* sampled */, 0 /* Unknown */);
-                var_tbuf[k] = spv.add_variable(
-                    spv.type_pointer(kSpvStorageUniformConstant, spv.type_runtime_array(t_tbuf[k])),
-                    kSpvStorageUniformConstant);
-                spv.add_decorate(var_tbuf[k], kSpvDecDescriptorSet, {0});
-                spv.add_decorate(var_tbuf[k], kSpvDecBinding, {kTexelBufferBinding});
-                iface_vars.push_back(var_tbuf[k]);
-            }
-        }
-    }
+    declare_texture_buffers();
     {
         bool want_3d = false, want_cube = false;
         for (const auto& ins : mod.insts) {
