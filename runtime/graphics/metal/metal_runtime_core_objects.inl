@@ -161,8 +161,22 @@ struct MlrMTLFunction : objc::ObjcObject {
     uint32_t spirv_words = 0;
     uint32_t air_bytes = 0;
     std::string spv_cache_path;
+    // What -vertexAttributes and -stageInputAttributes answer: made on the first call and kept (+1) for the function's
+    // life, as Metal keeps them. Up to 0.3.88 every call made a new array of new attribute objects that nobody released;
+    // Unity asks while it sets up pipeline states (Haste, Unity 6: two arrays a frame, SortelOne's pull request 17).
+    std::atomic<void*> vertex_attributes{nullptr}, stage_input_attributes{nullptr};
+    // `list` (+1) becomes the answer kept in `slot`, unless another thread made it first. Returns the kept one (+0).
+    static void* keep_list(std::atomic<void*>& slot, void* list) {
+        void* first = nullptr;
+        if (slot.compare_exchange_strong(first, list, std::memory_order_acq_rel)) return list;
+        objc::release_object(static_cast<objc::ObjcObject*>(list));
+        return first;
+    }
     ~MlrMTLFunction() {
         forget_fn_trace_tag(this);
+        for (auto* slot : {&vertex_attributes, &stage_input_attributes}) {
+            if (void* list = slot->load(std::memory_order_acquire)) objc::release_object(static_cast<objc::ObjcObject*>(list));
+        }
         // Pipelines built from the module keep working without it; nothing compiles from a function that has no
         // references left (every PSO holds its functions).
         if (module != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {

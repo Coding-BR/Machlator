@@ -1446,8 +1446,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     // from a compiled metallib has only its Location mask and reports Float4 / Int4 / UInt4 (logged). Per-patch
     // fields (isPatchData) are not listed: the MSL compiler takes no post-tessellation function that has them.
     // A plain vertex function answers as vertexAttributes does; the other stages answer nil.
+    // Both lists are made once and kept by the function (MlrMTLFunction::keep_list); the array owns its attributes.
     objc::register_method(g_cls_function, "stageInputAttributes", reinterpret_cast<objc::IMP>(+[](MlrMTLFunction* f, objc::SEL) -> void* {
         if (!f || f->meta.stage != ShaderStage::Vertex) return nullptr;
+        if (void* kept = f->stage_input_attributes.load(std::memory_order_acquire)) return kept;
         auto* arr_cls = objc::lookup_class("NSMutableArray");
         if (!arr_cls) return nullptr;
         void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("array"));
@@ -1458,6 +1460,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             a->data_type = type;
             a->patch_cp = cp;
             objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), a);
+            objc::release_object(a);
         };
         const bool tess = f->tess_domain != 0;
         const bool typed = tess && !f->meta.stage_in_attrs.empty();
@@ -1481,10 +1484,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                      typed ? "control-point fields attribute:MTLDataType" : "no field types kept, 4-lane types by mask",
                      typed ? list.c_str() : "");
         }
-        return arr;
+        return MlrMTLFunction::keep_list(f->stage_input_attributes, arr);
     }));
     objc::register_method(g_cls_function, "vertexAttributes", reinterpret_cast<objc::IMP>(+[](MlrMTLFunction* f, objc::SEL) -> void* {
         if (!f || f->meta.stage != ShaderStage::Vertex) return nullptr;
+        if (void* kept = f->vertex_attributes.load(std::memory_order_acquire)) return kept;
         auto* arr_cls = objc::lookup_class("NSMutableArray");
         if (!arr_cls) return nullptr;
         void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("array"));
@@ -1496,13 +1500,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             a->index = loc;
             a->data_type = !(f->vertex_input_int_mask & bit) ? 6u : (f->vertex_input_sint_mask & bit) ? 32u : 36u;
             objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), a);
+            objc::release_object(a);
         }
         static std::atomic<uint32_t> s_logged{0};
         if (s_logged.fetch_add(1, std::memory_order_relaxed) < 6) {
             MLR_LOGI(kTag, "MTLFunction vertexAttributes of %s: attribute mask 0x%x (integer 0x%x, signed 0x%x)",
                      f->meta.name.c_str(), f->vertex_input_mask, f->vertex_input_int_mask, f->vertex_input_sint_mask);
         }
-        return arr;
+        return MlrMTLFunction::keep_list(f->vertex_attributes, arr);
     }));
     objc::register_method(g_cls_function, "functionConstantsDictionary", reinterpret_cast<objc::IMP>(+[](MlrMTLFunction*, objc::SEL) -> void* {
         auto* dict_cls = objc::lookup_class("NSDictionary");

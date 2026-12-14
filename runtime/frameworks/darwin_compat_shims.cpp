@@ -53,6 +53,7 @@
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/guest_pthread.hpp"
 #include "../darwin/darwin_commoncrypto.hpp"
+#include "../darwin/darwin_crt.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "carbon_keylayout.hpp"
 #include "curl_shims.hpp"
@@ -175,6 +176,15 @@ int darwin_sig_to_host(int sig) {
     }
 }
 
+// The game ends its own process with the one signal that leaves no way to act on it (Unity's Mac player sends itself
+// SIGKILL on quit): what runs at its exit() runs now - the end of the player's log, the GPU's power settings, the app it
+// asked to start next.
+void before_own_sigkill(int host_signal) {
+    if (host_signal != SIGKILL) return;
+    darwin::run_process_end_hook();
+    machlator::flush_log();
+}
+
 int ue4_kill(pid_t pid, int sig) {
     const int hs = darwin_sig_to_host(sig);
     if (hs < 0) {
@@ -185,6 +195,7 @@ int ue4_kill(pid_t pid, int sig) {
         MLR_LOGW(kTag, "kill(pid %d, Darwin signal %d -> %d) from %s", pid, sig, hs,
                  caller_text(__builtin_return_address(0)).c_str());
     }
+    if (pid == ::getpid() || pid == 0) before_own_sigkill(hs);
     return ::kill(pid, hs) == 0 ? 0 : fail_with_host_errno();
 }
 int ue4_raise(int sig) {
@@ -194,6 +205,7 @@ int ue4_raise(int sig) {
         set_errno_darwin(darwin::kDarwinEINVAL);
         return -1;
     }
+    before_own_sigkill(hs);
     return ::raise(hs) == 0 ? 0 : fail_with_host_errno();
 }
 int ue4_pthread_kill(pthread_t t, int sig) {

@@ -341,6 +341,27 @@ static void test_core_functions() {
     void* copy = sym<void* (*)(void*, long, void*)>("CoreFoundation", "_CFDictionaryCreateMutableCopy")(nullptr, 0, source);
     msg<void>(source, "removeAllObjects");
     CHECK_TEXT(text(msg(copy, "objectForKey:", str("k"))), "v");
+
+    // CFArrayApplyFunction: the range goes by in two registers; the applier may empty the array it is called over.
+    using Applier = void (*)(const void*, void*);
+    const auto apply = sym<void (*)(void*, long, long, Applier, void*)>("CoreFoundation", "_CFArrayApplyFunction");
+    void* list = msg(cls("NSMutableArray"), "array");
+    for (const char* s : {"a", "b", "c"}) msg<void>(list, "addObject:", str(s));
+    const auto walk = [&](void* array, long location, long length) {
+        std::string got;
+        apply(array, location, length, +[](const void* v, void* ctx) { *static_cast<std::string*>(ctx) += text(v); }, &got);
+        return got;
+    };
+    CHECK_TEXT(walk(list, 0, 3), "abc");
+    CHECK_TEXT(walk(list, 1, 1), "b");
+    CHECK_TEXT(walk(list, 1, 100), "bc");
+    CHECK_TEXT(walk(list, 1, INT64_MAX), "bc");
+    CHECK_TEXT(walk(list, 3, 1) + walk(list, -1, 2) + walk(list, 0, 0) + walk(nullptr, 0, 1) + walk(str("text"), 0, 1), "");
+    static int calls;
+    calls = 0;
+    apply(list, 0, 3, +[](const void*, void* array) { ++calls; msg<void>(array, "removeAllObjects"); }, list);
+    CHECK(calls == 3 && msg<uint64_t>(list, "count") == 0);
+    apply(list, 0, 3, nullptr, nullptr);
     const auto alert = sym<int32_t (*)(double, uint64_t, void*, void*, void*, void*, void*, void*, void*, void*, uint64_t*)>("CoreFoundation", "_CFUserNotificationDisplayAlert");
     uint64_t response = 9;
     g_log.clear();

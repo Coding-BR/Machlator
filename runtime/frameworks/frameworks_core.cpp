@@ -1156,6 +1156,17 @@ const void* cf_array_get_value(void* arr_raw, long idx) {
     if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->items.size()) return nullptr;
     return arr->items[static_cast<size_t>(idx)];
 }
+// CFArrayApplyFunction(array, CFRange{location, length}, applier, context): the range arrives in x1 / x2. InControl's
+// native plugin (DREDGE) walks a gamepad's elements with it; unresolved, the pad had no buttons and no axes for it.
+void cf_array_apply(void* arr_raw, long location, long length, void (*applier)(const void*, void*), void* ctx) {
+    if (!arr_raw || !applier || cf_kind_of(arr_raw) != CfKind::kArray) return;
+    const auto& items = static_cast<CFArrayObj*>(arr_raw)->items;
+    const long n = static_cast<long>(items.size());
+    if (location < 0 || length <= 0 || location >= n) return;
+    const auto first = items.begin() + location;
+    const std::vector<void*> part(first, first + std::min(length, n - location));  // the applier may change the array
+    for (void* v : part) applier(v, ctx);
+}
 
 // Dictionary keys: cf_dictionary_key (string contents; numbers by value; other objects by identity, logged). Until
 // the runtime audit of 2026-11-30 every key went through extract_cfstring, which read any non-string as a constant
@@ -6159,6 +6170,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFArrayCreate", &cf_array_create);
     reg_cf("_CFArrayGetCount", &cf_array_get_count);
     reg_cf("_CFArrayGetValueAtIndex", &cf_array_get_value);
+    reg_cf("_CFArrayApplyFunction", &cf_array_apply);
     reg_cf("_CFDictionaryCreate", &cf_dict_create);
     reg_cf("_CFDictionaryGetValueIfPresent", &cf_dict_get_value_if_present);
     reg_cf("_CFRelease", &cf_release);

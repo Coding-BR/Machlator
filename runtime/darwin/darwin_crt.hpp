@@ -30,5 +30,8 @@ int guest_cxa_atexit(void (*func)(void*), void* arg, void* dso_handle);
 void forget_guest_exit_handlers();
 // Called right before the process ends (the runner puts the GPU's power settings back there).
 void set_process_end_hook(void (*hook)());
+// Runs that hook, once: from guest_exit, and when the game sends SIGKILL to itself (Unity's Mac player does on quit, so
+// neither exit() nor its handlers run).
+void run_process_end_hook();
 
 }  // namespace machlator::darwin

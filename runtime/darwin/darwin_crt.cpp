@@ -120,6 +120,12 @@ void forget_guest_exit_handlers() {
 
 void set_process_end_hook(void (*hook)()) { g_process_end_hook = hook; }
 
+void run_process_end_hook() {
+    static std::atomic<bool> ran{false};
+    if (ran.exchange(true)) return;
+    if (auto* hook = g_process_end_hook.load()) hook();
+}
+
 void guest_exit(int code) {
     // One handler at a time, without the lock: a handler may register another or call exit() itself (the rest then run).
     for (;;) {
@@ -133,7 +139,7 @@ void guest_exit(int code) {
         h.func(h.arg);
     }
     std::fflush(nullptr);
-    if (auto* hook = g_process_end_hook.load()) hook();
+    run_process_end_hook();
     machlator::flush_log();
     ::_exit(code);
 }

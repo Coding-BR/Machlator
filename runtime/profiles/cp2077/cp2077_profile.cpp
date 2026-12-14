@@ -749,10 +749,12 @@ class Cp2077Profile final : public GameProfile {
 public:
     const char* id() const override { return "cp2077"; }
     const char* bundle_id() const override { return "com.cdprojektred.cyberpunk.gog"; }
-    // The Epic Games copy is the same game linked in another order (cp2077_build.hpp).
-    bool is_bundle(const std::string& id) const override { return id == bundle_id() || id == "com.cdprojektred.cyberpunk.egs"; }
-    // Its Epic libraries (EOS SDK, GameServicesEpic) came up with the core's whole set in 0.3.21, where it ran without
-    // a profile.
+    // The Epic Games and Steam copies are the same game linked in another order (cp2077_build.hpp).
+    bool is_bundle(const std::string& id) const override {
+        return id == bundle_id() || id == "com.cdprojektred.cyberpunk.egs" || id == "com.cdprojektred.cyberpunk.steam";
+    }
+    // The Epic libraries (EOS SDK, GameServicesEpic) came up with the core's whole set in 0.3.21, where that copy ran
+    // without a profile. The Steam copy takes the whole set too (pull request 20: its 2.51 reached the menus that way).
     bool whole_core_set(const RunnerConfig& cfg) const override { return !cfg.bundle_id.empty() && cfg.bundle_id != bundle_id(); }
     // The runtime has always told this game "com.cdprojektred.Cyberpunk2077": its cache folder under
     // ~/Library/Caches carries that name.
