@@ -155,7 +155,7 @@ Never attach game files.
 
 The same runtime also builds for arm64 Linux (glibc), where Steam starts it as a compatibility tool: choose
 **Machlator (macOS arm64)** under a game's **Properties → Compatibility**, and Steam downloads the game's macOS depot
-and runs it through Machlator from the Play button, like a native game. Each release carries it as
+and runs it through Machlator from the Play button, like a native game. The workflow builds it as
 `machlator-linux-arm64.tar.gz`; extract it into Steam's `compatibilitytools.d` and restart Steam.
 
 - Needs an arm64 Linux with glibc 2.38 or newer, an **Adreno 7xx or 8xx** with Mesa Turnip, X11 or Xwayland
@@ -186,8 +186,8 @@ under other package names.
 
 The Linux tool is built in Docker with `linux/build.sh --package` (the image in `linux/docker` cross-compiles and
 carries libc++ in the NDK's namespace, which the runtime binds to). The result is `linux/out/machlator-linux-arm64.tar.gz`.
-The workflow `.github/workflows/linux-steam-tool.yml` builds it for every pull request and attaches it to every
-published release.
+The workflow `.github/workflows/linux-steam-tool.yml` builds it for every pull request and push to main and keeps it
+as the workflow artifact `machlator-linux-arm64`.
 
 ## Credits
 
