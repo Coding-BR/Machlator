@@ -916,6 +916,7 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     vkCmdDispatch(cmd, (out_w + 7) / 8, (out_h + 7) / 8, 1);
 
     cb->compute_desc_bound = false;
+    cb->pc_known = 0;
     if (!direct_out) copy_to_output(cmd, s->sg_out.image, s->output, out_w, out_h);
     cenc_finish_dispatch(cmd);
     // Its own row in the GPU profile ("GPU top"), apart from the other implementations.
@@ -1688,6 +1689,7 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     const bool ran = want_nn && ::machlator::gfx::nn::record(*g_vk, cmd, st->out.img.view, out_w, out_h);
     if (nn_ran) *nn_ran = ran;
     cb->compute_desc_bound = false;
+    cb->pc_known = 0;
     if (!direct_out) copy_to_output(cmd, st->out.img.image, s->output, out_w, out_h);
     cenc_finish_dispatch(cmd);
     if (bc_wanted(cb)) {
@@ -1950,6 +1952,7 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     vkCmdDispatch(cmd, gx, gy, 1);
 
     cb->compute_desc_bound = false;
+    cb->pc_known = 0;
     if (!direct_out) copy_to_output(cmd, s->hist[rd].image, s->output, out_w, out_h);
     cenc_finish_dispatch(cmd);
     // Its own unit in the GPU profile ("GPU top"): before, its time went to whatever the game recorded next. The span
@@ -2710,6 +2713,7 @@ bool record_locked(MlrMTLCommandBuffer* cb, MlrMTLTexture* depth, MlrMTLTexture*
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 2, ib);
         fgen::dispatch(cmd, fgen::kSnap, set, pc, cw, ch);
         cb->compute_desc_bound = false;
+        cb->pc_known = 0;
         cb->compute_finish_pending = true;
     }
     s.cw = cw;
@@ -3154,6 +3158,7 @@ const char* interpolate_vectors(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffe
                          nullptr, 0, nullptr);
     fgen::dispatch(cmd, fgen::kGather, gset, gp, ow, oh);
     cb->compute_desc_bound = false;
+    cb->pc_known = 0;
     cenc_finish_dispatch(cmd);
     if (bc_wanted(cb)) {
         char d[96];
@@ -3261,6 +3266,7 @@ const char* interpolate_lsfg(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* 
     // The engine bound its own compute pipelines and descriptor sets.
     cb->graphics_desc_bound = false;
     cb->compute_desc_bound = false;
+    cb->pc_known = 0;
     cb->raster_owner = nullptr;
     if (gen == 0) {
         return "the engine is filling its history (the first frames after a start or a pause) or its pacer made no "
@@ -3349,6 +3355,7 @@ const char* interpolate_reproject(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuf
     vkCmdPushConstants(cmd, g_fi_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, (ow + 7) / 8, (oh + 7) / 8, 1);
     cb->compute_desc_bound = false;
+    cb->pc_known = 0;
     cenc_finish_dispatch(cmd);
     if (bc_wanted(cb)) {
         char d[96];

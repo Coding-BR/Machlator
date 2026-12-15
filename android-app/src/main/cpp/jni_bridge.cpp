@@ -234,6 +234,26 @@ bool open_url_in_browser(const char* url) {
     return ok;
 }
 
+// A window of AppKit controls the game shows (frameworks::set_ui_form_sink) -> MachlatorJni.uiForm(json): the launcher
+// draws it as a form (UiForms). Called on the game's main thread, which runs on the runtime's own stack.
+jmethodID g_ui_form = nullptr;
+void ui_form_to_launcher(const char* json) {
+    if (!g_vm || !g_jni_class || !g_ui_form) return;
+    run_on_jni_stack([&] {
+        VmThread vm;
+        JNIEnv* env = vm.env();
+        if (!env) return;
+        if (jstring s = env->NewStringUTF(json ? json : "")) {
+            env->CallStaticVoidMethod(g_jni_class, g_ui_form, s);
+            if (!env->ExceptionCheck()) env->DeleteLocalRef(s);
+        }
+        if (env->ExceptionCheck()) {
+            const std::string exc = take_jni_exception(env);
+            MLR_LOGW("MLR_FW", "uiForm: exception: %s", exc.c_str());
+        }
+    });
+}
+
 // The game ended after asking for another app (game::set_relaunch_sink) -> MachlatorJni.relaunch(file): the launcher
 // starts that app. Called on the thread that ends the process, right before it ends.
 jmethodID g_relaunch = nullptr;
@@ -277,7 +297,8 @@ void host_http_impl(const machlator::frameworks::HostHttpRequest& req, machlator
     jobject r = env->CallStaticObjectMethod(
         g_hostnet_cls, g_hostnet_perform, to_bytes(env, req.method), to_bytes(env, req.url), to_byte_arrays(env, names),
         to_byte_arrays(env, values), req.body.empty() ? nullptr : to_bytes(env, req.body.data(), req.body.size()),
-        static_cast<jint>(req.timeout_ms), static_cast<jboolean>(req.follow_redirects ? JNI_TRUE : JNI_FALSE));
+        static_cast<jint>(req.timeout_ms), static_cast<jboolean>(req.follow_redirects ? JNI_TRUE : JNI_FALSE),
+        static_cast<jlong>(reinterpret_cast<intptr_t>(req.progress.get())));
     if (env->ExceptionCheck() || !r) {
         const std::string exc = take_jni_exception(env);
         if (!exc.empty()) MLR_LOGW("MLR_NET", "HostNet.perform exception: %s", exc.c_str());
@@ -367,7 +388,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetHostNet(JNIEnv* env, jclass /*cl
         jclass rc = env->FindClass("com/K1rAQu/Machlator/HostNet$Result");
         if (c && rc) {
             g_hostnet_perform = env->GetStaticMethodID(
-                c, "perform", "([B[B[[B[[B[BIZ)Lcom/K1rAQu/Machlator/HostNet$Result;");
+                c, "perform", "([B[B[[B[[B[BIZJ)Lcom/K1rAQu/Machlator/HostNet$Result;");
             g_hostnet_verify = env->GetStaticMethodID(c, "verifyChain", "([[B[B[[BZ)Ljava/lang/String;");
             g_res_status = env->GetFieldID(rc, "status", "I");
             g_res_url = env->GetFieldID(rc, "url", "Ljava/lang/String;");
@@ -388,6 +409,17 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetHostNet(JNIEnv* env, jclass /*cl
         g_hostnet_cls = static_cast<jclass>(env->NewGlobalRef(c));
     }
     machlator::frameworks::set_host_net(&host_http, &host_trust);
+}
+
+// HostNet.perform, while it reads an answer's body: how far it has come (HostHttpProgress of the request it runs, alive
+// for as long as that call; 0 = nobody asked).
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeHttpProgress(JNIEnv* /*env*/, jclass /*clazz*/, jlong handle, jlong received,
+                                                          jlong expected) {
+    auto* p = reinterpret_cast<machlator::frameworks::HostHttpProgress*>(static_cast<intptr_t>(handle));
+    if (!p) return;
+    p->expected.store(static_cast<int64_t>(expected), std::memory_order_relaxed);
+    p->received.store(static_cast<int64_t>(received), std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -419,6 +451,18 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetMacAddress(JNIEnv* env, jclass /
     g_mac_address = jstring_to_std(env, address);
 }
 
+// The console variables of the game's settings for an Unreal game (runtime/engines/ue4: apply_user_cvars reads
+// MACHLATOR_UE_PROFILE_CVARS when the engine module registers, before the game's code runs).
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetUeCvars(JNIEnv* env, jclass /*clazz*/, jstring lines) {
+    const std::string text = jstring_to_std(env, lines);
+    if (text.empty()) {
+        ::unsetenv("MACHLATOR_UE_PROFILE_CVARS");
+    } else {
+        ::setenv("MACHLATOR_UE_PROFILE_CVARS", text.c_str(), 1);
+    }
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetIndexedDrawSplit(JNIEnv* /*env*/, jclass /*clazz*/, jint mode) {
     g_split_indexed_draws = (mode == 1 || mode == 2) ? static_cast<uint32_t>(mode) : 0;
@@ -448,6 +492,27 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetUrlOpener(JNIEnv* env, jclass cl
     if (!g_open_url) g_open_url = env->GetStaticMethodID(g_jni_class, "openUrl", "(Ljava/lang/String;)Z");
     if (env->ExceptionCheck()) env->ExceptionClear();
     machlator::frameworks::set_open_url_sink(g_open_url ? &open_url_in_browser : nullptr);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetUiFormSink(JNIEnv* env, jclass clazz, jboolean present) {
+    if (present != JNI_TRUE) {
+        machlator::frameworks::set_ui_form_sink(nullptr);
+        return;
+    }
+    if (!g_vm) env->GetJavaVM(&g_vm);
+    if (!g_jni_class) g_jni_class = static_cast<jclass>(env->NewGlobalRef(clazz));
+    if (!g_ui_form) g_ui_form = env->GetStaticMethodID(g_jni_class, "uiForm", "(Ljava/lang/String;)V");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    machlator::frameworks::set_ui_form_sink(g_ui_form ? &ui_form_to_launcher : nullptr);
+}
+
+// What the player did in the form (UiForms): acted on in the game's main thread. The text of a password field passes
+// here too: it is not logged.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeUiFormEvent(JNIEnv* env, jclass, jint id, jint kind, jstring text, jdouble number) {
+    const std::string t = text ? jstring_to_std(env, text) : std::string();
+    machlator::frameworks::ui_form_event(static_cast<int>(id), static_cast<int>(kind), t.c_str(), static_cast<double>(number));
 }
 
 extern "C" JNIEXPORT void JNICALL

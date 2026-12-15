@@ -2582,6 +2582,11 @@ int run_game(const RunnerConfig& cfg) {
 
     MLR_LOGI(kTag, "Game main() returned %d (trampoline stubs: %zu); the game's images, stubs and the Vulkan context "
              "stay until the process ends", ret, trampolines.stub_count());
+    // A game that asked for another app and then returned from main() (Path of Exile's updater starts its new copy
+    // with openApplicationAtURL, 0.4.2 log 20261215_074948): the request goes to the launcher now, as it does at exit().
+    // Left to the launcher's screen after nativeRunGame, it was lost when the process ended first (that run ended with
+    // SIGABRT 1.3 s after main() returned, the new copy never started and the next start downloaded the update again).
+    if (g_relaunch_requested.load()) darwin::run_process_end_hook();
     darwin::write_file_io_report(+[](const char* s) {
         const size_t n = std::strlen(s);
         MLR_LOGI(kTag, "%.*s", static_cast<int>(n > 0 && s[n - 1] == '\n' ? n - 1 : n), s);

@@ -510,6 +510,7 @@ int start(Easy* e, std::function<void()> on_done) {
         return code;
     }
     e->info.uploaded = static_cast<double>(t->request.body.size());
+    t->request.progress = std::make_shared<HostHttpProgress>();
     t->on_done = std::move(on_done);
     t->started = Clock::now();
     e->last_progress = t->started;
@@ -625,6 +626,9 @@ int finish(Easy* e) {
 }
 
 // What a running transfer needs from the game's thread now and then: its progress call and its time limit. kOk = go on.
+// The progress is what the host has read so far (the bytes themselves reach the write callback when the answer is
+// complete, in finish()). Up to 0.4.5 it was 0 of 0 until the end: Path of Exile's updater, which shows its download
+// from these calls, stood at 0 for all of its 63 MB and then jumped to the end.
 int tend(Easy* e) {
     const auto now = Clock::now();
     if (e->o.timeout_ms > 0 && now - e->transfer->started > std::chrono::milliseconds(e->o.timeout_ms)) {
@@ -633,7 +637,16 @@ int tend(Easy* e) {
     }
     if (now - e->last_progress > std::chrono::milliseconds(200)) {
         e->last_progress = now;
-        if (!report_progress(e, 0, 0)) {
+        int64_t total = 0, got = 0;
+        if (const auto& p = e->transfer->request.progress) {
+            total = std::max<int64_t>(p->expected.load(std::memory_order_relaxed), 0);
+            got = p->received.load(std::memory_order_relaxed);
+            // All of it only once the write callback has had it (finish): a game may take "now == total" for done.
+            if (total > 0) got = std::min(got, total - 1);
+            e->info.downloaded = static_cast<double>(got);
+            if (total > 0) e->info.content_length = static_cast<double>(total);
+        }
+        if (!report_progress(e, total, got)) {
             set_error(e, kAbortedByCallback, "Callback aborted");
             return kAbortedByCallback;
         }

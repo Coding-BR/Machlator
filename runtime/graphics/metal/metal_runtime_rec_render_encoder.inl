@@ -1676,7 +1676,7 @@ void push_ubo_descriptors_locked(VkCommandBuffer cmd, VkPipelineBindPoint bp, ui
 void bind_graphics_push_and_desc_locked(MlrMTLCommandBuffer* cb, const PushConstantsData& pc,
                                         const MlrMTLRenderCommandEncoder* enc = nullptr)
     MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
-    vkCmdPushConstants(cb->cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, pc_push_bytes(), &pc);
+    push_shared_constants_locked(cb, pc, pc_push_bytes());
     if (enc && enc->active_pso && ubo_cbuffers()) {
         const MlrMTLFunction* vf = enc->active_pso->vertex_fn;
         const MlrMTLFunction* ff = enc->active_pso->fragment_fn;

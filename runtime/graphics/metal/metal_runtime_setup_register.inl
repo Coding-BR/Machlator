@@ -59,6 +59,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     g_vk = vk_ctx;
     // Before any render pass exists: with barriers between chunks every render pass carries a self-dependency.
     init_indexed_draw_split(g_debug_opts);
+    if (g_vk) install_push_constant_reuse();
     if (g_vk && g_debug_opts.perf_diagnostics) install_vk_call_accounting();
     log_format_capabilities();
     storage_write_selftest();
@@ -1364,36 +1365,46 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_texture, "heap", reinterpret_cast<objc::IMP>(+[](MlrMTLTexture*, objc::SEL) -> void* { return nullptr; }));
     objc::register_method(g_cls_texture, "heapOffset", reinterpret_cast<objc::IMP>(+[](MlrMTLTexture*, objc::SEL) -> uint64_t { return 0; }));
 
+    // A +1 NSString (alloc / initWithUTF8String:), owned by whoever keeps it and never owed to a pool. The getters
+    // below used to answer objc::kept(+stringWithUTF8String:) on every call: a string nobody would release (issue 28:
+    // Haste, Unity 6, about 15 such strings a frame for the whole run).
+    static const auto owned_string = +[](const char* text) -> void* {
+        auto* ns_cls = objc::lookup_class("NSString");
+        void* s = ns_cls ? objc::mlr_objc_msgSend(ns_cls, objc::register_selector("alloc")) : nullptr;
+        return s ? objc::mlr_objc_msgSend(s, objc::register_selector("initWithUTF8String:"), text) : nullptr;
+    };
+
     g_cls_library = objc::register_class("MlrMTLLibrary", nsobj, sizeof(MlrMTLLibrary));
     objc::register_method(g_cls_library, "newFunctionWithName:", reinterpret_cast<objc::IMP>(&lib_new_function_with_name));
     objc::register_method(g_cls_library, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
     objc::register_method(g_cls_library, "device", reinterpret_cast<objc::IMP>(+[](MlrMTLLibrary*, objc::SEL) -> void* { return g_default_device; }));
-    // -functionNames: the names of the library's functions (an autoreleased NSArray of NSString).
+    // -functionNames: the names of the library's functions (an autoreleased NSArray of NSString). The array (from
+    // +[NSMutableArray array]) retains each name, so each name's own reference is given up once it is in.
     objc::register_method(g_cls_library, "functionNames", reinterpret_cast<objc::IMP>(+[](MlrMTLLibrary* lib, objc::SEL) -> void* {
         auto* arr_cls = objc::lookup_class("NSMutableArray");
-        auto* str_cls = objc::lookup_class("NSString");
-        if (!arr_cls || !str_cls) return nullptr;
+        if (!arr_cls) return nullptr;
         void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("array"));
         if (!arr || !lib) return arr;
         for (const auto& fn : lib->parsed.functions) {
-            void* s = objc::kept(objc::mlr_objc_msgSend(str_cls, objc::register_selector("stringWithUTF8String:"), fn.name.c_str()));
-            if (s) objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), s);
+            void* s = owned_string(fn.name.c_str());
+            if (!s) continue;
+            objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), s);
+            objc::release_object(static_cast<objc::ObjcObject*>(s));
         }
         return arr;
     }));
 
     g_cls_function = objc::register_class("MlrMTLFunction", nsobj, sizeof(MlrMTLFunction));
-    objc::register_method(g_cls_function, "label", reinterpret_cast<objc::IMP>(+[](MlrMTLFunction* f, objc::SEL) -> void* {
+    // -label and -name: the function's name, the same string object at every call (MlrMTLFunction::name_string).
+    static const auto fn_name = +[](MlrMTLFunction* f, objc::SEL) -> void* {
         if (!f) return nullptr;
-        auto* ns_cls = objc::lookup_class("NSString");
-        return ns_cls ? objc::kept(objc::mlr_objc_msgSend(ns_cls, objc::register_selector("stringWithUTF8String:"), f->meta.name.c_str())) : nullptr;
-    }));
+        if (void* s = f->name_string.load(std::memory_order_acquire)) return s;
+        void* s = owned_string(f->meta.name.c_str());
+        return s ? MlrMTLFunction::keep_list(f->name_string, s) : nullptr;
+    };
+    objc::register_method(g_cls_function, "label", reinterpret_cast<objc::IMP>(fn_name));
     objc::register_method(g_cls_function, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
-    objc::register_method(g_cls_function, "name", reinterpret_cast<objc::IMP>(+[](MlrMTLFunction* f, objc::SEL) -> void* {
-        if (!f) return nullptr;
-        auto* ns_cls = objc::lookup_class("NSString");
-        return ns_cls ? objc::kept(objc::mlr_objc_msgSend(ns_cls, objc::register_selector("stringWithUTF8String:"), f->meta.name.c_str())) : nullptr;
-    }));
+    objc::register_method(g_cls_function, "name", reinterpret_cast<objc::IMP>(fn_name));
     // -patchType / -patchControlPointCount of a post-tessellation vertex function ([[patch(triangle|quad, N)]]):
     // MTLPatchTypeTriangle 1 / Quad 2 and N; MTLPatchTypeNone 0 and -1 for every other function. Unity asks every vertex
     // function and takes its tessellation path only for a non-zero type (UnityPlayer 6000.3.19 + 0x11effb0: patchType,
@@ -1426,12 +1437,16 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         bool patch_cp = false;  // a control-point field of a post-tessellation vertex function (stageInputAttributes)
     };
     static objc::ObjcClass* cls_vattr = objc::register_class("MlrMTLVertexAttribute", nsobj, sizeof(VertexAttribute));
+    // -name: "attribute<n>", one string per index for the whole run (Metal has at most 31 attributes).
     objc::register_method(cls_vattr, "name", reinterpret_cast<objc::IMP>(+[](VertexAttribute* a, objc::SEL) -> void* {
-        auto* ns_cls = objc::lookup_class("NSString");
-        if (!a || !ns_cls) return nullptr;
+        static std::atomic<void*> names[32];
+        if (!a || a->index >= 32) return nullptr;
+        std::atomic<void*>& slot = names[a->index];
+        if (void* s = slot.load(std::memory_order_acquire)) return s;
         char name[32];
         std::snprintf(name, sizeof(name), "attribute%u", a->index);
-        return objc::kept(objc::mlr_objc_msgSend(ns_cls, objc::register_selector("stringWithUTF8String:"), name));
+        void* s = owned_string(name);
+        return s ? MlrMTLFunction::keep_list(slot, s) : nullptr;
     }));
     objc::register_method(cls_vattr, "attributeIndex", reinterpret_cast<objc::IMP>(+[](VertexAttribute* a, objc::SEL) -> uint64_t { return a ? a->index : 0; }));
     objc::register_method(cls_vattr, "attributeType", reinterpret_cast<objc::IMP>(+[](VertexAttribute* a, objc::SEL) -> uint64_t { return a ? a->data_type : 0; }));
@@ -1663,6 +1678,24 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_pso_desc, "isRasterizationEnabled", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPipelineDescriptor* d, objc::SEL) -> bool { return d ? d->rasterization_enabled : true; }));
     objc::register_method(g_cls_pso_desc, "setVertexDescriptor:", reinterpret_cast<objc::IMP>(&psodesc_set_vertex_desc));
     objc::register_method(g_cls_pso_desc, "vertexDescriptor", reinterpret_cast<objc::IMP>(&psodesc_vertex_desc));
+    // Linked functions (MTLLinkedFunctions, retained). Metal Shader Converter's vertex functions read their attributes
+    // through the stage-in function the game links here (RoboCop: Rogue City, UE5; up to 0.4.2 the setter was missing
+    // and those vertex functions were stubs). dev_new_render_pso builds the vertex ones in (stage_in_variant).
+    objc::register_method(g_cls_pso_desc, "setVertexLinkedFunctions:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPipelineDescriptor* d, objc::SEL, objc::ObjcObject* l) {
+        if (!d) return;
+        rt::set_retained(d->vertex_linked, l);
+        objc::set_object_dtor(d, &psodesc_dtor);
+    }));
+    objc::register_method(g_cls_pso_desc, "vertexLinkedFunctions", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPipelineDescriptor* d, objc::SEL) -> void* { return d ? d->vertex_linked : nullptr; }));
+    objc::register_method(g_cls_pso_desc, "setFragmentLinkedFunctions:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPipelineDescriptor* d, objc::SEL, objc::ObjcObject* l) {
+        if (!d) return;
+        rt::set_retained(d->fragment_linked, l);
+        objc::set_object_dtor(d, &psodesc_dtor);
+        if (l && !rt::linked_functions_of(l).empty() && log_first_time("MTLRenderPipelineDescriptor.fragmentLinkedFunctions")) {
+            MLR_LOGW(kTag, "setFragmentLinkedFunctions: with functions: kept, not built into fragment functions yet");
+        }
+    }));
+    objc::register_method(g_cls_pso_desc, "fragmentLinkedFunctions", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPipelineDescriptor* d, objc::SEL) -> void* { return d ? d->fragment_linked : nullptr; }));
     // Tessellation state (Lies of P, UE4 4.27 FMetalTessellationPipelineDesc: all eight setters on TaskGraphThread,
     // logged as unimplemented before). Used by PSOs whose vertex function is a post-tessellation one (metal_tess.hpp).
 #define MLR_PSO_DESC_U64(get, set, field)                                                                          \
@@ -1868,6 +1901,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             rec->pool = sec_pool;
             rec->raster_owner = nullptr;
             rec->graphics_desc_bound = false;
+            rec->pc_known = 0;
             rec->cur_prim_topology = -1;
             rec->cur_prim_restart = -1;
             sub->rec = rec;
@@ -1943,6 +1977,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 pe->cmd_buf->raster_owner = nullptr;
                 pe->cmd_buf->graphics_desc_bound = false;
                 pe->cmd_buf->compute_desc_bound = false;
+                pe->cmd_buf->pc_known = 0;
                 pe->cmd_buf->cur_prim_topology = -1;
                 pe->cmd_buf->cur_prim_restart = -1;
             }
@@ -3974,6 +4009,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         d->fragment_fn = nullptr;
         hold_function(d->vertex_fn, s->vertex_fn);
         hold_function(d->fragment_fn, s->fragment_fn);
+        d->vertex_linked = nullptr;  // copy_fields took the pointers: the copy holds its own references
+        d->fragment_linked = nullptr;
+        rt::set_retained(d->vertex_linked, s->vertex_linked);
+        rt::set_retained(d->fragment_linked, s->fragment_linked);
         d->vertex_desc = nullptr;
         if (s->vertex_desc) {
             d->vertex_desc = vtxdesc_new();

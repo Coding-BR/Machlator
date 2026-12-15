@@ -296,6 +296,9 @@ bool AirLowering::begin() {
     if (fn.stage == ShaderStage::Compute) {
         static const std::vector<const MetallibFunction*> kNoLinked;
         if (!rt_link(mod, linked ? *linked : kNoLinked, out_error, linked_uses)) return false;
+    } else if (fn.stage == ShaderStage::Vertex && linked != nullptr) {
+        // A Metal Shader Converter vertex function and the stage-in function its pipeline links (air_rt_link.cpp).
+        if (!stage_in_link(mod, *linked, out_error, linked_uses)) return false;
     }
     hoist_uniform_constant_loads(mod, fn.name);
     spv.add_capability(kSpvCapShader);

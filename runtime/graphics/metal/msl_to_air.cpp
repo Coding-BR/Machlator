@@ -133,6 +133,53 @@ uint16_t float_to_half_bits(float f) {
     return static_cast<uint16_t>(sign | h);
 }
 
+// The numeric constants of metal_stdlib (<metal_math>, <metal_limits>): macros there, names without a declaration here
+// (a source's own #define of the same name was expanded before). False for any other name.
+enum class StdConst : uint8_t { F32, F16, I32, U32 };
+bool std_constant(const std::string& name, StdConst& kind, double& v) {
+    struct Entry {
+        const char* name;
+        double v;
+    };
+    static constexpr double kInf = std::numeric_limits<double>::infinity();
+    static const Entry kMath[] = {  // M_x_F and M_x_H
+        {"M_E", 2.71828182845904523536}, {"M_LOG2E", 1.44269504088896340736}, {"M_LOG10E", 0.43429448190325182765},
+        {"M_LN2", 0.69314718055994530942}, {"M_LN10", 2.30258509299404568402}, {"M_PI", 3.14159265358979323846},
+        {"M_PI_2", 1.57079632679489661923}, {"M_PI_4", 0.78539816339744830962}, {"M_1_PI", 0.31830988618379067154},
+        {"M_2_PI", 0.63661977236758134308}, {"M_2_SQRTPI", 1.12837916709551257390},
+        {"M_SQRT2", 1.41421356237309504880}, {"M_SQRT1_2", 0.70710678118654752440}};
+    static const Entry kFloat[] = {{"INFINITY", kInf}, {"HUGE_VALF", kInf}, {"MAXFLOAT", 3.4028234663852886e38},
+                                   {"FLT_MAX", 3.4028234663852886e38}, {"FLT_MIN", 1.1754943508222875e-38},
+                                   {"FLT_EPSILON", 1.1920928955078125e-07},
+                                   {"NAN", std::numeric_limits<double>::quiet_NaN()}};
+    static const Entry kHalf[] = {{"HUGE_VALH", kInf}, {"MAXHALF", 65504.0}, {"HALF_MAX", 65504.0},
+                                  {"HALF_MIN", 6.103515625e-05}, {"HALF_EPSILON", 9.765625e-04}};
+    static const Entry kInt[] = {{"INT_MAX", 2147483647.0}, {"INT_MIN", -2147483648.0}, {"SHRT_MAX", 32767.0},
+                                 {"SHRT_MIN", -32768.0}, {"USHRT_MAX", 65535.0}, {"CHAR_MAX", 127.0},
+                                 {"SCHAR_MAX", 127.0}, {"UCHAR_MAX", 255.0}, {"CHAR_BIT", 8.0}};
+    const auto find = [&](const auto& table, const std::string& n, StdConst k) {
+        for (const Entry& e : table) {
+            if (n == e.name) {
+                kind = k;
+                v = e.v;
+                return true;
+            }
+        }
+        return false;
+    };
+    if (name.size() > 4 && name.compare(0, 2, "M_") == 0 && name[name.size() - 2] == '_') {
+        const std::string base = name.substr(0, name.size() - 2);
+        if (name.back() == 'F') return find(kMath, base, StdConst::F32);
+        if (name.back() == 'H') return find(kMath, base, StdConst::F16);
+    }
+    if (name == "UINT_MAX") {
+        kind = StdConst::U32;
+        v = 4294967295.0;
+        return true;
+    }
+    return find(kFloat, name, StdConst::F32) || find(kHalf, name, StdConst::F16) || find(kInt, name, StdConst::I32);
+}
+
 // A numeric literal argument of a sampler constructor (max_anisotropy(8), lod_clamp(0.0f, MAXFLOAT)).
 double sampler_number(const Expr& e) {
     if (e.kind == Expr::IntLit || e.kind == Expr::BoolLit) return static_cast<double>(e.int_value);
@@ -297,6 +344,7 @@ struct Block {
     int order = -1;
     bool falls_off = false;  // end of a non-void function reached here
     SrcLoc falls_loc;
+    std::string falls_name;  // the inlined helper's name; empty for the entry function
 };
 
 class Compiler {
@@ -735,7 +783,8 @@ private:
         if (x.is_null) return r;
         if (is_float_sk(s)) {
             r.f = x.f_val;
-            r.i = static_cast<int64_t>(r.f);
+            // INFINITY, NaN and values past int64's range have no integer (the cast would be undefined).
+            r.i = std::isfinite(r.f) && std::fabs(r.f) < 9.2e18 ? static_cast<int64_t>(r.f) : 0;
         } else if (s == SK::Int) {
             r.i = static_cast<int32_t>(static_cast<uint32_t>(x.u_val));
             r.f = static_cast<double>(r.i);
@@ -2429,9 +2478,158 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
         (void)b1;
         return {i_select(c.v, c_null(air_t(t)), r.v, air_t(t)), t};
     }
-    if (name == "isnan" || name == "isinf" || name == "isfinite" || name == "length_squared" || name == "faceforward" ||
-        name == "refract" || name == "as_type" || name == "reverse_bits" || name == "mad" ||
-        name == "fast" || name == "precise") {
+    // Functions written with the bits of a 32-bit float (a half goes through float): the classifications, frexp, ldexp
+    // and copysign. Denormals count as zero, as the GPU treats them.
+    const auto lanes = [&](SK s, uint32_t n) { return t_vec(s, n); };
+    const auto uconst_n = [&](uint32_t v, uint32_t n) {
+        const RVal c{c_i32(v), t_scalar(SK::UInt)};
+        return n > 1 ? splat(c, n) : c;
+    };
+    const auto fconst_n = [&](double v, int t) {
+        const RVal c{make_scalar_const(sk(t), CNum{v, static_cast<int64_t>(v)}), t_scalar(sk(t))};
+        return width(t) > 1 ? splat(c, width(t)) : c;
+    };
+    const auto bits_of = [&](const RVal& f) {  // f: float or floatN
+        const int ut = lanes(SK::UInt, width(f.t));
+        return RVal{i_cast(11 /* bitcast */, f.v, air_t(ut)), ut};
+    };
+    const auto float_of = [&](const RVal& u) {
+        const int ft = lanes(SK::Float, width(u.t));
+        return RVal{i_cast(11 /* bitcast */, u.v, air_t(ft)), ft};
+    };
+    const auto pick = [&](const RVal& c, const RVal& a, const RVal& b) { return RVal{i_select(c.v, a.v, b.v, air_t(a.t)), a.t}; };
+    if (name == "isnan" || name == "isinf" || name == "isfinite") {
+        std::vector<RVal> a;
+        const int t = float_args(1, a);
+        const uint32_t n = width(t);
+        const RVal mag = arith("&", bits_of(convert(a[0], lanes(SK::Float, n), l)), uconst_n(0x7FFFFFFFu, n), l);
+        return compare(name == "isnan" ? ">" : name == "isinf" ? "==" : "<", mag, uconst_n(0x7F800000u, n), l);
+    }
+    if (name == "frexp") {  // x = m * 2^e with 0.5 <= |m| < 1; 0, infinity and NaN come back as they are, with e = 0
+        need(2);
+        const RVal x = arg(0);
+        if (!is_num(x.t) || !is_float_sk(sk(x.t))) fail(l, "frexp of " + type_str(x.t));
+        const uint32_t n = width(x.t);
+        const RVal f = convert(x, lanes(SK::Float, n), l);
+        const RVal b = bits_of(f);
+        const RVal ex = arith("&", arith(">>", b, uconst_n(23, n), l), uconst_n(0xFF, n), l);
+        const RVal normal = compare("<", arith("-", ex, uconst_n(1, n), l), uconst_n(0xFE, n), l);  // 1..254
+        const RVal m = float_of(arith("|", arith("&", b, uconst_n(0x807FFFFFu, n), l), uconst_n(0x3F000000u, n), l));
+        const RVal e = pick(normal, arith("-", ex, uconst_n(126, n), l), uconst_n(0, n));
+        const LV out = eval(*call.kids[2]);
+        if (!is_num(out.t) || width(out.t) != n) fail(l, "frexp: the exponent must be an int of the same width");
+        write(out, convert(convert(e, lanes(SK::Int, n), l), out.t, l), l);
+        return convert(pick(normal, m, f), x.t, l);
+    }
+    if (name == "ldexp") {  // in two steps, so that a scale past 2^127 does not overflow on the way
+        need(2);
+        const RVal x = arg(0), k0 = arg(1);
+        if (!is_num(x.t) || !is_float_sk(sk(x.t)) || !is_num(k0.t)) fail(l, "ldexp of " + type_str(x.t));
+        const uint32_t n = width(x.t);
+        const int it = lanes(SK::Int, n);
+        const auto ic = [&](int32_t v) { return convert(uconst_n(static_cast<uint32_t>(v), n), it, l); };
+        const auto clampi = [&](const RVal& v, int32_t lo, int32_t hi) {
+            const RVal low = pick(compare("<", v, ic(lo), l), ic(lo), v);
+            return pick(compare(">", low, ic(hi), l), ic(hi), low);
+        };
+        const auto scale = [&](const RVal& e) {
+            return float_of(convert(arith("<<", arith("+", clampi(e, -126, 127), ic(127), l), ic(23), l), lanes(SK::UInt, n), l));
+        };
+        const RVal k = clampi(convert(k0, it, l), -278, 278);
+        const RVal half = arith(">>", k, ic(1), l);
+        const RVal r = arith("*", arith("*", convert(x, lanes(SK::Float, n), l), scale(half), l), scale(arith("-", k, half, l)), l);
+        return convert(r, x.t, l);
+    }
+    if (name == "copysign") {
+        std::vector<RVal> a;
+        const int t = float_args(2, a);
+        const uint32_t n = width(t);
+        const int ft = lanes(SK::Float, n);
+        const RVal mag = arith("&", bits_of(convert(a[0], ft, l)), uconst_n(0x7FFFFFFFu, n), l);
+        const RVal sgn = arith("&", bits_of(convert(a[1], ft, l)), uconst_n(0x80000000u, n), l);
+        return convert(float_of(arith("|", mag, sgn, l)), t, l);
+    }
+    if (name == "modf") {
+        need(2);
+        const RVal x = arg(0);
+        if (!is_num(x.t) || !is_float_sk(sk(x.t))) fail(l, "modf of " + type_str(x.t));
+        const RVal whole = math("trunc", {x}, x.t);
+        write(eval(*call.kids[2]), whole, l);
+        return arith("-", x, whole, l);
+    }
+    if (name == "length_squared" || name == "distance_squared") {
+        std::vector<RVal> a;
+        const int t = float_args(name == "distance_squared" ? 2 : 1, a);
+        const RVal v = a.size() == 2 ? arith("-", a[0], a[1], l) : a[0];
+        const int st = t_scalar(sk(t));
+        return width(t) > 1 ? RVal{i_call("air.dot." + suffix(t), air_t(st), {v.v, v.v}), st} : arith("*", v, v, l);
+    }
+    if (name == "faceforward") {  // faceforward(n, i, nref): n, turned to the side i comes from
+        std::vector<RVal> a;
+        const int t = float_args(3, a);
+        const int st = t_scalar(sk(t));
+        const RVal d = width(t) > 1 ? RVal{i_call("air.dot." + suffix(t), air_t(st), {a[1].v, a[2].v}), st} : arith("*", a[1], a[2], l);
+        RVal c = compare("<", d, fconst_n(0.0, st), l);
+        if (width(t) > 1) c = splat(c, width(t));
+        return pick(c, a[0], arith("-", fconst_n(0.0, t), a[0], l));
+    }
+    if (name == "refract") {  // refract(i, n, eta), eta a scalar
+        need(3);
+        RVal i = arg(0), nn = arg(1), eta = arg(2);
+        if (!is_num(i.t) || !is_float_sk(sk(i.t)) || width(i.t) < 2) fail(l, "refract of " + type_str(i.t));
+        const int t = i.t, st = t_scalar(sk(t));
+        nn = convert(nn, t, l);
+        eta = convert(eta, st, l);
+        const RVal d{i_call("air.dot." + suffix(t), air_t(st), {nn.v, i.v}), st};
+        const RVal one = fconst_n(1.0, st);
+        const RVal k = arith("-", one, arith("*", arith("*", eta, eta, l), arith("-", one, arith("*", d, d, l), l), l), l);
+        const RVal root = math("sqrt", {math("fmax", {k, fconst_n(0.0, st)}, st)}, st);
+        const RVal r = arith("-", arith("*", i, eta, l), arith("*", nn, arith("+", arith("*", eta, d, l), root, l), l), l);
+        return pick(splat(compare("<", k, fconst_n(0.0, st), l), width(t)), fconst_n(0.0, t), r);
+    }
+    if (name == "sinpi" || name == "cospi" || name == "tanpi") {
+        std::vector<RVal> a;
+        const int t = float_args(1, a);
+        return math(name.substr(0, 3), {arith("*", a[0], fconst_n(3.14159265358979323846, t), l)}, t);
+    }
+    if (name == "asinh" || name == "acosh" || name == "atanh") {
+        std::vector<RVal> a;
+        const int t = float_args(1, a);
+        const RVal x = a[0], one = fconst_n(1.0, t);
+        if (name == "atanh") {
+            return arith("*", fconst_n(0.5, t), math("log", {arith("/", arith("+", one, x, l), arith("-", one, x, l), l)}, t), l);
+        }
+        const RVal sq = arith("*", x, x, l);
+        if (name == "acosh") {
+            return math("log", {arith("+", x, math("sqrt", {arith("-", sq, one, l)}, t), l)}, t);
+        }
+        const RVal ax = math("fabs", {x}, t);
+        return arith("*", math("sign", {x}, t),
+                     math("log", {arith("+", ax, math("sqrt", {arith("+", sq, one, l)}, t), l)}, t), l);
+    }
+    if (name == "fdim") {
+        std::vector<RVal> a;
+        const int t = float_args(2, a);
+        return math("fmax", {arith("-", a[0], a[1], l), fconst_n(0.0, t)}, t);
+    }
+    if (name == "fmin3" || name == "fmax3" || name == "fmedian3" || name == "min3" || name == "max3" || name == "median3") {
+        need(3);
+        std::vector<RVal> a;
+        int t = -1;
+        for (size_t k = 0; k < 3; ++k) {
+            a.push_back(arg(k));
+            t = t < 0 ? a.back().t : common_type(t, a.back().t, l, false);
+        }
+        for (auto& x : a) x = convert(x, t, l);
+        const auto two = [&](bool mn, const RVal& x, const RVal& y) -> RVal {
+            if (is_float_sk(sk(t))) return math(mn ? "fmin" : "fmax", {x, y}, t);
+            return pick(compare(mn ? "<" : ">", x, y, l), x, y);
+        };
+        if (name.find("min3") != std::string::npos) return two(true, two(true, a[0], a[1]), a[2]);
+        if (name.find("max3") != std::string::npos) return two(false, two(false, a[0], a[1]), a[2]);
+        return two(false, two(true, a[0], a[1]), two(true, two(false, a[0], a[1]), a[2]));
+    }
+    if (name == "as_type" || name == "mad" || name == "fast" || name == "precise") {
         fail(l, "built-in function '" + name + "' is not supported");
     }
     handled = false;
@@ -2882,7 +3080,13 @@ RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::v
     stmt(*f.body);
     inline_.pop_back();
     if (!blocks_[cur_].term) {
-        if (ty(ret_t_).k != MType::Void) fail(f.body->loc, "'" + f.name + "' can end without returning a value");
+        if (ty(ret_t_).k != MType::Void) {
+            // An error only when control can get here (finish_blocks): after a switch whose every label returns, or
+            // an if / else that returns on both sides, the block that follows is one nothing branches to.
+            blocks_[cur_].falls_off = true;
+            blocks_[cur_].falls_loc = f.body->loc;
+            blocks_[cur_].falls_name = f.name;
+        }
         br(fr.exit);
     }
     enter(fr.exit);
@@ -2962,7 +3166,18 @@ LV Compiler::eval(const Expr& e) {
             return r;
         case Expr::Ident: {
             const Sym* s = lookup(e.name);
-            if (s == nullptr) fail(e.loc, "unknown identifier '" + e.name + "'");
+            if (s == nullptr) {
+                StdConst kind{};
+                double v = 0;
+                if (!std_constant(e.name, kind, v)) fail(e.loc, "unknown identifier '" + e.name + "'");
+                const SK k = kind == StdConst::F32 ? SK::Float : kind == StdConst::F16 ? SK::Half
+                             : kind == StdConst::U32 ? SK::UInt : SK::Int;
+                r.t = t_scalar(k);
+                r.v = k == SK::Float  ? c_f32(v)
+                      : k == SK::Half ? c_f16(v)
+                                      : c_i32(static_cast<uint32_t>(static_cast<int64_t>(v)));
+                return r;
+            }
             switch (s->k) {
                 case Sym::Var:
                     if (const_only_) fail(e.loc, "not a constant expression");
@@ -3157,7 +3372,7 @@ LV Compiler::eval(const Expr& e) {
                     for (uint32_t c : const_comps(a.v, a.t)) {
                         CNum n = cnum(c, sk(a.t));
                         n.f = -n.f;
-                        n.i = -n.i;
+                        n.i = static_cast<int64_t>(0 - static_cast<uint64_t>(n.i));  // wraps as the GPU's does
                         out.push_back(make_scalar_const(sk(a.t), n));
                     }
                     return lv_of({make_vec_const(a.t, out), a.t});
@@ -3280,6 +3495,9 @@ LV Compiler::eval(const Expr& e) {
             write(x, v, e.loc);
             return lv_of(convert(v, x.t, e.loc));
         }
+        case Expr::Comma:
+            (void)eval(*e.kids[0]);
+            return eval(*e.kids[1]);
         case Expr::Ternary: {
             const RVal c0 = rv(*e.kids[0]);
             RVal a = rv(*e.kids[1]);
@@ -3319,6 +3537,10 @@ LV Compiler::eval(const Expr& e) {
             }
             if (e.name == "reinterpret_cast") {
                 fail(e.loc, "reinterpret_cast to " + type_str(t) + " is not supported (pointer types only)");
+            }
+            if (ty(t).k == MType::Void) {  // `(void)x;` says "not used"
+                (void)eval(*e.kids[0]);
+                return lv_of({~0u, t_void()});
             }
             const RVal v = rv(*e.kids[0]);
             if (!is_num(t)) fail(e.loc, "cast to " + type_str(t) + " is not supported");
@@ -3505,7 +3727,8 @@ void Compiler::stmt(const Stmt& s) {
         case Stmt::Return: {
             if (!inline_.empty()) {
                 // Return from an inlined helper: the value goes to its result variable, control to its exit.
-                const InlineFrame& fr = inline_.back();
+                // A copy: the value may itself be a call, and inlining that call moves the frames in memory.
+                const InlineFrame fr = inline_.back();
                 if (ty(ret_t_).k == MType::Void) {
                     if (s.expr) fail(s.loc, "return with a value in a void function");
                 } else {
@@ -3577,7 +3800,11 @@ void Compiler::finish_blocks(SrcLoc end) {
     std::vector<uint32_t> live;
     for (uint32_t b = 0; b < nb; ++b) {
         if (!reach[b]) continue;
-        if (blocks_[b].falls_off) fail(blocks_[b].falls_loc, "control reaches the end of a non-void function");
+        if (blocks_[b].falls_off) {
+            fail(blocks_[b].falls_loc, blocks_[b].falls_name.empty()
+                                           ? std::string("control reaches the end of a non-void function")
+                                           : "'" + blocks_[b].falls_name + "' can end without returning a value");
+        }
         if (!blocks_[b].term) fail(end, "internal: open block");
         live.push_back(b);
     }
@@ -3861,6 +4088,11 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
                         mq.meta.user_name = varying_link_name(a.args[0]->name);
                     } else if (a.name == "position" && stage == ShaderStage::Fragment) {
                         mq.meta.semantic = "air.position";
+                    } else if (stage == ShaderStage::Fragment &&
+                               (a.name == "front_facing" || a.name == "sample_id" || a.name == "primitive_id" ||
+                                a.name == "render_target_array_index" || a.name == "viewport_array_index")) {
+                        // The same built-ins as parameters of their own (`bool face [[front_facing]]` in the struct).
+                        mq.meta.semantic = "air." + a.name;
                     } else if (a.name == "flat") {
                         mq.meta.interp_flat = true;
                     } else if (a.name == "center_no_perspective") {

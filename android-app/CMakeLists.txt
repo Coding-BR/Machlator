@@ -50,6 +50,8 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/objc/objc_runtime.cpp"
     "${RUNTIME_DIR}/frameworks/frameworks_core.cpp"
     "${RUNTIME_DIR}/frameworks/frameworks_ext.cpp"
+    "${RUNTIME_DIR}/frameworks/zip_extract.cpp"
+    "${RUNTIME_DIR}/frameworks/code_signature.cpp"
     "${RUNTIME_DIR}/frameworks/darwin_compat_shims.cpp"
     "${RUNTIME_DIR}/frameworks/steam_bridge.cpp"
     "${RUNTIME_DIR}/frameworks/host_net_util.cpp"

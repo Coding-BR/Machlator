@@ -85,6 +85,7 @@ void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
         cb->raster_owner = nullptr;
         cb->graphics_desc_bound = false;
         cb->compute_desc_bound = false;
+        cb->pc_known = 0;
         cb->cur_prim_topology = -1;
         cb->cur_prim_restart = -1;
         cb->compute_finish_pending = false;
@@ -179,7 +180,9 @@ void note_draw_wait(const MlrMTLRenderCommandEncoder* enc, const MlrMTLRenderPip
 VkPipeline render_pso_main_pipeline(const MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso, DrawWait why) {
     // The full compile that replaced a pipeline linked from libraries (metal_runtime_pso_gpl.inl).
     if (const VkPipeline opt = pso->optimized.load(std::memory_order_acquire)) return opt;
-    return gfx_slot_pipeline(pso->main, enc, why);
+    const VkPipeline p = gfx_slot_pipeline(pso->main, enc, why);
+    if (p != VK_NULL_HANDLE) gpl_full_compile_on_draw(pso);  // a linked one: its full compile is wanted now
+    return p;
 }
 
 // Adds the variant to the PSO and gives it a build: in the background when its draws do not wait for it where they stand.

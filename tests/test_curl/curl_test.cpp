@@ -2,6 +2,7 @@
 // the easy and multi interfaces. Calls go through the names the runtime registers. Run by run_curl_test.py.
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -84,6 +85,14 @@ void machlator::frameworks::host_http_request(const HostHttpRequest& req, HostHt
     } else if (is("https://a.test/slow")) {
         std::this_thread::sleep_for(std::chrono::milliseconds(900));
         body("slow");
+    } else if (is("https://a.test/download")) {
+        // 4 x 25000 bytes over about 1.2 s, told to the request's counter as the host's reader does (HostNet.readAll).
+        if (req.progress) req.progress->expected = 100000;
+        for (int i = 1; i <= 4; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            if (req.progress) req.progress->received = 25000 * i;
+        }
+        body(std::string(100000, 'd'));
     } else if (is("https://a.test/echo")) {
         resp.body = req.body;
     } else {
@@ -146,6 +155,19 @@ static size_t supply(char* p, size_t size, size_t n, void* user) {
     return k;
 }
 static int stop_at_once(void*, int64_t, int64_t, int64_t, int64_t) { return 1; }
+// What a game's progress function saw: (total, now) and how much of the body its write callback had by then.
+struct Seen {
+    const std::string* body = nullptr;
+    std::vector<std::array<int64_t, 3>> calls;
+};
+static int watch_xfer(void* user, int64_t total, int64_t now, int64_t, int64_t) {
+    auto* s = static_cast<Seen*>(user);
+    s->calls.push_back({total, now, static_cast<int64_t>(s->body->size())});
+    return 0;
+}
+static int watch_old(void* user, double total, double now, double, double) {
+    return watch_xfer(user, static_cast<int64_t>(total), static_cast<int64_t>(now), 0, 0);
+}
 static std::string header(const HostHttpRequest& r, const char* name) {
     for (const auto& [k, v] : r.headers) if (!strcasecmp(k.c_str(), name)) return v;
     return "(none)";
@@ -248,6 +270,28 @@ static void easy() {
         set(e.h, 43, 0);
         set(e.h, 20219, &stop_at_once);
         CHECK(e.perform() == 42);
+    }
+    // The download's progress while it runs (Path of Exile's updater shows it from CURLOPT_PROGRESSFUNCTION): numbers
+    // between 0 and the end before the body is there, never "all of it" before the write callback has it, then the end.
+    for (const int option : {20219, 20056}) {
+        Easy e("https://a.test/download");
+        Seen seen;
+        seen.body = &e.body;
+        set(e.h, 43, 0);
+        if (option == 20219) set(e.h, option, &watch_xfer);
+        else set(e.h, option, &watch_old);
+        set(e.h, 10057, &seen);
+        CHECK(e.perform() == 0 && e.body.size() == 100000);
+        int moving = 0;
+        bool early_end = false;
+        for (const auto& [total, now, had] : seen.calls) {
+            if (had == 0 && total == 100000 && now > 0 && now < 100000) ++moving;
+            if (had < 100000 && now >= 100000) early_end = true;
+        }
+        std::printf("  progress option %d: %zu calls, %d while the body was on its way\n", option, seen.calls.size(), moving);
+        CHECK(moving >= 2);
+        CHECK(!early_end);
+        CHECK(!seen.calls.empty() && seen.calls.back()[0] == 100000 && seen.calls.back()[1] == 100000);
     }
     {
         Easy e("https://a.test/echo");

@@ -14,8 +14,11 @@ import java.nio.ByteBuffer
  * that reads soundly first. The others stay at hand for a stretch that fails later ([ChunkReader]).
  */
 object ImageRoutes {
-    /** The choice for an image by its path, length and date: the names of the ways, the best first. */
-    private val chosen = HashMap<String, List<String>>()
+    /** The choice for an image: the names of the ways, the best first, and the log lines of the look that made it. */
+    private class Choice(val order: List<String>, val lines: List<String>)
+
+    /** The choices of this run of the launcher, by the image's path, length and date. */
+    private val chosen = HashMap<String, Choice>()
 
     fun open(ctx: Context, file: File): ImageSource {
         if (!StoragePaths.removable(file.path)) return FileSource(file)
@@ -39,14 +42,21 @@ object ImageRoutes {
         if (ways.isEmpty()) throw IOException(missing.firstOrNull() ?: "${file.path} cannot be opened")
         val key = "${file.path}|${file.length()}|${file.lastModified()}"
         val known = synchronized(chosen) { chosen[key] }
-        val order = if (known != null) ways.sortedBy { w -> known.indexOf(w.way).let { if (it < 0) known.size else it } } else {
-            for (m in missing) DmgLog.i(app, "   way $m")
+        val order = if (known != null) {
+            // Each attempt's log says how the ways read, also when they were looked at by an earlier one (2026-12-15: a
+            // second attempt's log had only its error, the look of the first was in another file).
+            for (l in known.lines) DmgLog.i(app, "$l (looked at earlier in this run of the launcher)")
+            ways.sortedBy { w -> known.order.indexOf(w.way).let { if (it < 0) known.order.size else it } }
+        } else {
+            val lines = ArrayList<String>()
+            for (m in missing) lines += "   way $m"
             val results = ways.map { ImageCheck.look(file, it) }
-            for (r in results) DmgLog.i(app, "   way ${r.describe()}")
-            if (ImageCheck.differ(results)) DmgLog.i(app, "   the ways give DIFFERENT bytes for the same places: one of them reads wrong")
+            for (r in results) lines += "   way ${r.describe()}"
+            if (ImageCheck.differ(results)) lines += "   the ways give DIFFERENT bytes for the same places: one of them reads wrong"
             ImageCheck.order(results).map { ways[it] }.also { l ->
-                if (l.first() !== ways.first()) DmgLog.i(app, "   read by: ${l.first().way}")
-                synchronized(chosen) { chosen[key] = l.map { it.way } }
+                if (l.first() !== ways.first()) lines += "   read by: ${l.first().way}"
+                for (line in lines) DmgLog.i(app, line)
+                synchronized(chosen) { chosen[key] = Choice(l.map { it.way }, lines) }
             }
         }
         return ManySources(order) { DmgLog.i(app, it) }

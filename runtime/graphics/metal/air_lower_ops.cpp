@@ -509,8 +509,21 @@ void AirLowering::lower_select(const AirInst& inst) {
     // element type, not the pointer. `select i1 %c, ptr %gep_a, ptr %gep_b` then asked for a struct result over two
     // u64 addresses, invalid SPIR-V that Turnip's spirv_to_nir rejects and then crashes on (Palworld 0.1.69, global
     // cs Main_00002259_2b38a763, log 184638). Both operands already lowered to one type: that is the result's.
-    const uint32_t tt = spv.result_type_of(tv);
-    if (tt != 0 && tt != rt && tt == spv.result_type_of(fv)) rt = tt;
+    // A constant has no result type in the builder (it lives outside the function), so its lowered type is taken from
+    // the value: `select i1 %in_range, ptr %gep, ptr inttoptr (i64 1024)` (Metal shader converter's bounds-checked
+    // address) gave OpSelect %uint over two u64 operands, and Turnip crashed compiling it (MemcpyCS, RoboCop 0.3.99).
+    auto lowered_type = [&](uint32_t vid, uint32_t id) {
+        uint32_t t = spv.result_type_of(id);
+        if (t == 0 && vid < mod.values.size()) t = mod.values[vid].spv_type;
+        return t;
+    };
+    const uint32_t tt = lowered_type(inst.args[0], tv);
+    const uint32_t ft = lowered_type(inst.args[1], fv);
+    if (tt != 0 && tt == ft) {
+        rt = tt;
+    } else if (tt != ft && (tt == 0 || ft == 0)) {
+        rt = tt != 0 ? tt : ft;  // the other operand's type is unknown: the known one is the best guess
+    }
     uint32_t res = spv.alloc_id();
     spv.emit_op(169 /* OpSelect */, {rt, res, cond, tv, fv});
     mod.values[inst.val_idx].spv_id = res;

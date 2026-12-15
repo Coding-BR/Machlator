@@ -521,6 +521,7 @@ bool record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView swap_view, 
     src->vk_img.current_layout = ib.newLayout;
     // The game's own descriptor set / pipeline / dynamic state must be re-sent by its next draw.
     cb->graphics_desc_bound = false;
+    cb->pc_known = 0;
     cb->raster_owner = nullptr;
     return true;
 }
@@ -1204,6 +1205,7 @@ void record(MlrMTLCommandBuffer* cb, MlrCAMetalDrawable* d, Frame& out) MLR_REQU
         }
         framegen::note_frame(got, out.planned - got);
         cb->graphics_desc_bound = false;
+        cb->pc_known = 0;
         cb->raster_owner = nullptr;
         return;
     }
@@ -1247,6 +1249,7 @@ void record(MlrMTLCommandBuffer* cb, MlrCAMetalDrawable* d, Frame& out) MLR_REQU
     framegen::note_frame(got, out.planned - got);
     // The engine bound its own compute pipelines and descriptor sets.
     cb->graphics_desc_bound = false;
+    cb->pc_known = 0;
     cb->raster_owner = nullptr;
 }
 

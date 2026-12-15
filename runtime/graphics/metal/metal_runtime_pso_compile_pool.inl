@@ -113,11 +113,12 @@ VkPipeline gfx_build_compile(GfxBuild& b) {
 }
 
 // The pipeline has its place: a linked one gets its full compile in the background. `owner`: the pipeline state, which
-// then draws with the full one; null = a variant, whose full compile only fills the cache for the next run.
+// then draws with the full one (queued at its first draw: gpl_want_full_compile); null = a variant, made at its first
+// draw, whose full compile only fills the cache for the next run.
 void gfx_build_published(GfxBuild& b, void* owner) {
     if (!b.linked) return;
     if (owner) {
-        gpl_queue_full_compile(static_cast<MlrMTLRenderPipelineState*>(owner), b);
+        gpl_want_full_compile(static_cast<MlrMTLRenderPipelineState*>(owner), b);
     } else {
         gpl_queue_cache_fill(b);
     }

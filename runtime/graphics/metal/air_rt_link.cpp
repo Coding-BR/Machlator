@@ -118,6 +118,22 @@ std::vector<std::string> rt_intersection_semantics(const AirModule& m, size_t pa
     return out;
 }
 
+// Two types of m with the same layout (struct names aside: a module may hold two such structs under two ids).
+bool rt_same_type(const AirModule& m, uint32_t a, uint32_t b, int depth = 0) {
+    if (a == b) return true;
+    if (a >= m.types.size() || b >= m.types.size() || depth > 16) return false;
+    const AirType& x = m.types[a];
+    const AirType& y = m.types[b];
+    if (x.kind != y.kind || x.bits != y.bits || x.count != y.count || x.addrspace != y.addrspace ||
+        x.is_opaque_ptr != y.is_opaque_ptr || x.packed != y.packed || x.elems.size() != y.elems.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < x.elems.size(); ++i) {
+        if (!rt_same_type(m, x.elems[i], y.elems[i], depth + 1)) return false;
+    }
+    return x.kind != AirType::Pointer || x.is_opaque_ptr || rt_same_type(m, x.pointee, y.pointee, depth + 1);
+}
+
 bool rt_is_function(const AirModule& m, const AirValue& v) {
     return v.kind == AirValue::Global && v.type_id < m.types.size() && m.types[v.type_id].kind == AirType::Function;
 }
@@ -756,6 +772,110 @@ bool rt_link(AirModule& k, const std::vector<const MetallibFunction*>& linked, s
         }
     }
     err = "ray tracing rewrite does not terminate (a linked function calls itself?)";
+    return false;
+}
+
+// Metal Shader Converter vertex functions with a stage-in function (RoboCop: Rogue City, UE5): the vertex function
+// does not read [[stage_in]] attributes itself; it calls
+//   %struct.stageInResultStruct @<name>.MTL_VISIBLE_FN_REF(ptr addrspace(2) vertex buffer table, i32 vertex id,
+//                                                          i32 instance id - base instance, i32 base instance)
+// a declaration in section "air.externally_defined" that !air.visible_function_references names <name>. The game makes
+// that function at run time from its vertex layout (IRMetalLibSynthesizeStageInFunction) and gives it to the pipeline
+// with -[MTLRenderPipelineDescriptor setVertexLinkedFunctions:]. Each call gets a copy of its body, as rt_link does for
+// the ray tracing functions; the body reads the attributes from the buffers the table names.
+bool stage_in_link(AirModule& k, const std::vector<const MetallibFunction*>& linked, std::string& err,
+                   std::vector<uint32_t>* uses) {
+    if (uses) uses->assign(linked.size(), 0);
+    static constexpr char kRef[] = ".MTL_VISIBLE_FN_REF";
+    constexpr size_t kRefLen = sizeof(kRef) - 1;
+    // The <name> a call reaches through an external visible function reference; "" = not such a call.
+    auto ref_of = [&](const AirInst& in) -> std::string {
+        if (in.rec_code != 34 /* CALL */ || in.callee_val_idx >= k.values.size()) return {};
+        const AirValue& cv = k.values[in.callee_val_idx];
+        if (!rt_is_function(k, cv) || cv.name.size() <= kRefLen ||
+            cv.name.compare(cv.name.size() - kRefLen, kRefLen, kRef) != 0) {
+            return {};
+        }
+        return cv.name.substr(0, cv.name.size() - kRefLen);
+    };
+    bool needed = false;
+    for (const AirInst& in : k.insts) {
+        if (!ref_of(in).empty()) {
+            needed = true;
+            break;
+        }
+    }
+    if (!needed || linked.empty()) return true;  // nothing to link, or nothing linked: the call stays (unsupported)
+
+    std::unordered_map<std::string, uint32_t> decls;
+    for (uint32_t i = 0; i < k.values.size(); ++i) {
+        if (rt_is_function(k, k.values[i]) && k.values[i].init_id != 0) decls.emplace(k.values[i].name, i);
+    }
+    std::vector<RtCallable> fns(linked.size());
+    for (size_t i = 0; i < linked.size(); ++i) {
+        if (!rt_import(k, *linked[i], fns[i], decls, err)) return false;
+    }
+    // The function a reference names: by the library's function name, else by the name of the function in its own
+    // module, else the only linked function (Metal itself matches by name; the converter's libraries hold one function).
+    auto pick = [&](const std::string& want) -> size_t {
+        for (size_t i = 0; i < fns.size(); ++i) {
+            if (fns[i].name == want) return i;
+        }
+        for (size_t i = 0; i < fns.size(); ++i) {
+            const AirModule& s = fns[i].mod;
+            if (s.entry_fn_val_idx < s.values.size() && s.values[s.entry_fn_val_idx].name == want) return i;
+        }
+        return fns.size() == 1 ? 0 : fns.size();
+    };
+    RtEditor ed(k);
+    RtCtx x{k, ed, fns, decls, rt_scalar(k, AirType::Void, 0), rt_scalar(k, AirType::Int, 1),
+            rt_scalar(k, AirType::Int, 32), rt_scalar(k, AirType::Float, 32)};
+    x.use_count.assign(fns.size(), 0);
+    std::string names;  // "<reference> -> <linked function>" of each name met, for the log
+    for (int pass = 0; pass < 10000; ++pass) {
+        bool changed = false;
+        for (size_t oi = 0; oi < ed.order.size() && !changed; ++oi) {
+            const uint32_t key = ed.order[oi];
+            for (size_t pos = 0; pos < ed.blocks[key].size() && !changed; ++pos) {
+                const AirInst& in = ed.blocks[key][pos];
+                const std::string want = ref_of(in);
+                if (want.empty()) continue;
+                const size_t i = pick(want);
+                if (i == fns.size()) {
+                    err = "stage-in: the vertex function calls " + want + ", none of the " +
+                          std::to_string(fns.size()) + " linked functions has that name";
+                    return false;
+                }
+                const RtCallable& c = fns[i];
+                if (in.val_idx != ~0u && !rt_same_type(k, in.explicit_type, c.ret_type)) {
+                    err = "stage-in: " + c.name + " returns type " + std::to_string(c.ret_type) +
+                          ", the vertex function's call of " + want + " expects type " +
+                          std::to_string(in.explicit_type);
+                    return false;
+                }
+                for (size_t p = 0; p < in.args.size() && p < c.param_types.size(); ++p) {
+                    if (in.args[p] >= k.values.size() || !x.fits_param(c.param_types[p], in.args[p])) {
+                        err = "stage-in: argument " + std::to_string(p) + " of the call of " + want +
+                              " does not fit parameter " + std::to_string(p) + " of " + c.name;
+                        return false;
+                    }
+                }
+                if (x.use_count[i] == 0) names += (names.empty() ? "" : ", ") + want + " -> " + c.name;
+                if (!rt_inline(x, key, pos, c, err)) return false;
+                ++x.n_inlined;
+                ++x.use_count[i];
+                changed = true;
+            }
+        }
+        if (!changed) {
+            ed.commit();
+            if (uses) *uses = x.use_count;
+            MLR_LOGI("AIR2SPV", "stage-in link: %u calls replaced by the body of %s (%zu functions linked), %zu "
+                     "instructions", x.n_inlined, names.c_str(), fns.size(), k.insts.size());
+            return true;
+        }
+    }
+    err = "stage-in link does not terminate (the stage-in function calls itself?)";
     return false;
 }
 

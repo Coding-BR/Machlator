@@ -1,6 +1,7 @@
 package com.K1rAQu.Machlator
 
 import android.net.http.X509TrustManagerExtensions
+import android.os.SystemClock
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -47,15 +48,29 @@ object HostNet {
 
     private fun fail(code: Int, message: String) = Result(0, "", emptyArray(), emptyArray(), ByteArray(0), code, message)
 
-    private fun readAll(input: InputStream): ByteArray {
-        val out = ByteArrayOutputStream()
+    /**
+     * The whole body. [progress] != 0: the runtime's counter for this request (HostHttpProgress), told how far the read
+     * has come every 100 ms, so that a game sees its download move while it runs (libcurl's progress calls).
+     */
+    private fun readAll(input: InputStream, progress: Long, expected: Long): ByteArray {
+        val out = ByteArrayOutputStream(if (expected in 1..(64L shl 20)) expected.toInt() else 32)
         val buf = ByteArray(64 * 1024)
+        var told = 0L
+        if (progress != 0L) MachlatorJni.nativeHttpProgress(progress, 0, expected)
         while (true) {
             val n = input.read(buf)
             if (n < 0) break
             out.write(buf, 0, n)
             if (out.size() > MAX_BODY) throw IOException("the response is larger than ${MAX_BODY shr 20} MiB")
+            if (progress != 0L) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - told >= 100) {
+                    told = now
+                    MachlatorJni.nativeHttpProgress(progress, out.size().toLong(), expected)
+                }
+            }
         }
+        if (progress != 0L) MachlatorJni.nativeHttpProgress(progress, out.size().toLong(), expected)
         return out.toByteArray()
     }
 
@@ -75,9 +90,10 @@ object HostNet {
         else -> fail(-1, "${e.javaClass.simpleName}: ${e.message}")
     }
 
+    /** [progress]: the runtime's HostHttpProgress for this request, 0 when it wants none (see [readAll]). */
     @JvmStatic
     fun perform(method: ByteArray, url: ByteArray, names: Array<ByteArray>, values: Array<ByteArray>, body: ByteArray?, timeoutMs: Int,
-                followRedirects: Boolean): Result {
+                followRedirects: Boolean, progress: Long): Result {
         val m = String(method, Charsets.UTF_8).uppercase()
         val u = String(url, Charsets.UTF_8)
         if (!u.startsWith("https://", true) && !u.startsWith("http://", true)) return fail(-1002, "not an http(s) URL")
@@ -103,7 +119,7 @@ object HostNet {
             val code = conn.responseCode
             if (code < 0) return fail(-1011, "not an HTTP response")
             val stream = if (code >= 400) conn.errorStream else runCatching { conn.inputStream }.getOrNull()
-            val bytes = if (m == "HEAD") ByteArray(0) else stream?.use { readAll(it) } ?: ByteArray(0)
+            val bytes = if (m == "HEAD") ByteArray(0) else stream?.use { readAll(it, progress, conn.contentLengthLong) } ?: ByteArray(0)
             val hn = ArrayList<String>()
             val hv = ArrayList<String>()
             for ((k, vs) in conn.headerFields) {

@@ -123,6 +123,25 @@ inline uint32_t varying_location(const std::string& name) {
                                           {"color", 23, 2},          {"renderinstance", 25, 1},
                                           {"ambient_light", 26, 1},  {"vc", 27, 1},      {"instanceid", 28, 1},
                                           {"psize", 29, 1}};
+    // Metal shader converter names a varying with an interpolation qualifier <semantic><index>_<qualifier><n> (RoboCop:
+    // texcoord10_centroid0, texcoord11_centroid0). It takes the Location of <semantic><index>: one stage cannot have
+    // both. Up to 0.4.4 such names were unknown and hashed into kVaryingHashBase..30, where the stage's other unknown
+    // names (particle_velocity0, primitive_id0...) pushed them aside, to another Location in each stage (logs 090133 /
+    // 090310: 256 / 80 "Location is taken"). A/B: kTranslatorAbLegacyVaryings.
+    if (!(translator_ab() & kTranslatorAbLegacyVaryings)) {
+        size_t us = 1;
+        while (us < name.size() && !(name[us] == '_' && name[us - 1] >= '0' && name[us - 1] <= '9')) ++us;
+        if (us < name.size()) {
+            size_t q = name.size();
+            while (q > us + 1 && name[q - 1] >= '0' && name[q - 1] <= '9') --q;
+            const std::string qual = name.substr(us + 1, q - us - 1);
+            static const char* const kQualifiers[] = {"centroid", "sample", "noperspective", "centroid_noperspective",
+                                                      "sample_noperspective"};
+            for (const char* k : kQualifiers) {
+                if (qual == k) return varying_location(name.substr(0, us));
+            }
+        }
+    }
     size_t d = name.size();
     while (d > 0 && name[d - 1] >= '0' && name[d - 1] <= '9') --d;
     if (d == name.size() || name.size() - d > 3) return UINT32_MAX;
@@ -307,6 +326,10 @@ private:
         std::vector<uint32_t> idxs;
         std::vector<uint32_t> idx_types;  // spv type of each index id
         uint32_t last_count = 0;  // elements of the array / vector idxs.back() indexes (0: none, or a struct field)
+        // When idxs.back() is a struct field: that struct (AIR type id) and the field. Pointer arithmetic on a field
+        // pointer steps to a following field of the same type (emit_local_gep). UINT32_MAX = not a field.
+        uint32_t last_struct = UINT32_MAX;
+        uint32_t last_field = 0;
     };
 
     struct MultiLocalPtr {
@@ -465,6 +488,11 @@ private:
     // R32ui-typed alias of binding 2 for image atomics (Vulkan requires an R32ui/R32i image format on
     // OpImageTexelPointer images; Metal atomic textures are R32Uint/R32Sint).
     uint32_t t_simg_r32u{}, var_simg_r32u{};
+    // The same for 3D textures: an R32ui alias of binding 5 (atomic_fetch_*_explicit_texture_3d).
+    uint32_t t_simg3d_r32u{}, var_simg3d_r32u{};
+    // 64-bit texture atomics (atomic_max / atomic_min ..._explicit_texture_2d[_array].u.v4i64): R64ui images of binding
+    // kR64Binding, declared only when image_atomic64() (metal_shaders.hpp); otherwise such calls fail the translation.
+    uint32_t t_simg_r64u{}, var_simg_r64u{};
     std::unordered_set<uint32_t> rw_tex_vals{};
     bool has_tex_fence{};
     // Bindless 3D textures (binding 3) and cube-array textures (binding 4) share the slot numbering of
@@ -861,7 +889,9 @@ private:
     bool call_texture_size_3d(const AirInst& inst, const std::string& cname);
     bool call_texture_levels_3d(const AirInst& inst, const std::string& cname);
     bool call_texture_atomic_2d(const AirInst& inst, const std::string& cname);
+    bool call_texture_atomic64_2d(const AirInst& inst, const std::string& cname);
     bool call_texture_buffer(const AirInst& inst, const std::string& cname);
+    bool call_texture_buffer_width(const AirInst& inst, const std::string& cname);
     void declare_images();
 
     // --- air_lower_builtins.cpp: Built-in functions.
@@ -918,6 +948,7 @@ private:
     bool call_simd_broadcast_first(const AirInst& inst, const std::string& cname);
     bool call_simd_is_helper_thread(const AirInst& inst, const std::string& cname);
     bool call_atomic_memory(const AirInst& inst, const std::string& cname);
+    bool atomic_load_store(const AirInst& inst, const std::string& cname, bool store);
     bool call_inverse_trig(const AirInst& inst, const std::string& cname);
     bool call_atomic_fence(const AirInst& inst, const std::string& cname);
     bool call_tan(const AirInst& inst, const std::string& cname);
@@ -934,6 +965,7 @@ private:
     bool call_llvm_bitreverse(const AirInst& inst, const std::string& cname);
     bool call_clz(const AirInst& inst, const std::string& cname);
     bool call_extract_bits(const AirInst& inst, const std::string& cname);
+    bool call_pack_unpack(const AirInst& inst, const std::string& cname);
     bool call_simd_prefix_exclusive_sum(const AirInst& inst, const std::string& cname);
     bool call_spv_find_msb(const AirInst& inst, const std::string& cname);
     bool call_simd_any_all(const AirInst& inst, const std::string& cname);

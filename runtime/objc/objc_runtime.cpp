@@ -286,6 +286,7 @@ enum StatId : unsigned {
     kStOwedReleased,  // released when the creating pool closed (vouched for)
     kStOwedLeft,      // the creating pool closed with nobody vouching: the object stays, as before 0.3.65
     kStOwedAutoreleased,  // of kStOwedMade: owed because the game autoreleased it (ObjcClass::owed_on_autorelease)
+    kStOwedKept,      // keep_owed took an owed object out of its pool's reach: never released by it (issue 28)
     kStCount
 };
 struct ClassStats {
@@ -1369,7 +1370,7 @@ void keep_owed(void* p) {
     HostObjHeader* hdr = header_of(obj);
     if (hdr->magic != kHostObjMagic) return;
     if (hdr->flags.load(std::memory_order_relaxed) & kHdrOwed) {
-        hdr->flags.fetch_and(~(kHdrOwed | kHdrVouched), std::memory_order_acq_rel);
+        if (hdr->flags.fetch_and(~(kHdrOwed | kHdrVouched), std::memory_order_acq_rel) & kHdrOwed) stat_add(kStOwedKept);
     }
 }
 
@@ -1614,13 +1615,14 @@ void log_object_stats(double secs, uint64_t frames) {
              pf(kStRvElided), pf(kStRvNotManaged), pf(kStRvOutside), pf(kStRvNoMarker),
              static_cast<unsigned long long>(d[kStRvStale]));
     // Objects owed to a pool (autorelease_owed): how many the constructors handed out, how many a use that keeps no
-    // pointer vouched for, how many the closing pool released, and how many stayed because nobody vouched.
+    // pointer vouched for, how many the closing pool released, how many stayed because nobody vouched, and how many
+    // were kept (keep_owed: put in a container that does not retain, or kept by the runtime) - those stay for good.
     MLR_LOGI(kTag, "Objects owed to a pool %.1fs (strings from +stringWith... and strings the game autoreleased): "
              "%.1f/frame made (%.1f of them autoreleased by the game), %.1f/frame used as a Metal label or debug group, "
              "%.1f/frame released when their pool closed, %.1f/frame left (no such use), %.1f/frame with no pool open "
-             "(left)",
+             "(left), %.1f/frame kept by a container that does not retain or by the runtime (left)",
              secs, pf(kStOwedMade), pf(kStOwedAutoreleased), pf(kStOwedVouched), pf(kStOwedReleased), pf(kStOwedLeft),
-             pf(kStOwedNoPool));
+             pf(kStOwedNoPool), pf(kStOwedKept));
 }
 
 // +initialize: before the first message to a class or to an instance of it, superclasses first, once. The first message
@@ -2456,8 +2458,10 @@ void run_pending_loads() {
 
 namespace {
 void (*g_constant_array_hook)(void*, size_t) = nullptr;
+void (*g_constant_dictionary_hook)(void*, size_t) = nullptr;
 }  // namespace
 void set_constant_array_hook(void (*fn)(void* first, size_t count)) { g_constant_array_hook = fn; }
+void set_constant_dictionary_hook(void (*fn)(void* first, size_t count)) { g_constant_dictionary_hook = fn; }
 
 void register_macho_objc_metadata(const loader::LoadedImage& img) {
     if (img.parsed.header.filetype == macho::kMhExecute) {
@@ -2469,6 +2473,9 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
     for (const char* seg_name : {"__DATA", "__DATA_CONST"}) {
         if (const auto* sec = img.parsed.find_section(seg_name, "__objc_arrayobj"); sec && g_constant_array_hook) {
             g_constant_array_hook(reinterpret_cast<void*>(img.vm_to_host(sec->addr)), sec->size / 24);
+        }
+        if (const auto* sec = img.parsed.find_section(seg_name, "__objc_dictobj"); sec && g_constant_dictionary_hook) {
+            g_constant_dictionary_hook(reinterpret_cast<void*>(img.vm_to_host(sec->addr)), sec->size / 40);
         }
     }
 
@@ -2917,6 +2924,10 @@ void register_block_classes() {
         g_raw_class_map[b.raw] = c;
         raw_map_set_locked(b.raw, c);
     }
+}
+
+void set_associated_object(void* obj, const void* key, void* value, uintptr_t policy) {
+    rt_objc_setAssociatedObject(obj, key, value, policy);
 }
 
 }  // namespace machlator::objc

@@ -554,6 +554,9 @@ std::atomic<uint32_t> g_stat_tbuf_views{0}, g_stat_tbuf_no_view{0};
 // GPU is done with them; unused slots point at g_rbuf_fallback_view (16 zero bytes of the null buffer). Guarded by
 // g_bindless_mtx. Statistics: views made, buffers without one, binds whose offset the view word cannot carry.
 bool g_rbuf_on = false;
+// 64-bit texture atomics (image_atomic64(), metal_shaders.hpp kR64Binding): binding kR64Binding holds the R64_UINT view
+// of every RG32Uint / RG32Sint storage texture at its slot (MlrMTLTexture::r64_view), the 1x1 fallback elsewhere.
+bool g_r64_on = false;
 std::vector<VkBufferView> g_rbuf_views;
 std::vector<uint32_t> g_rbuf_free;
 uint32_t g_rbuf_next = 1;
@@ -646,6 +649,50 @@ inline uint32_t pc_push_bytes() {
     return g_rbuf_on ? static_cast<uint32_t>(sizeof(PushConstantsData))
                      : static_cast<uint32_t>(offsetof(PushConstantsData, views_a));
 }
+
+// Push constants a draw or dispatch repeats are not sent again (2026-12-15). Games give many draws in a row the same
+// arguments: RE Village pushed ~10-11k blocks a frame, 77-80 % of them the same bytes as the push before (the "Vulkan
+// calls" lines of the performance diagnostics). A target keeps the bytes it last pushed with the shared layout
+// (MlrMTLCommandBuffer::pc_sent) and a push that repeats them is left out: CPU time of the recording threads only.
+// g_pc_epoch makes every kept copy stale when `cmd` may hold something else: any other vkCmdPushConstants of the
+// process (internal passes: BCn decoding, FSR / MetalFX, frame generation, presentation, the network upscaler, the
+// bindless self-test), any vkBeginCommandBuffer (a recording starts with undefined push constants) and
+// vkCmdExecuteCommands (the primary's state is undefined after it). Engines that record through entry points of their
+// own clear the copy where they clear graphics_desc_bound / compute_desc_bound. Binding a pipeline of another layout
+// does not disturb push constants (Vulkan spec, push constant updates). The "Record paths" A/B switch
+// (legacy_record_paths) sends every push as before.
+std::atomic<uint64_t> g_pc_epoch{1};
+PFN_vkCmdPushConstants g_pc_send = nullptr;  // where kept pushes go: the driver's entry (or the call accounting's)
+PFN_vkBeginCommandBuffer g_pc_orig_begin = nullptr;
+PFN_vkCmdExecuteCommands g_pc_orig_execute = nullptr;
+static_assert(sizeof(PushConstantsData) <= sizeof(MlrMTLCommandBuffer::pc_sent), "pc_sent holds a whole block");
+
+void VKAPI_PTR pc_other_push(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags st, uint32_t off,
+                             uint32_t size, const void* data) {
+    g_pc_epoch.fetch_add(1, std::memory_order_relaxed);
+    g_pc_send(cmd, layout, st, off, size, data);
+}
+VkResult VKAPI_PTR pc_begin(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* bi) {
+    g_pc_epoch.fetch_add(1, std::memory_order_relaxed);
+    return g_pc_orig_begin(cmd, bi);
+}
+void VKAPI_PTR pc_execute(VkCommandBuffer cmd, uint32_t n, const VkCommandBuffer* secs) {
+    g_pc_orig_execute(cmd, n, secs);
+    g_pc_epoch.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Once, after the device's entry points are loaded and before anything records (register_metal_framework, ahead of
+// install_vk_call_accounting, which then counts the kept pushes through g_pc_send).
+void install_push_constant_reuse() {
+    if (g_pc_send || !vkCmdPushConstants || !vkBeginCommandBuffer || !vkCmdExecuteCommands) return;
+    g_pc_orig_begin = vkBeginCommandBuffer;
+    vkBeginCommandBuffer = &pc_begin;
+    g_pc_orig_execute = vkCmdExecuteCommands;
+    vkCmdExecuteCommands = &pc_execute;
+    g_pc_send = vkCmdPushConstants;
+    vkCmdPushConstants = &pc_other_push;
+}
+// push_shared_constants_locked: after g_shared_pipeline_layout below.
 
 // GPU address ranges of every MTLBuffer (and runtime buffers), to explain VK_EXT_device_fault addresses.
 std::mutex g_buf_range_mtx;
@@ -914,6 +961,33 @@ VkPipelineLayout g_shared_pipeline_layout = VK_NULL_HANDLE;
 // pipeline state; from then on render passes with color attachments are fetch subpasses (RtSignature::fetch).
 VkDescriptorSetLayout g_fetch_set_layout = VK_NULL_HANDLE;
 VkPipelineLayout g_fetch_pipeline_layout = VK_NULL_HANDLE;
+
+// Bytes [0, size) of a draw's or dispatch's PushConstantsData into cb->cmd, unless cb->cmd holds them already (push
+// constant reuse, see g_pc_epoch).
+void push_shared_constants_locked(MlrMTLCommandBuffer* cb, const PushConstantsData& pc, uint32_t size) {
+    ThreadStatSlot* ts = thread_stat();
+    if (g_pc_send == nullptr || legacy_record_paths()) {
+        cb->pc_known = 0;
+        (g_pc_send ? g_pc_send : vkCmdPushConstants)(cb->cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, size,
+                                                     &pc);
+        ts->add(ts->hot[kHotPcSent], 1);
+        return;
+    }
+    const uint64_t epoch = g_pc_epoch.load(std::memory_order_relaxed);
+    if (cb->pc_cmd != cb->cmd || cb->pc_epoch != epoch) {
+        cb->pc_cmd = cb->cmd;
+        cb->pc_epoch = epoch;
+        cb->pc_known = 0;
+    }
+    if (size <= cb->pc_known && std::memcmp(cb->pc_sent, &pc, size) == 0) {
+        ts->add(ts->hot[kHotPcSkipped], 1);
+        return;
+    }
+    g_pc_send(cb->cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, size, &pc);
+    std::memcpy(cb->pc_sent, &pc, size);
+    if (size > cb->pc_known) cb->pc_known = size;
+    ts->add(ts->hot[kHotPcSent], 1);
+}
 std::atomic<bool> g_fb_fetch_on{false};
 // VK_EXT_rasterization_order_attachment_access (rasterizationOrderColorAttachmentAccess): fetch pipelines read what
 // earlier fragments of the same pixel wrote, in primitive order, like Metal. Without it a by-region barrier separates
@@ -931,6 +1005,8 @@ vk::VkAllocatedImage g_fallback_img3d{};
 VkImageView g_fallback_view3d = VK_NULL_HANDLE;
 vk::VkAllocatedImage g_fallback_imgcube{};
 VkImageView g_fallback_view_cube = VK_NULL_HANDLE;  // cube-array view of g_fallback_imgcube (binding 4)
+vk::VkAllocatedImage g_fallback_img_r64{};
+VkImageView g_fallback_view_r64 = VK_NULL_HANDLE;  // R64_UINT 2D-array view of g_fallback_img_r64 (binding kR64Binding)
 VkSampler g_fallback_sampler = VK_NULL_HANDLE;
 // Depth-compare tables (air.sample_compare_depth_2d*): binding 6 = depth 2D-array views (fallback: 1x1 D32
 // cleared to 1.0), binding 7 = compareEnable samplers (fallback: LESS_OR_EQUAL). Same slot numbering as 0/1.

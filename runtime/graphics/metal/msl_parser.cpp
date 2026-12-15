@@ -733,7 +733,13 @@ private:
 
     ExprP expression() {
         ExprP e = assignment();
-        if (is(",")) error("the comma operator is not supported");
+        while (is(",")) {  // `for (...; i++, j += 2)`
+            auto c = make(Expr::Comma, cur().loc);
+            next();
+            c->kids.push_back(std::move(e));
+            c->kids.push_back(assignment());
+            e = std::move(c);
+        }
         return e;
     }
 

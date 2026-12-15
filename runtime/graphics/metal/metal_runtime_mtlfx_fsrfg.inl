@@ -703,6 +703,7 @@ bool prepare_locked(MlrMTLCommandBuffer* cb, uint32_t ring, uint64_t seq, MlrMTL
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_layout[kFiDilate], 0, 1, &set, 0, nullptr);
         vkCmdDispatch(cmd, (cw + 7) / 8, (ch + 7) / 8, 1);
         cb->compute_desc_bound = false;
+        cb->pc_known = 0;
         cb->compute_finish_pending = true;
     }
     pr.cw = cw;
@@ -1609,6 +1610,7 @@ const char* interpolate(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* cb, c
     set_layout(out->vk_img, out_home);
     cb->compute_desc_bound = false;
     cb->graphics_desc_bound = false;
+    cb->pc_known = 0;
     cb->raster_owner = nullptr;
     cenc_finish_dispatch(cmd);
     if (bc_wanted(cb)) {
@@ -1837,6 +1839,7 @@ bool present_record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView tar
         if (use_hudless) g_stat_hudless_used.fetch_add(1, std::memory_order_relaxed);
     }
     cb->compute_desc_bound = false;
+    cb->pc_known = 0;
     if (bc_wanted(cb)) {
         cenc_finish_dispatch(cmd);  // the passes' writes before the breadcrumb (as after every compute unit)
         char d[96];

@@ -98,6 +98,7 @@ struct ShaderTranslateInfo {
     // out_spirv is no longer what the cache entry holds: RelaxedPrecision decorations were added after the entry was
     // read / stored (maybe_relax_precision). Such a module cannot be rebuilt from the entry alone.
     bool post_processed = false;
+    bool cache_hit = false;  // translate_linked_vertex_to_spirv: read from the disk cache, not translated
 };
 
 // Reads the SPIR-V words of a disk cache entry (ShaderTranslateInfo::cache_path) back, e.g. for a shader dump of a
@@ -233,6 +234,15 @@ constexpr uint32_t kRbufBinding = 9;
 constexpr uint32_t kMaxRbufViews = 65536;  // slot 0 = no view
 void set_rbuf_views(bool on);
 bool rbuf_views();
+// 64-bit texture atomics (2026-12-15): Metal's atomic_max / atomic_min on a ulong texture (an RG32Uint texture with
+// ShaderWrite / ShaderAtomic usage: UE5's Nanite visibility buffer, MicropolyRasterize / HWRasterizePS) go to an
+// R64_UINT view of it in bindless binding kR64Binding, the texture slots (R64ui storage images, OpAtomicUMax / UMin
+// on OpImageTexelPointer, SPV_EXT_shader_image_int64). On when the device has VK_EXT_shader_image_atomic_int64 and
+// room for the binding; off: such shaders fail the translation (stubs, as up to 0.4.7), a cache variant of its own
+// (_q2048). Set before the first shader.
+constexpr uint32_t kR64Binding = 11;
+void set_image_atomic64(bool on);
+bool image_atomic64();
 // Translations since start that read buffers through views: shaders eligible (vertex / fragment without device
 // writes), shaders with at least one such load, and the loads.
 void note_rbuf_translation(uint32_t loads);
@@ -257,6 +267,16 @@ uint32_t translator_env_switches();
 // fragment: magenta, compute: empty) and the call still returns true; out_info->fallback reports it.
 bool translate_air_to_spirv(
     const MetallibFunction& fn,
+    std::vector<uint32_t>& out_spirv,
+    std::string& out_error,
+    ShaderTranslateInfo* out_info = nullptr);
+
+// A vertex function translated together with the functions its pipeline links (Metal Shader Converter stage-in
+// functions, air_module.hpp stage_in_link). No stub: false with the reason when it does not translate. The disk cache
+// keeps the result under a key of all the functions together.
+bool translate_linked_vertex_to_spirv(
+    const MetallibFunction& fn,
+    const std::vector<const MetallibFunction*>& linked,
     std::vector<uint32_t>& out_spirv,
     std::string& out_error,
     ShaderTranslateInfo* out_info = nullptr);

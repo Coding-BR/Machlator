@@ -227,9 +227,19 @@ bool ensure_bindless_infra() {
                      fits ? "" : "; sampled-image limit too small");
         }
         set_rbuf_views(g_rbuf_on);
+        // Binding kR64Binding (64-bit texture atomics): R64_UINT storage views over the whole texture slot range (the
+        // shaders mask slots with kBindlessTextureSlots - 1), counted against the storage-image limits.
+        const uint64_t st_now = stused + (g_texel_writes_on ? uint64_t{kMaxBindlessTextures} : 0u);
+        g_r64_on = g_vk->image_atomic_int64() && !(quirks & 2048u) && stlim >= st_now + kMaxBindlessTextures;
+        set_image_atomic64(g_r64_on);
+        MLR_LOGI(kTag, "64-bit texture atomics (ulong textures, UE5 Nanite): %s (binding %u, %u slots; storage-image "
+                 "limit %llu, used %llu)", g_r64_on ? "ON" : g_vk->image_atomic_int64() ? "off (limit / quirk 2048)"
+                                                                                      : "off (the device has none)",
+                 kR64Binding, g_r64_on ? kMaxBindlessTextures : 0u, static_cast<unsigned long long>(stlim),
+                 static_cast<unsigned long long>(st_now));
     }
     uint32_t binding_count = g_rbuf_on ? 10 : g_texel_views_on ? 9 : 8;
-    VkDescriptorSetLayoutBinding bindings[11]{};
+    VkDescriptorSetLayoutBinding bindings[12]{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     bindings[0].descriptorCount = kMaxBindlessTextures;
@@ -277,11 +287,18 @@ bool ensure_bindless_infra() {
         b.descriptorCount = kMaxBindlessTextures;
         b.stageFlags = VK_SHADER_STAGE_ALL;
     }
+    if (g_r64_on) {
+        VkDescriptorSetLayoutBinding& b = bindings[binding_count++];
+        b.binding = kR64Binding;
+        b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        b.descriptorCount = kMaxBindlessTextures;
+        b.stageFlags = VK_SHADER_STAGE_ALL;
+    }
 
     const VkDescriptorBindingFlags kBindlessFlags =
         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
         (g_vk->update_unused_while_pending() ? VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT : 0u);
-    VkDescriptorBindingFlags bflags[11];
+    VkDescriptorBindingFlags bflags[12];
     std::fill(std::begin(bflags), std::end(bflags), kBindlessFlags);
     VkDescriptorSetLayoutBindingFlagsCreateInfo bfci{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
@@ -303,7 +320,8 @@ bool ensure_bindless_infra() {
                      kMaxBindlessTextures + 2 * g_max_bindless_extra + g_max_bindless_depth};
     pool_sizes[1] = {VK_DESCRIPTOR_TYPE_SAMPLER, 2 * kMaxBindlessSamplers};
     pool_sizes[2] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                     std::max(1u, g_max_bindless_storage + std::min(g_max_bindless_storage, g_max_bindless_extra))};
+                     std::max(1u, g_max_bindless_storage + std::min(g_max_bindless_storage, g_max_bindless_extra) +
+                                      (g_r64_on ? kMaxBindlessTextures : 0u))};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     dpci.maxSets = 1;
@@ -354,13 +372,15 @@ bool ensure_bindless_infra() {
         set_subgroup_clustered_supported(clustered && !(forced & 1u));
         set_subgroup_inactive_source_unsafe(!g_vk->is_mesa_turnip() || (forced & 8u) != 0);
         if (forced != 0) {
-            MLR_LOGW(kTag, "SHADER QUIRKS forced (machlator_shader_quirks, mask %u): %s%s%s%s%s -- shaders are translated "
-                     "as for a driver that needs this (own cache variant, the first start translates them again); "
-                     "diagnostic, remove the file afterwards", forced, (forced & 1u) ? "no clustered subgroup ops; " : "",
+            MLR_LOGW(kTag, "SHADER QUIRKS forced (machlator_shader_quirks, mask %u): %s%s%s%s%s%s -- shaders are "
+                     "translated as for a driver that needs this (own cache variant, the first start translates them "
+                     "again); diagnostic, remove the file afterwards", forced,
+                     (forced & 1u) ? "no clustered subgroup ops; " : "",
                      (forced & 2u) ? "u64 split by OpUConvert; " : "",
                      (forced & 8u) ? "broadcasts never read a lane that is not running; " : "",
                      (forced & 512u) ? "texture-buffer reads with the decode from addresses; " : "",
-                     (forced & 1024u) ? "texture-buffer writes through addresses" : "");
+                     (forced & 1024u) ? "texture-buffer writes through addresses; " : "",
+                     (forced & 2048u) ? "no 64-bit texture atomics" : "");
         }
         constexpr VkSubgroupFeatureFlags kUsed =
             VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
@@ -598,6 +618,43 @@ bool ensure_bindless_infra() {
                                             VK_IMAGE_ASPECT_COLOR_BIT, 1, 6, 0, 0, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
         g_fallback_view_cube = fb_cube_view;
     }
+    if (g_r64_on) {
+        // Binding kR64Binding: a 1x1 R64_UINT storage image (zeroed where the format takes transfer writes).
+        VkFormatProperties r64p{};
+        vkGetPhysicalDeviceFormatProperties(g_vk->physical_device(), VK_FORMAT_R64_UINT, &r64p);
+        const bool clear_r64 = (r64p.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) != 0;
+        if (g_vk->create_image(1, 1, 1, 1, VK_FORMAT_R64_UINT,
+                               VK_IMAGE_USAGE_STORAGE_BIT | (clear_r64 ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u),
+                               VK_IMAGE_ASPECT_COLOR_BIT, g_fallback_img_r64)) {
+            {
+                LegacyExclusive legacy(kExFallbackImage);
+                std::lock_guard pool_lock(g_ctx_pool_mtx);  // VkContext's one-time command pool
+                VkCommandBuffer cmd = g_vk->begin_one_time_commands();
+                cmd_transition_image(cmd, g_fallback_img_r64.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+                if (clear_r64) {
+                    VkClearColorValue zero{};
+                    VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    vkCmdClearColorImage(cmd, g_fallback_img_r64.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+                    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                                         1, &mb, 0, nullptr, 0, nullptr);
+                }
+                g_vk->end_one_time_commands(cmd);
+            }
+            g_fallback_img_r64.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+            g_fallback_view_r64 = create_2d_array_view(g_fallback_img_r64.image, VK_FORMAT_R64_UINT,
+                                                       VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
+        }
+        if (g_fallback_view_r64 == VK_NULL_HANDLE) {
+            // The binding stays in the layout, unused: the shaders are translated without it (stubs, _q2048).
+            MLR_LOGE(kTag, "64-bit texture atomics: the R64_UINT fallback image failed; turned off");
+            g_r64_on = false;
+            set_image_atomic64(false);
+        }
+    }
 
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = VK_FILTER_LINEAR;
@@ -684,6 +741,18 @@ bool ensure_bindless_infra() {
             w.pImageInfo = infos.data();
             vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
             filled += sp.count;
+        }
+        if (g_r64_on) {
+            VkDescriptorImageInfo info{VK_NULL_HANDLE, g_fallback_view_r64, VK_IMAGE_LAYOUT_GENERAL};
+            std::vector<VkDescriptorImageInfo> infos(kMaxBindlessTextures, info);
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = g_bindless_set;
+            w.dstBinding = kR64Binding;
+            w.descriptorCount = kMaxBindlessTextures;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w.pImageInfo = infos.data();
+            vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+            filled += kMaxBindlessTextures;
         }
         if (g_texel_views_on) {
             // Binding 8: one R32_UINT element of the null buffer in every slot until a texture buffer is published.
@@ -900,6 +969,24 @@ void register_bindless_texture_id(uint64_t gpu_id, VkImageView array_view,
         }
     }
     vkUpdateDescriptorSets(g_vk->device(), count, w, 0, nullptr);
+}
+
+// The R64_UINT view of an RG32Uint / RG32Sint storage texture at its slot of binding kR64Binding (64-bit texture
+// atomics); reset_bindless_slot puts the fallback back.
+void register_bindless_r64_view(uint64_t gpu_id, VkImageView view) {
+    if (view == VK_NULL_HANDLE || !ensure_bindless_infra() || !g_r64_on || gpu_id < 0x10000001ULL) return;
+    const uint32_t slot = static_cast<uint32_t>(gpu_id - 0x10000001ULL);
+    if (slot >= kMaxBindlessTextures) return;
+    VkDescriptorImageInfo di{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = g_bindless_set;
+    w.dstBinding = kR64Binding;
+    w.dstArrayElement = slot;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w.pImageInfo = &di;
+    std::lock_guard lock(g_bindless_mtx);
+    vkUpdateDescriptorSets(g_vk->device(), 1, &w, 0, nullptr);
 }
 
 // Element layout of a texture-buffer pixel format as understood by the translated shaders

@@ -84,6 +84,9 @@ struct MlrMTLTexture : objc::ObjcObject {
     // live in VK_IMAGE_LAYOUT_GENERAL between passes.
     bool storage = false;
     VkImageView storage_view = VK_NULL_HANDLE;  // mip 0, all layers (storage views need one level)
+    // RG32Uint / RG32Sint storage textures with 64-bit texture atomics on (image_atomic64()): an R64_UINT 2D-array view
+    // of mip 0 (MUTABLE_FORMAT image) in bindless binding kR64Binding, for Metal's ulong texture atomics.
+    VkImageView r64_view = VK_NULL_HANDLE;
     // Cube / cube-array textures (CUBE_COMPATIBLE image): cube-array view in bindless binding 4.
     // 3D textures use vk_img.view (VK_IMAGE_VIEW_TYPE_3D) in binding 3 and have no array_view.
     VkImageView cube_view = VK_NULL_HANDLE;
@@ -169,6 +172,9 @@ struct MlrMTLFunction : objc::ObjcObject {
     // life, as Metal keeps them. Up to 0.3.88 every call made a new array of new attribute objects that nobody released;
     // Unity asks while it sets up pipeline states (Haste, Unity 6: two arrays a frame, SortelOne's pull request 17).
     std::atomic<void*> vertex_attributes{nullptr}, stage_input_attributes{nullptr};
+    // What -name and -label answer: one NSString made on the first call and kept (+1) for the function's life. Up to
+    // 0.4.2 each call made a new string that nobody released (issue 28).
+    std::atomic<void*> name_string{nullptr};
     // `list` (+1) becomes the answer kept in `slot`, unless another thread made it first. Returns the kept one (+0).
     static void* keep_list(std::atomic<void*>& slot, void* list) {
         void* first = nullptr;
@@ -178,7 +184,7 @@ struct MlrMTLFunction : objc::ObjcObject {
     }
     ~MlrMTLFunction() {
         forget_fn_trace_tag(this);
-        for (auto* slot : {&vertex_attributes, &stage_input_attributes}) {
+        for (auto* slot : {&vertex_attributes, &stage_input_attributes, &name_string}) {
             if (void* list = slot->load(std::memory_order_acquire)) objc::release_object(static_cast<objc::ObjcObject*>(list));
         }
         // Pipelines built from the module keep working without it; nothing compiles from a function that has no
@@ -197,6 +203,12 @@ struct MlrMTLFunction : objc::ObjcObject {
     bool rt_callable = false;
     bool rt_kernel = false;
     bool rt_linked = false;
+    // Metal Shader Converter (metal_runtime_pso_library.inl, stage_in_variant). links_stage_in: a vertex function that
+    // reads its attributes through a function its pipeline links (it calls "<name>.MTL_VISIBLE_FN_REF"); on its own it
+    // is a stub, and each pipeline that links a stage-in function gets a translation of the two together.
+    // stage_in_linked: such a translation (shared by the pipelines of that pair; not in the PSO library).
+    bool links_stage_in = false;
+    bool stage_in_linked = false;
     // particles::recognise: one of the kernels built before the start, and its key in their file. Else, of a large
     // kernel, the names of its arguments for the log.
     KernelKind kind = KernelKind::None;
@@ -218,6 +230,10 @@ struct MlrMTLFunction : objc::ObjcObject {
     // Fragment shaders: Input Locations of the [[stage_in]] varyings (vec4 / flat uvec4, air_lower_interface.cpp) and
     // their interpolation decorations. Used by the G-buffer null-FS experiment (build_null_fs_spirv).
     uint32_t frag_input_mask = 0;
+    // Vertex shaders: Output Locations of the varyings (not BuiltIn). varyings_scanned: the masks above and this one
+    // were read from the SPIR-V (scan_spirv_vertex_inputs); a pipeline compares the two stages (note_varying_gap).
+    uint32_t vert_output_mask = 0;
+    bool varyings_scanned = false;
     // Framebuffer fetch ([[color(n)]] parameters): color attachments the SPIR-V reads as input attachments (bit n =
     // InputAttachmentIndex n, set kFetchSet). Pipelines of such a stage use g_fetch_pipeline_layout.
     uint32_t fb_fetch_mask = 0;
@@ -389,6 +405,11 @@ struct MlrMTLRenderPipelineDescriptor : objc::ObjcObject {
     bool rasterization_enabled = true;
     bool alpha_to_coverage = false;  // alphaToCoverageEnabled (BlendStates::alpha_to_coverage)
     MlrMTLVertexDescriptor* vertex_desc = nullptr;  // owned copy (setVertexDescriptor: copies, like Metal)
+    // Retained MTLLinkedFunctions of setVertexLinkedFunctions: / setFragmentLinkedFunctions: (nil = none). The vertex
+    // ones hold the stage-in function of a Metal Shader Converter vertex function (links_stage_in); the fragment ones
+    // are kept and answered, nothing uses them yet.
+    objc::ObjcObject* vertex_linked = nullptr;
+    objc::ObjcObject* fragment_linked = nullptr;
     // Tessellation state (used when vertex_fn is a post-tessellation vertex function; Metal defaults).
     uint64_t tess_partition = 0;      // MTLTessellationPartitionMode (Pow2)
     uint64_t tess_winding = 0;        // MTLWinding (Clockwise)
@@ -400,6 +421,7 @@ struct MlrMTLRenderPipelineDescriptor : objc::ObjcObject {
 };
 
 struct FullCompileTicket;  // metal_runtime_pso_gpl.inl
+struct GfxBuild;           // metal_runtime_pso_build.inl
 struct PsoVariant;         // metal_runtime_rec_cmd_buffer.inl
 struct MlrMTLRenderPipelineState : objc::ObjcObject {
     VkRenderPass render_pass = VK_NULL_HANDLE;
@@ -412,6 +434,8 @@ struct MlrMTLRenderPipelineState : objc::ObjcObject {
     // a background thread publishes when it is done (it is preferred from then on). Both retired by the dtor.
     std::atomic<VkPipeline> optimized{VK_NULL_HANDLE};
     std::shared_ptr<FullCompileTicket>* full_compile = nullptr;  // that compile's way back here; null = none asked for
+    // The full compile of a linked `main`, kept until the first draw with it asks for it (gpl_want_full_compile).
+    std::atomic<GfxBuild*> full_wanted{nullptr};
     // The pipelines for other pass formats, static depth clamp, points and lines, made at their first draw: a list that
     // only grows until the dtor (read without a lock, added to under g_pso_variant_mtx).
     std::atomic<PsoVariant*> variants{nullptr};
@@ -522,6 +546,15 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     const void* raster_owner = nullptr;
     bool graphics_desc_bound = false;
     bool compute_desc_bound = false;
+    // Push constants last sent to `cmd` with the shared pipeline layout (push_shared_constants_locked,
+    // metal_runtime_core_state.inl): bytes [0, pc_known) of pc_sent, while pc_cmd is `cmd` and pc_epoch is the current
+    // g_pc_epoch. pc_known is also cleared wherever graphics_desc_bound / compute_desc_bound are (a new recording,
+    // vkCmdExecuteCommands, internal passes and engines that record with entry points of their own). Same guard as
+    // raster_owner.
+    VkCommandBuffer pc_cmd = VK_NULL_HANDLE;
+    uint64_t pc_epoch = 0;
+    uint32_t pc_known = 0;
+    alignas(8) uint8_t pc_sent[256]{};
     int32_t cur_prim_topology = -1;
     int32_t cur_prim_restart = -1;
     // A dispatch was recorded into `cmd` and its writes are not yet made visible to non-compute consumers (draws,

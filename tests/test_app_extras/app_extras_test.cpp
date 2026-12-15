@@ -604,6 +604,99 @@ static void test_view_frames() {
     CHECK(g_frames == 4);
 }
 
+// --- A window of controls made in code, drawn by the launcher as a form (frameworks_controls.inl) --------------------
+struct Rect {
+    double x, y, w, h;
+};
+static std::string g_form, g_clicked;
+static int g_forms = 0;
+// The id of the item whose text is `t` in the form's JSON.
+static int form_id(const std::string& t) {
+    const size_t at = g_form.find("\"t\":\"" + t + "\"");
+    const size_t id = at == std::string::npos ? at : g_form.rfind("{\"id\":", at);
+    return id == std::string::npos ? -1 : std::atoi(g_form.c_str() + id + 6);
+}
+static int form_id_of_kind(const char* kind) {
+    const size_t at = g_form.find(std::string("\"k\":\"") + kind + "\"");
+    const size_t id = at == std::string::npos ? at : g_form.rfind("{\"id\":", at);
+    return id == std::string::npos ? -1 : std::atoi(g_form.c_str() + id + 6);
+}
+static void test_forms() {
+    fw::set_ui_form_sink(+[](const char* json) {
+        g_form = json;
+        ++g_forms;
+    });
+    darwin_dispatch_drain_main_queue();
+    g_forms = 0;
+    ObjcClass* opts = game_class("OptionsController", "NSObject");
+    objc::register_method(opts, "playClicked:", reinterpret_cast<IMP>(+[](void*, SEL, void*) { g_clicked += "play "; }));
+    objc::register_method(opts, "qualityChanged:", reinterpret_cast<IMP>(+[](void*, SEL, void* sender) {
+        g_clicked += "quality=" + std::to_string(msg<int64_t>(sender, "indexOfSelectedItem")) + " ";
+    }));
+    void* target = msg(msg(cls("OptionsController"), "alloc"), "init");
+    void* w = msg(msg(cls("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", Rect{0.0, 0.0, 480.0, 300.0},
+                  uint64_t{3}, uint64_t{2}, false);
+    msg<void>(w, "setTitle:", str("Options"));
+    void* content = msg(w, "contentView");
+    CHECK(content != nullptr);
+    void* label = msg(cls("NSTextField"), "labelWithString:", str("Quality"));
+    msg<void>(label, "setFrame:", Rect{20.0, 250.0, 100.0, 20.0});
+    msg<void>(content, "addSubview:", label);
+    void* pop = msg(msg(cls("NSPopUpButton"), "alloc"), "initWithFrame:pullsDown:", Rect{130.0, 248.0, 200.0, 24.0}, false);
+    void* names = msg(cls("NSMutableArray"), "array");
+    msg<void>(names, "addObject:", str("Low"));
+    msg<void>(names, "addObject:", str("High"));
+    msg<void>(pop, "addItemsWithTitles:", names);
+    msg<void>(pop, "selectItemAtIndex:", int64_t{1});
+    msg<void>(pop, "setTarget:", target);
+    msg<void>(pop, "setAction:", objc::register_selector("qualityChanged:"));
+    msg<void>(content, "addSubview:", pop);
+    void* pass = msg(msg(cls("NSSecureTextField"), "alloc"), "initWithFrame:", Rect{20.0, 200.0, 200.0, 22.0});
+    msg<void>(pass, "setStringValue:", str("hunter2"));
+    msg<void>(content, "addSubview:", pass);
+    void* play = msg(cls("NSButton"), "buttonWithTitle:target:action:", str("Play"), target, objc::register_selector("playClicked:"));
+    msg<void>(play, "setKeyEquivalent:", str("\r"));
+    msg<void>(play, "setFrame:", Rect{380.0, 20.0, 80.0, 30.0});
+    msg<void>(content, "addSubview:", play);
+    darwin_dispatch_drain_main_queue();
+    CHECK(g_forms == 0);  // not on screen yet
+    msg<void>(w, "makeKeyAndOrderFront:", static_cast<void*>(nullptr));
+    darwin_dispatch_drain_main_queue();
+    CHECK(g_forms == 1);
+    CHECK(g_form.find("\"title\":\"Options\"") != std::string::npos);
+    CHECK(g_form.find("\"w\":480.000,\"h\":300.000") != std::string::npos);
+    CHECK(g_form.find("\"items\":[\"Low\",\"High\"],\"sel\":1") != std::string::npos);
+    CHECK(g_form.find("\"k\":\"secure\"") != std::string::npos);
+    CHECK(g_form.find("hunter2") == std::string::npos);  // a password never leaves the game
+    CHECK(g_form.find("\"def\":1") != std::string::npos);
+    const int label_id = form_id("Quality");
+    CHECK(label_id > 0 && g_form.find("{\"id\":" + std::to_string(label_id) + ",\"k\":\"label\",\"x\":20.000,\"y\":30.000") != std::string::npos);
+    g_clicked.clear();
+    fw::ui_form_event(form_id("Play"), 1, "", 0.0);
+    darwin_dispatch_drain_main_queue();
+    CHECK_TEXT(g_clicked, "play ");
+    fw::ui_form_event(form_id_of_kind("popup"), 4, "", 0.0);
+    darwin_dispatch_drain_main_queue();
+    CHECK_TEXT(g_clicked, "play quality=0 ");
+    CHECK(g_form.find("\"sel\":0") != std::string::npos);
+    const int forms = g_forms;
+    fw::ui_form_event(form_id_of_kind("secure"), 2, "s3cret", 0.0);
+    darwin_dispatch_drain_main_queue();
+    CHECK_TEXT(text(msg(pass, "stringValue")), "s3cret");
+    CHECK(g_forms == forms && g_form.find("s3cret") == std::string::npos);
+    // The game's own picture takes the window: no form any more.
+    ObjcClass* mv = game_class("GameMetalView", "NSView");
+    objc::register_method(mv, "makeBackingLayer", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
+    void* metal = msg(msg(cls("GameMetalView"), "alloc"), "initWithFrame:", Rect{0.0, 0.0, 480.0, 300.0});
+    msg<void>(w, "setContentView:", metal);
+    darwin_dispatch_drain_main_queue();
+    CHECK(g_form.empty() && g_forms == forms + 1);
+    msg<void>(w, "close");
+    darwin_dispatch_drain_main_queue();
+    CHECK(g_log.find("Unimplemented") == std::string::npos);
+    fw::set_ui_form_sink(nullptr);
+}
+
 // Where it crashed, for llvm-addr2line: a call into what was left unlinked ends at address 0, its caller is on the stack.
 static void on_crash(int, siginfo_t* info, void* raw) {
     const auto& regs = static_cast<ucontext_t*>(raw)->uc_mcontext.gregs;
@@ -637,6 +730,8 @@ int main(int argc, char** argv) {
     test_storyboard();
     test_code_storyboard();
     test_view_frames();
+    g_log.clear();
+    test_forms();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     std::fflush(stdout);
     _Exit(g_failed ? 1 : 0);

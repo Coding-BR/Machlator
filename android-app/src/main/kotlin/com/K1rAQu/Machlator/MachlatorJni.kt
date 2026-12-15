@@ -61,6 +61,23 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetUrlOpener(present: Boolean)
 
+    // --- A window of AppKit controls the game shows before its picture (UiForms) ---
+
+    /** Called by the runtime on the game's main thread: the form as JSON, "" when none is on screen. */
+    @JvmStatic
+    fun uiForm(json: String) = UiForms.uiForm(json)
+
+    @JvmStatic
+    external fun nativeSetUiFormSink(present: Boolean)
+
+    /** What the player did in the form: see UiForms for the kinds. */
+    @JvmStatic
+    external fun nativeUiFormEvent(id: Int, kind: Int, text: String, number: Double)
+
+    /** HostNet, while it reads an answer: how far the body has come ([handle]: the runtime's counter for the request). */
+    @JvmStatic
+    external fun nativeHttpProgress(handle: Long, received: Long, expected: Long)
+
     // --- Another app the game starts as it quits (posix_spawn / `open`: runtime spawn_prepare) ---
 
     @Volatile private var relaunchContext: Context? = null
@@ -399,6 +416,11 @@ object MachlatorJni {
     // downloaded on ("aa:bb:cc:dd:ee:ff"), which the game's receipt check needs; "" = none. Before nativeRunGame.
     @JvmStatic
     external fun nativeSetMacAddress(address: String)
+
+    // Unreal games: console variables of the game's settings ("name=value" lines, e.g. "r.Nanite=0"; "" = none), which
+    // the runtime puts under [SystemSettings] of the game's saved Engine.ini at start. Before nativeRunGame.
+    @JvmStatic
+    external fun nativeSetUeCvars(lines: String)
 
     // Debug switch "Split large indexed draws" (runtime/graphics/metal/indexed_draw_split.hpp): SPLIT_DRAWS_AUTO /
     // _OFF / _ON. Before nativeRunGame.

@@ -57,6 +57,7 @@
 #include "pad_tap_logic.hpp"
 #include "responder_logic.hpp"
 #include "vsync_pacer.hpp"
+#include "zip_extract.hpp"
 
 extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
@@ -127,7 +128,7 @@ struct CFArrayObj : objc::ObjcObject {
 };
 
 struct CFDictObj : objc::ObjcObject {
-    std::unordered_map<std::string, void*> kv;
+    DictStore kv;
     bool owns_values = false;
 };
 
@@ -140,8 +141,7 @@ void cf_string_obj_dtor(objc::ObjcObject* o) { static_cast<CFStringObj*>(o)->utf
 void cf_data_obj_dtor(objc::ObjcObject* o) { static_cast<CFDataObj*>(o)->bytes.~vector(); }
 void cf_array_obj_dtor(objc::ObjcObject* o) { static_cast<CFArrayObj*>(o)->items.~vector(); }
 void cf_dict_obj_dtor(objc::ObjcObject* o) {
-    using Map = std::unordered_map<std::string, void*>;
-    static_cast<CFDictObj*>(o)->kv.~Map();
+    static_cast<CFDictObj*>(o)->kv.~DictStore();
 }
 
 struct CFNumberObj : objc::ObjcObject {
@@ -161,6 +161,8 @@ objc::ObjcClass* g_cls_nsmutable_dict = nullptr;
 objc::ObjcClass* g_cls_nsnumber = nullptr;
 objc::ObjcClass* g_cls_cfboolean = nullptr;           // __NSCFBoolean (kCFBooleanTrue / False)
 objc::ObjcClass* g_cls_const_integer_number = nullptr;  // NSConstantIntegerNumber (the game's @123 literals)
+objc::ObjcClass* g_cls_const_double_number = nullptr;   // NSConstantDoubleNumber (@1.5)
+objc::ObjcClass* g_cls_const_float_number = nullptr;    // NSConstantFloatNumber (@1.5f)
 objc::ObjcClass* g_cls_nsurl = nullptr;
 objc::ObjcClass* g_cls_nserror = nullptr;
 objc::ObjcClass* g_cls_nsprocessinfo = nullptr;
@@ -1266,7 +1268,7 @@ void* make_owning_dict(void* raw);
 // value_callbacks (kCFTypeDictionaryValueCallBacks): the dictionary holds its values, as the mutable one does.
 void* cf_dict_create(void*, const void** keys, const void** vals, long count, void*, void* value_callbacks) {
     auto* d = static_cast<CFDictObj*>(objc::alloc_object(g_cls_nsdict, sizeof(CFDictObj)));
-    new (&d->kv) std::unordered_map<std::string, void*>();
+    new (&d->kv) DictStore();
     objc::set_object_dtor(d, &cf_dict_obj_dtor);
     for (long i = 0; i < count; ++i) {
         if (keys && keys[i]) {
@@ -1425,7 +1427,7 @@ void owning_dict_dtor(objc::ObjcObject* o) {
     std::vector<void*> vals;
     vals.reserve(d->kv.size());
     for (auto& kv : d->kv) vals.push_back(kv.second);
-    d->kv.~unordered_map();
+    d->kv.~DictStore();
     for (void* v : vals) ns_value_release(v);
 }
 // The container takes a reference to every value it already holds and to each one added later.
@@ -1567,13 +1569,13 @@ void* nsmarr_cls_array(objc::ObjcClass* cls, objc::SEL s) {
 
 void* nsdict_cls_dict(objc::ObjcClass* cls, objc::SEL) {
     auto* d = static_cast<CFDictObj*>(objc::alloc_object(cls ? cls : g_cls_nsdict, sizeof(CFDictObj)));
-    new (&d->kv) std::unordered_map<std::string, void*>();
+    new (&d->kv) DictStore();
     objc::set_object_dtor(d, &cf_dict_obj_dtor);
     return d;
 }
 void* nsdict_init(CFDictObj* self, objc::SEL) {
     if (self) {
-        new (&self->kv) std::unordered_map<std::string, void*>();
+        new (&self->kv) DictStore();
         objc::set_object_dtor(self, &cf_dict_obj_dtor);
     }
     return self;
@@ -2563,12 +2565,27 @@ void pump_virtual_gamepad() {
     // Only value-changed handlers need the player index (Cyberpunk). A game that installs none and polls -value
     // (UE4 / Lies of P never sets -playerIndex) gets the state at once.
     if ((player < 0 || player >= 4) && g_gc_handlers_set.load(std::memory_order_acquire)) {
-        static std::atomic<bool> s_logged{false};
-        if (!s_logged.exchange(true)) {
-            MLR_LOGW(kTag, "Virtual gamepad: input held, game has not assigned a player index yet (playerIndex=%lld)",
-                     static_cast<long long>(player));
+        // Rewired's native plugin (Rewired_MacOS.bundle: Unity games, Mono and IL2CPP) installs the handlers and has a
+        // -setPlayerIndex: wrapper it never calls, so the input stayed held for good and the pad did nothing (issue 29,
+        // found with Vampire Survivors). macOS delivers input without a player index; here the pad becomes player 0, as
+        // the issue's patch of the plugin did. Looked for at most once a second while held.
+        static int64_t s_rewired_checked_ns = 0;
+        if (now_ns - s_rewired_checked_ns >= 1'000'000'000LL) {
+            s_rewired_checked_ns = now_ns;
+            if (guest_image_loaded("Rewired_MacOS")) {
+                g_vctrl->player_index = 0;
+                MLR_LOGI(kTag, "Virtual gamepad: Rewired's plugin is loaded and never sets a player index: the pad is "
+                         "player 0, its input goes to the game");
+            }
         }
-        return;
+        if (g_vctrl->player_index < 0 || g_vctrl->player_index >= 4) {
+            static std::atomic<bool> s_logged{false};
+            if (!s_logged.exchange(true)) {
+                MLR_LOGW(kTag, "Virtual gamepad: input held, game has not assigned a player index yet (playerIndex=%lld)",
+                         static_cast<long long>(player));
+            }
+            return;
+        }
     }
     static thread_local bool s_in_pump = false;  // a handler that pumps the run loop must not recurse
     if (s_in_pump) return;
@@ -2860,6 +2877,9 @@ void register_virtual_game_controller() {
         return make_nsstring(e && e->name ? e->name : "");
     }));
     objc::register_method(cls_elem, "sfSymbolsName", reinterpret_cast<IMP>(+[](GCElementObj*, objc::SEL) -> void* { return nullptr; }));
+    // Asked of buttons, direction pads and axes by Rewired (issue 29): no symbol, as sfSymbolsName.
+    objc::register_method(cls_elem, "unmappedSfSymbolsName",
+                          reinterpret_cast<IMP>(+[](GCElementObj*, objc::SEL) -> void* { return nullptr; }));
     objc::register_method(cls_elem, "collection", reinterpret_cast<IMP>(+[](GCElementObj*, objc::SEL) -> void* { return nullptr; }));
     objc::register_method(cls_elem, "isBoundToSystemGesture", reinterpret_cast<IMP>(+[](GCElementObj*, objc::SEL) -> bool { return false; }));
     objc::register_method(cls_elem, "isAnalog", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> bool {
@@ -3336,13 +3356,23 @@ std::string cf_dictionary_key(const void* key) {
     return buf;
 }
 
+int64_t number_as_int(const void* n) {
+    CfNumberValue v{};
+    if (!cf_number_value(n, &v)) return 0;
+    return v.is_float ? static_cast<int64_t>(v.f) : static_cast<int64_t>(v.i);
+}
+double number_as_double(const void* n) {
+    CfNumberValue v{};
+    return cf_number_value(n, &v) ? v.f : 0.0;
+}
+
 void drop_literal_refs(void* container) { drop_literal_refs_in(container, 0); }
 CfKind cf_kind_of(const void* obj) {
     if (!obj) return CfKind::kNull;
     if (!plausible_object(obj)) return CfKind::kOther;
     if (instance_of(obj, g_cls_nsstring)) return CfKind::kString;
     if (instance_of(obj, g_cls_cfboolean)) return CfKind::kBoolean;  // before NSNumber, its superclass
-    if (instance_of(obj, g_cls_nsnumber) || instance_of(obj, g_cls_const_integer_number)) return CfKind::kNumber;
+    if (instance_of(obj, g_cls_nsnumber)) return CfKind::kNumber;  // the constant ones are its subclasses
     if (instance_of(obj, g_cls_nsdata)) return CfKind::kData;
     if (instance_of(obj, g_cls_nsarray)) return CfKind::kArray;
     if (instance_of(obj, g_cls_nsdict)) return CfKind::kDictionary;
@@ -3351,11 +3381,6 @@ CfKind cf_kind_of(const void* obj) {
 
 bool cf_number_value(const void* obj, CfNumberValue* out) {
     if (!obj || !out || !plausible_object(obj)) return false;
-    if (instance_of(obj, g_cls_nsnumber)) {  // NSNumber and __NSCFBoolean
-        const auto* n = static_cast<const CFNumberObj*>(obj);
-        *out = CfNumberValue{n->i64, n->f64, n->is_float, false};
-        return true;
-    }
     if (instance_of(obj, g_cls_const_integer_number)) {
         // Clang's layout for an @123 literal (objc constant literals): {isa, @encode of the type, long long value}.
         struct ConstantIntegerNumber {
@@ -3369,6 +3394,24 @@ bool cf_number_value(const void* obj, CfNumberValue* out) {
         const double f = is_unsigned ? static_cast<double>(static_cast<uint64_t>(c->value))
                                      : static_cast<double>(c->value);
         *out = CfNumberValue{c->value, f, false, is_unsigned};
+        return true;
+    }
+    if (instance_of(obj, g_cls_const_double_number) || instance_of(obj, g_cls_const_float_number)) {  // {isa, value}
+        const auto* words = static_cast<const uint64_t*>(obj);
+        double f = 0.0;
+        if (instance_of(obj, g_cls_const_float_number)) {
+            float v = 0.0f;
+            std::memcpy(&v, words + 1, sizeof(v));
+            f = static_cast<double>(v);
+        } else {
+            std::memcpy(&f, words + 1, sizeof(f));
+        }
+        *out = CfNumberValue{static_cast<int64_t>(f), f, true, false};
+        return true;
+    }
+    if (instance_of(obj, g_cls_nsnumber)) {  // NSNumber and __NSCFBoolean
+        const auto* n = static_cast<const CFNumberObj*>(obj);
+        *out = CfNumberValue{n->i64, n->f64, n->is_float, false};
         return true;
     }
     return false;
@@ -3652,6 +3695,7 @@ void set_app_identity(const std::string& bundle_id, const std::string& executabl
     g_executable_name = executable_name;
 }
 const std::string& app_executable_name() { return g_executable_name; }
+const std::string& app_bundle_dir() { return g_bundle_dir; }
 void set_run_loop_max_ms(uint64_t max_ms) { g_run_loop_max_ms.store(max_ms, std::memory_order_relaxed); }
 void request_app_quit() {
     g_quit_state.store(1, std::memory_order_release);
@@ -3693,6 +3737,8 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 #include "frameworks_core_extra.inl"
 #include "frameworks_net.inl"
 #include "frameworks_app_extra.inl"
+#include "frameworks_foundation_more.inl"
+#include "frameworks_controls.inl"
 
 void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
@@ -3855,6 +3901,28 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
     objc::register_method(g_cls_nsdict, "objectForKey:", reinterpret_cast<objc::IMP>(&nsdict_objectForKey));
     objc::register_method(g_cls_nsdict, "objectForKeyedSubscript:", reinterpret_cast<objc::IMP>(&nsdict_objectForKey));
+    // @{...} of constants (-fobjc-constant-literals): {isa, options, count, keys, objects}. Rewritten in place to the
+    // dictionary every function here reads; like a constant array, it is never changed or freed.
+    resolver.register_host_symbol("_OBJC_CLASS_$_NSConstantDictionary",
+                                  objc::register_class("NSConstantDictionary", g_cls_nsdict, sizeof(CFDictObj)));
+    objc::set_constant_dictionary_hook(+[](void* first, size_t count) {
+        struct Literal {
+            void* isa;
+            uint64_t options, count;
+            void* const* keys;
+            void* const* objects;
+        };
+        static_assert(sizeof(CFDictObj) <= sizeof(Literal), "a dictionary fits where the compiler laid out its literal");
+        for (auto* l = static_cast<Literal*>(first); count > 0; ++l, --count) {
+            DictStore kv;
+            for (uint64_t i = 0; i < l->count; ++i) {
+                if (l->keys[i] && l->objects[i]) kv[cf_dictionary_key(l->keys[i])] = l->objects[i];
+            }
+            auto* d = reinterpret_cast<CFDictObj*>(l);
+            new (&d->kv) DictStore(std::move(kv));
+            d->owns_values = false;
+        }
+    });
     g_cls_nsmutable_dict = objc::register_class("NSMutableDictionary", g_cls_nsdict, sizeof(CFDictObj));
     objc::register_class_method(g_cls_nsmutable_dict, "dictionary", reinterpret_cast<objc::IMP>(&nsmdict_cls_dict));
     objc::register_class_method(g_cls_nsmutable_dict, "dictionaryWithCapacity:", reinterpret_cast<objc::IMP>(&nsmdict_cls_dict));
@@ -3883,6 +3951,34 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsnumber, "boolValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> bool {
         return n && (n->is_float ? n->f64 != 0.0 : n->i64 != 0);
     }));
+    // @123 and @1.5 laid out by the compiler (-fobjc-constant-literals) hold their value in another layout than the
+    // numbers made here: their own accessors, all through cf_number_value. Until 0.4.0 the integer ones answered no
+    // accessor at all ([@5 intValue] was 0), and the other two were not known.
+    g_cls_const_integer_number = objc::register_class("NSConstantIntegerNumber", g_cls_nsnumber);
+    g_cls_const_double_number = objc::register_class("NSConstantDoubleNumber", g_cls_nsnumber);
+    g_cls_const_float_number = objc::register_class("NSConstantFloatNumber", g_cls_nsnumber);
+    for (objc::ObjcClass* c : {g_cls_const_integer_number, g_cls_const_double_number, g_cls_const_float_number}) {
+        auto integer = [c](const char* sel, auto fn) { objc::register_method(c, sel, reinterpret_cast<objc::IMP>(fn)); };
+        integer("charValue", +[](void* n, objc::SEL) -> int8_t { return static_cast<int8_t>(number_as_int(n)); });
+        integer("unsignedCharValue", +[](void* n, objc::SEL) -> uint8_t { return static_cast<uint8_t>(number_as_int(n)); });
+        integer("shortValue", +[](void* n, objc::SEL) -> int16_t { return static_cast<int16_t>(number_as_int(n)); });
+        integer("unsignedShortValue", +[](void* n, objc::SEL) -> uint16_t { return static_cast<uint16_t>(number_as_int(n)); });
+        integer("intValue", +[](void* n, objc::SEL) -> int32_t { return static_cast<int32_t>(number_as_int(n)); });
+        integer("unsignedIntValue", +[](void* n, objc::SEL) -> uint32_t { return static_cast<uint32_t>(number_as_int(n)); });
+        for (const char* sel : {"integerValue", "longValue", "longLongValue", "unsignedIntegerValue", "unsignedLongValue",
+                                "unsignedLongLongValue"}) {
+            integer(sel, +[](void* n, objc::SEL) -> int64_t { return number_as_int(n); });
+        }
+        integer("doubleValue", +[](void* n, objc::SEL) -> double { return number_as_double(n); });
+        integer("floatValue", +[](void* n, objc::SEL) -> float { return static_cast<float>(number_as_double(n)); });
+        integer("boolValue", +[](void* n, objc::SEL) -> bool { return number_as_double(n) != 0.0; });
+        integer("objCType", +[](void* n, objc::SEL) -> const char* {
+            CfNumberValue v{};
+            if (!cf_number_value(n, &v)) return "q";
+            if (v.is_float) return instance_of(n, g_cls_const_float_number) ? "f" : "d";
+            return v.is_unsigned ? "Q" : "q";
+        });
+    }
     g_cls_cfboolean = objc::register_class("__NSCFBoolean", g_cls_nsnumber, sizeof(CFNumberObj));
     for (int b = 0; b < 2; ++b) {
         auto* obj = new (g_cf_boolean_storage[b] + kStaticObjPrefix) CFNumberObj{};
@@ -4438,7 +4534,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
 
     // Additional ObjC classes from cyberpunk's 62 imports
     const char* extra_classes[] = {
-        "NSAttributedString", "NSCharacterSet", "NSConstantIntegerNumber", "NSDate",
+        "NSAttributedString", "NSCharacterSet", "NSConstantIntegerNumber", "NSConstantDoubleNumber",
+        "NSConstantFloatNumber", "NSDate",
         "NSHTTPURLResponse", "NSMutableURLRequest", "NSOperationQueue", "NSRunLoop",
         "NSThread", "NSTimer", "NSURLSession", "NSURLSessionConfiguration",
         "NSUUID", "NSValue", "NSBezierPath", "NSButton", "NSColor", "NSEvent",
@@ -4476,7 +4573,6 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(tracking, "options", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> uint64_t { return a ? a->options : 0; }));
     objc::register_method(tracking, "owner", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> void* { return a ? a->owner : nullptr; }));
     objc::register_method(tracking, "userInfo", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> void* { return a ? a->user_info : nullptr; }));
-    g_cls_const_integer_number = objc::lookup_class("NSConstantIntegerNumber");
     // +[NSOperationQueue mainQueue] / currentQueue (from the UE4 module since 0.1.68: Control has no engine module and
     // its input.dylib asks for mainQueue in a static initializer, log 174258). Games pass the queue to
     // -addObserverForName:object:queue:usingBlock: and compare it; those blocks run where the notification is posted,
@@ -6459,6 +6555,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // holds, UnityPlayer.dylib +0xdde974). An ordinary empty dictionary that is never freed.
     static void* s_empty_nsdict_ptr = cf_dict_create(nullptr, nullptr, nullptr, 0, nullptr, nullptr);
     reg_cf("___NSDictionary0__", &s_empty_nsdict_ptr);
+    reg_cf("___NSDictionary0__struct", s_empty_nsdict_ptr);  // the object itself
 
     auto reg_fd = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("Foundation", name, reinterpret_cast<void*>(ptr));

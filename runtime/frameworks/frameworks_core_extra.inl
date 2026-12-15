@@ -56,19 +56,19 @@ std::unordered_set<const void*> g_retaining_dicts;  // mutable dictionaries crea
 void cf_dict_release_values(objc::ObjcObject* o) {
     auto* d = static_cast<CFDictObj*>(o);
     for (auto& kv : d->kv) objc::release_object(static_cast<objc::ObjcObject*>(kv.second));
-    d->kv.~unordered_map();
+    d->kv.~DictStore();
     std::lock_guard lock(g_retaining_dicts_mtx);
     g_retaining_dicts.erase(o);
 }
 void* cf_dict_create_mutable(void*, long, const void* key_callbacks, const void* value_callbacks) {
     auto* d = static_cast<CFDictObj*>(objc::alloc_object(g_cls_nsmutable_dict, sizeof(CFDictObj)));
-    new (&d->kv) std::unordered_map<std::string, void*>();
+    new (&d->kv) DictStore();
     if (value_callbacks) {
         objc::set_object_dtor(d, &cf_dict_release_values);
         std::lock_guard lock(g_retaining_dicts_mtx);
         g_retaining_dicts.insert(d);
     } else {
-        objc::set_object_dtor(d, +[](objc::ObjcObject* o) { static_cast<CFDictObj*>(o)->kv.~unordered_map(); });
+        objc::set_object_dtor(d, &cf_dict_obj_dtor);
     }
     (void)key_callbacks;
     return d;
@@ -206,6 +206,10 @@ bool cf_equal(const void* a, const void* b) {
 std::string ns_describe(const void* obj);
 // frameworks_app_extra.inl
 void register_app_extras(loader::SymbolResolver& resolver);
+// frameworks_foundation_more.inl
+void register_foundation_more(loader::SymbolResolver& resolver);
+// frameworks_controls.inl
+void register_controls(loader::SymbolResolver& resolver);
 std::string nib_path(const std::string& name);
 void* new_view_of_nib(const std::string& nib);
 std::mutex g_vc_nib_mtx;
@@ -538,6 +542,7 @@ bool objects_equal(const void* a, const void* b) {
 std::string host_path(const void* ns_path) { return cf_string_utf8(ns_path); }
 
 void set_error_out(void** error_out, int darwin_errno, const std::string& what);
+void set_file_error_out(void** error_out, int err, bool writing, const std::string& what);
 
 // -[NSFileManager createDirectoryAtPath:withIntermediateDirectories:...] through the game's own mkdir (path remapping,
 // letter case).
@@ -588,6 +593,74 @@ void set_error_out(void** error_out, int darwin_errno, const std::string& what) 
     auto* info = new_dict();
     info->kv["NSLocalizedDescription"] = make_nsstring(what);
     *error_out = make_error(s_posix, darwin_errno, info);
+}
+// A file operation's error as Foundation's NSFileManager / NSURL give it: NSCocoaErrorDomain with the file codes (4 / 260
+// no such file, 513 / 257 no permission, 516 exists, 640 disk full, 512 / 256 other; `writing`: the first of each
+// pair), the POSIX error under NSUnderlyingError. `err` is an errno (2, 13, 17... are the same number on both
+// systems). Until 0.4.8 these errors were NSPOSIXErrorDomain with the bare errno: a missing file was code 2, not 4, so
+// a game that leaves out NSFileNoSuchFileError took a remove of a file that is not there for a real failure (found
+// with Path of Exile's updater, whose error log then crashed on a string that is nil until later).
+void set_file_error_out(void** error_out, int err, bool writing, const std::string& what) {
+    if (!error_out) return;
+    int64_t code = writing ? 512 : 256;
+    switch (err) {
+        case 2: case 20: code = writing ? 4 : 260; break;           // ENOENT, ENOTDIR
+        case 1: case 13: case 30: code = writing ? 513 : 257; break;  // EPERM, EACCES, EROFS
+        case 28: case 69: case 122: code = 640; break;               // ENOSPC, EDQUOT (Darwin 69, Linux 122)
+        case 17: code = 516; break;                                  // EEXIST
+        default: break;
+    }
+    static void* s_posix = make_nsstring("NSPOSIXErrorDomain");
+    auto* info = new_dict();
+    info->kv["NSLocalizedDescription"] = make_nsstring(what);
+    info->kv["NSUnderlyingError"] = make_error(s_posix, err, nullptr);
+    *error_out = make_error(&g_cocoa_err, code, info);
+}
+
+// The top-level string values of a binary property list (frameworks_app_extra.inl, next to BinaryPlist).
+std::unordered_map<std::string, std::string> binary_plist_top_strings(const std::string& bytes);
+// The top-level <key>/<string> pairs of an Info.plist, XML or binary; keys of dictionaries inside (document types,
+// URL types...) are left out, so they cannot stand for the bundle's own.
+std::unordered_map<std::string, std::string> plist_top_strings(const std::string& t) {
+    if (t.rfind("bplist", 0) == 0) return binary_plist_top_strings(t);
+    std::unordered_map<std::string, std::string> m;
+    const auto unescape = [](std::string s) {
+        static const std::pair<const char*, const char*> kEnt[] = {{"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}, {"&amp;", "&"}};
+        for (const auto& [from, to] : kEnt) {
+            for (size_t p = s.find(from); p != std::string::npos; p = s.find(from, p + std::strlen(to))) s.replace(p, std::strlen(from), to);
+        }
+        return s;
+    };
+    int depth = 0;  // 1 = inside the root dictionary
+    std::string key;
+    bool have_key = false;
+    for (size_t p = t.find('<'); p != std::string::npos; p = t.find('<', p)) {
+        const size_t e = t.find('>', p);
+        if (e == std::string::npos) break;
+        const std::string tag = t.substr(p + 1, e - p - 1);
+        p = e + 1;
+        if (tag == "dict" || tag == "array") {
+            ++depth;
+            have_key = false;
+        } else if (tag == "/dict" || tag == "/array") {
+            --depth;
+        } else if (depth == 1 && (tag == "key" || tag == "string")) {
+            const size_t c = t.find(tag == "key" ? "</key>" : "</string>", p);
+            if (c == std::string::npos) break;
+            if (tag == "key") {
+                key = unescape(t.substr(p, c - p));
+                have_key = true;
+            } else if (have_key) {
+                m.emplace(key, unescape(t.substr(p, c - p)));
+                have_key = false;
+            }
+            p = c;
+        } else if (depth == 1 && !tag.empty() && tag[0] != '/') {
+            if (tag == "string/" && have_key) m.emplace(key, std::string());
+            have_key = false;  // that, or a value of another type
+        }
+    }
+    return m;
 }
 
 // NSCondition: a mutex and a condition variable per object (side table; the class has no ivars of ours).
@@ -1676,11 +1749,13 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(n, "isEqual:", +[](void* self, SEL, void* o) -> bool { return objects_equal(self, o); });
     M(n, "isEqualToNumber:", +[](void* self, SEL, void* o) -> bool { return objects_equal(self, o); });
     // NSComparisonResult -1 / 0 / 1 (Palworld 0.1.67 log 174012: called from a dylib on the completion thread).
-    M(n, "compare:", +[](CFNumberObj* a, SEL, CFNumberObj* b) -> int64_t {
+    M(n, "compare:", +[](void* a, SEL, void* b) -> int64_t {
         if (!a || !b) return a ? 1 : (b ? -1 : 0);
-        if (!a->is_float && !b->is_float) return a->i64 < b->i64 ? -1 : (a->i64 > b->i64 ? 1 : 0);
-        const double x = a->is_float ? a->f64 : double(a->i64), y = b->is_float ? b->f64 : double(b->i64);
-        return x < y ? -1 : (x > y ? 1 : 0);
+        CfNumberValue x{}, y{};
+        cf_number_value(a, &x);
+        cf_number_value(b, &y);
+        if (!x.is_float && !y.is_float) return x.i < y.i ? -1 : (x.i > y.i ? 1 : 0);
+        return x.f < y.f ? -1 : (x.f > y.f ? 1 : 0);
     });
     M(n, "hash", +[](void* self, SEL) -> uint64_t { return std::hash<std::string>{}(cf_dictionary_key(self)); });
     M(n, "stringValue", +[](void* self, SEL) -> void* { return make_nsstring(ns_describe(self)); });
@@ -1714,10 +1789,12 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         if (self && o && cf_kind_of(o) == CfKind::kArray) self->items = o->items;
         return own_if_mutable(self);
     });
+    // The copy retains its values like the array it was made from (Foundation): up to 0.4.2 it kept them by plain
+    // pointer, so they were gone in the copy once the original went.
     M(a, "copy", +[](CFArrayObj* self, SEL) -> void* {
         auto* r = new_array();
         if (self) r->items = self->items;
-        return r;
+        return own_if_mutable(r);
     });
     M(a, "mutableCopy", +[](CFArrayObj* self, SEL) -> void* {
         auto* r = new_array(g_cls_nsmutable_array);
@@ -1881,10 +1958,11 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return r;
     });
     M(d, "valueForKey:", &nsdict_objectForKey);
+    // Retains its values like the dictionary it was made from (see NSArray -copy).
     M(d, "copy", +[](CFDictObj* self, SEL) -> void* {
         auto* r = new_dict();
         if (self) r->kv = self->kv;
-        return r;
+        return own_if_mutable(r);
     });
     M(d, "mutableCopy", +[](CFDictObj* self, SEL) -> void* {
         auto* r = new_dict(g_cls_nsmutable_dict);
@@ -1927,19 +2005,19 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
           const std::string t = host_path(p);
           if (make_dirs(t, inter)) return true;
           MLR_LOGW(kTag, "-[NSFileManager createDirectoryAtPath:] failed: '%s' (errno %d)", t.c_str(), *darwin::darwin_errno_ptr());
-          set_error_out(err, *darwin::darwin_errno_ptr(), "cannot create " + t);
+          set_file_error_out(err, *darwin::darwin_errno_ptr(), true, "cannot create " + t);
           return false;
       });
     M(fm, "removeItemAtPath:error:", +[](void*, SEL, void* p, void** err) -> bool {
         const std::string t = host_path(p);
         if (remove_tree(t)) return true;
-        set_error_out(err, *darwin::darwin_errno_ptr(), "cannot remove " + t);
+        set_file_error_out(err, *darwin::darwin_errno_ptr(), true, "cannot remove " + t);
         return false;
     });
     M(fm, "contentsOfDirectoryAtPath:error:", +[](void*, SEL, void* p, void** err) -> void* {
         void* dir = darwin_opendir(host_path(p).c_str());
         if (!dir) {
-            set_error_out(err, *darwin::darwin_errno_ptr(), "cannot list " + host_path(p));
+            set_file_error_out(err, *darwin::darwin_errno_ptr(), false, "cannot list " + host_path(p));
             return nullptr;
         }
         auto* r = new_array();
@@ -2001,7 +2079,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
           if (create && !make_dirs(path, true)) {
               MLR_LOGW(kTag, "-[NSFileManager URLForDirectory:%llu create:YES] failed: '%s' (errno %d)",
                        static_cast<unsigned long long>(dir), path.c_str(), *darwin::darwin_errno_ptr());
-              set_error_out(err, *darwin::darwin_errno_ptr(), "cannot create " + path);
+              set_file_error_out(err, *darwin::darwin_errno_ptr(), true, "cannot create " + path);
               return nullptr;
           }
           return nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(path));
@@ -2014,7 +2092,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         const std::string target = darwin::remap_darwin_path(host_path(p).c_str());
         struct statvfs sv{};
         if (::statvfs(target.c_str(), &sv) != 0) {
-            set_error_out(err, errno, "statvfs failed for " + target);
+            set_file_error_out(err, errno, false, "statvfs failed for " + target);
             return nullptr;
         }
         const uint64_t fr = sv.f_frsize ? static_cast<uint64_t>(sv.f_frsize) : static_cast<uint64_t>(sv.f_bsize);
@@ -2210,7 +2288,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         M(c, "checkResourceIsReachableAndReturnError:", +[](void* self, SEL, void** err) -> bool {
             darwin::DarwinStat st{};
             if (self && darwin_stat(host_path(self).c_str(), &st) == 0) return true;
-            set_error_out(err, 2, "not reachable: " + (self ? cf_string_utf8(self) : std::string()));
+            set_file_error_out(err, 2, false, "not reachable: " + (self ? cf_string_utf8(self) : std::string()));
             return false;
         });
     }
@@ -2294,13 +2372,50 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             s_bundles.emplace(name, o);
             return o;
         };
+        // Another bundle on the disk: an app, plug-in or framework folder that is not the game's own. Its paths and its
+        // Info.plist are its own; its code is not loaded (-load answers NO). Until 0.4.9 +bundleWithPath: of any bundle
+        // but the game's answered nil: Path of Exile's standalone launcher reads the version of the client it installed
+        // into Application Support that way (vm 0x100027b0c, CFBundleVersion against the patch server's), took nil
+        // for "not installed" and downloaded the 60 MB client again at every start.
+        struct DiskBundleObj : ObjcObject {
+            std::string path;      // the folder, no '/' at the end
+            std::string contents;  // path + "/Contents" (a Mac bundle), or path itself (a flat one, no Contents)
+            std::unordered_map<std::string, std::string> info;  // Info.plist's top-level string values
+            void* info_dict = nullptr;  // made at the first -infoDictionary, kept
+        };
+        static ObjcClass* s_disk_bundle = objc::register_class("MLRDiskBundle", b, sizeof(DiskBundleObj));
+        static void* (*const disk_bundle)(std::string) = +[](std::string t) -> void* {
+            if (t.rfind("file://", 0) == 0) t.erase(0, 7);
+            while (t.size() > 1 && t.back() == '/') t.pop_back();
+            darwin::DarwinStat st{};
+            if (t.empty() || darwin_stat(t.c_str(), &st) != 0 || (st.st_mode & 0170000) != 0040000) return nullptr;
+            static std::mutex s_mtx;
+            static std::unordered_map<std::string, DiskBundleObj*> s_bundles;  // one per folder, kept for the run (as macOS)
+            std::lock_guard lock(s_mtx);
+            if (auto it = s_bundles.find(t); it != s_bundles.end()) return it->second;
+            auto* o = static_cast<DiskBundleObj*>(objc::alloc_object(s_disk_bundle, sizeof(DiskBundleObj)));
+            new (&o->path) std::string(t);
+            const bool mac = darwin_stat((t + "/Contents").c_str(), &st) == 0 && (st.st_mode & 0170000) == 0040000;
+            new (&o->contents) std::string(mac ? t + "/Contents" : t);
+            new (&o->info) std::unordered_map<std::string, std::string>(
+                plist_top_strings(read_file_bytes(darwin::remap_darwin_path((o->contents + "/Info.plist").c_str()))));
+            o->info_dict = nullptr;
+            const auto value = [o](const char* k) { auto it = o->info.find(k); return it == o->info.end() ? std::string() : it->second; };
+            MLR_LOGI(kTag, "+[NSBundle bundleWithPath:'%s']: a bundle on the disk, Info.plist %zu string keys "
+                     "(CFBundleIdentifier '%s', CFBundleVersion '%s', CFBundleShortVersionString '%s'); its code is not loaded",
+                     t.c_str(), o->info.size(), value("CFBundleIdentifier").c_str(), value("CFBundleVersion").c_str(),
+                     value("CFBundleShortVersionString").c_str());
+            s_bundles.emplace(t, o);
+            return o;
+        };
         CM(b, "bundleWithPath:", +[](ObjcClass* c, SEL, void* p) -> void* {
-            // The game's own bundle, or a system framework the runtime provides.
+            // The game's own bundle, a system framework the runtime provides, or another bundle on the disk.
             const std::string t = cf_string_utf8(p);
             if (t == g_bundle_dir || t == g_bundle_dir + "/") return fw_msg(c, "mainBundle");
             if (void* fw = framework_bundle(t)) return fw;
             if (t.rfind("/System/Library/Frameworks/", 0) == 0) return nullptr;  // logged by framework_bundle
-            MLR_LOGW(kTag, "+[NSBundle bundleWithPath:'%s']: not the game's bundle, nil", t.c_str());
+            if (void* db = disk_bundle(t)) return db;
+            MLR_LOGW(kTag, "+[NSBundle bundleWithPath:'%s']: no such folder, nil", t.c_str());
             return nullptr;
         });
         CM(b, "bundleWithURL:", +[](ObjcClass* c, SEL, CFStringObj* u) -> void* {
@@ -2308,9 +2423,88 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (t.rfind("file://", 0) == 0) t.erase(0, 7);
             if (t == g_bundle_dir || t == g_bundle_dir + "/") return fw_msg(c, "mainBundle");
             if (void* fw = framework_bundle(t)) return fw;
-            MLR_LOGW(kTag, "+[NSBundle bundleWithURL:'%s']: not the game's bundle, nil", t.c_str());
+            if (t.rfind("/System/Library/Frameworks/", 0) == 0) return nullptr;
+            if (void* db = disk_bundle(t)) return db;
+            MLR_LOGW(kTag, "+[NSBundle bundleWithURL:'%s']: no such folder, nil", t.c_str());
             return nullptr;
         });
+        // [[NSBundle alloc] initWithPath:]: the same bundle (retained), the allocated object given back.
+        M(b, "initWithPath:", +[](ObjcObject* self, SEL, void* p) -> void* {
+            void* r = fw_msg(objc::lookup_class("NSBundle"), "bundleWithPath:", p);
+            if (self) objc::release_object(self);
+            if (r) objc::retain_object(static_cast<ObjcObject*>(r));
+            return r;
+        });
+        M(b, "initWithURL:", +[](ObjcObject* self, SEL, void* u) -> void* {
+            void* r = fw_msg(objc::lookup_class("NSBundle"), "bundleWithURL:", u);
+            if (self) objc::release_object(self);
+            if (r) objc::retain_object(static_cast<ObjcObject*>(r));
+            return r;
+        });
+        {
+            ObjcClass* db = s_disk_bundle;
+            M(db, "bundlePath", +[](DiskBundleObj* self, SEL) -> void* { return make_nsstring(self->path); });
+            M(db, "resourcePath", +[](DiskBundleObj* self, SEL) -> void* {
+                return make_nsstring(self->contents == self->path ? self->path : self->contents + "/Resources");
+            });
+            M(db, "builtInPlugInsPath", +[](DiskBundleObj* self, SEL) -> void* { return make_nsstring(self->contents + "/PlugIns"); });
+            M(db, "executablePath", +[](DiskBundleObj* self, SEL) -> void* {
+                auto it = self->info.find("CFBundleExecutable");
+                if (it == self->info.end() || it->second.empty()) return nullptr;
+                return make_nsstring(self->contents == self->path ? self->path + "/" + it->second
+                                                                  : self->contents + "/MacOS/" + it->second);
+            });
+            M(db, "bundleIdentifier", +[](DiskBundleObj* self, SEL) -> void* {
+                auto it = self->info.find("CFBundleIdentifier");
+                return it == self->info.end() ? nullptr : make_nsstring(it->second);
+            });
+            M(db, "objectForInfoDictionaryKey:", +[](DiskBundleObj* self, SEL, void* key) -> void* {
+                auto it = key ? self->info.find(cf_string_utf8(key)) : self->info.end();
+                return it == self->info.end() ? nullptr : make_nsstring(it->second);
+            });
+            for (const char* sel : {"infoDictionary", "localizedInfoDictionary"}) {
+                M(db, sel, +[](DiskBundleObj* self, SEL) -> void* {
+                    static std::mutex s_mtx;
+                    std::lock_guard lock(s_mtx);
+                    if (!self->info_dict) {
+                        auto* d = new_dict();
+                        for (const auto& [k, v] : self->info) d->kv[k] = make_nsstring(v);
+                        self->info_dict = d;
+                    }
+                    return self->info_dict;
+                });
+            }
+            // A file of its resources (or of a folder in them), nil when it is not there.
+            static void* (*const resource)(DiskBundleObj*, void*, void*, void*) =
+                +[](DiskBundleObj* self, void* name, void* type, void* sub) -> void* {
+                    std::string file = name ? cf_string_utf8(name) : std::string();
+                    const std::string ext = type ? cf_string_utf8(type) : std::string();
+                    if (!ext.empty()) file += (ext[0] == '.' ? "" : ".") + ext;
+                    std::string dir = self->contents == self->path ? self->path : self->contents + "/Resources";
+                    if (sub && !cf_string_utf8(sub).empty()) dir += "/" + cf_string_utf8(sub);
+                    const std::string path = dir + "/" + file;
+                    darwin::DarwinStat st{};
+                    return (!file.empty() && darwin_stat(path.c_str(), &st) == 0) ? make_nsstring(path) : nullptr;
+                };
+            M(db, "pathForResource:ofType:", +[](DiskBundleObj* self, SEL, void* n, void* t) -> void* { return resource(self, n, t, nullptr); });
+            M(db, "pathForResource:ofType:inDirectory:",
+              +[](DiskBundleObj* self, SEL, void* n, void* t, void* d) -> void* { return resource(self, n, t, d); });
+            M(db, "URLForResource:withExtension:", +[](DiskBundleObj* self, SEL, void* n, void* t) -> void* {
+                void* p = resource(self, n, t, nullptr);
+                return p ? nsurl_fileURLWithPath(g_cls_nsurl, nullptr, p) : nullptr;
+            });
+            // Its code is not loaded through NSBundle: the runtime maps a game's images only through dlopen.
+            for (const char* sel : {"load", "loadAndReturnError:", "preflightAndReturnError:"}) {
+                M(db, sel, +[](DiskBundleObj* self, SEL) -> bool {
+                    MLR_LOGW(kTag, "-[NSBundle load] of %s: code of another bundle is not loaded through NSBundle (NO)",
+                             self->path.c_str());
+                    return false;
+                });
+            }
+            M(db, "isLoaded", +[](DiskBundleObj*, SEL) -> bool { return false; });
+            M(db, "unload", +[](DiskBundleObj*, SEL) -> bool { return false; });
+            M(db, "principalClass", +[](DiskBundleObj*, SEL) -> void* { return nullptr; });
+        }
         ObjcClass* fb = s_fw_bundle;
         for (const char* sel : {"load", "isLoaded", "preflightAndReturnError:", "loadAndReturnError:"}) {
             M(fb, sel, +[](FrameworkBundleObj*, SEL) -> bool { return true; });
@@ -3712,13 +3906,13 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             const size_t sl = d.rfind('/');
             if (sl != std::string::npos && sl > 0) make_dirs(d.substr(0, sl), true);
             std::FILE* in = std::fopen(s.c_str(), "rb");
-            if (!in) { set_error_out(err, errno, "cannot open " + s); return false; }
+            if (!in) { set_file_error_out(err, errno, false, "cannot open " + s); return false; }
             // Into a file beside it and renamed once it is whole on the disk: a full disk or a killed process leaves
             // the old file (a save) as it was, never a part of the new one under its name.
             const std::string part = d + ".mlr_part";
             darwin::note_host_path_changed(d);
             std::FILE* out = std::fopen(part.c_str(), "wb");
-            if (!out) { const int e = errno; std::fclose(in); set_error_out(err, e, "cannot write " + d); return false; }
+            if (!out) { const int e = errno; std::fclose(in); set_file_error_out(err, e, true, "cannot write " + d); return false; }
             char buf[32768];
             size_t n = 0;
             bool ok = true;
@@ -3733,7 +3927,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (!ok) {
                 ::unlink(part.c_str());
                 MLR_LOGW(kTag, "Copy of %s to %s failed: %s", s.c_str(), d.c_str(), std::strerror(e));
-                set_error_out(err, e, "copy failed " + d);
+                set_file_error_out(err, e, true, "copy failed " + d);
             }
             return ok;
         };
@@ -3823,7 +4017,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         M(fmc, "removeItemAtURL:error:", +[](ObjcObject*, SEL, void* url, void** err) -> bool {
             const std::string t = host_path(url);
             if (remove_tree(t)) return true;
-            set_error_out(err, *darwin::darwin_errno_ptr(), "cannot remove " + t);
+            set_file_error_out(err, *darwin::darwin_errno_ptr(), true, "cannot remove " + t);
             return false;
         });
         M(fmc, "copyItemAtURL:toURL:error:", +[](ObjcObject*, SEL, void* src, void* dst, void** err) -> bool {
@@ -4358,6 +4552,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
 void register_foundation_extras(loader::SymbolResolver& resolver) {
     register_foundation_extras_impl(resolver);
     register_app_extras(resolver);
+    register_foundation_more(resolver);
+    register_controls(resolver);
     auto reg_cf = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("CoreFoundation", name, reinterpret_cast<void*>(ptr));
     };

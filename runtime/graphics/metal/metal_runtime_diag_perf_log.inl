@@ -216,7 +216,15 @@ void install_vk_call_accounting() {
     if (vkCmdSetScissor) { g_orig_set_scissor = vkCmdSetScissor; vkCmdSetScissor = &thunk_set_scissor; }
     if (vkCmdBindDescriptorSets) { g_orig_bind_ds = vkCmdBindDescriptorSets; vkCmdBindDescriptorSets = &thunk_bind_ds; }
     if (vkCmdBindIndexBuffer) { g_orig_bind_ib = vkCmdBindIndexBuffer; vkCmdBindIndexBuffer = &thunk_bind_ib; }
-    if (vkCmdPushConstants) { g_orig_push_constants = vkCmdPushConstants; vkCmdPushConstants = &thunk_push_constants; }
+    // With push constant reuse the draws' pushes go through g_pc_send and the others through vkCmdPushConstants (which
+    // ends in g_pc_send): counting at g_pc_send sees each push that reaches the driver once.
+    if (g_pc_send) {
+        g_orig_push_constants = g_pc_send;
+        g_pc_send = &thunk_push_constants;
+    } else if (vkCmdPushConstants) {
+        g_orig_push_constants = vkCmdPushConstants;
+        vkCmdPushConstants = &thunk_push_constants;
+    }
     MLR_LOGI(kTag, "Vulkan call accounting installed (%zu entry points): per-frame counts in the \"Vulkan calls\" lines",
              static_cast<size_t>(kVcCount));
 }
@@ -576,6 +584,19 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
         s_up = up;
         s_ub = ub;
         s_us = us;
+    }
+    // Draw / dispatch push constants sent and left out because the command buffer held the same bytes
+    // (push_shared_constants_locked).
+    {
+        static uint64_t s_ps = 0, s_pk = 0;
+        const uint64_t ps = hot_sum(kHotPcSent), pk = hot_sum(kHotPcSkipped);
+        if (ps != s_ps || pk != s_pk) {
+            MLR_LOGI(kTag, "Push constants %.1fs per frame: %.1f sent, %.1f left out (the same bytes as the command "
+                     "buffer holds)%s", secs, static_cast<double>(ps - s_ps) / f, static_cast<double>(pk - s_pk) / f,
+                     legacy_record_paths() ? ", Record paths A/B: all sent" : "");
+        }
+        s_ps = ps;
+        s_pk = pk;
     }
     s_skip = skip;
     // "image layout" by source, and how many uploads continued on the image of the previous upload of their command

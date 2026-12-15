@@ -797,6 +797,10 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
         (mod.types[base_air].elems[0] == gi.explicit_type ||
          map_type(mod.types[base_air].elems[0]) == map_type(gi.explicit_type));
     uint32_t fold = 0;  // u32 id added to the base's last array index (0 = none)
+    bool fold_const = false;  // ... and its value, when the index is a constant
+    uint64_t fold_n = 0;
+    // The struct and field of the last index this GEP adds (UINT32_MAX: the last one is not a struct field).
+    uint32_t gep_last_struct = UINT32_MAX, gep_last_field = 0;
     for (size_t k = 1; k < gi.args.size(); ++k) {
         uint32_t iv = get_val(gi.args[k]);
         uint32_t iv_t = 0;
@@ -812,6 +816,7 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
                 idxs.push_back(clamped_index(gi.args[k], cnt));
                 idx_types.push_back(t_u32);
                 last_count = cnt;
+                gep_last_struct = UINT32_MAX;
                 continue;
             }
             if (zero) continue;  // same object (or a view the access chain already points at)
@@ -820,6 +825,8 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
                 return;
             }
             fold = index_u32(iv, iv_t);
+            fold_const = idx_av.kind == AirValue::Const && idx_av.ce_rec_code == 0;
+            fold_n = idx_av.u_val;
             continue;
         }
         if (cur_air_t < mod.types.size()) {
@@ -828,6 +835,8 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
                 iv = spv.const_u32(fi);
                 iv_t = t_u32;
                 last_count = 0;
+                gep_last_struct = cur_air_t;
+                gep_last_field = fi;
                 cur_air_t = (fi < mod.types[cur_air_t].elems.size()) ? mod.types[cur_air_t].elems[fi] : 0;
             } else if (mod.types[cur_air_t].kind == AirType::Array ||
                        mod.types[cur_air_t].kind == AirType::Vector) {
@@ -837,6 +846,7 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
                     iv = clamped_index(gi.args[k], cnt);
                 }
                 last_count = cnt;
+                gep_last_struct = UINT32_MAX;
                 cur_air_t = mod.types[cur_air_t].elems.empty() ? 0 : mod.types[cur_air_t].elems[0];
             }
         }
@@ -854,6 +864,24 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
                     {t_u32, clamped, glsl_ext, 38 /* UMin */, sum, spv.const_u32(path_last_count - 1)});
         path_idxs.back() = clamped;
         path_types.back() = t_u32;
+        return true;
+    };
+    // A base that is a struct field, moved by a constant number of objects of its own type: the field that many places
+    // on, when every field up to it has that type (no padding between them in a non-packed struct, so the byte offset
+    // is the same). Metal Shader Converter's vertex functions write consecutive output fields so (RoboCop, UE5:
+    // `getelementptr <4 x float>, ptr %retTexcoord0, i64 1` is TEXCOORD1). False otherwise.
+    auto step_field = [&](LocalPtrPath& path) -> bool {
+        if (!fold_const || fold_n == 0 || path.idxs.empty() || path.last_struct >= mod.types.size()) return false;
+        const AirType& st = mod.types[path.last_struct];
+        if (st.kind != AirType::Struct || st.packed || path.last_field >= st.elems.size()) return false;
+        const uint64_t to = static_cast<uint64_t>(path.last_field) + fold_n;
+        if (to >= st.elems.size()) return false;
+        for (uint64_t f = path.last_field + 1; f <= to; ++f) {
+            if (st.elems[f] != st.elems[path.last_field]) return false;
+        }
+        path.idxs.back() = spv.const_u32(static_cast<uint32_t>(to));
+        path.idx_types.back() = t_u32;
+        path.last_field = static_cast<uint32_t>(to);
         return true;
     };
     uint32_t elem_spv_t = map_type(cur_air_t);
@@ -884,13 +912,17 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
         auto pit = local_paths.find(base_vi);
         LocalPtrPath p;
         if (pit != local_paths.end()) p = pit->second;
-        if (pit == local_paths.end() || !fold_last(p.idxs, p.idx_types, p.last_count)) {
+        if (pit == local_paths.end() || (!fold_last(p.idxs, p.idx_types, p.last_count) && !step_field(p))) {
             fail_reason = "Pointer arithmetic on a local pointer that is not an array element";
             return;
         }
         p.idxs.insert(p.idxs.end(), idxs.begin(), idxs.end());
         p.idx_types.insert(p.idx_types.end(), idx_types.begin(), idx_types.end());
-        if (!idxs.empty()) p.last_count = last_count;
+        if (!idxs.empty()) {
+            p.last_count = last_count;
+            p.last_struct = gep_last_struct;
+            p.last_field = gep_last_field;
+        }
         uint32_t ac = spv.alloc_id();
         std::vector<uint32_t> ops_ac{ptr_ty, ac, p.root};
         ops_ac.insert(ops_ac.end(), p.idxs.begin(), p.idxs.end());
@@ -906,7 +938,11 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
         LocalPtrPath p = pit->second;
         p.idxs.insert(p.idxs.end(), idxs.begin(), idxs.end());
         p.idx_types.insert(p.idx_types.end(), idx_types.begin(), idx_types.end());
-        if (!idxs.empty()) p.last_count = last_count;
+        if (!idxs.empty()) {
+            p.last_count = last_count;
+            p.last_struct = gep_last_struct;
+            p.last_field = gep_last_field;
+        }
         local_paths[gi.val_idx] = std::move(p);
     } else {
         local_paths.erase(gi.val_idx);

@@ -6,7 +6,9 @@
 // certificate authorities. runtime/ itself has no TLS and does not know Android: without a provider every request
 // fails as "not connected to the internet" and every certificate check as "not trusted".
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,6 +22,13 @@ namespace frameworks {
 
 using HttpHeaders = std::vector<std::pair<std::string, std::string>>;
 
+// How far the answer's body has come while the request runs: written by the host as it reads (from the request's
+// thread), read by whoever waits for it. Counted from 0 for every answer (each answer of a redirect again).
+struct HostHttpProgress {
+    std::atomic<int64_t> received{0};
+    std::atomic<int64_t> expected{-1};  // the body's length when the answer said it, else -1
+};
+
 struct HostHttpRequest {
     std::string method = "GET";
     std::string url;
@@ -27,6 +36,7 @@ struct HostHttpRequest {
     std::vector<uint8_t> body;
     int timeout_ms = 60000;
     bool follow_redirects = true;  // Foundation does; libcurl is told by its caller (curl_shims.cpp follows them itself)
+    std::shared_ptr<HostHttpProgress> progress;  // optional: filled while the body is read
 };
 
 struct HostHttpResponse {

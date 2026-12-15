@@ -603,6 +603,15 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         *query_tail = &icc_feat;
         query_tail = &icc_feat.pNext;
     }
+    // 64-bit image atomics: Metal's atomic_max / atomic_min on RG32Uint textures read as ulong (UE5's Nanite visibility
+    // buffer) go to R64_UINT views of those textures (bindless binding kR64Binding, metal_shaders.hpp).
+    const bool ia64_ext = avail_set.count(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME) != 0;
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT ia64_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+    if (ia64_ext) {
+        *query_tail = &ia64_feat;
+        query_tail = &ia64_feat.pNext;
+    }
     // Ray tracing (docs/raytracing.md): ray queries over acceleration structures. VK_KHR_deferred_host_operations
     // is a dependency of VK_KHR_acceleration_structure and has to be enabled with it.
     const bool rt_ext = avail_set.count(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) != 0 &&
@@ -1013,6 +1022,27 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     }
     MLR_LOGI(kTag, "Image compression query (VK_EXT_image_compression_control): %s",
              has_img_compression_query_ ? "on (log lines \"Image compression\")" : "unavailable");
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT en_ia64{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+    {
+        // The R64_UINT views are storage images that take atomics; the shaders need Int64 as well.
+        VkFormatProperties r64{};
+        vkGetPhysicalDeviceFormatProperties(physical_device_, VK_FORMAT_R64_UINT, &r64);
+        constexpr VkFormatFeatureFlags kR64Need =
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
+        const bool r64_ok = (r64.optimalTilingFeatures & kR64Need) == kR64Need;
+        if (ia64_ext && ia64_feat.shaderImageInt64Atomics && feat2.features.shaderInt64 && r64_ok) {
+            en_ia64.shaderImageInt64Atomics = VK_TRUE;
+            *enable_tail = &en_ia64;
+            enable_tail = &en_ia64.pNext;
+            dev_exts.push_back(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+            has_image_atomic64_ = true;
+        }
+        MLR_LOGI(kTag, "64-bit image atomics: extension=%u shaderImageInt64Atomics=%u shaderInt64=%u R64_UINT storage "
+                 "atomics=%u -> %s", ia64_ext ? 1u : 0u, ia64_ext ? ia64_feat.shaderImageInt64Atomics : 0u,
+                 feat2.features.shaderInt64, r64_ok ? 1u : 0u,
+                 has_image_atomic64_ ? "on (ulong texture atomics, UE5 Nanite)" : "off (such shaders stay stubs)");
+    }
     VkPhysicalDeviceAccelerationStructureFeaturesKHR en_as{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
     VkPhysicalDeviceRayQueryFeaturesKHR en_rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
@@ -2504,7 +2534,8 @@ bool VkContext::create_image(
     VkImageUsageFlags view_usage,
     bool reinterpret_views,
     const MemoryPlacer* placer,
-    bool force_3d) {
+    bool force_3d,
+    VkFormat extra_view_format) {
     const bool is_3d = depth > 1 || force_3d;
     if (is_3d) depth = std::max(1u, depth);
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -2543,8 +2574,18 @@ bool VkContext::create_image(
         default: break;
     }
     VkImageFormatListCreateInfo fmt_list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
-    const std::vector<VkFormat> class_formats =
+    std::vector<VkFormat> class_formats =
         reinterpret_views ? reinterpret_view_formats(format) : std::vector<VkFormat>{};
+    if ((flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && extra_view_format != VK_FORMAT_UNDEFINED) {
+        // The list the image would have had, plus the extra format.
+        if (class_formats.empty()) {
+            class_formats.push_back(format);
+            if (view_formats[1] != format) class_formats.push_back(view_formats[1]);
+        }
+        if (std::find(class_formats.begin(), class_formats.end(), extra_view_format) == class_formats.end()) {
+            class_formats.push_back(extra_view_format);
+        }
+    }
     if ((flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !class_formats.empty()) {
         fmt_list.viewFormatCount = static_cast<uint32_t>(class_formats.size());
         fmt_list.pViewFormats = class_formats.data();

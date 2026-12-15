@@ -1191,6 +1191,7 @@ std::atomic<bool> g_texel_views{true};
 std::atomic<bool> g_texel_views_complete{true};
 std::atomic<bool> g_texel_writes{true};
 std::atomic<bool> g_rbuf_views{false};
+std::atomic<bool> g_image_atomic64{true};
 std::atomic<uint32_t> g_translator_ab{0};  // kTranslatorAb* bits (machlator_translator_ab)
 
 // The cache variant suffix of this run ("" for Turnip without developer switches), see disk_cache_file.
@@ -1200,7 +1201,8 @@ std::string disk_cache_variant_suffix() {
     // EXP bit), 32 = clip distances emulated (driver without shaderClipDistance), 64 = no native texel-buffer views,
     // 128 = read-only buffers through texel views (rbuf_views, 0.1.58), 256 = aligned word loads (Mali, 2026-12-09),
     // 512 = texture-buffer reads keep the address decode next to the view, 1024 = texture-buffer writes through
-    // addresses (both 2026-12-14; they mean something only with the views on).
+    // addresses (both 2026-12-14; they mean something only with the views on), 2048 = no 64-bit texture atomics
+    // (image_atomic64, 2026-12-15).
     // No suffix = none of them (Turnip).
     // "_e<mask>": translator_env_switches() (developer environment switches; none in a normal run).
     const int quirks = (g_subgroup_clustered.load(std::memory_order_relaxed) ? 0 : 1) |
@@ -1212,7 +1214,8 @@ std::string disk_cache_variant_suffix() {
                        (g_rbuf_views.load(std::memory_order_relaxed) ? 128 : 0) |
                        (g_aligned_word_loads.load(std::memory_order_relaxed) ? 256 : 0) |
                        (texel_buffer_views() && !texel_views_complete() ? 512 : 0) |
-                       (texel_buffer_views() && !texel_buffer_writes() ? 1024 : 0);
+                       (texel_buffer_views() && !texel_buffer_writes() ? 1024 : 0) |
+                       (g_image_atomic64.load(std::memory_order_relaxed) ? 0 : 2048);
     // "_a<mask>": translator A/B switches (kTranslatorAb*, marker machlator_translator_ab).
     const uint32_t env = translator_env_switches();
     const uint32_t ab = g_translator_ab.load(std::memory_order_relaxed) & kTranslatorAbCacheBits;
@@ -1552,6 +1555,10 @@ void set_rbuf_views(bool on) { g_rbuf_views.store(on, std::memory_order_relaxed)
 
 bool rbuf_views() { return g_rbuf_views.load(std::memory_order_relaxed); }
 
+void set_image_atomic64(bool on) { g_image_atomic64.store(on, std::memory_order_relaxed); }
+
+bool image_atomic64() { return g_image_atomic64.load(std::memory_order_relaxed); }
+
 std::atomic<uint64_t> g_rbuf_eligible{0}, g_rbuf_shaders{0}, g_rbuf_loads{0};
 
 void note_rbuf_translation(uint32_t loads) {
@@ -1765,6 +1772,67 @@ bool translate_air_to_spirv(
         maybe_relax_precision(fn, out_spirv);
         info.post_processed = out_spirv.size() != words_before;
     }
+    return true;
+}
+
+bool translate_linked_vertex_to_spirv(
+    const MetallibFunction& fn,
+    const std::vector<const MetallibFunction*>& linked,
+    std::vector<uint32_t>& out_spirv,
+    std::string& out_error,
+    ShaderTranslateInfo* out_info) {
+    ShaderTranslateInfo local_info;
+    ShaderTranslateInfo& info = out_info ? *out_info : local_info;
+    info = ShaderTranslateInfo{};
+    MetallibFunction spec_inner;
+    const bool specialized = split_specialized_function(fn, nullptr, &spec_inner);
+    if (msl::is_msl_function(specialized ? spec_inner : fn)) {
+        out_error = "a function compiled from MSL source does not link functions";
+        return false;
+    }
+    // The disk cache key: a stand-in function whose name and bytes are those of all the functions in turn.
+    MetallibFunction key_fn;
+    key_fn.name = fn.name;
+    key_fn.stage = fn.stage;
+    key_fn.hash = fn.hash;
+    size_t total = fn.bitcode.size();
+    for (const MetallibFunction* l : linked) total += l ? l->bitcode.size() : 0;
+    key_fn.bitcode.reserve(total);
+    key_fn.bitcode.insert(key_fn.bitcode.end(), fn.bitcode.begin(), fn.bitcode.end());
+    for (const MetallibFunction* l : linked) {
+        if (!l) continue;
+        key_fn.name += "+" + l->name;
+        key_fn.bitcode.insert(key_fn.bitcode.end(), l->bitcode.begin(), l->bitcode.end());
+    }
+    const std::string dir = disk_cache_dir();
+    std::string path;
+    if (!dir.empty()) {
+        path = disk_cache_file(dir, key_fn);
+        if (disk_cache_load(path, key_fn, out_spirv, info) && !info.fallback) {
+            info.cache_path = path;
+            info.cache_hit = true;
+            g_disk_cache_hits.fetch_add(1, std::memory_order_relaxed);
+            note_subgroup_use(fn, out_spirv);
+            const size_t words_before = out_spirv.size();
+            maybe_relax_precision(fn, out_spirv);
+            info.post_processed = out_spirv.size() != words_before;
+            return true;
+        }
+        info = ShaderTranslateInfo{};
+        out_spirv.clear();
+    }
+    if (!lower_air_bitcode_to_spirv(fn, out_spirv, out_error, &linked, nullptr) || out_spirv.empty()) {
+        if (out_error.empty()) out_error = "lowering produced an empty module";
+        out_spirv.clear();
+        return false;
+    }
+    if (!path.empty() && constexpr_sampler_registry_saved() && disk_cache_store(path, key_fn, out_spirv, info)) {
+        info.cache_path = path;
+    }
+    note_subgroup_use(fn, out_spirv);
+    const size_t words_before = out_spirv.size();
+    maybe_relax_precision(fn, out_spirv);
+    info.post_processed = out_spirv.size() != words_before;
     return true;
 }
 

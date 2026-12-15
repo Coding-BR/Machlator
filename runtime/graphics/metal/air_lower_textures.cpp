@@ -579,16 +579,23 @@ bool AirLowering::call_sample_depth_cube(const AirInst& inst, const std::string&
 // one form): (depthcube tex, smp, i32 1, float3 dir, float ref, i1 is_level = true, float level = 0, i32 0).
 // Cube-array view of binding 4 as a Depth=1 image, compare sampler of binding 7, layer 0, explicit Lod 0 (as the
 // 2D compare above). Any other level / bias form fails the translation.
+// air.sample_compare_depth_cube_array.f32 (UE5 point / rect light shadows: MainOnePassPointLightPS, InjectMainPS; 131
+// RoboCop shaders were stubs up to 0.4.7): the same with a uint layer after the direction,
+// (tex, smp, i32 1, float3 dir, uint layer, float ref, i1 is_level, float level, [float min_lod,] i32), the layer
+// going into the fourth coordinate of the cube-array view.
 bool AirLowering::call_sample_compare_depth_cube(const AirInst& inst, const std::string& cname) {
-    if (!(cname.rfind("air.sample_compare_depth_cube.", 0) == 0 && var_texcube_depth != 0)) return false;
+    const bool is_arr = cname.rfind("air.sample_compare_depth_cube_array.", 0) == 0;
+    if (!((is_arr || cname.rfind("air.sample_compare_depth_cube.", 0) == 0) && var_texcube_depth != 0)) return false;
     auto kind_of = [&](uint32_t air_val) -> int {
         uint32_t vt = mod.values[air_val].type_id;
         return vt < mod.types.size() ? static_cast<int>(mod.types[vt].kind) : -1;
     };
     size_t di = 2;
     while (di < inst.args.size() && kind_of(inst.args[di]) != static_cast<int>(AirType::Vector)) ++di;
-    const size_t ri = di + 1;
-    if (ri >= inst.args.size() || kind_of(inst.args[ri]) != static_cast<int>(AirType::Float)) {
+    const size_t li = di + 1;
+    const size_t ri = is_arr ? di + 2 : di + 1;
+    if (ri >= inst.args.size() || kind_of(inst.args[ri]) != static_cast<int>(AirType::Float) ||
+        (is_arr && kind_of(inst.args[li]) != static_cast<int>(AirType::Int))) {
         fail_reason = "Unsupported sample_compare_depth_cube argument layout: " + cname;
         return true;
     }
@@ -621,8 +628,20 @@ bool AirLowering::call_sample_compare_depth_cube(const AirInst& inst, const std:
         c[k] = spv.alloc_id();
         spv.emit_op(81 /* OpCompositeExtract */, {t_f32, c[k], dir, k});
     }
+    uint32_t layer_f = spv.const_f32(0.0f);
+    if (is_arr) {
+        uint32_t lu = get_val(inst.args[li]);
+        const uint32_t lt = mod.values[inst.args[li]].spv_type;
+        if (lt != 0 && lt != t_u32) {
+            uint32_t l32 = spv.alloc_id();
+            spv.emit_op(113 /* OpUConvert */, {t_u32, l32, lu});
+            lu = l32;
+        }
+        layer_f = spv.alloc_id();
+        spv.emit_op(112 /* OpConvertUToF */, {t_f32, layer_f, lu});
+    }
     uint32_t coord = spv.alloc_id();
-    spv.emit_op(80 /* OpCompositeConstruct */, {t_v4f32, coord, c[0], c[1], c[2], spv.const_f32(0.0f)});
+    spv.emit_op(80 /* OpCompositeConstruct */, {t_v4f32, coord, c[0], c[1], c[2], layer_f});
     uint32_t res = spv.alloc_id();
     spv.emit_op(90 /* OpImageSampleDrefExplicitLod */,
                 {t_f32, res, si, coord, get_val(inst.args[ri]), 0x2 /* Lod */, spv.const_f32(0.0f)});
@@ -1275,13 +1294,18 @@ bool AirLowering::call_texture_levels_3d(const AirInst& inst, const std::string&
     return true;
 }
 
-// air.atomic_, _explicit_texture_2d
+// air.atomic_, _explicit_texture_2d, _explicit_texture_3d
 bool AirLowering::call_texture_atomic_2d(const AirInst& inst, const std::string& cname) {
-    if (!(cname.rfind("air.atomic_", 0) == 0 && cname.find("_explicit_texture_2d") != std::string::npos &&
-        var_simg_r32u != 0 && inst.args.size() >= 4)) {
+    const bool is_3d = cname.find("_explicit_texture_3d") != std::string::npos;
+    const bool is64 = !is_3d && cname.find("i64") != std::string::npos;
+    if (is64) return call_texture_atomic64_2d(inst, cname);
+    if (!(cname.rfind("air.atomic_", 0) == 0 && (is_3d || cname.find("_explicit_texture_2d") != std::string::npos) &&
+        (is_3d ? var_simg3d_r32u : var_simg_r32u) != 0 && inst.args.size() >= 4)) {
         return false;
     }
     // air.atomic_fetch_<op>_explicit_texture_2d[_array].u.v4i32(tex, uint2 coord, [uint layer,] value, order, scope)
+    // air.atomic_fetch_<op>_explicit_texture_3d.u.v4i32(tex, uint3 coord, value, order, scope): the R32ui alias of
+    // binding 5 (until 0.4.6 a stub: UE5's CompositeObjectsIntoPagesCS, virtual shadow maps).
     const bool is_arr = cname.find("texture_2d_array") != std::string::npos;
     const std::string opn = cname.substr(11, cname.find("_explicit") - 11);  // "fetch_add", "exchange", ...
     const bool sgn = cname.find(".s.") != std::string::npos;
@@ -1302,16 +1326,21 @@ bool AirLowering::call_texture_atomic_2d(const AirInst& inst, const std::string&
     uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
     spv.add_decorate(tid32, kSpvDecNonUniform);
     uint32_t img_ptr = spv.alloc_id();
-    spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, t_simg_r32u), img_ptr,
-                                         var_simg_r32u, tid32});
+    spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, is_3d ? t_simg3d_r32u : t_simg_r32u),
+                                         img_ptr, is_3d ? var_simg3d_r32u : var_simg_r32u, tid32});
     spv.add_decorate(img_ptr, kSpvDecNonUniform);
-    uint32_t xy = get_val(inst.args[1]);
-    uint32_t x = spv.alloc_id(), y = spv.alloc_id();
-    spv.emit_op(81 /* OpCompositeExtract */, {t_u32, x, xy, 0});
-    spv.emit_op(81 /* OpCompositeExtract */, {t_u32, y, xy, 1});
-    uint32_t layer = is_arr ? get_val(inst.args[2]) : spv.const_u32(0);
-    uint32_t xyz = spv.alloc_id();
-    spv.emit_op(80 /* OpCompositeConstruct */, {t_v3u32, xyz, x, y, layer});
+    uint32_t xyz = 0;
+    if (is_3d) {
+        xyz = get_val(inst.args[1]);
+    } else {
+        uint32_t xy = get_val(inst.args[1]);
+        uint32_t x = spv.alloc_id(), y = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {t_u32, x, xy, 0});
+        spv.emit_op(81 /* OpCompositeExtract */, {t_u32, y, xy, 1});
+        uint32_t layer = is_arr ? get_val(inst.args[2]) : spv.const_u32(0);
+        xyz = spv.alloc_id();
+        spv.emit_op(80 /* OpCompositeConstruct */, {t_v3u32, xyz, x, y, layer});
+    }
     uint32_t texel = spv.alloc_id();
     xyz = write_coord(xyz);
     spv.emit_op(60 /* OpImageTexelPointer */, {spv.type_pointer(11 /* Image */, t_u32), texel, img_ptr, xyz,
@@ -1333,6 +1362,116 @@ bool AirLowering::call_texture_atomic_2d(const AirInst& inst, const std::string&
         spv.emit_op(124 /* OpBitcast */, {t_v4f32, carrier, v4});
         pack_v4_result(inst, carrier);
     }
+    return true;
+}
+
+// air.atomic_[fetch_]max / min_explicit_texture_2d[_array].{u,s}.v4i64(tex, uint2 coord, [uint layer,] ulong value,
+// order, scope): Metal's 64-bit texture atomics on an RG32Uint texture read as ulong (UE5 Nanite: MicropolyRasterize
+// and HWRasterizePS write depth << 32 | id into the visibility buffer with atomic_max). The R64_UINT view of the same
+// texture in binding kR64Binding (image_atomic64(), metal_shaders.hpp): OpAtomicUMax / UMin (SMax / SMin for .s.) on
+// an R64ui texel pointer. Without the device support the variable is not declared and the call fails as before.
+bool AirLowering::call_texture_atomic64_2d(const AirInst& inst, const std::string& cname) {
+    if (!(cname.rfind("air.atomic_", 0) == 0 && cname.find("_explicit_texture_2d") != std::string::npos &&
+          var_simg_r64u != 0 && inst.args.size() >= 3)) {
+        return false;
+    }
+    const bool is_arr = cname.find("texture_2d_array") != std::string::npos;
+    const std::string opn = cname.substr(11, cname.find("_explicit") - 11);  // "max", "fetch_min", ...
+    const bool sgn = cname.find(".s.") != std::string::npos;
+    uint16_t op = 0;
+    if (opn == "max" || opn == "fetch_max") op = sgn ? 238 /* OpAtomicSMax */ : 239 /* OpAtomicUMax */;
+    else if (opn == "min" || opn == "fetch_min") op = sgn ? 236 /* OpAtomicSMin */ : 237 /* OpAtomicUMin */;
+    const size_t val_arg = is_arr ? 3 : 2;
+    if (op == 0 || inst.args.size() <= val_arg) {
+        fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
+        return true;
+    }
+    uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
+    spv.add_decorate(tid32, kSpvDecNonUniform);
+    uint32_t img_ptr = spv.alloc_id();
+    spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, t_simg_r64u), img_ptr,
+                                         var_simg_r64u, tid32});
+    spv.add_decorate(img_ptr, kSpvDecNonUniform);
+    uint32_t xy = get_val(inst.args[1]);
+    uint32_t x = spv.alloc_id(), y = spv.alloc_id();
+    spv.emit_op(81 /* OpCompositeExtract */, {t_u32, x, xy, 0});
+    spv.emit_op(81 /* OpCompositeExtract */, {t_u32, y, xy, 1});
+    uint32_t layer = is_arr ? get_val(inst.args[2]) : spv.const_u32(0);
+    uint32_t xyz = spv.alloc_id();
+    spv.emit_op(80 /* OpCompositeConstruct */, {t_v3u32, xyz, x, y, layer});
+    xyz = write_coord(xyz);
+    uint32_t texel = spv.alloc_id();
+    spv.emit_op(60 /* OpImageTexelPointer */, {spv.type_pointer(11 /* Image */, t_u64), texel, img_ptr, xyz,
+                                               spv.const_u32(0)});
+    spv.add_decorate(texel, kSpvDecNonUniform);
+    // The value: an i64, or the texel vector <4 x i64> whose first element is the value.
+    uint32_t v = get_val(inst.args[val_arg]);
+    const AirValue& vv = mod.values[inst.args[val_arg]];
+    if (vv.type_id < mod.types.size() && mod.types[vv.type_id].kind == AirType::Vector) {
+        uint32_t v0 = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {t_u64, v0, v, 0});
+        v = v0;
+    }
+    if (vv.spv_type != 0 && vv.spv_type != t_u64 && !(vv.type_id < mod.types.size() &&
+                                                       mod.types[vv.type_id].kind == AirType::Vector)) {
+        uint32_t vb = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_u64, vb, v});
+        v = vb;
+    }
+    uint32_t old = spv.alloc_id();
+    spv.emit_op(op, {t_u64, old, texel, spv.const_u32(1 /* Device */), spv.const_u32(0), v});
+    if (inst.val_idx != ~0u) {
+        // atomic_fetch_*: the old value, as the call's type (ulong, or a <4 x i64> texel with it first).
+        const uint32_t rt = map_type(mod.values[inst.val_idx].type_id);
+        const uint32_t rk = mod.values[inst.val_idx].type_id;
+        uint32_t res = old;
+        if (rk < mod.types.size() && mod.types[rk].kind == AirType::Vector) {
+            const uint32_t z = spv.const_u64(0);
+            res = spv.alloc_id();
+            std::vector<uint32_t> ops{rt, res, old};
+            for (size_t k = 1; k < mod.types[rk].count; ++k) ops.push_back(z);
+            spv.emit_op(80 /* OpCompositeConstruct */, ops);
+        } else if (rt != t_u64) {
+            fail_reason = "64-bit texture atomic with an unexpected result type: " + cname;
+            return true;
+        }
+        mod.values[inst.val_idx].spv_id = res;
+        mod.values[inst.val_idx].spv_type = rt;
+    }
+    return true;
+}
+
+// air.get_width_texture_buffer_1d: the element count of the slot's texture-buffer table entry (metal_runtime
+// TexBufEntry.elems, what reads and writes are bounded by: the texture's width, cut to what its buffer holds and to
+// maxTexelBufferElements; 0 for a slot that holds no texture buffer). Metal shader converter's buffer kernels
+// (ClearUAV, BuildIndirectDispatchArgs, radix sort ...) ask it before every access: 73 of RoboCop's shaders fell
+// back to stubs without it (0.3.99).
+bool AirLowering::call_texture_buffer_width(const AirInst& inst, const std::string& cname) {
+    if (!(cname.rfind("air.get_width_texture_buffer_1d", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u)) {
+        return false;
+    }
+    uint32_t slot = spv.alloc_id();
+    emit_slot64(slot, get_val(inst.args[0]), kTexGpuIdBase);
+    uint32_t pcp = spv.alloc_id();
+    spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStoragePushConstant, t_u64), pcp, var_pc, spv.const_u32(4)});
+    uint32_t tbl = spv.alloc_id();
+    spv.emit_op(61 /* OpLoad */, {t_u64, tbl, pcp});
+    uint32_t off = spv.alloc_id();
+    spv.emit_op(132 /* OpIMul */, {t_u64, off, slot, spv.const_u64(16)});
+    uint32_t ent = spv.alloc_id();
+    spv.emit_op(128 /* OpIAdd */, {t_u64, ent, tbl, off});
+    uint32_t at = spv.alloc_id();
+    spv.emit_op(128 /* OpIAdd */, {t_u64, at, ent, spv.const_u64(8)});
+    // The table always has 65536 entries and the slot is masked to 16 bits: no wild-address guard (as for the reads).
+    const uint32_t elems = emit_stage_args_load(t_u32, 4, at);
+    uint32_t res = elems;
+    const uint32_t rt = map_type(mod.values[inst.val_idx].type_id);
+    if (rt != 0 && rt != t_u32) {
+        res = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {rt, res, elems});
+    }
+    mod.values[inst.val_idx].spv_id = res;
+    mod.values[inst.val_idx].spv_type = rt != 0 ? rt : t_u32;
     return true;
 }
 
@@ -2152,21 +2291,26 @@ void AirLowering::declare_images() {
             rw_tex_vals.insert(ins.args[0]);
         } else if (n.rfind("air.write_texture_2d", 0) == 0 || n.rfind("air.write_texture_3d", 0) == 0 ||
                    n.rfind("air.write_texture_1d", 0) == 0 ||
-                   (n.rfind("air.atomic_", 0) == 0 && n.find("_explicit_texture_2d") != std::string::npos)) {
+                   (n.rfind("air.atomic_", 0) == 0 && (n.find("_explicit_texture_2d") != std::string::npos ||
+                                                       n.find("_explicit_texture_3d") != std::string::npos))) {
             rw_tex_vals.insert(ins.args[0]);
         }
     }
     {
         bool want_f = false, want_u = false, want_s = false;
         bool want3_f = false, want3_u = false, want3_s = false;
-        bool want_w = false, want_r = false, want_atom = false;
+        bool want_w = false, want_r = false, want_atom = false, want_atom3 = false, want_atom64 = false;
         for (const auto& ins : mod.insts) {
             if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size()) continue;
             const std::string& n = mod.values[ins.callee_val_idx].name;
             const bool is_uint = n.find(".u.") != std::string::npos;
             const bool is_sint = n.find(".s.") != std::string::npos;
             if (n.rfind("air.atomic_", 0) == 0 && n.find("_explicit_texture_2d") != std::string::npos) {
-                want_atom = true;
+                (n.find("i64") != std::string::npos ? want_atom64 : want_atom) = true;
+                continue;
+            }
+            if (n.rfind("air.atomic_", 0) == 0 && n.find("_explicit_texture_3d") != std::string::npos) {
+                want_atom3 = true;
                 continue;
             }
             if (n.rfind("air.write_texture_3d", 0) == 0) {
@@ -2189,7 +2333,7 @@ void AirLowering::declare_images() {
                 (is_sint ? want_s : (is_uint ? want_u : want_f)) = true;
             }
         }
-        const bool want_coherent = has_tex_fence || (want_r && (want_w || want_atom));
+        const bool want_coherent = has_tex_fence || (want_r && (want_w || want_atom || want_atom3 || want_atom64));
         auto declare_storage = [&](uint32_t sampled_t, uint32_t dim, uint32_t arrayed, uint32_t binding,
                                    uint32_t& out_t, uint32_t& out_var) {
             out_t = spv.type_image(sampled_t, dim, 0, arrayed, 0, 2 /* storage */, 0 /* Unknown */);
@@ -2205,8 +2349,23 @@ void AirLowering::declare_images() {
         if (want3_s) declare_storage(t_i32, 2 /* Dim3D */, 0, 5, t_simg3d_s, var_simg3d_s);
         if (want_w) spv.add_capability(56 /* StorageImageWriteWithoutFormat */);
         if (want_r) spv.add_capability(55 /* StorageImageReadWithoutFormat */);
-        if (want_w || want_r || want_atom) {
+        if (want_w || want_r || want_atom || want_atom3 || (want_atom64 && image_atomic64())) {
             spv.add_capability(5309 /* StorageImageArrayNonUniformIndexing */);
+        }
+        if (want_atom64 && image_atomic64()) {
+            // ulong texture atomics (UE5 Nanite's visibility buffer): R64ui images of binding kR64Binding, the R64_UINT
+            // views of RG32Uint / RG32Sint storage textures (VK_EXT_shader_image_atomic_int64).
+            spv.add_extension("SPV_EXT_shader_image_int64");
+            spv.add_capability(11 /* Int64 */);
+            spv.add_capability(12 /* Int64Atomics */);
+            spv.add_capability(5016 /* Int64ImageEXT */);
+            t_simg_r64u = spv.type_image(t_u64, 1 /* 2D */, 0, 1 /* arrayed */, 0, 2 /* storage */, 40 /* R64ui */);
+            var_simg_r64u = spv.add_variable(spv.type_pointer(kSpvStorageUniformConstant, spv.type_runtime_array(t_simg_r64u)),
+                                             kSpvStorageUniformConstant);
+            spv.add_decorate(var_simg_r64u, kSpvDecDescriptorSet, {0});
+            spv.add_decorate(var_simg_r64u, kSpvDecBinding, {kR64Binding});
+            if (want_coherent) spv.add_decorate(var_simg_r64u, 23 /* Coherent */);
+            iface_vars.push_back(var_simg_r64u);
         }
         if (want_atom) {
             t_simg_r32u = spv.type_image(t_u32, 1 /* 2D */, 0, 1 /* arrayed */, 0, 2 /* storage */, 33 /* R32ui */);
@@ -2216,6 +2375,15 @@ void AirLowering::declare_images() {
             spv.add_decorate(var_simg_r32u, kSpvDecBinding, {2});
             if (want_coherent) spv.add_decorate(var_simg_r32u, 23 /* Coherent */);
             iface_vars.push_back(var_simg_r32u);
+        }
+        if (want_atom3) {  // 3D atomic textures (UE5 virtual shadow maps: CompositeObjectsIntoPagesCS)
+            t_simg3d_r32u = spv.type_image(t_u32, 2 /* 3D */, 0, 0, 0, 2 /* storage */, 33 /* R32ui */);
+            var_simg3d_r32u = spv.add_variable(
+                spv.type_pointer(kSpvStorageUniformConstant, spv.type_runtime_array(t_simg3d_r32u)), kSpvStorageUniformConstant);
+            spv.add_decorate(var_simg3d_r32u, kSpvDecDescriptorSet, {0});
+            spv.add_decorate(var_simg3d_r32u, kSpvDecBinding, {5});
+            if (want_coherent) spv.add_decorate(var_simg3d_r32u, 23 /* Coherent */);
+            iface_vars.push_back(var_simg3d_r32u);
         }
         if (want_f) declare_storage(t_f32, 1 /* 2D */, 1 /* arrayed */, 2, t_simg_f, var_simg_f);
         if (want_u) declare_storage(t_u32, 1 /* 2D */, 1 /* arrayed */, 2, t_simg_u, var_simg_u);

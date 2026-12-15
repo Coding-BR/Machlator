@@ -706,6 +706,14 @@ void set_retained(objc::ObjcObject*& slot, objc::ObjcObject* v) {
     slot = v;
 }
 
+std::vector<MlrMTLFunction*> linked_functions_of(objc::ObjcObject* linked) {
+    std::vector<MlrMTLFunction*> out;
+    objc::ObjcObject* arr = (linked && linked->isa == g_cls_linked) ? static_cast<LinkedFunctions*>(linked)->functions : nullptr;
+    const uint64_t n = array_count(arr);
+    for (uint64_t i = 0; i < n; ++i) out.push_back(valid_fn(static_cast<MlrMTLFunction*>(array_at(arr, i))));
+    return out;
+}
+
 std::mutex g_set_mtx;  // guards everything below
 VkDescriptorSetLayout g_set_layout = VK_NULL_HANDLE;
 VkPipelineLayout g_pipeline_layout = VK_NULL_HANDLE;

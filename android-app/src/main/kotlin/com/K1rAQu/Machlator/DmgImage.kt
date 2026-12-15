@@ -27,7 +27,7 @@ import java.util.zip.Inflater
  * Not read yet, and said so by name instead of producing wrong files: encrypted images, chunks compressed with ADC or
  * bzip2.
  */
-class DmgFormatException(message: String) : IOException(message)
+open class DmgFormatException(message: String) : IOException(message)
 
 /**
  * The bytes of one partition, read through its chunk table from an open image file. Works without the image's
@@ -239,51 +239,104 @@ class DmgImage(val file: File, private val source: ImageSource = FileSource(file
     }
 
     val partitions: List<Partition>
-    /** Where the chunk tables' offsets count from (the start of the data fork; 0 in every image seen). */
-    private val dataOffset: Long
+
+    /** What the trailer and the partition list gave in one way. */
+    private class Tables(val partitions: List<Partition>)
+
+    /** The partition list was read but does not parse; [xmlCrc] (CRC-32 of the list as read) goes to the log. */
+    private class TablesException(message: String, val xmlCrc: Long) : DmgFormatException(message)
 
     init {
-        val size = source.length()
+        // The tables are read in the way in use, and where that fails in the others too ([ImageSource.others]): they are
+        // the first bytes read of an image, and one wrong byte in them stops the whole installation (2026-12-15: a 27.8
+        // GB image on an NTFS drive ended on "chunk table cut short" while only the chunks were read in other ways).
+        val ways = listOf(source) + source.others
+        var firstError: IOException? = null
+        val failures = ArrayList<String>()
+        var got: Tables? = null
+        for (w in ways) {
+            try {
+                got = readTables(w)
+                if (firstError != null) source.note("   tables read by ${w.way}; ${source.way} failed (${firstError.message})")
+                break
+            } catch (e: IOException) {
+                if (firstError == null) firstError = e
+                if (ways.size > 1) failures += describeFailure(w, e)
+            }
+        }
+        for (line in failures) source.note("   tables, $line")
+        partitions = (got ?: throw firstError!!).partitions
+    }
+
+    /** One way's failure for the log: the error, the list's CRC-32, and whether a second read of it gave the same. */
+    private fun describeFailure(w: ImageSource, e: IOException): String {
+        val crc = (e as? TablesException)?.xmlCrc ?: return "${w.way}: ${e.message}"
+        val again = try {
+            readTables(w)
+            "the second read parses"
+        } catch (e2: IOException) {
+            val crc2 = (e2 as? TablesException)?.xmlCrc
+            when {
+                crc2 == crc -> "the second read gives the same bytes"
+                crc2 == null -> "the second read fails: ${e2.message}"
+                else -> "the second read gives other bytes (crc " + java.lang.Long.toHexString(crc2) + ")"
+            }
+        }
+        return "${w.way}: ${e.message}, crc of the list " + java.lang.Long.toHexString(crc) + ", $again"
+    }
+
+    private fun readTables(src: ImageSource): Tables {
+        val size = src.length()
         if (size < 512) throw DmgFormatException("not a disk image: ${size} bytes")
         val koly = ByteArray(512)
-        ChunkReader.readSteadily(source, size - 512, koly, 0, koly.size)
+        ChunkReader.readSteadily(src, size - 512, koly, 0, koly.size)
         if (String(koly, 0, 4, Charsets.ISO_8859_1) != "koly") {
             // An encrypted image starts with "encrcdsa" (version 2) or ends with "cdsaencr" (version 1).
             val head = ByteArray(8)
-            ChunkReader.readSteadily(source, 0, head, 0, head.size)
+            ChunkReader.readSteadily(src, 0, head, 0, head.size)
             val enc = String(head, Charsets.ISO_8859_1) == "encrcdsa" || String(koly, 512 - 8, 8, Charsets.ISO_8859_1) == "cdsaencr"
             throw DmgFormatException(if (enc) "the image is encrypted (it asks for a password on a Mac): not supported"
             else "no UDIF trailer: not a .dmg disk image, or the file is cut short")
         }
-        dataOffset = be64(koly, 24)
+        // Where the chunk tables' offsets count from (the start of the data fork; 0 in every image seen).
+        val dataOffset = be64(koly, 24)
         val xmlOffset = be64(koly, 216)
         val xmlLength = be64(koly, 224)
         if (xmlOffset <= 0 || xmlLength <= 0 || xmlLength > 64L * 1024 * 1024 || xmlOffset + xmlLength > size) {
             throw DmgFormatException("the image has no partition list (XML at $xmlOffset, $xmlLength bytes)")
         }
         val xml = ByteArray(xmlLength.toInt())
-        ChunkReader.readSteadily(source, xmlOffset, xml, 0, xml.size)
-        val top = try {
-            Plist.parseDict(xml)
-        } catch (e: Exception) {
-            throw DmgFormatException("the image's partition list is unreadable: ${e.message}")
-        }
-        val blkx = ((top["resource-fork"] as? Map<*, *>)?.get("blkx") as? List<*>)
-            ?: throw DmgFormatException("the image's partition list has no blkx entries")
-        partitions = blkx.mapNotNull { e ->
-            val m = e as? Map<*, *> ?: return@mapNotNull null
-            val data = m["Data"] as? ByteArray ?: return@mapNotNull null
-            parseMish(m["Name"] as? String ?: "", data)
+        ChunkReader.readSteadily(src, xmlOffset, xml, 0, xml.size)
+        val xmlCrc = java.util.zip.CRC32().also { it.update(xml) }.value
+        try {
+            val top = try {
+                Plist.parseDict(xml)
+            } catch (e: Exception) {
+                throw DmgFormatException("the image's partition list is unreadable: ${e.message}")
+            }
+            val blkx = ((top["resource-fork"] as? Map<*, *>)?.get("blkx") as? List<*>)
+                ?: throw DmgFormatException("the image's partition list has no blkx entries")
+            return Tables(blkx.mapNotNull { e ->
+                val m = e as? Map<*, *> ?: return@mapNotNull null
+                val data = m["Data"] as? ByteArray ?: return@mapNotNull null
+                parseMish(m["Name"] as? String ?: "", data, dataOffset)
+            })
+        } catch (e: DmgFormatException) {
+            throw TablesException("${e.message} (partition list: $xmlLength bytes at byte $xmlOffset)", xmlCrc)
         }
     }
 
-    private fun parseMish(name: String, d: ByteArray): Partition? {
+    private fun parseMish(name: String, d: ByteArray, dataOffset: Long): Partition? {
         if (d.size < 204 || String(d, 0, 4, Charsets.ISO_8859_1) != "mish") return null
         val firstSector = be64(d, 8)
         val sectorCount = be64(d, 16)
         val partDataOffset = be64(d, 24)
         val count = be32(d, 200).toInt()
-        if (count < 0 || 204L + count.toLong() * 40 > d.size) throw DmgFormatException("partition '$name': chunk table cut short")
+        if (count < 0 || 204L + count.toLong() * 40 > d.size) {
+            // The numbers tell a wrong count (one bad byte) from a table that really ends early.
+            throw DmgFormatException("partition '$name': chunk table cut short ($count chunks need ${204L + count.toLong() * 40} bytes, " +
+                "the table has ${d.size})")
+        }
         val chunks = ArrayList<Chunk>(count)
         for (i in 0 until count) {
             val p = 204 + i * 40

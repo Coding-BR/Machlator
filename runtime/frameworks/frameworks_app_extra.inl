@@ -433,6 +433,19 @@ private:
     uint64_t count_ = 0, top_ = 0, table_ = 0;
 };
 
+// The top-level string values of a binary property list (an Info.plist written by plutil or Xcode); a value of any
+// other type, and an empty string, are left out.
+std::unordered_map<std::string, std::string> binary_plist_top_strings(const std::string& bytes) {
+    std::unordered_map<std::string, std::string> m;
+    const BinaryPlist plist(bytes);
+    if (!plist.ok()) return m;
+    for (const auto& [k, v] : plist.entries(plist.top())) {
+        std::string value = plist.text(v);
+        if (!value.empty()) m.emplace(plist.text(k), std::move(value));
+    }
+    return m;
+}
+
 // Every string of a compiled nib (a keyed archive, or the names in any other format), each once, in their order.
 std::vector<std::string> nib_strings(const std::string& nib) {
     std::vector<std::string> files, out;

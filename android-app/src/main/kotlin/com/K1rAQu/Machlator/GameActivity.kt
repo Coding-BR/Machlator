@@ -1258,6 +1258,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             },
             onFrameProbe = { label -> requestFrameProbe(label) },
         )
+        // A window of controls the game shows before its picture (a launcher's options, an updater's sign-in): drawn over
+        // the game and its controls, under this panel (UiForms).
+        root.addView(
+            UiForms.host(this) {
+                applyGameFocus()
+                keyMouse.update()
+            },
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+        )
         root.addView(
             settingsPanel.root,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
@@ -1475,7 +1484,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     /** The game is on screen with nothing of ours over it: keys and the mouse are the game's. */
     private fun gameTakesInput(): Boolean = launched && !gameReturned && resumed && !quitting && !psoWarmupOnly &&
-        hasWindowFocus() && loadingView.visibility != View.VISIBLE &&
+        hasWindowFocus() && loadingView.visibility != View.VISIBLE && !UiForms.isShown &&
         ::settingsPanel.isInitialized && !settingsPanel.isShown && !editor.isShown
 
     /**
@@ -1609,6 +1618,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) handleBack()
             return true
         }
+        // A form of the game's is on screen (UiForms): a keyboard and a controller work its fields and buttons the Android
+        // way (A presses, the D-pad moves between them). A key the game had down is still let go there; the controller's
+        // mode button still opens the panel.
+        if (UiForms.isShown && event.keyCode != KeyEvent.KEYCODE_BUTTON_MODE) {
+            if (event.action == KeyEvent.ACTION_UP && keyMouse.onKey(event)) return true
+            return super.dispatchKeyEvent(event)
+        }
         if (keyMouse.onKey(event)) return true
         if (physicalPad.onKey(event)) return true
         return super.dispatchKeyEvent(event)
@@ -1616,6 +1632,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         if (quitting) return true
+        if (UiForms.isShown) return super.dispatchGenericMotionEvent(ev)  // the form's (Android moves the focus with a stick)
         if (physicalPad.onMotion(ev)) return true
         if (keyMouse.onPointer(ev)) return true
         return super.dispatchGenericMotionEvent(ev)
@@ -1701,6 +1718,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetSteamDrmFree(intent.getBooleanExtra(EXTRA_STEAM_DRM_FREE, false))
         MachlatorJni.nativeSetHdrOutput(!psoWarmupOnly && live.hdrOutput)
         MachlatorJni.nativeSetGameGamepad(!psoWarmupOnly && live.ownGamepad)
+        // Unreal games: the console variables of this game's settings (Nanite off), put in its saved Engine.ini at start.
+        MachlatorJni.nativeSetUeCvars(LiveSettings.ueCvars(live))
         MachlatorJni.nativeSetMacAddress(intent.getStringExtra(EXTRA_MAC_ADDRESS) ?: "")
         MachlatorJni.nativeSetIndexedDrawSplit(intent.getIntExtra(EXTRA_SPLIT_DRAWS, MachlatorJni.SPLIT_DRAWS_AUTO))
         // The game's HTTP(S) and certificate checks (NSURLConnection, SecTrust: online services such as Epic's) go to
@@ -1715,6 +1734,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // The game's controller rumble (CoreHaptics): the real controller's motors, else the phone's vibrator.
         Rumble.attach(this)
         if (!psoWarmupOnly) MachlatorJni.attachUrlOpener(this)
+        if (!psoWarmupOnly) UiForms.attach()
         // A game that quits and starts another app of its own (The Long Dark's WINTERMUTE build): the launcher starts it.
         if (!psoWarmupOnly) {
             Relaunch.runningDataDir = dataDir

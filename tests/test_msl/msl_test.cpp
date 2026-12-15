@@ -4,11 +4,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -411,6 +413,103 @@ TEST(MslCompile, FragmentWithControlFlowTexturesAndConstants) {
     EXPECT_TRUE(tex);
     EXPECT_GT(m.num_bbs, 5u);
     EXPECT_EQ(spirv("fragment", kFragment), "");
+}
+
+// What a Direct3D 9 to Metal translator writes: the facing bit inside [[stage_in]], loops that step two variables.
+static const std::string kD3d9Pixel = std::string(kPrelude) + R"(
+struct PIn {
+    float4 pos [[position]];
+    bool face [[front_facing]];
+    float4 S5_0 [[user(S5_0)]];
+};
+struct POut { float4 c0 [[color(0)]]; };
+fragment POut pmain(PIn pin [[stage_in]], constant float4 *cf [[buffer(0)]], constant int4 *ci [[buffer(1)]]) {
+    POut pout;
+    float4 r0 = pin.S5_0;
+    int aL = 0; bool4 p0 = false; (void)aL; (void)p0;
+    { aL = ci[0].y; for (int lp0 = 0; lp0 < ci[0].x; lp0++, aL += ci[0].z) {
+        r0 = r0 + cf[aL];
+    }}
+    pout.c0 = r0 * (pin.face ? 1.0 : -1.0);
+    return pout;
+}
+)";
+
+TEST(MslCompile, FacingInStageInAndCommaOperator) {
+    air::AirModule m;
+    ASSERT_EQ(compile_air(kD3d9Pixel, m), "");
+    bool face = false;
+    for (const auto& p : m.param_meta) face = face || p.semantic == "air.front_facing";
+    EXPECT_TRUE(face);
+    EXPECT_EQ(spirv("d3d9_pixel", kD3d9Pixel), "");
+}
+
+// A helper that returns another helper's result: its frame must not be read after the inner call moved the list.
+TEST(MslCompile, ConstantsOfTheStandardLibrary) {
+    const std::string src = std::string(kPrelude) + R"(
+struct V { float4 pos [[position]]; float4 c [[user(c)]]; };
+struct O { float4 c [[color(0)]]; };
+fragment O f(V v [[stage_in]]) {
+    O o;
+    float a = v.c.x == 0.0 ? -INFINITY : v.c.x * M_PI_F;
+    half h = half(v.c.y) * M_1_PI_H;
+    uint u = uint(v.c.z) & UINT_MAX;
+    int i = min(int(v.c.w), INT_MAX);
+    o.c = float4(min(a, FLT_MAX), float(h), float(u), float(i) * FLT_EPSILON);
+    return o;
+}
+)";
+    EXPECT_EQ(spirv("std_constants", src), "");
+}
+
+TEST(MslCompile, LessCommonMathFunctions) {
+    const std::string src = std::string(kPrelude) + R"(
+struct V { float4 pos [[position]]; float4 c [[user(c)]]; };
+struct O { float4 c [[color(0)]]; };
+fragment O f(V v [[stage_in]]) {
+    O o;
+    int e; float m = frexp(v.c.x, e);
+    int3 e3; half3 m3 = frexp(half3(v.c.xyz), e3);
+    float ip; float fp = modf(v.c.y, ip);
+    float3 q = ldexp(v.c.xyz, e3) + refract(v.c.xyz, normalize(v.c.yzx), 0.7) + faceforward(v.c.xyz, v.c.zyx, v.c.yxz);
+    if (isnan(m) || any(isinf(q)) || !all(isfinite(v.c))) q = float3(copysign(1.0, v.c.w));
+    float s = length_squared(v.c.xy) + distance_squared(v.c.xy, v.c.zw) + sinpi(m) + cospi(fp) + asinh(m) + acosh(1.0 + abs(m)) + atanh(m * 0.5);
+    s += fdim(m, fp) + max3(m, fp, ip) + min3(m, fp, ip) + median3(m, fp, ip) + float(max3(e, e3.x, 4)) + float(median3(e, e3.x, 4));
+    o.c = float4(q + float3(m3), s + float(e));
+    return o;
+}
+)";
+    EXPECT_EQ(spirv("less_common_math", src), "");
+}
+
+TEST(MslCompile, HelperWhoseSwitchReturnsOnEveryLabel) {
+    const std::string src = std::string(kPrelude) + R"(
+static inline float4 cfr(constant float4 *cf, int i) {
+  switch (i) {
+  case 0: return float4(1.0);
+  case 1: return cf[1];
+  default: return (i >= 0 && i < 256) ? cf[i] : float4(0.0);
+  }
+}
+static inline float side(float x) { if (x > 0.0) { return 1.0; } else { return -1.0; } }
+struct V { float4 pos [[position]]; float4 c [[user(c)]]; };
+struct O { float4 c [[color(0)]]; };
+fragment O f(V v [[stage_in]], constant float4 *cf [[buffer(0)]]) { O o; o.c = cfr(cf, int(v.c.x)) * side(v.c.y); return o; }
+)";
+    EXPECT_EQ(spirv("helper_switch", src), "");
+}
+
+TEST(MslCompile, HelperReturnsAnotherHelpersResult) {
+    const std::string src = std::string(kPrelude) + R"(
+static float a1(float x) { return x * 2.0; }
+static float a2(float x) { return a1(x) + a1(x + 1.0); }
+static float a3(float x) { return a2(a1(x)); }
+static float4 a4(float4 x) { return float4(a3(x.x), a3(x.y), a2(x.z), a1(x.w)); }
+struct V { float4 pos [[position]]; float4 c [[user(c)]]; };
+struct O { float4 c [[color(0)]]; };
+fragment O f(V v [[stage_in]]) { O o; o.c = a4(a4(v.c)); return o; }
+)";
+    for (int k = 0; k < 20; ++k) EXPECT_EQ(spirv("helper_chain", src), "");
 }
 
 TEST(MslCompile, RemapDefineFromOptions) {
@@ -1454,4 +1553,342 @@ struct VOutPostTess { float4 pos [[ position, invariant ]]; float3 N [[ user(N0)
                           m)
                   .find("outside a post-tessellation vertex function"),
               std::string::npos);
+}
+// ---- lowering of what the Metal shader converter's bitcode holds (a module from MSL, changed where the source
+// compiler cannot say it) ----
+
+namespace {
+
+// Lowers `mod` and writes the module for spirv-val, as spirv() does; the error, empty on success.
+std::string lower_and_write(const std::string& name, const MetallibFunction& fn, const air::AirModule& mod,
+                            std::vector<uint32_t>& spv) {
+    std::string err;
+    if (!lower_air_module_to_spirv(fn, mod, spv, err)) return err.empty() ? "?" : err;
+    if (const char* dir = std::getenv("MLR_MSL_TEST_OUT")) {
+        std::ofstream o(std::string(dir) + "/" + name + ".spv", std::ios::binary);
+        o.write(reinterpret_cast<const char*>(spv.data()), static_cast<std::streamsize>(spv.size() * 4));
+    }
+    return "";
+}
+
+}  // namespace
+
+// `select i1 %c, ptr %addr, ptr inttoptr (i64 1024)`: the record has no type of its own and the bitcode reader gives
+// it the true value's, which for a pointer is its element type (i32). With a constant as the other operand the result
+// was OpSelect %uint over two 64-bit values: invalid SPIR-V that crashed Turnip's compiler (MemcpyCS of a UE5 game,
+// 2026-12-15). The result now takes the operands' type. The source compiler has no 64-bit integers: the same mismatch
+// is made here with 32-bit operands and a record type of another kind (the compare's i1, or a float).
+TEST(MslLowering, SelectTypeOfAConstantOperand) {
+    const std::string src = std::string(kPrelude) + R"(
+kernel void k(device uint* out [[buffer(0)]], constant uint* in [[buffer(1)]], uint id [[thread_position_in_grid]]) {
+    uint a = in[0] + in[1];
+    out[id] = id < 4u ? a : 1024u;
+}
+)";
+    air::AirModule mod;
+    MetallibFunction fn;
+    std::string err;
+    ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+    uint32_t other = UINT32_MAX;
+    for (uint32_t t = 0; t < mod.types.size() && other == UINT32_MAX; ++t) {
+        const auto& at = mod.types[t];
+        if ((at.kind == air::AirType::Int && at.bits != 32) || at.kind == air::AirType::Bool || at.kind == air::AirType::Float) {
+            other = t;
+        }
+    }
+    ASSERT_NE(other, UINT32_MAX);
+    int selects = 0;
+    for (auto& inst : mod.insts) {
+        if (inst.rec_code != 29) continue;
+        ++selects;
+        // The case of the bug: the false value is a constant, which the SPIR-V builder has no result type for.
+        ASSERT_EQ(mod.values[inst.args[1]].kind, air::AirValue::Const);
+        inst.explicit_type = other;
+    }
+    ASSERT_EQ(selects, 1);
+    std::vector<uint32_t> spv;
+    ASSERT_EQ(lower_and_write("select_const_operand", fn, mod, spv), "");
+    // The OpSelect over the constant 1024 has the constant's type (the 32-bit integer) as its result, not the record's.
+    uint32_t c1024 = 0, c_type = 0, sel_type = 0;
+    for (size_t i = 5; i < spv.size();) {
+        const uint32_t wc = spv[i] >> 16, op = spv[i] & 0xFFFF;
+        if (op == 43 /* OpConstant */ && wc == 4 && spv[i + 3] == 1024u) {
+            c_type = spv[i + 1];
+            c1024 = spv[i + 2];
+        }
+        if (op == 169 /* OpSelect */ && wc == 6 && c1024 != 0 && (spv[i + 4] == c1024 || spv[i + 5] == c1024)) sel_type = spv[i + 1];
+        i += wc ? wc : 1;
+    }
+    ASSERT_NE(c1024, 0u);
+    EXPECT_EQ(sel_type, c_type);
+}
+
+// air.get_width_texture_buffer_1d (Metal shader converter's buffer kernels ask it before every access): the element
+// count of the slot's texture-buffer table entry, a 32-bit load at entry + 8 through push constant 4. The source
+// compiler has no texture_buffer, so a texture2d's get_width call is renamed to it.
+TEST(MslLowering, TextureBufferWidth) {
+    const std::string src = std::string(kPrelude) + R"(
+kernel void k(texture2d<float> t [[texture(0)]], device uint* out [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+    out[id] = t.get_width(0) + id;
+}
+)";
+    air::AirModule mod;
+    MetallibFunction fn;
+    std::string err;
+    ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+    int calls = 0;
+    for (auto& inst : mod.insts) {
+        if (inst.callee_val_idx >= mod.values.size()) continue;
+        std::string& callee = mod.values[inst.callee_val_idx].name;
+        if (callee.rfind("air.get_width_texture_2d", 0) != 0) continue;
+        callee = "air.get_width_texture_buffer_1d";
+        inst.args.resize(1);  // (texture): no lod
+        ++calls;
+    }
+    ASSERT_EQ(calls, 1);
+    std::vector<uint32_t> spv;
+    ASSERT_EQ(lower_and_write("texture_buffer_width", fn, mod, spv), "");
+    // No image query is left, and the count is loaded from buffer memory.
+    bool image_query = false, phys_load = false;
+    std::vector<uint32_t> phys_ptr_types;
+    for (size_t i = 5; i < spv.size();) {
+        const uint32_t wc = spv[i] >> 16, op = spv[i] & 0xFFFF;
+        image_query |= op == 103 /* OpImageQuerySizeLod */ || op == 104 /* OpImageQuerySize */;
+        if (op == 32 /* OpTypePointer */ && wc == 4 && spv[i + 2] == 5349 /* PhysicalStorageBuffer */) phys_ptr_types.push_back(spv[i + 1]);
+        i += wc ? wc : 1;
+    }
+    std::vector<uint32_t> phys_ptrs;
+    for (size_t i = 5; i < spv.size();) {
+        const uint32_t wc = spv[i] >> 16, op = spv[i] & 0xFFFF;
+        const auto is_phys = [&](uint32_t t) { return std::find(phys_ptr_types.begin(), phys_ptr_types.end(), t) != phys_ptr_types.end(); };
+        if ((op == 120 /* OpConvertUToPtr */ || op == 65 /* OpAccessChain */) && wc >= 4 && is_phys(spv[i + 1])) phys_ptrs.push_back(spv[i + 2]);
+        if (op == 61 /* OpLoad */ && wc >= 4 && std::find(phys_ptrs.begin(), phys_ptrs.end(), spv[i + 3]) != phys_ptrs.end()) phys_load = true;
+        i += wc ? wc : 1;
+    }
+    EXPECT_FALSE(image_query);
+    EXPECT_TRUE(phys_load);
+}
+
+namespace {
+// Opcode counts of a SPIR-V module.
+std::map<uint32_t, int> spv_ops(const std::vector<uint32_t>& spv) {
+    std::map<uint32_t, int> n;
+    for (size_t i = 5; i < spv.size();) {
+        const uint32_t wc = spv[i] >> 16;
+        ++n[spv[i] & 0xFFFF];
+        i += wc ? wc : 1;
+    }
+    return n;
+}
+}  // namespace
+
+// air.atomic.global.load.i32 (ptr, order, scope, volatile) and air.atomic.global.store.i32 (ptr, value, order, scope,
+// volatile), as Apple's compiler emits atomic_load_explicit / atomic_store_explicit: UE5's Nanite culling kernels
+// (NodeAndClusterCull) were stubs up to 0.4.6, "Unsupported call air.atomic.global.load.i32". The source compiler
+// writes a load as an OR of 0 and a store as an exchange, so those calls are renamed here.
+TEST(MslLowering, AtomicLoadAndStore) {
+    const std::string src = std::string(kPrelude) + R"(
+kernel void k(device atomic_uint* a [[buffer(0)]], device atomic_uint* b [[buffer(1)]], device uint* out [[buffer(2)]],
+              uint id [[thread_position_in_grid]]) {
+    uint v = atomic_load_explicit(a, memory_order_relaxed);
+    atomic_store_explicit(b, v + id, memory_order_relaxed);
+    out[id] = v;
+}
+)";
+    air::AirModule mod;
+    MetallibFunction fn;
+    std::string err;
+    ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+    int loads = 0, stores = 0;
+    for (auto& inst : mod.insts) {
+        if (inst.callee_val_idx >= mod.values.size()) continue;
+        std::string& callee = mod.values[inst.callee_val_idx].name;
+        if (callee == "air.atomic.global.or.u.i32") {
+            callee = "air.atomic.global.load.i32";
+            inst.args.erase(inst.args.begin() + 1);  // no value
+            ++loads;
+        } else if (callee == "air.atomic.global.xchg.u.i32") {
+            callee = "air.atomic.global.store.i32";
+            ++stores;
+        }
+    }
+    ASSERT_EQ(loads, 1);
+    ASSERT_EQ(stores, 1);
+    std::vector<uint32_t> spv;
+    ASSERT_EQ(lower_and_write("atomic_load_store", fn, mod, spv), "");
+    auto n = spv_ops(spv);
+    EXPECT_EQ(n[227 /* OpAtomicLoad */], 1);
+    EXPECT_EQ(n[228 /* OpAtomicStore */], 1);
+    EXPECT_EQ(n[241 /* OpAtomicOr */] + n[229 /* OpAtomicExchange */], 0);
+}
+
+// The same on threadgroup memory, by threads of a grid that need not fill its threadgroups: the store of a thread outside
+// the grid is left out (guarded store), the load stays an atomic load of the workgroup variable.
+TEST(MslLowering, AtomicLoadAndStoreThreadgroup) {
+    const std::string src = std::string(kPrelude) + R"(
+kernel void k(device uint* out [[buffer(0)]], uint id [[thread_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint s[4];
+    atomic_store_explicit(&s[lid & 3u], id, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[id] = atomic_load_explicit(&s[(lid + 1u) & 3u], memory_order_relaxed);
+}
+)";
+    air::AirModule mod;
+    MetallibFunction fn;
+    std::string err;
+    ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+    int renamed = 0;
+    for (auto& inst : mod.insts) {
+        if (inst.callee_val_idx >= mod.values.size()) continue;
+        std::string& callee = mod.values[inst.callee_val_idx].name;
+        if (callee == "air.atomic.local.or.u.i32") {
+            callee = "air.atomic.local.load.i32";
+            inst.args.erase(inst.args.begin() + 1);
+            ++renamed;
+        } else if (callee == "air.atomic.local.xchg.u.i32") {
+            callee = "air.atomic.local.store.i32";
+            ++renamed;
+        }
+    }
+    ASSERT_EQ(renamed, 2);
+    std::vector<uint32_t> spv;
+    ASSERT_EQ(lower_and_write("atomic_load_store_wg", fn, mod, spv), "");
+    auto n = spv_ops(spv);
+    EXPECT_EQ(n[227 /* OpAtomicLoad */], 1);
+    EXPECT_EQ(n[241 /* OpAtomicOr */] + n[229 /* OpAtomicExchange */], 0);
+}
+
+// air.atomic_fetch_or_explicit_texture_3d.u.v4i32 (tex, uint3 coord, uint4 value, order, scope): an atomic on the R32ui
+// alias of binding 5 (UE5's virtual shadow map CompositeObjectsIntoPagesCS, a stub up to 0.4.6). The source compiler has
+// no texture atomics: a 3D write (tex, coord, color, lod, access) is renamed to it.
+TEST(MslLowering, TextureAtomic3D) {
+    const std::string src = std::string(kPrelude) + R"(
+kernel void k(texture3d<uint, access::write> t [[texture(0)]], uint3 id [[thread_position_in_grid]]) {
+    t.write(uint4(id.x | 1u), id);
+}
+)";
+    air::AirModule mod;
+    MetallibFunction fn;
+    std::string err;
+    ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+    int calls = 0;
+    for (auto& inst : mod.insts) {
+        if (inst.callee_val_idx >= mod.values.size()) continue;
+        std::string& callee = mod.values[inst.callee_val_idx].name;
+        if (callee.rfind("air.write_texture_3d", 0) != 0) continue;
+        callee = "air.atomic_fetch_or_explicit_texture_3d.u.v4i32";
+        ++calls;
+    }
+    ASSERT_EQ(calls, 1);
+    std::vector<uint32_t> spv;
+    ASSERT_EQ(lower_and_write("texture_atomic_3d", fn, mod, spv), "");
+    auto n = spv_ops(spv);
+    EXPECT_EQ(n[241 /* OpAtomicOr */], 1);
+    EXPECT_EQ(n[60 /* OpImageTexelPointer */], 1);
+    EXPECT_EQ(n[99 /* OpImageWrite */], 0);
+    // The image type of the texel pointer: 3D, not arrayed, R32ui.
+    bool r32ui_3d = false;
+    for (size_t i = 5; i < spv.size();) {
+        const uint32_t wc = spv[i] >> 16, op = spv[i] & 0xFFFF;
+        if (op == 25 /* OpTypeImage */ && wc >= 9 && spv[i + 3] == 2 /* 3D */ && spv[i + 5] == 0 && spv[i + 8] == 33) r32ui_3d = true;
+        i += wc ? wc : 1;
+    }
+    EXPECT_TRUE(r32ui_3d);
+}
+
+// 64-bit texture atomics (UE5 Nanite's visibility buffer): air.atomic_max_explicit_texture_2d_array.u.v4i64 on an R64ui
+// image of binding kR64Binding. The test compiler has no ulong textures: a write's name and value are replaced.
+TEST(MslLowering, TextureAtomic64) {
+    const std::string src = std::string(kPrelude) + R"(
+kernel void k(texture2d_array<uint, access::write> t [[texture(0)]], uint2 id [[thread_position_in_grid]]) {
+    t.write(uint4(id.x), id, 1u);
+}
+)";
+    air::AirModule mod;
+    MetallibFunction fn;
+    std::string err;
+    ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+    air::AirType ti64;
+    ti64.kind = air::AirType::Int;
+    ti64.bits = 64;
+    mod.types.push_back(ti64);
+    air::AirValue cv;
+    cv.kind = air::AirValue::Const;
+    cv.type_id = static_cast<uint32_t>(mod.types.size() - 1);
+    cv.u_val = 0x0000000500000007ull;
+    cv.i_val = static_cast<int64_t>(cv.u_val);
+    mod.values.push_back(cv);
+    const uint32_t value_id = static_cast<uint32_t>(mod.values.size() - 1);
+    int calls = 0;
+    for (auto& inst : mod.insts) {
+        if (inst.callee_val_idx >= mod.values.size()) continue;
+        std::string& callee = mod.values[inst.callee_val_idx].name;
+        if (callee.rfind("air.write_texture_2d_array", 0) != 0) continue;
+        callee = "air.atomic_max_explicit_texture_2d_array.u.v4i64";
+        ASSERT_GE(inst.args.size(), 4u);
+        inst.args[3] = value_id;
+        ++calls;
+    }
+    ASSERT_EQ(calls, 1);
+    std::vector<uint32_t> spv;
+    ASSERT_EQ(lower_and_write("texture_atomic_64", fn, mod, spv), "");
+    auto n = spv_ops(spv);
+    EXPECT_EQ(n[239 /* OpAtomicUMax */], 1);
+    EXPECT_EQ(n[60 /* OpImageTexelPointer */], 1);
+    EXPECT_EQ(n[99 /* OpImageWrite */], 0);
+    bool r64ui = false, cap_img64 = false, cap_atom64 = false, binding = false;
+    for (size_t i = 5; i < spv.size();) {
+        const uint32_t wc = spv[i] >> 16, op = spv[i] & 0xFFFF;
+        if (op == 25 /* OpTypeImage */ && wc >= 9 && spv[i + 3] == 1 /* 2D */ && spv[i + 5] == 1 && spv[i + 8] == 40) r64ui = true;
+        if (op == 17 /* OpCapability */ && wc >= 2 && spv[i + 1] == 5016) cap_img64 = true;
+        if (op == 17 /* OpCapability */ && wc >= 2 && spv[i + 1] == 12) cap_atom64 = true;
+        if (op == 71 /* OpDecorate */ && wc >= 4 && spv[i + 2] == 33 /* Binding */ && spv[i + 3] == kR64Binding) binding = true;
+        i += wc ? wc : 1;
+    }
+    EXPECT_TRUE(r64ui);
+    EXPECT_TRUE(cap_img64);
+    EXPECT_TRUE(cap_atom64);
+    EXPECT_TRUE(binding);
+}
+
+// Shadow cube arrays: air.sample_compare_depth_cube_array.f32 (UE5 point-light shadows), the layer as the fourth
+// coordinate. The test compiler has depthcube only: its call gets the array name and a layer after the direction.
+TEST(MslLowering, SampleCompareDepthCubeArray) {
+    const std::string src = std::string(kPrelude) + R"(
+fragment float4 f(depthcube<float> t [[texture(0)]], sampler s [[sampler(0)]], float4 pos [[position]]) {
+    float v = t.sample_compare(s, float3(pos.x, pos.y, 1.0), 0.5, level(0));
+    return float4(v);
+}
+)";
+    air::AirModule mod;
+    MetallibFunction fn;
+    std::string err;
+    ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+    air::AirType ti32;
+    ti32.kind = air::AirType::Int;
+    ti32.bits = 32;
+    mod.types.push_back(ti32);
+    air::AirValue lv;
+    lv.kind = air::AirValue::Const;
+    lv.type_id = static_cast<uint32_t>(mod.types.size() - 1);
+    lv.u_val = 3;
+    lv.i_val = 3;
+    mod.values.push_back(lv);
+    const uint32_t layer_id = static_cast<uint32_t>(mod.values.size() - 1);
+    int calls = 0;
+    for (auto& inst : mod.insts) {
+        if (inst.callee_val_idx >= mod.values.size()) continue;
+        std::string& callee = mod.values[inst.callee_val_idx].name;
+        if (callee.rfind("air.sample_compare_depth_cube.", 0) != 0) continue;
+        callee = "air.sample_compare_depth_cube_array.f32";
+        ASSERT_GE(inst.args.size(), 5u);
+        inst.args.insert(inst.args.begin() + 4, layer_id);  // (tex, smp, i32 1, dir, LAYER, ref, ...)
+        ++calls;
+    }
+    ASSERT_EQ(calls, 1);
+    std::vector<uint32_t> spv;
+    ASSERT_EQ(lower_and_write("sample_compare_cube_array", fn, mod, spv), "");
+    auto n = spv_ops(spv);
+    EXPECT_EQ(n[90 /* OpImageSampleDrefExplicitLod */], 1);
+    EXPECT_EQ(n[112 /* OpConvertUToF */], 1);
 }

@@ -58,6 +58,7 @@ struct Expr {
         Ternary,    // kids[0] ? kids[1] : kids[2]
         InitList,   // { kids... }
         Cast,       // (cast_type) kids[0]
+        Comma,      // kids[0], kids[1]: both evaluated, the second is the value
     };
     Kind kind = IntLit;
     SrcLoc loc;

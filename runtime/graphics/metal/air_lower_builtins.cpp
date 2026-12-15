@@ -85,7 +85,8 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
     {"llvm.bitreverse.", &AirLowering::call_llvm_bitreverse},
     {"air.clz.", &AirLowering::call_clz},
     {"air.extract_bits.", &AirLowering::call_extract_bits},
-    {"air.simd_prefix_exclusive_sum.", &AirLowering::call_simd_prefix_exclusive_sum},
+    {"air.unpack., air.pack.", &AirLowering::call_pack_unpack},
+    {"air.simd_prefix_exclusive_sum.",&AirLowering::call_simd_prefix_exclusive_sum},
     {"<fn>spvFindUMSB, <fn>spvFindSMSB", &AirLowering::call_spv_find_msb},
     {"air.simd_any, air.simd_all", &AirLowering::call_simd_any_all},
     {"llvm.fshl.i32, llvm.fshr.i32", &AirLowering::call_funnel_shift},
@@ -96,6 +97,7 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
     {"air.get_num_mip_levels_texture_3d, air.get_num_mip_levels_texture_cube", &AirLowering::call_texture_levels_3d},
     {"air.atomic_, _explicit_texture_2d", &AirLowering::call_texture_atomic_2d},
     {"air.read_texture_buffer_1d, air.write_texture_buffer_1d, air.atomic_, _explicit_texture_buffer_1d", &AirLowering::call_texture_buffer},
+    {"air.get_width_texture_buffer_1d", &AirLowering::call_texture_buffer_width},
     {"air.simd_shuffle., air.simd_shuffle_xor., air.quad_shuffle_xor., air.simd_shuffle_up., air.simd_shuffle_down.", &AirLowering::call_simd_shuffle},
     // Natively compiled MSL (Lies of P / UE4 4.27) and not the Metal shader converter: precise math functions
     // next to the fast_ ones, llvm.* math intrinsics (llvm.fmuladd), integer conversions, any / all and a plain
@@ -2056,13 +2058,16 @@ bool AirLowering::call_simd_is_helper_thread(const AirInst& inst, const std::str
 
 // air.atomic.global., air.atomic.local.
 bool AirLowering::call_atomic_memory(const AirInst& inst, const std::string& cname) {
-    if (!((cname.rfind("air.atomic.global.", 0) == 0 || cname.rfind("air.atomic.local.", 0) == 0) &&
-        inst.args.size() >= 2 && inst.val_idx != ~0u)) {
+    if (!(cname.rfind("air.atomic.global.", 0) == 0 || cname.rfind("air.atomic.local.", 0) == 0) || inst.args.empty()) {
         return false;
     }
     // air.atomic.<space>.<op>.<s|u>.<type>(ptr, val, order, scope, volatile)
+    // air.atomic.<space>.load.<type>(ptr, order, scope, volatile), air.atomic.<space>.store.<type>(ptr, val, order, scope,
+    // volatile): atomic_load_explicit / atomic_store_explicit (UE5's Nanite culling, NodeAndClusterCull, stubs up to 0.4.6).
     std::string rest = cname.substr(cname.find('.', 11) + 1);
     std::string opn = rest.substr(0, rest.find('.'));
+    if (opn == "load" || opn == "store") return atomic_load_store(inst, cname, opn == "store");
+    if (inst.args.size() < 2 || inst.val_idx == ~0u) return false;
     bool is_signed = rest.find(".s.") != std::string::npos;
     uint16_t op = 0;
     if (opn == "add") op = 234;
@@ -2101,6 +2106,47 @@ bool AirLowering::call_atomic_memory(const AirInst& inst, const std::string& cna
         mod.values[inst.val_idx].spv_id = res;
         mod.values[inst.val_idx].spv_type = rt;
     }
+    return true;
+}
+
+// air.atomic.<space>.load / .store of a 32-bit integer: OpAtomicLoad / OpAtomicStore, relaxed (Metal has no other order),
+// on the device address (store_addr_of: an inactive thread or a bad address goes to the write sink, as for the other
+// atomics) or on the threadgroup variable. 64-bit ones stay unsupported: the device is made without the int64 atomics
+// features (VK_KHR_shader_atomic_int64).
+bool AirLowering::atomic_load_store(const AirInst& inst, const std::string& cname, bool store) {
+    if (inst.args.size() < (store ? 2u : 1u) || (!store && inst.val_idx == ~0u)) return false;
+    const uint32_t pvi = inst.args[0];
+    const bool local = local_ptrs.count(pvi) != 0;
+    const bool wg_ptr = local && local_ptrs[pvi].storage == kSpvStorageWorkgroup;
+    const uint32_t air_t = store ? (inst.args[1] < mod.values.size() ? mod.values[inst.args[1]].type_id : ~0u)
+                                 : inst.explicit_type;
+    const bool int_t = air_t < mod.types.size() && mod.types[air_t].kind == AirType::Int && mod.types[air_t].bits == 32;
+    if (!int_t || (local && !wg_ptr)) {
+        fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
+        return true;
+    }
+    const uint32_t rt = map_type(air_t);
+    // A thread outside the grid writes no threadgroup memory (v66): the guarded store of lower_store, where it can be
+    // made (relaxed order: a plain aligned 32-bit store is enough); else the atomic store below, as lower_store does.
+    if (store && wg_ptr && guarded_wg_store(pvi, {}, rt, get_val(inst.args[1]))) return true;
+    uint32_t ptr_id = 0;
+    uint32_t scope = 1 /* Device */;
+    if (wg_ptr) {
+        ptr_id = local_ptrs[pvi].spv_ptr;
+        scope = 2 /* Workgroup */;
+    } else {
+        ptr_id = spv.alloc_id();
+        spv.emit_op(120 /* OpConvertUToPtr */, {spv.type_pointer(kSpvStoragePhysicalStorageBuffer, rt), ptr_id,
+                                                store_addr_of(pvi)});
+    }
+    if (store) {
+        spv.emit_op(228 /* OpAtomicStore */, {ptr_id, spv.const_u32(scope), spv.const_u32(0), get_val(inst.args[1])});
+        return true;
+    }
+    const uint32_t res = spv.alloc_id();
+    spv.emit_op(227 /* OpAtomicLoad */, {rt, res, ptr_id, spv.const_u32(scope), spv.const_u32(0)});
+    mod.values[inst.val_idx].spv_id = res;
+    mod.values[inst.val_idx].spv_type = rt;
     return true;
 }
 
@@ -2503,6 +2549,126 @@ bool AirLowering::call_extract_bits(const AirInst& inst, const std::string& cnam
                 {t_u32, res, get_val(inst.args[0]), get_val(inst.args[1]), get_val(inst.args[2])});
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = t_u32;
+    return true;
+}
+
+// air.unpack.<format>.v<n>f32 / .v<n>f16 (u32) and air.pack.<format>.v<n>f32 / .v<n>f16 (vector -> u32): Metal's
+// unpack_<format>_to_float / _to_half and pack_float_to_<format> / pack_half_to_<format>. unorm4x8, snorm4x8, unorm2x16
+// and snorm2x16 are GLSL.std.450's (the same component order, x in the lowest bits; the same scale and clamping:
+// c / 255, clamp(c / 127, -1, 1), round(clamp(c, 0, 1) * 255) ...); unorm10a2 (x, y, z 10 bits, w 2 bits) is done
+// here. Metal Shader Converter's stage-in functions read normalized vertex formats with them: in 0.4.4, 20 of RoboCop's
+// (UE5) vertex shaders stayed stubs on "Unsupported call air.unpack.snorm4x8.v4f32" / "air.unpack.unorm4x8.v4f32".
+bool AirLowering::call_pack_unpack(const AirInst& inst, const std::string& cname) {
+    const bool unpack = cname.rfind("air.unpack.", 0) == 0;
+    if (!(unpack || cname.rfind("air.pack.", 0) == 0) || inst.args.empty() || inst.val_idx == ~0u) return false;
+    const std::string rest = cname.substr(unpack ? 11 : 9);  // "<format>.<type>"
+    const std::string fmt = rest.substr(0, rest.find('.'));
+    int ext_op = -1;  // GLSL.std.450 instruction, -1: unorm10a2
+    uint32_t n = 0;
+    if (fmt == "unorm4x8") {
+        ext_op = unpack ? 64 /* UnpackUnorm4x8 */ : 55 /* PackUnorm4x8 */;
+        n = 4;
+    } else if (fmt == "snorm4x8") {
+        ext_op = unpack ? 63 /* UnpackSnorm4x8 */ : 54 /* PackSnorm4x8 */;
+        n = 4;
+    } else if (fmt == "unorm2x16") {
+        ext_op = unpack ? 61 /* UnpackUnorm2x16 */ : 57 /* PackUnorm2x16 */;
+        n = 2;
+    } else if (fmt == "snorm2x16") {
+        ext_op = unpack ? 60 /* UnpackSnorm2x16 */ : 56 /* PackSnorm2x16 */;
+        n = 2;
+    } else if (fmt == "unorm10a2") {
+        n = 4;
+    } else {
+        return false;
+    }
+    // The float / half vector of n components (the result of an unpack, the argument of a pack): 1 float, 2 half.
+    auto vec_kind = [&](uint32_t air_t) -> int {
+        if (air_t >= mod.types.size()) return 0;
+        const AirType& t = mod.types[air_t];
+        if (t.kind != AirType::Vector || t.count != n || t.elems.empty() || t.elems[0] >= mod.types.size()) return 0;
+        const AirType::Kind k = mod.types[t.elems[0]].kind;
+        return k == AirType::Float ? 1 : k == AirType::Half ? 2 : 0;
+    };
+    const uint32_t vf32 = n == 4 ? t_v4f32 : spv.type_vector(t_f32, 2);
+    const uint32_t arg_vi = inst.args[0];
+    if (arg_vi >= mod.values.size()) return false;
+    const auto& av = mod.values[arg_vi];
+    const uint32_t arg_t = av.spv_type ? av.spv_type : map_type(av.type_id);
+    auto ext = [&](uint32_t type, uint32_t op, uint32_t a) {
+        const uint32_t r = spv.alloc_id();
+        spv.emit_op(12 /* OpExtInst */, {type, r, glsl_ext, op, a});
+        return r;
+    };
+    auto op2 = [&](uint32_t opcode, uint32_t type, uint32_t a, uint32_t b) {
+        const uint32_t r = spv.alloc_id();
+        spv.emit_op(opcode, {type, r, a, b});
+        return r;
+    };
+    uint32_t res = 0;
+    uint32_t res_t = 0;
+    if (unpack) {
+        const int kind = vec_kind(inst.explicit_type);
+        if (kind == 0 || (arg_t != t_u32 && arg_t != t_i32)) return false;
+        uint32_t w = get_val(arg_vi);
+        if (arg_t == t_i32) {
+            const uint32_t b = spv.alloc_id();
+            spv.emit_op(124 /* OpBitcast */, {t_u32, b, w});
+            w = b;
+        }
+        uint32_t f = 0;
+        if (ext_op >= 0) {
+            f = ext(vf32, static_cast<uint32_t>(ext_op), w);
+        } else {
+            uint32_t c[4];
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint32_t bits = i < 3 ? 10u : 2u;
+                const uint32_t e = spv.alloc_id();
+                spv.emit_op(203 /* OpBitFieldUExtract */, {t_u32, e, w, spv.const_u32(i * 10u), spv.const_u32(bits)});
+                const uint32_t fl = spv.alloc_id();
+                spv.emit_op(112 /* OpConvertUToF */, {t_f32, fl, e});
+                c[i] = op2(136 /* OpFDiv */, t_f32, fl, spv.const_f32(static_cast<float>((1u << bits) - 1u)));
+            }
+            f = spv.alloc_id();
+            spv.emit_op(80 /* OpCompositeConstruct */, {t_v4f32, f, c[0], c[1], c[2], c[3]});
+        }
+        res_t = map_type(inst.explicit_type);
+        res = f;
+        if (kind == 2) {
+            res = spv.alloc_id();
+            spv.emit_op(115 /* OpFConvert */, {res_t, res, f});
+        }
+    } else {
+        const int kind = vec_kind(av.type_id);
+        if (kind == 0 || map_type(inst.explicit_type) != t_u32) return false;
+        uint32_t v = get_val(arg_vi);
+        if (kind == 2) {
+            const uint32_t c = spv.alloc_id();
+            spv.emit_op(115 /* OpFConvert */, {vf32, c, v});
+            v = c;
+        }
+        res_t = t_u32;
+        if (ext_op >= 0) {
+            res = ext(t_u32, static_cast<uint32_t>(ext_op), v);
+        } else {
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint32_t bits = i < 3 ? 10u : 2u;
+                const uint32_t x = spv.alloc_id();
+                spv.emit_op(81 /* OpCompositeExtract */, {t_f32, x, v, i});
+                const uint32_t cl = spv.alloc_id();
+                spv.emit_op(12 /* OpExtInst */,
+                            {t_f32, cl, glsl_ext, 43 /* FClamp */, x, spv.const_f32(0.0f), spv.const_f32(1.0f)});
+                const uint32_t s = op2(133 /* OpFMul */, t_f32, cl, spv.const_f32(static_cast<float>((1u << bits) - 1u)));
+                const uint32_t r = ext(t_f32, 1 /* Round */, s);
+                const uint32_t u = spv.alloc_id();
+                spv.emit_op(109 /* OpConvertFToU */, {t_u32, u, r});
+                const uint32_t sh = i == 0 ? u : op2(196 /* OpShiftLeftLogical */, t_u32, u, spv.const_u32(i * 10u));
+                res = i == 0 ? sh : op2(197 /* OpBitwiseOr */, t_u32, res, sh);
+            }
+        }
+    }
+    mod.values[inst.val_idx].spv_id = res;
+    mod.values[inst.val_idx].spv_type = res_t;
     return true;
 }
 

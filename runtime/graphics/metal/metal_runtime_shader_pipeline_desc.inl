@@ -75,6 +75,8 @@ void scan_spirv_vertex_inputs(const std::vector<uint32_t>& spv, MlrMTLFunction* 
     fn->vertex_input_mask = fn->vertex_input_int_mask = fn->vertex_input_sint_mask = 0;
     fn->frag_input_mask = fn->frag_input_int_mask = fn->frag_input_flat_mask = 0;
     fn->frag_input_noperspective_mask = fn->frag_input_centroid_mask = fn->frag_input_sample_mask = 0;
+    fn->vert_output_mask = 0;
+    fn->varyings_scanned = false;
     // EXP kExpQcomUboCbuffers: which push-descriptor UBO bindings the module reads (bound at every draw / dispatch).
     fn->ubo_mask = ubo_cbuffers() ? spirv_ubo_binding_mask(spv) : 0u;
     fn->tess_domain = fn->tess_cps = 0;
@@ -92,6 +94,7 @@ void scan_spirv_vertex_inputs(const std::vector<uint32_t>& spv, MlrMTLFunction* 
     std::unordered_map<uint32_t, uint32_t> interp;  // bit 0 Flat, 1 NoPerspective, 2 Centroid, 3 Sample
     std::unordered_set<uint32_t> builtin;
     std::vector<std::pair<uint32_t, uint32_t>> vars;  // (variable id, pointer type id)
+    std::vector<uint32_t> out_vars;
     for (size_t i = 5; i < spv.size();) {
         const uint32_t op = spv[i] & 0xFFFF, wc = spv[i] >> 16;
         if (wc == 0 || i + wc > spv.size() || op == 54 /*OpFunction: globals end*/) break;
@@ -114,7 +117,10 @@ void scan_spirv_vertex_inputs(const std::vector<uint32_t>& spv, MlrMTLFunction* 
             case 21: if (wc >= 4) int_sign[a[0]] = a[2]; break;                    // OpTypeInt
             case 23: if (wc >= 4) vec_comp[a[0]] = a[1]; break;                    // OpTypeVector
             case 32: if (wc >= 4 && a[1] == 1) ptr_pointee[a[0]] = a[2]; break;    // OpTypePointer Input
-            case 59: if (wc >= 4 && a[2] == 1) vars.emplace_back(a[1], a[0]); break;  // OpVariable Input
+            case 59:                                                                // OpVariable
+                if (wc >= 4 && a[2] == 1) vars.emplace_back(a[1], a[0]);            // Input
+                else if (wc >= 4 && a[2] == 3) out_vars.push_back(a[1]);            // Output
+                break;
             default: break;
         }
         i += wc;
@@ -152,6 +158,13 @@ void scan_spirv_vertex_inputs(const std::vector<uint32_t>& spv, MlrMTLFunction* 
             if (ii->second) fn->vertex_input_sint_mask |= bit;
         }
     }
+    if (!fragment && !tes) {
+        for (uint32_t var : out_vars) {
+            const auto li = loc.find(var);
+            if (!builtin.count(var) && li != loc.end() && li->second < 32) fn->vert_output_mask |= 1u << li->second;
+        }
+    }
+    fn->varyings_scanned = !tes;
     if (!tes) {
         fn->tess_domain = fn->tess_cps = 0;
     } else {
@@ -475,6 +488,32 @@ const VertexInputState* build_vertex_input(const MlrMTLVertexDescriptor* vd, con
     return intern_vertex_input(std::move(vi));
 }
 
+// OpDecorate <id> BuiltIn Layer: the stage picks the layer / 3D slice of a layered pass (checked there).
+bool spirv_writes_layer(const std::vector<uint32_t>& spirv) {
+    for (size_t i = 5; i + 3 < spirv.size();) {
+        const uint32_t w = spirv[i];
+        const uint32_t len = w >> 16;
+        if ((w & 0xffff) == 71 /* OpDecorate */ && len >= 4 && spirv[i + 2] == 11 /* BuiltIn */ &&
+            spirv[i + 3] == 9 /* Layer */) {
+            return true;
+        }
+        if ((w & 0xffff) == 72 /* OpMemberDecorate */ && len >= 5 && i + 4 < spirv.size() && spirv[i + 3] == 11 &&
+            spirv[i + 4] == 9) {
+            return true;
+        }
+        if (len == 0) break;
+        i += len;
+    }
+    return false;
+}
+
+// A Metal Shader Converter vertex function that reads its attributes through a linked stage-in function: it calls a
+// declaration named "<name>.MTL_VISIBLE_FN_REF" (the name is in the module's string table).
+bool bitcode_links_stage_in(const std::vector<uint8_t>& bc) {
+    static const char kRef[] = ".MTL_VISIBLE_FN_REF";
+    return std::search(bc.begin(), bc.end(), kRef, kRef + sizeof(kRef) - 1) != bc.end();
+}
+
 // MTLFunction object for `f`: AIR -> SPIR-V (disk cache first) + VkShaderModule. nullptr when translation fails.
 MlrMTLFunction* make_function_object(const MetallibFunction& f) {
     auto* fn_obj = objc::make_object<MlrMTLFunction>(g_cls_function);
@@ -487,6 +526,7 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
         return fn_obj;
     }
     fn_obj->rt_kernel = f.stage == ShaderStage::Compute && rt::bitcode_traces_rays(f.bitcode);
+    fn_obj->links_stage_in = f.stage == ShaderStage::Vertex && bitcode_links_stage_in(f.bitcode);
     std::string err;
     ShaderTranslateInfo tinfo;
     const auto t_tr = std::chrono::steady_clock::now();
@@ -510,21 +550,7 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
     scan_spirv_vertex_inputs(fn_obj->spirv, fn_obj);
     fn_obj->skinned = f.stage == ShaderStage::Vertex && spirv_vs_skinned(fn_obj->spirv);
     particles::recognise(fn_obj, f);
-    // OpDecorate <id> BuiltIn Layer: the stage picks the layer / 3D slice of a layered pass (checked there).
-    for (size_t i = 5; i + 3 < fn_obj->spirv.size() && !fn_obj->writes_layer;) {
-        const uint32_t w = fn_obj->spirv[i];
-        const uint32_t len = w >> 16;
-        if ((w & 0xffff) == 71 /* OpDecorate */ && len >= 4 && fn_obj->spirv[i + 2] == 11 /* BuiltIn */ &&
-            fn_obj->spirv[i + 3] == 9 /* Layer */) {
-            fn_obj->writes_layer = true;
-        }
-        if ((w & 0xffff) == 72 /* OpMemberDecorate */ && len >= 5 && i + 4 < fn_obj->spirv.size() &&
-            fn_obj->spirv[i + 3] == 11 && fn_obj->spirv[i + 4] == 9) {
-            fn_obj->writes_layer = true;
-        }
-        if (len == 0) break;
-        i += len;
-    }
+    fn_obj->writes_layer = fn_obj->writes_layer || spirv_writes_layer(fn_obj->spirv);
     if (g_vk && g_vk->device() != VK_NULL_HANDLE) {
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smci.codeSize = fn_obj->spirv.size() * sizeof(uint32_t);
@@ -786,6 +812,10 @@ void psodesc_dtor(objc::ObjcObject* o) {
     auto* d = static_cast<MlrMTLRenderPipelineDescriptor*>(o);
     hold_function(d->vertex_fn, nullptr);
     hold_function(d->fragment_fn, nullptr);
+    for (objc::ObjcObject** slot : {&d->vertex_linked, &d->fragment_linked}) {
+        if (*slot) objc::release_object(*slot);
+        *slot = nullptr;
+    }
     if (d->color_attachments) {
         for (auto* a : d->color_attachments->atts) {
             if (a) objc::release_object(a);

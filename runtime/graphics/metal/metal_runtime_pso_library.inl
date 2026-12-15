@@ -120,6 +120,9 @@ bool psolib_load_locked() {
 // Key of `fn` in the library (0 = stub stage), writing fn_<key>.bin on first use.
 uint64_t psolib_store_fn_locked(MlrMTLFunction* fn) {
     if (!fn || fn->isa != g_cls_function) return 0;
+    // A vertex function translated with its stage-in function has no AIR of its own to rebuild it from: its pipelines
+    // are not kept for the warm-up (the SPIR-V disk cache and the driver's pipeline cache still have them).
+    if (fn->stage_in_linked) return 0;
     if (!fn->lib_key) fn->lib_key = psolib_fn_key_of(fn->meta);
     const uint64_t key = fn->lib_key;
     if (g_psolib_fns.count(key)) return key;
@@ -260,6 +263,34 @@ VkShaderModule fn_module_for_compile(MlrMTLFunction* fn, std::vector<VkShaderMod
     temp.push_back(m);
     g_stat_fn_module_rebuilds.fetch_add(1, std::memory_order_relaxed);
     return m;
+}
+
+// Varying Locations the fragment function reads and the vertex function does not write (0 = none, or not known). Vulkan
+// wants an output for every fragment input (VUID-RuntimeSpirv-OpEntryPoint-08743). Turnip reads such an input as some
+// value; Qualcomm's compiler may fail on the pair: RoboCop on driver 891.17 (0.4.2, and 0.4.4 log 090310) died in
+// mlr-pso-* on its assertion "TFDataMap[PreRasOutputEntries[i]].first != MAX_VPC_LIMIT" (a vertex output with no slot in
+// the varying map), in 0.4.4 inside a call the crash report did not list (pipeline-library parts and links were not
+// registered in g_inflight until 0.4.5).
+uint32_t varying_gap(const MlrMTLFunction* vs, const MlrMTLFunction* fs) {
+    if (!vs || !fs || vs->is_fallback || fs->is_fallback || !vs->varyings_scanned || !fs->varyings_scanned ||
+        vs->meta.stage != ShaderStage::Vertex || fs->meta.stage != ShaderStage::Fragment) {
+        return 0;
+    }
+    return fs->frag_input_mask & ~vs->vert_output_mask;
+}
+// The same, logged for pairs 1, 2, 4, 8... that have a gap.
+uint32_t note_varying_gap(MlrMTLFunction* vs, MlrMTLFunction* fs) {
+    const uint32_t gap = varying_gap(vs, fs);
+    if (gap == 0) return 0;
+    static std::atomic<uint64_t> s_n{0};
+    const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & (n - 1)) == 0) {
+        MLR_LOGW(kTag, "Varyings, pair #%llu: fragment function %s (%s) reads Locations 0x%08x, vertex function %s (%s) "
+                 "writes 0x%08x: 0x%08x come from no output",
+                 static_cast<unsigned long long>(n), fn_name_or(fs, "?"), trace_fn_tag(fs).c_str(), fs->frag_input_mask,
+                 fn_name_or(vs, "?"), trace_fn_tag(vs).c_str(), vs->vert_output_mask, gap);
+    }
+    return gap;
 }
 
 // VK_EXT_shader_module_identifier (DXVK / vkd3d-proton): a function whose module lives on disk names its stage by the
@@ -760,13 +791,33 @@ VkPipeline compile_graphics_pipeline_for_rp(
                          fn_tag(vs_fn));
             }
         }
+        // A stub vertex function (AIR the translator could not handle) writes a position that rasterizes nothing and no
+        // varyings, so the game's fragment function never runs with it: the stub fragment stage goes in its place. With
+        // the game's one, its inputs came from no output, and Qualcomm's compiler crashed linking such a pair (RoboCop
+        // 0.4.2: SIGSEGV in mlr-pso-1, "TFDataMap[PreRasOutputEntries[i]].first != MAX_VPC_LIMIT"). Same picture.
+        const bool stub_vs_alone = !force_stub && !has_vs && vs_fn && vs_fn->is_fallback && fs_fn && !fs_fn->is_fallback;
+        if (stub_vs_alone && !cache_only) {
+            static std::atomic<uint64_t> s_n{0};
+            const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4 || (n & (n - 1)) == 0) {
+                MLR_LOGI(kTag, "Pipeline #%llu of a stub vertex function: built without the game's fragment function "
+                         "(vs=%s fs=%s; the stub draws nothing either way)", static_cast<unsigned long long>(n),
+                         fn_tag(vs_fn), fn_tag(fs_fn));
+            }
+        }
+        // Fragment inputs no vertex output feeds: logged (pipeline libraries leave such pairs to this path, which the
+        // crash report lists).
+        if (!cache_only && !force_stub && !stub_vs_alone && !null_fs && !null_vs_used && !debug_fullscreen_vs) {
+            note_varying_gap(vs_fn, fs_fn);
+        }
         // The game's own stages: their modules may have to be made from the SPIR-V cache (fn_module_for_compile).
         const bool vs_by_id = by_id && !force_stub && !has_vs && fn_has_identifier(vs_fn);
-        const bool fs_by_id = by_id && !force_stub && !null_fs && fn_has_identifier(fs_fn);
+        const bool fs_by_id = by_id && !force_stub && !null_fs && !stub_vs_alone && fn_has_identifier(fs_fn);
         const VkShaderModule vs_game =
             (!force_stub && !has_vs && !vs_by_id) ? fn_module_for_compile(vs_fn, temp_modules) : VK_NULL_HANDLE;
-        const VkShaderModule fs_game =
-            (!force_stub && !fs_by_id) ? fn_module_for_compile(fs_fn, temp_modules) : VK_NULL_HANDLE;
+        const VkShaderModule fs_game = (!force_stub && !fs_by_id && !stub_vs_alone)
+                                           ? fn_module_for_compile(fs_fn, temp_modules)
+                                           : VK_NULL_HANDLE;
         if (vs_game != VK_NULL_HANDLE || vs_by_id) {
             VkPipelineShaderStageCreateInfo s{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
             s.stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -882,7 +933,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
                           fs_fn ? (" " + trace_fn_tag(fs_fn)).c_str() : "",
                           rasterization_enabled ? 1 : 0, fmts, static_cast<int>(sig.ds), n_attr, n_bind, n_dyn);
             inflight_set_stage(inflight, 0, (force_stub || debug_fullscreen_vs || null_vs_used) ? nullptr : vs_fn);
-            inflight_set_stage(inflight, 1, (force_stub || null_fs) ? nullptr : fs_fn);
+            inflight_set_stage(inflight, 1, (force_stub || null_fs || stub_vs_alone) ? nullptr : fs_fn);
         }
         const int64_t t0 = steady_now_ns();
         g_pipeline_compile_depth.fetch_add(1, std::memory_order_relaxed);
@@ -981,6 +1032,135 @@ VkPipeline compile_graphics_pipeline_for_rp(
 #include "metal_runtime_pso_gpl.inl"
 // Pipelines built without stopping the frame: metal_runtime_pso_compile_pool.inl
 #include "metal_runtime_pso_compile_pool.inl"
+
+// ---- Metal Shader Converter stage-in functions ----
+// A converter vertex function that reads its attributes through a linked function (links_stage_in) is a stub on its
+// own. The game makes the stage-in function at run time from its vertex layout (IRMetalLibSynthesizeStageInFunction)
+// and links it with -[MTLRenderPipelineDescriptor setVertexLinkedFunctions:] (RoboCop: Rogue City, UE5). Each (vertex
+// function, linked functions) pair is translated once with the body built in (air_rt_link.cpp stage_in_link) and the
+// result is shared by the pipelines of that pair for the rest of the run; the SPIR-V disk cache keeps it across runs.
+std::mutex g_stage_in_mtx;
+std::unordered_map<uint64_t, MlrMTLFunction*> g_stage_in_variants;  // retained; nullptr = the pair does not translate
+std::atomic<uint64_t> g_stage_in_made{0}, g_stage_in_failed{0}, g_stage_in_cached{0};
+
+// The variant for this pipeline (+0, kept by g_stage_in_variants), or nullptr: the stub vertex function stays.
+MlrMTLFunction* stage_in_variant(MlrMTLFunction* vs, objc::ObjcObject* linked) {
+    vs = valid_fn(vs);
+    if (!vs || !vs->links_stage_in) return nullptr;
+    std::vector<const MetallibFunction*> metas;
+    std::vector<MlrMTLFunction*> fns;
+    for (MlrMTLFunction* f : rt::linked_functions_of(linked)) {
+        if (f && !f->meta.bitcode.empty()) {
+            metas.push_back(&f->meta);
+            fns.push_back(f);
+        }
+    }
+    if (metas.empty()) {
+        static std::atomic<uint64_t> s_n{0};
+        const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 4 || (n & (n - 1)) == 0) {
+            MLR_LOGW(kTag, "Stage-in #%llu: vertex function %s %s reads its attributes through a linked function, but "
+                     "the pipeline descriptor links %s: stub", static_cast<unsigned long long>(n), vs->meta.name.c_str(),
+                     trace_fn_tag(vs).c_str(), linked ? "no function with its AIR" : "nothing (vertexLinkedFunctions nil)");
+        }
+        return nullptr;
+    }
+    // The vertex function's AIR: in memory, or in the PSO library once it was dropped there (drop_fn_sources).
+    MetallibFunction air_copy;
+    const MetallibFunction* air = &vs->meta;
+    if (air->bitcode.empty()) {
+        if (!vs->lib_key || g_debug_opts.pso_library_dir.empty() ||
+            !psolib_load_fn(g_debug_opts.pso_library_dir, vs->lib_key, air_copy)) {
+            if (log_first_time(("stage-in no AIR " + vs->meta.name).c_str())) {
+                MLR_LOGE(kTag, "Stage-in: vertex function %s %s has no AIR left to link with (PSO library entry %016llx "
+                         "unreadable): stub", vs->meta.name.c_str(), trace_fn_tag(vs).c_str(),
+                         static_cast<unsigned long long>(vs->lib_key));
+            }
+            return nullptr;
+        }
+        air = &air_copy;
+    }
+    uint64_t key = vs->lib_key ? vs->lib_key : psolib_fn_key_of(*air);
+    for (const MetallibFunction* m : metas) {
+        const uint64_t k2 = psolib_fn_key_of(*m);
+        for (int i = 0; i < 8; ++i) {
+            key ^= (k2 >> (8 * i)) & 0xff;
+            key *= 0x100000001b3ULL;
+        }
+    }
+    {
+        std::lock_guard lock(g_stage_in_mtx);
+        if (auto it = g_stage_in_variants.find(key); it != g_stage_in_variants.end()) return it->second;
+    }
+    // Shader debugging: the stage-in functions go to the dump folder (they exist only while the game runs).
+    if (g_debug_opts.dump_all_fallback_air) {
+        std::lock_guard lock(g_dump_mtx);
+        for (MlrMTLFunction* f : fns) dump_function_locked(f, "stage-in function");
+    }
+    std::vector<uint32_t> spirv;
+    std::string err;
+    ShaderTranslateInfo info;
+    const int64_t t0 = steady_now_ns();
+    const bool ok = translate_linked_vertex_to_spirv(*air, metas, spirv, err, &info);
+    const double ms = static_cast<double>(steady_now_ns() - t0) * 1e-6;
+    MlrMTLFunction* v = nullptr;
+    if (ok) {
+        realize_constexpr_samplers();  // slots the translation (or the cache file) named get their VkSamplers
+        v = objc::make_object<MlrMTLFunction>(g_cls_function);
+        v->meta.name = vs->meta.name;
+        v->meta.stage = vs->meta.stage;
+        v->meta.hash = vs->meta.hash;
+        v->spirv = std::move(spirv);
+        v->spirv_words = static_cast<uint32_t>(v->spirv.size());
+        v->spv_cache_path = info.cache_path;
+        v->spv_cache_exact = !info.cache_path.empty() && !info.post_processed;
+        v->stage_in_linked = true;
+        set_fn_trace_tag(v);
+        scan_spirv_vertex_inputs(v->spirv, v);
+        v->skinned = spirv_vs_skinned(v->spirv);
+        v->writes_layer = v->writes_layer || spirv_writes_layer(v->spirv);
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smci.codeSize = v->spirv.size() * sizeof(uint32_t);
+        smci.pCode = v->spirv.data();
+        if (!g_vk || g_vk->device() == VK_NULL_HANDLE ||
+            vkCreateShaderModule(g_vk->device(), &smci, nullptr, &v->module) != VK_SUCCESS) {
+            err = "vkCreateShaderModule failed";
+            objc::release_object(v);
+            v = nullptr;
+        } else {
+            drop_fn_sources(v);  // its SPIR-V: kept by the disk cache entry
+        }
+    }
+    MlrMTLFunction* kept = nullptr;
+    {
+        std::lock_guard lock(g_stage_in_mtx);
+        auto [it, fresh] = g_stage_in_variants.emplace(key, v);
+        kept = it->second;
+        if (!fresh && v) objc::release_object(v);  // another thread made the same pair first
+        if (!fresh) return kept;
+    }
+    if (!v) {
+        const uint64_t n = g_stage_in_failed.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 16 || (n & (n - 1)) == 0) {
+            MLR_LOGE(kTag, "Stage-in #%llu: vertex function %s %s with %s (%zu linked) does not translate: %s; stub",
+                     static_cast<unsigned long long>(n), vs->meta.name.c_str(), trace_fn_tag(vs).c_str(),
+                     metas[0]->name.c_str(), metas.size(), err.c_str());
+        }
+        if (g_debug_opts.dump_all_fallback_air) {
+            std::lock_guard lock(g_dump_mtx);
+            dump_function_locked(vs, "stage-in link failed");
+        }
+        return nullptr;
+    }
+    const bool from_cache = info.cache_hit;
+    const uint64_t n = (from_cache ? g_stage_in_cached : g_stage_in_made).fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || (n & (n - 1)) == 0) {
+        MLR_LOGI(kTag, "Stage-in %s #%llu: vertex function %s %s linked with %s (%zu functions): %u words, %.1f ms",
+                 from_cache ? "(disk cache)" : "translated", static_cast<unsigned long long>(n), vs->meta.name.c_str(),
+                 trace_fn_tag(v).c_str(), metas[0]->name.c_str(), metas.size(), v->spirv_words, ms);
+    }
+    return v;
+}
 
 void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescriptor* desc, void** /*error*/) {
     if (!desc || !g_vk || g_vk->device() == VK_NULL_HANDLE) return nullptr;
@@ -1081,7 +1261,11 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
     pso->fetch = fetch;
     pso->sig = sig;
     pso->blend = blend;
-    hold_function(pso->vertex_fn, desc->vertex_fn);  // pass-format variants are built from them later
+    // A converter vertex function with its stage-in function built in, when the descriptor links one (stage_in_variant).
+    MlrMTLFunction* vs_linked = (desc->vertex_fn && desc->vertex_fn->isa == g_cls_function && desc->vertex_fn->links_stage_in)
+                                    ? stage_in_variant(desc->vertex_fn, desc->vertex_linked)
+                                    : nullptr;
+    hold_function(pso->vertex_fn, vs_linked ? vs_linked : desc->vertex_fn);  // pass-format variants are built from them later
     hold_function(pso->fragment_fn, desc->fragment_fn);
     objc::set_object_dtor(pso, &render_pso_dtor);
     pso->rasterization_enabled = desc->rasterization_enabled;

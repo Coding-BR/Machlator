@@ -277,6 +277,7 @@ class MainActivity : Activity() {
                 intent.putExtra(EXTRA_AUTOSTART, true)
                 relaunchArgs = intent.getStringArrayExtra(Relaunch.EXTRA_ARGS) ?: emptyArray()
                 relaunchDataDir = intent.getStringExtra(Relaunch.EXTRA_DATA_DIR)?.takeIf { it.isNotEmpty() }
+                relaunchLogDir = intent.getStringExtra(Relaunch.EXTRA_LOG_DIR)?.takeIf { it.isNotEmpty() && File(it).isDirectory }
                 StoreLog.i("MLR_STORE", "relaunch: ${target.name} (${target.appDir}) with ${relaunchArgs?.size} arguments, data ${relaunchDataDir ?: "its own"}")
             } else if (savedInstanceState == null) {
                 Toast.makeText(this, tr("The game asked to start $relaunchExe, which is not a game Machlator can open.",
@@ -369,6 +370,13 @@ class MainActivity : Activity() {
     private var relaunchArgs: Array<String>? = null
     /** With [relaunchArgs]: the data folder of the app that asked (one HOME, as on a Mac); null = this game's own. */
     private var relaunchDataDir: String? = null
+    /**
+     * With [relaunchArgs]: the logs folder of the app that asked, where this start's log goes too. A program a game
+     * unpacks into its own data and starts (Path of Exile's updater: a copy in tmp, then the client it installs into
+     * Application Support) has its .app in the app's private storage, so its logs folder was out of the player's reach
+     * (0.4.6: no log of those starts could be sent).
+     */
+    private var relaunchLogDir: String? = null
 
     /**
      * The autostart. After a [Relaunch] the process of the game that asked is still ending: the start waits for it
@@ -385,6 +393,7 @@ class MainActivity : Activity() {
             launchSplash.visibility = View.GONE
             relaunchArgs = null
             relaunchDataDir = null
+            relaunchLogDir = null
         }
     }
 
@@ -1024,6 +1033,15 @@ class MainActivity : Activity() {
                 "гри». У кожної групи пресети від «Вимк» до «Ультра», змінюються на льоту, вибір запам'ятовується."),
             Ui.MUTED, 11.5f,
         ))
+        // Unreal Engine 5 games: Nanite off (user, 2026-12-15), taken at the next start through the game's saved Engine.ini.
+        if (game.engine == "UE5" || game.engine.startsWith("UE 5")) {
+            val (naniteRow, naniteSw) = ui.toggle(LiveSettings.NANITE_OFF_TITLE, LiveSettings.NANITE_OFF_TEXT, live.naniteOff) {
+                live.naniteOff = it
+                live.save(this)
+            }
+            gfx.addView(naniteRow)
+            liveSync += { if (naniteSw.isChecked != live.naniteOff) naniteSw.isChecked = live.naniteOff }
+        }
         // The game's MetalFX upscaler: which implementation runs it (0.1.237); also in the in-game panel. Only for a game
         // that has run one (user, 2026-12-14): elsewhere the choice changes nothing and stays hidden.
         startMfxProbe()
@@ -2476,7 +2494,7 @@ class MainActivity : Activity() {
         // The debug tab's switch: off = none of its values reach the game.
         val dbg = debugMode
 
-        val dir = logsDir().apply { mkdirs() }
+        val dir = (relaunchLogDir?.let { File(it) } ?: logsDir()).apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val logFile = File(dir, "machlator_${stamp}.log")
         val dataDir = (relaunchDataDir?.let { File(it) } ?: dataDir()).apply { mkdirs() }
@@ -2583,8 +2601,9 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_MAC_ADDRESS, if (isAppStoreGame()) macAddress else "")
             if (!psoWarmupOnly) relaunchArgs?.let { putExtra(GameActivity.EXTRA_GAME_ARGS, it) }
         }
-        relaunchArgs = null  // the arguments and the shared HOME were for this one start
+        relaunchArgs = null  // the arguments, the shared HOME and the logs folder were for this one start
         relaunchDataDir = null
+        relaunchLogDir = null
         launchOverride = null  // the next start asks again unless a choice is kept
         startingGame = true
         launchSplash.visibility = View.VISIBLE
@@ -2850,6 +2869,7 @@ object Relaunch {
     const val EXTRA_ARGS = "relaunch_args"
     const val EXTRA_FROM = "relaunch_from"
     const val EXTRA_DATA_DIR = "relaunch_data_dir"
+    const val EXTRA_LOG_DIR = "relaunch_log_dir"
 
     /** The data folder (HOME's parent) of the game running in this process: the app it starts gets the same one. */
     @Volatile var runningDataDir: String = ""
@@ -2864,6 +2884,7 @@ object Relaunch {
             .putExtra(EXTRA_ARGS, lines.drop(1).toTypedArray())
             .putExtra(EXTRA_FROM, GameLibrary.current?.id ?: "")
             .putExtra(EXTRA_DATA_DIR, runningDataDir)
+            .putExtra(EXTRA_LOG_DIR, file.absoluteFile.parent ?: "")  // the request lies in the asking game's logs folder
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val start = {
             try {

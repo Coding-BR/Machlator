@@ -89,6 +89,11 @@ class LiveSettings {
      * (runtime/profiles/pathofexile). Off by default, switched while the game runs (user, 2026-12-14).
      */
     var ownGamepad = false
+    /**
+     * Unreal Engine 5 games: draw without Nanite (r.Nanite=0, the meshes' fallback versions through the usual path). Taken
+     * at the game's start (its saved Engine.ini, runtime/engines/ue4); off by default.
+     */
+    var naniteOff = false
     /** Size of every on-screen control, percent of what the layout says. */
     var padScale = 100
     /** Vibration when a control takes a press: 0 off, 1 light, 2 strong. */
@@ -279,6 +284,7 @@ class LiveSettings {
         }
         p.setProperty(K_PAD_MOUSE_SPEED, padMouseSpeed.toString())
         p.setProperty(K_OWN_GAMEPAD, ownGamepad.toString())
+        p.setProperty(K_NANITE_OFF, naniteOff.toString())
         p.setProperty(K_PAD_SCALE, padScale.toString())
         p.setProperty(K_PAD_HAPTICS, padHaptics.toString())
         p.setProperty(K_GYRO_MODE, gyroMode.toString())
@@ -352,6 +358,22 @@ class LiveSettings {
             "gamepad works as a mouse and keys.",
             "Эта версия игры устроена иначе: её управление с геймпада включить нельзя. Геймпад работает как мышь и клавиши.",
             "Ця версія гри влаштована інакше: її керування з геймпада ввімкнути не можна. Геймпад працює як миша й клавіші.")
+        // Unreal Engine 5 games, in the launcher (Game graphics): taken at the next start.
+        val NANITE_OFF_TITLE get() = tr("Without Nanite", "Без Nanite", "Без Nanite")
+        val NANITE_OFF_TEXT get() = tr("Unreal Engine 5 draws most of the scene with Nanite: very detailed models drawn by compute " +
+            "shaders, heavy for a phone. On: the game draws the simpler versions of the same models that its files keep " +
+            "for computers without Nanite, through the usual path. Faster, but edges and far objects look coarser. Also " +
+            "a way out when the picture stays black. Takes effect at the next start of the game.",
+            "Unreal Engine 5 рисует большую часть сцены через Nanite: очень детальные модели, которые строят " +
+                "вычислительные шейдеры, — тяжело для телефона. Включено: игра рисует обычным путём упрощённые версии тех " +
+                "же моделей, которые её файлы хранят для компьютеров без Nanite. Быстрее, но края и дальние объекты " +
+                "грубее. Помогает и тогда, когда картинка остаётся чёрной. Действует со следующего запуска игры.",
+            "Unreal Engine 5 малює більшу частину сцени через Nanite: дуже детальні моделі, які будують обчислювальні " +
+                "шейдери, — важко для телефона. Увімкнено: гра малює звичайним шляхом спрощені версії тих самих моделей, " +
+                "які її файли зберігають для комп'ютерів без Nanite. Швидше, але краї й далекі об'єкти грубіші. Допомагає " +
+                "і тоді, коли картинка лишається чорною. Діє з наступного запуску гри.")
+        /** The console variables the game's settings here ask of an Unreal game ("name=value" lines; "" = none). */
+        fun ueCvars(s: LiveSettings): String = if (s.naniteOff) "r.Nanite=0" else ""
         const val LOOK_SENS_MIN = 20
         const val LOOK_SENS_MAX = 300
         val AUTO_HIDE_SECONDS = listOf(0, 3, 5, 10)
@@ -437,6 +459,7 @@ class LiveSettings {
         private const val K_PAD_KEYS_PREFIX = "pad_keys."
         private const val K_PAD_MOUSE_SPEED = "pad_mouse_speed"
         private const val K_OWN_GAMEPAD = "own_gamepad"
+        private const val K_NANITE_OFF = "nanite_off"
         private const val K_PAD_SCALE = "pad_scale"
         private const val K_PAD_HAPTICS = "pad_haptics"
         private const val K_GYRO_MODE = "gyro_mode"
@@ -612,6 +635,7 @@ class LiveSettings {
             for (scheme in PadScheme.values()) s.padMap.read(p.getProperty(K_PAD_KEYS_PREFIX + scheme.name), scheme)
             s.padMouseSpeed = int(K_PAD_MOUSE_SPEED, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
             s.ownGamepad = bool(K_OWN_GAMEPAD, false)
+            s.naniteOff = bool(K_NANITE_OFF, false)
             // Without a saved mode: the old HUD log switch of builds up to 0.1.97 if the launcher still has it,
             // otherwise the FPS line.
             val hudFallback = when {

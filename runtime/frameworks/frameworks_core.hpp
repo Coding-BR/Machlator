@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include "../loader/symbol_resolver.hpp"
 
@@ -133,6 +134,17 @@ void set_haptics_sink(HapticsSink sink);
 // Set before the game starts; nullptr (the default) = links are not opened and the game is told NO.
 using OpenUrlSink = bool (*)(const char* url);
 void set_open_url_sink(OpenUrlSink sink);
+// A window of AppKit controls the game shows before its picture (a launcher's options, an updater's sign-in): the
+// Android side draws it as a form over the game's surface and sends back what the player does there. `json` is
+// {"title","w","h","items":[{"id","k",...}]} with positions from the top left in the window's points, "" when no such
+// window is on screen. Called on the game's main thread; nullptr (the default) = such windows are not shown.
+using UiFormSink = void (*)(const char* json);
+void set_ui_form_sink(UiFormSink sink);
+// What the player did in the form: kind 1 click, 2 text typed, 3 text entered (Return), 4 an item chosen (number = its
+// index), 5 a slider moved (number = its value), 6 a slider let go. Any thread; acted on in the game's main thread.
+void ui_form_event(int id, int kind, const char* text, double number);
+// The game's .app folder (set_app_paths).
+const std::string& app_bundle_dir();
 // GCDeviceHaptics, CHHapticEngine, CHHapticPattern, CHHapticEvent, the parameters and pattern players, played on the
 // sink. Registered with the compat shims (games without a profile), after register_framework_shims.
 void register_core_haptics(loader::SymbolResolver& resolver);
@@ -155,6 +167,8 @@ void set_hid_game_hooks(bool (*pad_from_start)(const void* caller), void (*value
 // Whether the game has read the virtual controller through GameController (-extendedGamepad, -physicalInputProfile,
 // -capture): the HID pad is then not shown, or every press would reach the game twice.
 bool gc_gamepad_read_by_game();
+// Whether a loaded image of the game (main executable, dylib, bundle) has `needle` in its path (darwin_compat_shims).
+bool guest_image_loaded(const char* needle);
 // The HID pad's io_service_t (IOHIDDeviceGetService): an IORegistry entry of the compat shims' registry, whose
 // properties are the device's (hid_service_properties: a new dictionary, +1; nullptr until the pad is attached).
 inline constexpr uint32_t kHidPadService = 0x5004;
@@ -180,6 +194,64 @@ void* cf_make_string(const std::string& utf8);  // new host NSString, +1
 // What the NSDictionary / CFDictionary shims store `key` under: a string's contents, any other object by identity
 // (Foundation would use -isEqual: / -hash; the game's keys are strings, others are logged once per class).
 std::string cf_dictionary_key(const void* key);  // numbers by value
+// What a dictionary object holds: the map behind one pointer, none while it is empty. An object {isa, this, bool} then
+// fits into a constant @{...} literal of a game's image (40 bytes), which is rewritten in place to it as the image is
+// loaded (NSConstantDictionary). Zero-filled memory is a valid empty one.
+class DictStore {
+public:
+    using Map = std::unordered_map<std::string, void*>;
+    using iterator = Map::iterator;
+    using const_iterator = Map::const_iterator;
+    DictStore() = default;
+    DictStore(const DictStore& o) : map_(o.map_ ? new Map(*o.map_) : nullptr) {}
+    DictStore(DictStore&& o) noexcept : map_(o.map_) { o.map_ = nullptr; }
+    ~DictStore() {
+        delete map_;
+        map_ = nullptr;
+    }
+    DictStore& operator=(const DictStore& o) {
+        if (this != &o) assign(o.map_);
+        return *this;
+    }
+    DictStore& operator=(const Map& m) {
+        assign(&m);
+        return *this;
+    }
+    iterator begin() { return seen().begin(); }
+    iterator end() { return seen().end(); }
+    const_iterator begin() const { return seen().begin(); }
+    const_iterator end() const { return seen().end(); }
+    iterator find(const std::string& k) { return seen().find(k); }
+    const_iterator find(const std::string& k) const { return seen().find(k); }
+    size_t count(const std::string& k) const { return seen().count(k); }
+    size_t size() const { return map_ ? map_->size() : 0; }
+    bool empty() const { return size() == 0; }
+    void*& operator[](const std::string& k) { return own()[k]; }
+    template <typename K>
+    auto emplace(K&& k, void* v) { return own().emplace(std::forward<K>(k), v); }
+    void erase(iterator it) { own().erase(it); }
+    void clear() {
+        if (map_) map_->clear();
+    }
+
+private:
+    // Nothing is ever put into this one: what adds goes through own().
+    static Map& none() {
+        static Map* const m = new Map;
+        return *m;
+    }
+    Map& seen() const { return map_ ? *map_ : none(); }
+    Map& own() {
+        if (!map_) map_ = new Map;
+        return *map_;
+    }
+    void assign(const Map* m) {
+        Map* made = m && !m->empty() ? new Map(*m) : nullptr;
+        delete map_;
+        map_ = made;
+    }
+    Map* map_ = nullptr;
+};
 // Kind of a host Foundation / CF object (CFGetTypeID).
 enum class CfKind { kNull, kString, kData, kArray, kDictionary, kNumber, kBoolean, kOther };
 CfKind cf_kind_of(const void* obj);
@@ -191,6 +263,8 @@ struct CfNumberValue {
     bool is_unsigned = false;  // `i` holds a uint64_t
 };
 bool cf_number_value(const void* obj, CfNumberValue* out);  // false: not a number object
+int64_t number_as_int(const void* number);     // 0 for anything that is not a number
+double number_as_double(const void* number);
 // For a method of ours that has read a dictionary or an array the game gave it and keeps nothing of it: gives back the
 // extra reference of every literal in it (objc::drop_factory_ref), the container's own included.
 void drop_literal_refs(void* container);

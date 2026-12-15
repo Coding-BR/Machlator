@@ -313,6 +313,9 @@ namespace rt {
 VkPipelineLayout pipeline_layout();
 bool bind_top_level_locked(VkCommandBuffer cmd) MLR_REQUIRES_SHARED(g_vk_cmd_mtx);
 bool bitcode_traces_rays(const std::vector<uint8_t>& bc);
+// The functions of an MTLLinkedFunctions, in its order, not retained (nil or another kind of object: none).
+std::vector<MlrMTLFunction*> linked_functions_of(objc::ObjcObject* linked);
+void set_retained(objc::ObjcObject*& slot, objc::ObjcObject* v);
 void pso_release(MlrMTLComputePipelineState* pso);
 void* new_pipeline_state(MlrMTLDevice* dev, MlrMTLFunction* kernel, objc::ObjcObject* linked, void** err);
 }  // namespace rt

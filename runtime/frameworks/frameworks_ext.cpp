@@ -53,8 +53,8 @@ struct CFMutableArr : objc::ObjcObject {  // layout of frameworks_core.cpp's CFA
 struct CFMutableData : objc::ObjcObject {
     std::vector<uint8_t> bytes;
 };
-struct CFDictShim : objc::ObjcObject {
-    std::unordered_map<std::string, void*> kv;
+struct CFDictShim : objc::ObjcObject {  // layout of frameworks_core.cpp's CFDictObj
+    DictStore kv;
 };
 
 struct CFCallBacks {

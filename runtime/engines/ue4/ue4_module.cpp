@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -244,39 +245,57 @@ void log_preferences_settings() {
 // "r.ForceLOD 0"; '#' comments) are put under [SystemSettings] there at every start; the lines put there last time are
 // taken out first (their list: Engine.ini.mlr_cvars), so deleting the file undoes the test. The first original is kept
 // as Engine.ini.mlr_bak. Path from MACHLATOR_UE_CVARS (the runner sets it).
+// The game's settings in the launcher add theirs (2026-12-15: "Without Nanite" = r.Nanite=0): MACHLATOR_UE_PROFILE_CVARS,
+// same lines (jni_bridge nativeSetUeCvars); a name the test file also sets is left to the file.
+std::string g_bundle_dir;  // the game's .app, from matches()
+
 void apply_user_cvars() {
     const char* home = std::getenv("HOME");
     const char* src = std::getenv("MACHLATOR_UE_CVARS");
-    if (!home || !src) return;
-    std::vector<std::string> wanted;
-    if (std::ifstream in{src}) {
-        std::string l;
-        while (std::getline(in, l)) {
-            while (!l.empty() && (l.back() == '\r' || l.back() == ' ' || l.back() == '\t')) l.pop_back();
-            size_t b = 0;
-            while (b < l.size() && (l[b] == ' ' || l[b] == '\t')) ++b;
-            l.erase(0, b);
-            if (l.empty() || l[0] == '#' || l[0] == ';') continue;
-            size_t sep = l.find('=');
-            if (sep == std::string::npos) sep = l.find_first_of(" \t");
-            if (sep == std::string::npos || sep == 0) {
-                MLR_LOGW(kTag, "UE cvars: '%s' in %s is not \"name=value\": skipped", l.c_str(), src);
-                continue;
-            }
-            std::string name = l.substr(0, sep), value = l.substr(sep + 1);
-            while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.pop_back();
-            size_t vb = 0;
-            while (vb < value.size() && (value[vb] == ' ' || value[vb] == '\t' || value[vb] == '=')) ++vb;
-            value.erase(0, vb);
-            bool ok = !value.empty();
-            for (char c : name) ok = ok && (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_');
-            if (!ok) {
-                MLR_LOGW(kTag, "UE cvars: '%s' in %s is not \"name=value\": skipped", l.c_str(), src);
-                continue;
-            }
-            wanted.push_back(name + "=" + value);
+    const char* own = std::getenv("MACHLATOR_UE_PROFILE_CVARS");
+    if (!home || (!src && !own)) return;
+    std::vector<std::string> wanted, names;
+    size_t from_settings = 0;
+    auto take = [&](std::string l, const char* from, bool settings) {
+        while (!l.empty() && (l.back() == '\r' || l.back() == ' ' || l.back() == '\t')) l.pop_back();
+        size_t b = 0;
+        while (b < l.size() && (l[b] == ' ' || l[b] == '\t')) ++b;
+        l.erase(0, b);
+        if (l.empty() || l[0] == '#' || l[0] == ';') return;
+        size_t sep = l.find('=');
+        if (sep == std::string::npos) sep = l.find_first_of(" \t");
+        if (sep == std::string::npos || sep == 0) {
+            MLR_LOGW(kTag, "UE cvars: '%s' in %s is not \"name=value\": skipped", l.c_str(), from);
+            return;
+        }
+        std::string name = l.substr(0, sep), value = l.substr(sep + 1);
+        while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.pop_back();
+        size_t vb = 0;
+        while (vb < value.size() && (value[vb] == ' ' || value[vb] == '\t' || value[vb] == '=')) ++vb;
+        value.erase(0, vb);
+        bool ok = !value.empty();
+        for (char c : name) ok = ok && (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_');
+        if (!ok) {
+            MLR_LOGW(kTag, "UE cvars: '%s' in %s is not \"name=value\": skipped", l.c_str(), from);
+            return;
+        }
+        std::string low = name;
+        for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (std::find(names.begin(), names.end(), low) != names.end()) return;  // the test file's line stays
+        names.push_back(low);
+        wanted.push_back(name + "=" + value);
+        if (settings) ++from_settings;
+    };
+    if (src) {
+        if (std::ifstream in{src}) {
+            for (std::string l; std::getline(in, l);) take(l, src, false);
         }
     }
+    if (own) {
+        std::istringstream in{std::string(own)};
+        for (std::string l; std::getline(in, l);) take(l, "the game's settings", true);
+    }
+    if (!src) src = "the game's settings";
     // The saved config folder: Epic/<project>/Saved (the engine's default), or a game's own
     // <company>/<project>[/<store>]/Saved (Frostpunk 2: 11bitstudios/Frostpunk2/MacSteam/Saved; up to 0.2.38 only
     // Epic/ was looked at, and the file was never applied to it). Up to three levels under Application Support.
@@ -304,6 +323,29 @@ void apply_user_cvars() {
         }
     };
     walk(support, 0);
+    if (dirs.empty() && !wanted.empty()) {
+        // A first start: the engine makes the folder when it first saves its settings. Unreal 5's default one,
+        // Epic/<project>/Saved/Config/Mac (<project>: the one folder beside Engine under Contents/UE), is made now so
+        // that a setting works from the first start. A game that keeps its settings elsewhere (Frostpunk 2) is found
+        // there from its second start on; this folder then stays unread.
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::vector<std::string> projects;
+        const fs::path ue = fs::path(g_bundle_dir) / "Contents" / "UE";
+        for (fs::directory_iterator it(ue, ec), end; !g_bundle_dir.empty() && !ec && it != end; it.increment(ec)) {
+            const std::string n = it->path().filename().string();
+            if (it->is_directory(ec) && strcasecmp(n.c_str(), "Engine") != 0 && n[0] != '.') projects.push_back(n);
+        }
+        if (projects.size() == 1) {
+            const std::string cfg = support + "/Epic/" + projects[0] + "/Saved/Config/Mac";
+            fs::create_directories(cfg, ec);
+            if (!ec) {
+                dirs.push_back(cfg);
+                MLR_LOGI(kTag, "UE cvars: no saved config folder yet; made Unreal's default one, Epic/%s/Saved/Config/Mac",
+                         projects[0].c_str());
+            }
+        }
+    }
     if (dirs.empty()) {
         if (!wanted.empty()) MLR_LOGW(kTag, "UE cvars: no saved config folder yet (under %s): start the game once, then again", support.c_str());
         return;
@@ -365,11 +407,11 @@ void apply_user_cvars() {
             std::ofstream o(list, std::ios::trunc);
             for (const auto& w : wanted) o << w << "\n";
         }
-        std::string all = wanted.empty() ? std::string("none set (no machlator_ue_cvars.txt)")
+        std::string all = wanted.empty() ? std::string("none set (no machlator_ue_cvars.txt, none in the game's settings)")
                                          : std::string("set under [SystemSettings]:");
         for (const auto& w : wanted) all += " " + w;
-        MLR_LOGW(kTag, "UE cvars (%s, A/B test from %s): %zu line(s) of the last test taken out of Engine.ini, %s",
-                 p.c_str(), src, removed, all.c_str());
+        MLR_LOGW(kTag, "UE cvars (%s, A/B test from %s; %zu from the game's settings): %zu line(s) of the last start taken out "
+                 "of Engine.ini, %s", p.c_str(), src, from_settings, removed, all.c_str());
     }
 }
 
@@ -391,7 +433,9 @@ public:
             }
         }
         closedir(d);
-        return !contents.empty() && (has_dir_any_case(contents, "UE4") || has_dir_any_case(contents, "UE"));
+        const bool ue = !contents.empty() && (has_dir_any_case(contents, "UE4") || has_dir_any_case(contents, "UE"));
+        if (ue) g_bundle_dir = app_bundle_dir;
+        return ue;
     }
 
     // <bundle>/Contents/UE or UE4/<project>/Content/*.metallib: the engine opens its native libraries by path, so a game

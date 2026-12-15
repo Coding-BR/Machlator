@@ -126,6 +126,9 @@ void* weak_load_retained(void** slot);  // +1, or nullptr once the object's last
 int64_t retain_count(const ObjcObject* obj);
 // Host objects only: `dtor` runs when the last reference is released, just before the memory is freed.
 void set_object_dtor(ObjcObject* obj, void (*dtor)(ObjcObject*));
+// objc_setAssociatedObject for host code (policy as in objc/runtime.h): a retained value is released when `obj` goes,
+// before its destructor runs.
+void set_associated_object(void* obj, const void* key, void* value, uintptr_t policy);
 
 // A host object whose C++ part is really constructed and destroyed: alloc_object() returns calloc'ed memory, so
 // without this the default member initializers never run and std::vector / std::string members are never freed.
@@ -258,6 +261,9 @@ void register_macho_objc_metadata(const loader::LoadedImage& img);
 // Called with the array literals (@[...] of constants) of every image registered from then on: the objects of its
 // __objc_arrayobj section, 24 bytes each {isa = NSConstantArray, count, objects}.
 void set_constant_array_hook(void (*fn)(void* first, size_t count));
+// The same for dictionary literals (@{...} of constants): __objc_dictobj, 40 bytes each {isa = NSConstantDictionary,
+// options, count, keys, objects}.
+void set_constant_dictionary_hook(void (*fn)(void* first, size_t count));
 // Sends the +load of the classes and categories registered since the last call. Once the images' import stubs are
 // executable, before their static initializers.
 void run_pending_loads();

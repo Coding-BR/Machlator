@@ -1,6 +1,7 @@
 #include "darwin_compat_shims.hpp"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <net/if.h>
@@ -57,6 +58,7 @@
 #include "../darwin/darwin_crt.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "carbon_keylayout.hpp"
+#include "code_signature.hpp"
 #include "curl_shims.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "frameworks_core.hpp"
@@ -2575,6 +2577,19 @@ int32_t ue4_iopm_assertion_create(void* type, uint32_t, void* name, uint32_t* id
              name ? cf_string_utf8(name).c_str() : "");
     return 0;
 }
+// IOPMAssertionCreateWithDescription(type, name, details, reason, bundle path, double timeout, timeout action, &id):
+// Rewired_OSX P/Invokes it (and IOPMAssertionRelease) to keep the screen saver off while a pad is used; missing, it was
+// an EntryPointNotFoundException inside Rewired's Update (issue 29). The timeout comes in d0, the rest in x0-x6.
+int32_t ue4_iopm_assertion_create_desc(void* type, void* name, void*, void*, void*, double, void*, uint32_t* id) {
+    static std::atomic<uint32_t> s_next{0x10000};
+    if (id) *id = s_next.fetch_add(1);
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+        MLR_LOGI(kTag, "IOPMAssertionCreateWithDescription(%s, '%s'): accepted", type ? cf_string_utf8(type).c_str() : "",
+                 name ? cf_string_utf8(name).c_str() : "");
+    }
+    return 0;
+}
 int32_t ue4_iopm_assertion_release(uint32_t) { return 0; }
 void* ue4_iops_copy_info() { return make_empty_dict(); }
 void* ue4_iops_copy_list(void*) { return make_array({}); }
@@ -2901,13 +2916,158 @@ double ue4_cm_time_get_seconds(CMTimeD t) {
 }
 void* ue4_cm_null1(void*) { return nullptr; }
 constexpr int32_t kErrSecCSUnimplemented = -67072;
-int32_t ue4_sec_code_create(void*, uint32_t, void** out) {
-    if (out) *out = nullptr;
-    UE4_ONCE("SecStaticCodeCreateWithPath / SecRequirementCreateWithString", "code signing is not available here");
-    return kErrSecCSUnimplemented;
+
+// --- Code signatures: SecStaticCode / SecCode / SecRequirement (code_signature.hpp) --------------------------------
+// The question a program asks of a file it downloaded (Path of Exile's updater of its new version): signed by whoever
+// signed me, and whole? The signature is read and checked here; there is no trust store and no system service, so a
+// requirement is only ever "the same signer as this code" (SecCodeCopyDesignatedRequirement of a code).
+constexpr int32_t kErrSecCSStaticCodeNotFound = -67068, kErrSecCSUnsigned = -67062, kErrSecCSSignatureFailed = -67061,
+                  kErrSecCSObjectRequired = -67069, kErrSecCSReqFailed = -67050;
+constexpr uint32_t kSecCSDoNotValidateExecutable = 1u << 1, kSecCSDoNotValidateResources = 1u << 2;
+struct SecCodeObj : objc::ObjcObject {
+    bool requirement = false;  // a SecRequirementRef: `code` is the signer it asks for
+    bool read = false;         // `code` holds a signature
+    bool own = false;          // the running game's own program or bundle (SecCodeCopySelf, or its path)
+    std::string why;           // what reading it said, when it did not
+    codesign::Code code;
+};
+// The game's bundle, as a path to compare with: no trailing '/'.
+bool sec_is_own_bundle(std::string path) {
+    std::string own = app_bundle_dir();
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    while (own.size() > 1 && own.back() == '/') own.pop_back();
+    return !own.empty() && path == own;
 }
-int32_t ue4_sec_check_validity(void*, uint32_t, void*, void** errors) {
+objc::ObjcClass* sec_code_class() {
+    static objc::ObjcClass* const s_cls = objc::register_class("MLRSecCode", objc::lookup_class("NSObject"), sizeof(SecCodeObj));
+    return s_cls;
+}
+bool sec_is_code(const void* o) { return o && objc::object_class(o) == sec_code_class(); }
+// The executable of "<bundle>/Contents" ("" when it is no bundle's).
+std::string sec_bundle_program(const std::string& contents) {
+    struct stat st{};
+    if (::stat(contents.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return {};
+    const std::string macos = contents + "/MacOS/";
+    const std::string named = macos + plugin_executable_name(contents.substr(0, contents.size() - std::strlen("/Contents")));
+    if (::stat(named.c_str(), &st) == 0 && S_ISREG(st.st_mode)) return named;
+    std::string only;  // a binary Info.plist: the only program in Contents/MacOS
+    if (DIR* d = ::opendir(macos.c_str())) {
+        int count = 0;
+        while (dirent* e = ::readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            only = macos + e->d_name;
+            ++count;
+        }
+        ::closedir(d);
+        if (count != 1) only.clear();
+    }
+    return only;
+}
+SecCodeObj* sec_new_code(const std::string& host_path) {
+    auto* c = objc::make_object<SecCodeObj>(sec_code_class());
+    c->read = codesign::read_code(host_path, &sec_bundle_program, &c->code, &c->why);
+    MLR_LOGI(kTag, "Code signature of '%s': %s", host_path.c_str(),
+             c->read ? (c->code.cms.empty() ? "ad hoc" : ("signed, " + c->code.identifier() + " (team " + c->code.team() + ")").c_str())
+                     : c->why.c_str());
+    return c;
+}
+int32_t sec_static_code_create(void* url, uint32_t, void** out) {
+    if (out) *out = nullptr;
+    if (!url || !out) return kErrSecCSObjectRequired;
+    const std::string path = darwin::remap_darwin_path(cf_string_utf8(msg(url, "path")).c_str());
+    struct stat st{};
+    if (path.empty() || ::stat(path.c_str(), &st) != 0) {
+        MLR_LOGW(kTag, "SecStaticCodeCreateWithPath('%s'): not there", path.c_str());
+        return kErrSecCSStaticCodeNotFound;
+    }
+    SecCodeObj* c = sec_new_code(path);
+    c->own = sec_is_own_bundle(path);
+    *out = c;
+    return 0;
+}
+int32_t sec_code_copy_self(uint32_t, void** out) {
+    if (!out) return kErrSecCSObjectRequired;
+    const std::string& bundle = app_bundle_dir();
+    SecCodeObj* c = sec_new_code(bundle);
+    c->own = true;
+    *out = c;
+    return 0;
+}
+int32_t sec_copy_requirement(void* code, uint32_t, void** out) {
+    if (out) *out = nullptr;
+    if (!sec_is_code(code) || !out) return kErrSecCSObjectRequired;
+    const auto* c = static_cast<const SecCodeObj*>(code);
+    if (!c->read) return kErrSecCSUnsigned;
+    auto* r = objc::make_object<SecCodeObj>(sec_code_class());
+    r->requirement = true;
+    r->read = true;
+    r->code = c->code;
+    *out = r;
+    return 0;
+}
+// What is read again besides the signature: as the flags ask, except for the running game's own program or bundle,
+// whose files were read to run it. That check is the signature alone: a UE game checks its own bundle at the start
+// (RoboCop: Rogue City, SecStaticCodeCreateWithPath of it, then SecStaticCodeCheckValidity), and its bundle seals the
+// paks: 0.4.0 and 0.4.1 hashed tens of GB there and the game stood without a first frame for minutes.
+int32_t sec_check(const char* fn, void* code, uint32_t flags, void* requirement) {
+    if (!sec_is_code(code)) return kErrSecCSObjectRequired;
+    const auto* c = static_cast<const SecCodeObj*>(code);
+    if (!c->read) {
+        MLR_LOGW(kTag, "%s('%s'): %s", fn, c->code.path.c_str(), c->why.c_str());
+        return c->why.find("not signed") != std::string::npos || c->why.find("no signature") != std::string::npos ? kErrSecCSUnsigned
+                                                                                                            : kErrSecCSSignatureFailed;
+    }
+    const auto* req = sec_is_code(requirement) ? static_cast<const SecCodeObj*>(requirement) : nullptr;
+    if (requirement && !req) {
+        MLR_LOGW(kTag, "%s('%s'): a requirement not made here is not understood", fn, c->code.path.c_str());
+        return kErrSecCSReqFailed;
+    }
+    const codesign::Code& signer = req ? req->code : c->code;
+    if (signer.cms.empty() || c->code.cms.empty()) {
+        MLR_LOGW(kTag, "%s('%s'): an ad hoc signature names no signer to compare", fn, c->code.path.c_str());
+        return kErrSecCSReqFailed;
+    }
+    codesign::Checks checks;
+    checks.executable = !c->own && !(flags & kSecCSDoNotValidateExecutable);
+    checks.resources = !c->own && !(flags & kSecCSDoNotValidateResources);
+    const char* what = c->own ? ", the running game's own: signature only"
+                       : checks.executable && checks.resources ? ""
+                       : checks.executable ? ", program only"
+                       : checks.resources ? ", sealed files only" : ", signature only";
+    std::string why;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = codesign::verify(c->code, signer, &why, checks);
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (ok) {
+        MLR_LOGI(kTag, "%s('%s', flags 0x%x%s): valid, signed like '%s' (%lld ms)", fn, c->code.path.c_str(), flags, what,
+                 signer.path.c_str(), ms);
+        return 0;
+    }
+    MLR_LOGW(kTag, "%s('%s', flags 0x%x%s): not valid: %s (%lld ms)", fn, c->code.path.c_str(), flags, what, why.c_str(), ms);
+    return kErrSecCSSignatureFailed;
+}
+int32_t sec_static_check(void* code, uint32_t flags, void* requirement) {
+    return sec_check("SecStaticCodeCheckValidity", code, flags, requirement);
+}
+int32_t sec_static_check_with_errors(void* code, uint32_t flags, void* requirement, void** errors) {
     if (errors) *errors = nullptr;
+    return sec_check("SecStaticCodeCheckValidityWithErrors", code, flags, requirement);
+}
+int32_t sec_code_check(void* code, uint32_t flags, void* requirement) {
+    return sec_check("SecCodeCheckValidity", code, flags, requirement);
+}
+int32_t sec_code_check_with_errors(void* code, uint32_t flags, void* requirement, void** errors) {
+    if (errors) *errors = nullptr;
+    return sec_check("SecCodeCheckValidityWithErrors", code, flags, requirement);
+}
+// A requirement written as text is not understood here; what the game asked for goes to the log (the first four).
+int32_t sec_requirement_create(void* text, uint32_t, void** out) {
+    if (out) *out = nullptr;
+    static std::atomic<int> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+        MLR_LOGW(kTag, "SecRequirementCreateWithString('%s'): a requirement written as text is not understood here "
+                 "(errSecCSUnimplemented)", text ? cf_string_utf8(text).c_str() : "");
+    }
     return kErrSecCSUnimplemented;
 }
 void* ue4_sec_null1(void*) { return nullptr; }
@@ -4534,6 +4694,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(io, "_IOHIDSetAccelerationWithKey", &ue4_iohid_set_accel);
     reg(io, "_IOMasterPort", &ue4_io_master_port);
     reg(io, "_IOPMAssertionCreateWithName", &ue4_iopm_assertion_create);
+    reg(io, "_IOPMAssertionCreateWithDescription", &ue4_iopm_assertion_create_desc);
     reg(io, "_IOPMAssertionRelease", &ue4_iopm_assertion_release);
     reg(io, "_IOPSCopyPowerSourcesInfo", &ue4_iops_copy_info);
     reg(io, "_IOPSCopyPowerSourcesList", &ue4_iops_copy_list);
@@ -4607,24 +4768,17 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("MediaToolbox", "_MTAudioProcessingTapGetSourceAudio", &av::audio_tap_source_audio);
     reg("MediaToolbox", "_MTAudioProcessingTapGetStorage", &av::audio_tap_storage);
     const char* sec = "Security";
-    reg(sec, "_SecStaticCodeCreateWithPath", &ue4_sec_code_create);
-    reg(sec, "_SecRequirementCreateWithString", &ue4_sec_code_create);
-    reg(sec, "_SecStaticCodeCheckValidityWithErrors", &ue4_sec_check_validity);
-    // The running program's own signature (Path of Exile: SecCodeCopySelf, its designated requirement, then a check of
-    // another file against it). There is no signing service here: every step fails as one, never as "valid".
-    reg(sec, "_SecCodeCopySelf", +[](uint32_t, void** out) -> int32_t {
-        UE4_ONCE("SecCodeCopySelf", "code signing is not available here: errSecCSUnimplemented");
-        if (out) *out = nullptr;
-        return kErrSecCSUnimplemented;
-    });
-    reg(sec, "_SecCodeCopyDesignatedRequirement", +[](void*, uint32_t, void** out) -> int32_t {
-        if (out) *out = nullptr;
-        return kErrSecCSUnimplemented;
-    });
-    reg(sec, "_SecStaticCodeCheckValidity", +[](void*, uint32_t, void*) -> int32_t {
-        UE4_ONCE("SecStaticCodeCheckValidity", "code signing is not available here: errSecCSUnimplemented");
-        return kErrSecCSUnimplemented;
-    });
+    // The signature of a file against the running program's own (Path of Exile's updater: SecStaticCodeCreateWithPath of
+    // its new version, SecCodeCopySelf, its designated requirement, then the check). Read and checked here; a requirement
+    // written as text is not understood (SecRequirementCreateWithString stays unimplemented, its text is logged).
+    reg(sec, "_SecStaticCodeCreateWithPath", &sec_static_code_create);
+    reg(sec, "_SecRequirementCreateWithString", &sec_requirement_create);
+    reg(sec, "_SecStaticCodeCheckValidityWithErrors", &sec_static_check_with_errors);
+    reg(sec, "_SecStaticCodeCheckValidity", &sec_static_check);
+    reg(sec, "_SecCodeCheckValidity", &sec_code_check);
+    reg(sec, "_SecCodeCheckValidityWithErrors", &sec_code_check_with_errors);
+    reg(sec, "_SecCodeCopySelf", &sec_code_copy_self);
+    reg(sec, "_SecCodeCopyDesignatedRequirement", &sec_copy_requirement);
     reg(sec, "_SecKeyCopyAttributes", &ue4_sec_null1);
     reg(sec, "_SecKeyCopyExternalRepresentation", &ue4_sec_null2);
     reg(sec, "_SecPolicyCreateBasicX509", &ue4_sec_policy_basic);
@@ -4972,6 +5126,16 @@ void set_free_display_link(bool on) { g_free_display_link.store(on, std::memory_
 void set_steam_drm_free(bool on) {
     g_steam_drm_free = on;
     if (on) MLR_LOGI(kTag, "Steam DRM-free: the offline Steam API shim will pretend init succeeded");
+}
+
+bool guest_image_loaded(const char* needle) {
+    if (!g_dyld || !needle || !*needle) return false;
+    const uint32_t n = g_dyld->image_count();
+    for (uint32_t i = 0; i < n; ++i) {
+        const char* name = g_dyld->image_name(i);
+        if (name && std::strstr(name, needle)) return true;
+    }
+    return false;
 }
 
 }  // namespace machlator::frameworks

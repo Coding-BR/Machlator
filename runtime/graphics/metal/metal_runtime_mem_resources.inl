@@ -255,9 +255,10 @@ void reset_bindless_slot(uint32_t slot) {
         {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, g_max_bindless_extra, g_fallback_view_cube},
         {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, std::min(g_max_bindless_storage, g_max_bindless_extra), g_fallback_view3d},
         {6, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, g_max_bindless_depth, g_fallback_view_depth},
+        {kR64Binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, g_r64_on ? kMaxBindlessTextures : 0u, g_fallback_view_r64},
     };
-    VkDescriptorImageInfo infos[6]{};
-    VkWriteDescriptorSet w[6]{};
+    VkDescriptorImageInfo infos[7]{};
+    VkWriteDescriptorSet w[7]{};
     uint32_t n = 0;
     for (const Spec& s : specs) {
         if (slot >= s.count || s.view == VK_NULL_HANDLE) continue;
@@ -1629,6 +1630,12 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
             u |= VK_IMAGE_USAGE_STORAGE_BIT;
             if (storage_fmt != vk_fmt) img_flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
         }
+        // 64-bit texture atomics (metal_shaders.hpp kR64Binding): Metal reads an RG32Uint texture as ulong for
+        // atomic_max / atomic_min (UE5's Nanite visibility buffer), so every RG32Uint / RG32Sint storage texture also
+        // gets an R64_UINT view (the same 8 bytes a texel); the image lists that format (MUTABLE_FORMAT).
+        const bool want_r64 = want_storage && !is_3d && !t_tbuf_backing && ensure_bindless_infra() && g_r64_on &&
+                              (vk_fmt == VK_FORMAT_R32G32_UINT || vk_fmt == VK_FORMAT_R32G32_SINT);
+        if (want_r64) img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         tex->vk_usage = u;
         const VkImageUsageFlags own_view_usage = view_usage_for(tex, vk_fmt);
         // From -[MTLHeap newTexture...]: placed in the heap's memory (heapmem).
@@ -1717,7 +1724,8 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
                 own_view_usage,
                 reinterpret,
                 heapmem::t_heap ? &placer : pooled ? &pool : nullptr,
-                vol1);
+                vol1,
+                want_r64 ? VK_FORMAT_R64_UINT : VK_FORMAT_UNDEFINED);
         };
         const uint64_t about = tex->width * tex->height * std::max<uint64_t>(1, tex->depth) * layers * 4;
         // Formats the device cannot hold keep the object without an image, as before (logged by create_image).
@@ -1750,6 +1758,19 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
                     : create_2d_array_view(tex->vk_img.image, storage_fmt, view_aspect, 1, tex->vk_img.array_layers);
                 tex->storage = tex->storage_view != VK_NULL_HANDLE;
             }
+            if (want_r64 && tex->storage) {
+                tex->r64_view = create_2d_array_view(tex->vk_img.image, VK_FORMAT_R64_UINT, view_aspect, 1,
+                                                     tex->vk_img.array_layers, 0, 0, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                                     VK_IMAGE_USAGE_STORAGE_BIT);
+                static std::atomic<uint32_t> s_r64_logs{0};
+                if (s_r64_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    MLR_LOGI(kTag, "64-bit atomic view: texture id=0x%llx %s %ux%u layers=%u usage 0x%llx -> R64_UINT view %s "
+                             "(binding %u)", static_cast<unsigned long long>(tex->gpu_id),
+                             mtl_pixel_format_name(desc->pixel_format), tex->vk_img.width, tex->vk_img.height,
+                             tex->vk_img.array_layers, static_cast<unsigned long long>(desc->usage),
+                             tex->r64_view ? "made" : "FAILED", kR64Binding);
+                }
+            }
             const VkImageLayout home = tex_home_layout(tex);
             {
                 // Recorded into the init batch: submitted (without waiting) before the next commit. The texture is not
@@ -1781,7 +1802,7 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
                 if (clear) g_stat_cleared_cubes.fetch_add(1, std::memory_order_relaxed);
             }
             tex->vk_img.current_layout = home;
-            image_owner_create(tex, {tex->vk_img.view, tex->array_view, tex->cube_view, tex->storage_view});
+            image_owner_create(tex, {tex->vk_img.view, tex->array_view, tex->cube_view, tex->storage_view, tex->r64_view});
             tex->own_mask |= kTexOwnSlot;
             note_slot_live(tex);
             if (tex->storage && !is_3d) frame_probe::watch_add(tex);
@@ -1790,6 +1811,7 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
             } else {
                 register_bindless_texture_id(tex->gpu_id, tex->array_view ? tex->array_view : tex->vk_img.view,
                                              home, tex->storage_view);
+                if (tex->r64_view) register_bindless_r64_view(tex->gpu_id, tex->r64_view);
                 if (tex->array_view) {
                     register_bindless_depth_texture_id(tex->gpu_id, tex->array_view, vk_fmt, view_aspect, home);
                 }
@@ -2166,6 +2188,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         v->view_layers = (t->vk_img.depth > 1 || t->img_3d) ? 1u : std::max(1u, layers);
         const VkImageLayout home = v->storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         v->storage_view = VK_NULL_HANDLE;
+        v->r64_view = VK_NULL_HANDLE;
         v->cube_view = VK_NULL_HANDLE;
         // Sampled views of an EXTENDED_USAGE sRGB image must not carry STORAGE; storage goes through UNORM.
         const VkImageUsageFlags vusage = view_usage_for(t, vk_fmt);
@@ -2193,6 +2216,13 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
                 v->storage_view = create_2d_array_view(t->vk_img.image, storage_fmt, aspect, 1, layers, base_mip, base_layer);
             }
             register_bindless_texture_id(v->gpu_id, v->array_view ? v->array_view : v->vk_img.view, home, v->storage_view);
+            // A view of an image made with the R64_UINT view format (64-bit texture atomics) in an 8-byte integer format.
+            if (t->r64_view != VK_NULL_HANDLE && v->storage_view != VK_NULL_HANDLE &&
+                (vk_fmt == VK_FORMAT_R32G32_UINT || vk_fmt == VK_FORMAT_R32G32_SINT)) {
+                v->r64_view = create_2d_array_view(t->vk_img.image, VK_FORMAT_R64_UINT, aspect, 1, layers, base_mip,
+                                                   base_layer, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_USAGE_STORAGE_BIT);
+                if (v->r64_view) register_bindless_r64_view(v->gpu_id, v->r64_view);
+            }
             if (new_arr) register_bindless_depth_texture_id(v->gpu_id, new_arr, vk_fmt, aspect, home);
             const bool cube_type = v->texture_type == 5 || v->texture_type == 6;
             if (cube_type && t->cube_compat && layers >= 6 && (layers % 6) == 0) {
@@ -2212,7 +2242,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         }
         // Views created here belong to the shared image; duplicates of the parent's handles (fallbacks
         // above) are deduplicated when the image is destroyed.
-        image_owner_add_view(v, {v->vk_img.view, v->array_view, v->storage_view, v->cube_view});
+        image_owner_add_view(v, {v->vk_img.view, v->array_view, v->storage_view, v->cube_view, v->r64_view});
         v->own_mask |= kTexOwnSlot;
     } else if (t && t->tbuf_backing) {
         // View of a texture buffer: the same memory in the view's pixel format under the view's own slot, holding the

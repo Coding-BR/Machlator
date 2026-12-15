@@ -175,7 +175,10 @@ public:
         bool reinterpret_views = false,
         const MemoryPlacer* placer = nullptr,  // see MemoryPlacer
         // VK_IMAGE_TYPE_3D even at depth 1 (Metal MTLTextureType3D 1x1x1: UE4's black / white volume textures).
-        bool force_3d = false);
+        bool force_3d = false,
+        // One more format for the views of a MUTABLE_FORMAT image, added to its format list (R64_UINT for the
+        // atomic views of RG32Uint textures); VK_FORMAT_UNDEFINED for none.
+        VkFormat extra_view_format = VK_FORMAT_UNDEFINED);
     void destroy_image(VkAllocatedImage& img);
     // A 2D image of one mip and one layer in LINEAR tiling over the bytes of `buf` from `offset`, rows `row_pitch`
     // bytes apart (Metal -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]): bound to the buffer's own memory,
@@ -405,6 +408,9 @@ public:
     // (metal_runtime_pso_gpl.inl). fast_linking: the driver says a link without link-time optimisation is cheap.
     bool supports_pipeline_library() const { return has_gpl_; }
     bool pipeline_library_fast_linking() const { return gpl_fast_linking_; }
+    // VK_EXT_shader_image_atomic_int64 enabled with shaderImageInt64Atomics, and R64_UINT storage images take atomics
+    // (Metal ulong texture atomics through R64_UINT views, metal_shaders.hpp kR64Binding).
+    bool image_atomic_int64() const { return has_image_atomic64_; }
     // pipelineCreationCacheControl (Vulkan 1.3): VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT asks the
     // pipeline cache only and returns VK_PIPELINE_COMPILE_REQUIRED instead of compiling.
     bool supports_cache_control() const { return has_cache_control_; }
@@ -565,6 +571,7 @@ private:
     bool has_device_fault_ = false;
     bool has_exec_props_ = false;
     bool has_gpl_ = false;
+    bool has_image_atomic64_ = false;
     bool gpl_fast_linking_ = false;
     bool has_cache_control_ = false;
     bool has_int_dot_ = false;

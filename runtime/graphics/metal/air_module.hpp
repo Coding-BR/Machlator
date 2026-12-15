@@ -222,6 +222,12 @@ void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name);
 bool rt_link(AirModule& k, const std::vector<const MetallibFunction*>& linked, std::string& err,
              std::vector<uint32_t>* linked_uses);
 
+// Vertex functions of Metal Shader Converter that read their attributes through a linked stage-in function (a call of
+// the declaration "<name>.MTL_VISIBLE_FN_REF"): merges the pipeline's linked functions into the module and puts a copy
+// of the body of the one named <name> in place of every such call. A module without such calls is left as it is.
+bool stage_in_link(AirModule& k, const std::vector<const MetallibFunction*>& linked, std::string& err,
+                   std::vector<uint32_t>* linked_uses);
+
 }  // namespace machlator::gfx::metal::air
 
 namespace machlator::gfx::metal {

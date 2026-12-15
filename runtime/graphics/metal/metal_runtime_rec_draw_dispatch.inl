@@ -1228,8 +1228,7 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
         enc->bound_pipeline = pipe;
     }
     // Compute shaders never read the read-only view words (render stages only): those bytes are not pushed.
-    vkCmdPushConstants(cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0,
-                       static_cast<uint32_t>(offsetof(PushConstantsData, views_a)), &pc);
+    push_shared_constants_locked(enc->cmd_buf, pc, static_cast<uint32_t>(offsetof(PushConstantsData, views_a)));
     // EXP kExpQcomUboCbuffers: the constant buffers this kernel reads as UBOs (ray tracing kernels never do).
     if (ubo_cbuffers() && !enc->active_pso->rt_linked && enc->active_pso->fn) {
         push_ubo_descriptors_locked(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, enc->active_pso->fn->ubo_mask & 0xFFu,
@@ -1513,6 +1512,7 @@ void split_cmd_buf_after_heavy_compute_locked(MlrMTLCommandBuffer* cb) MLR_REQUI
     cb->raster_owner = nullptr;
     cb->graphics_desc_bound = false;
     cb->compute_desc_bound = false;
+    cb->pc_known = 0;
     cb->cur_prim_topology = -1;
     cb->cur_prim_restart = -1;
     cb->compute_finish_pending = false;  // the full barrier below orders the ended chunk before everything
