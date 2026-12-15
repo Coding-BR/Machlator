@@ -224,9 +224,19 @@ int64_t now_steady_ns() {
 // --- The timer that starts the game's frames (hold_frame_timer, vsync::timer_period) ---
 std::atomic<bool> g_has_frame_timer{false};
 std::atomic<int64_t> g_frame_hold_ns{0};
-// Unity's player: -[PlayerAppDelegate TimerTick], -UpdatePlayer in the versions before 6000.
+// The selectors engine modules named (add_frame_timer_selector; Unity's player: TimerTick, UpdatePlayer).
+std::atomic<int> g_unassigned_pad_player{-1};  // set_unassigned_pad_player
+std::mutex g_unkept_defaults_mtx;
+std::vector<std::string> g_unkept_defaults;  // g_unkept_defaults_mtx: add_unkept_defaults_prefix (frameworks_core_extra.inl)
+std::mutex g_frame_timer_sel_mtx;
+std::vector<std::string> g_frame_timer_sels;  // g_frame_timer_sel_mtx
 bool is_frame_timer(objc::SEL sel, bool repeats) {
-    return repeats && sel && (std::strcmp(sel, "TimerTick") == 0 || std::strcmp(sel, "UpdatePlayer") == 0);
+    if (!repeats || !sel) return false;
+    std::lock_guard lk(g_frame_timer_sel_mtx);
+    for (const std::string& s : g_frame_timer_sels) {
+        if (s == sel) return true;
+    }
+    return false;
 }
 int64_t timer_period_ns(const NSTimerObj* t) {
     const float hz = get_display_config().refresh_hz;
@@ -2596,18 +2606,12 @@ void pump_virtual_gamepad() {
     // Only value-changed handlers need the player index (Cyberpunk). A game that installs none and polls -value
     // (UE4 / Lies of P never sets -playerIndex) gets the state at once.
     if ((player < 0 || player >= 4) && g_gc_handlers_set.load(std::memory_order_acquire)) {
-        // Rewired's native plugin (Rewired_MacOS.bundle: Unity games, Mono and IL2CPP) installs the handlers and has a
-        // -setPlayerIndex: wrapper it never calls, so the input stayed held for good and the pad did nothing (issue 29,
-        // found with Vampire Survivors). macOS delivers input without a player index; here the pad becomes player 0, as
-        // the issue's patch of the plugin did. Looked for at most once a second while held.
-        static int64_t s_rewired_checked_ns = 0;
-        if (now_ns - s_rewired_checked_ns >= 1'000'000'000LL) {
-            s_rewired_checked_ns = now_ns;
-            if (guest_image_loaded("Rewired_MacOS")) {
-                g_vctrl->player_index = 0;
-                MLR_LOGI(kTag, "Virtual gamepad: Rewired's plugin is loaded and never sets a player index: the pad is "
-                         "player 0, its input goes to the game");
-            }
+        // A plugin that installs the handlers and never sets the index (an engine module names the player:
+        // set_unassigned_pad_player; Unity's Rewired, engines/unity/rewired_pad.cpp): macOS delivers input without one.
+        if (const int p = g_unassigned_pad_player.load(std::memory_order_acquire); p >= 0 && p < 4) {
+            g_vctrl->player_index = p;
+            MLR_LOGI(kTag, "Virtual gamepad: the game's input plugin never sets a player index: the pad is player %d, its "
+                     "input goes to the game", p);
         }
         if (g_vctrl->player_index < 0 || g_vctrl->player_index >= 4) {
             static std::atomic<bool> s_logged{false};
@@ -3513,6 +3517,32 @@ bool gc_gamepad_read_by_game() { return g_gc_pad_read.load(std::memory_order_acq
 VirtualGamepadState current_virtual_gamepad_state() {
     std::lock_guard lock(g_gp_mtx);
     return g_gp_pending;
+}
+
+void add_frame_timer_selector(const char* selector) {
+    if (!selector || !*selector) return;
+    std::lock_guard lk(g_frame_timer_sel_mtx);
+    for (const std::string& s : g_frame_timer_sels) {
+        if (s == selector) return;
+    }
+    g_frame_timer_sels.emplace_back(selector);
+    MLR_LOGI(kTag, "NSTimer: a repeating timer of -%s starts the game's frames", selector);
+}
+
+void add_unkept_defaults_prefix(const char* prefix) {
+    if (!prefix || !*prefix) return;
+    std::lock_guard lk(g_unkept_defaults_mtx);
+    for (const std::string& p : g_unkept_defaults) {
+        if (p == prefix) return;
+    }
+    g_unkept_defaults.emplace_back(prefix);
+    MLR_LOGI(kTag, "NSUserDefaults: keys '%s...' are not kept between runs", prefix);
+}
+
+void set_unassigned_pad_player(int player) {
+    if (g_unassigned_pad_player.exchange(player, std::memory_order_acq_rel) != player) {
+        MLR_LOGI(kTag, "Virtual gamepad: a pad the game gives no player index becomes player %d", player);
+    }
 }
 
 void push_mouse_move_relative(float dx, float dy) {

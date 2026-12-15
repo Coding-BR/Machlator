@@ -1,4 +1,5 @@
 #include "libcxx_bridge.hpp"
+#include "darwin_abi.hpp"
 #include "libcxx_layout.hpp"
 
 #include <pthread.h>
@@ -2020,114 +2021,11 @@ SiTypeInfo g_assoc_sub_state_ti{nullptr, "NSt3__117__assoc_sub_stateE", nullptr}
 
 extern "C" char** darwin_backtrace_symbols(void* const* addrs, int n);  // darwin_sysctl_env.cpp (C linkage)
 
-// A managed exception of an IL2CPP game (Unity) travels as a C++ throw of Il2CppExceptionWrapper, whose only member
-// is the Il2CppException*. The type alone says nothing (Disco Elysium, 0.1.92 log 001730: two throws before the
-// crash, no type or message). The game's own IL2CPP exports (GameAssembly.dylib) format it: type, message and the
-// managed stack. Only for that C++ type, looked up by the exported API names; the first 32 throws are described.
-static void describe_managed_exception(void* thrown, void* tinfo) {
-    if (!thrown || !tinfo || !g_resolver) return;
-    const auto raw = reinterpret_cast<uintptr_t>(static_cast<const char* const*>(tinfo)[1]);
-    const auto* type_name = reinterpret_cast<const char*>(raw & ~(uintptr_t{1} << 63));
-    if (!type_name || std::strcmp(type_name, "22Il2CppExceptionWrapper") != 0) return;
-    static std::atomic<uint32_t> s_described{0};
-    const uint32_t idx = s_described.fetch_add(1, std::memory_order_relaxed);
-    if (idx >= 32) return;
-    using FormatFn = void (*)(const void* ex, char* out, int size);
-    static const FormatFn s_format = reinterpret_cast<FormatFn>(g_resolver->resolve("", "_il2cpp_format_exception", true));
-    static const FormatFn s_trace = reinterpret_cast<FormatFn>(g_resolver->resolve("", "_il2cpp_format_stack_trace", true));
-    const void* ex = *static_cast<void* const*>(thrown);
-    if (!ex || !s_format) {
-        MLR_LOGW("MLR_CXX", "IL2CPP exception #%u: ex=%p, il2cpp_format_exception %s", idx + 1, ex,
-                 s_format ? "present" : "not exported");
-        return;
-    }
-    char msg[1024] = {};
-    s_format(ex, msg, static_cast<int>(sizeof(msg)));
-    msg[sizeof(msg) - 1] = '\0';
-    MLR_LOGW("MLR_CXX", "IL2CPP exception #%u: %s", idx + 1, msg);
-    if (s_trace) {
-        char trace[2048] = {};
-        s_trace(ex, trace, static_cast<int>(sizeof(trace)));
-        trace[sizeof(trace) - 1] = '\0';
-        if (trace[0]) MLR_LOGW("MLR_CXX", "IL2CPP exception #%u managed stack: %s", idx + 1, trace);
-    }
-    // The stack trace inside the exception is filled only once it is caught, so it is empty at the throw (Saleblazers,
-    // 0.2.22 log 090633: ten "Unrecognized Guid format." with nothing saying who parsed what). At the first throw of
-    // each message, the thrower's managed frames come from IL2CPP's own walker (it maps native return addresses to
-    // methods) and the native return addresses from the frame-pointer chain, as image+offset.
-    static std::mutex s_seen_mtx;
-    static std::vector<std::string> s_seen;
-    {
-        std::lock_guard<std::mutex> lk(s_seen_mtx);
-        if (s_seen.size() >= 16) return;
-        for (const auto& s : s_seen) if (s == msg) return;
-        s_seen.emplace_back(msg);
-    }
-    struct FrameInfo { const void* method; uintptr_t raw_ip; };
-    using WalkFn = void (*)(void (*)(const FrameInfo*, void*), void*);
-    using MethodNameFn = const char* (*)(const void*);
-    using MethodClassFn = const void* (*)(const void*);
-    using ClassNameFn = const char* (*)(const void*);
-    static const auto s_walk = reinterpret_cast<WalkFn>(g_resolver->resolve("", "_il2cpp_current_thread_walk_frame_stack", true));
-    static const auto s_mname = reinterpret_cast<MethodNameFn>(g_resolver->resolve("", "_il2cpp_method_get_name", true));
-    static const auto s_mclass = reinterpret_cast<MethodClassFn>(g_resolver->resolve("", "_il2cpp_method_get_class", true));
-    static const auto s_cname = reinterpret_cast<ClassNameFn>(g_resolver->resolve("", "_il2cpp_class_get_name", true));
-    static const auto s_cns = reinterpret_cast<ClassNameFn>(g_resolver->resolve("", "_il2cpp_class_get_namespace", true));
-    if (s_walk && s_mname && s_mclass && s_cname) {
-        struct Acc { std::string text; int n = 0; };
-        Acc acc;
-        s_walk(+[](const FrameInfo* fi, void* user) {
-            auto* a = static_cast<Acc*>(user);
-            if (!fi || !fi->method || a->n >= 14) return;
-            const void* k = s_mclass(fi->method);
-            const char* ns = (k && s_cns) ? s_cns(k) : nullptr;
-            const char* cn = k ? s_cname(k) : nullptr;
-            const char* mn = s_mname(fi->method);
-            if (!a->text.empty()) a->text += " < ";
-            if (ns && ns[0]) { a->text += ns; a->text += '.'; }
-            a->text += cn ? cn : "?";
-            a->text += "::";
-            a->text += mn ? mn : "?";
-            ++a->n;
-        }, &acc);
-        MLR_LOGW("MLR_CXX", "IL2CPP exception #%u thrown from (managed, innermost first): %s", idx + 1,
-                 acc.text.empty() ? "(IL2CPP's walker gave no frames)" : acc.text.c_str());
-    } else {
-        MLR_LOGW("MLR_CXX", "IL2CPP exception #%u: il2cpp_current_thread_walk_frame_stack or the method/class name "
-                 "exports are missing; native frames only", idx + 1);
-    }
-    void* frames[16];
-    int n = 0;
-    auto fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-    const uintptr_t lo = fp;
-    while (n < 16 && fp >= lo && fp < lo + 1024 * 1024 && (fp & 0x7) == 0) {
-        const auto* rec = reinterpret_cast<const uintptr_t*>(fp);
-        const uintptr_t ret = rec[1] & 0x0000FFFFFFFFFFFFULL;
-        if (ret == 0) break;
-        frames[n++] = reinterpret_cast<void*>(ret);
-        if (rec[0] <= fp) break;
-        fp = rec[0];
-    }
-    if (char** sym = darwin_backtrace_symbols(frames, n)) {
-        std::string line;
-        for (int i = 0; i < n; ++i) {
-            const char* s = std::strchr(sym[i], ' ');
-            while (s && *s == ' ') ++s;
-            // "<image> 0x<addr> <image> + <off>" -> "<image>+<off>"
-            char img[64] = {};
-            unsigned long off = 0;
-            char addr[32] = {};
-            if (s && std::sscanf(s, "%63s %31s %*s + %lu", img, addr, &off) == 3) {
-                char part[96];
-                std::snprintf(part, sizeof(part), "%s+0x%lx", img, off);
-                if (!line.empty()) line += " < ";
-                line += part;
-            }
-        }
-        std::free(sym);
-        MLR_LOGW("MLR_CXX", "IL2CPP exception #%u native frames: %s", idx + 1, line.c_str());
-    }
-}
+// An engine module's observer of the game's C++ throws (set_throw_observer): Unity's IL2CPP describes its managed
+// exceptions there (engines/unity/il2cpp_exceptions.cpp; here up to 0.4.13).
+std::atomic<ThrowObserver> g_throw_observer{nullptr};
+
+void set_throw_observer(ThrowObserver fn) { g_throw_observer.store(fn, std::memory_order_release); }
 
 void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     g_resolver = &resolver;
@@ -2158,7 +2056,10 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
             MLR_LOGW("MLR_CXX", "__cxa_throw(obj=%p, type %s, tinfo=%p): throw #%llu of this type", thrown, name, tinfo,
                      static_cast<unsigned long long>(n));
         }
-        describe_managed_exception(thrown, tinfo);
+        if (const ThrowObserver obs = g_throw_observer.load(std::memory_order_acquire); obs && tinfo) {
+            const auto raw = reinterpret_cast<uintptr_t>(static_cast<const char* const*>(tinfo)[1]);
+            if (const auto masked = raw & ~(uintptr_t{1} << 63)) obs(thrown, reinterpret_cast<const char*>(masked));
+        }
         __cxa_throw(thrown, tinfo, dest);
     });
     reg("___cxa_begin_catch", &__cxa_begin_catch);

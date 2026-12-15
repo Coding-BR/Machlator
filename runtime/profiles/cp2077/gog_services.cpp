@@ -1,5 +1,5 @@
-// Offline stand-in for CD Projekt's libGameServicesGOG.dylib, for every game that ships it (a game of another store or
-// without that library never reaches it). The library is used solely through dlopen + dlsym of 29 C entry points.
+// Offline stand-in for CD Projekt's libGameServicesGOG.dylib, which Cyberpunk 2077 ships (in the core, for any game, up
+// to 0.4.13; the game's profile installs it now). The library is used solely through dlopen + dlsym of 29 C entry points.
 // Returning "GOG" from GetPlatformName keeps the game on its GOG content (Cyberpunk 2077 then reads
 // r6/publishing/mac/gog/additional-content/addonDescriptions.xml), and CheckAdditionalContentStatus reports the DLCs whose
 // goggame-<id>.info lies in the bundle or beside it, without initializing the 27 MiB libGalaxy.dylib or waiting on
@@ -15,10 +15,10 @@
 
 #include <unistd.h>
 
-#include "../core/logger.hpp"
-#include "darwin_abi.hpp"
+#include "../../core/logger.hpp"
+#include "../../darwin/darwin_abi.hpp"
 
-namespace machlator::darwin {
+namespace machlator::profiles::cp2077 {
 namespace {
 
 constexpr const char* kGogTag = "MLR_GOG";
@@ -41,7 +41,7 @@ bool is_gog_dlc_installed(const char* id, std::string* out_matched) {
         root + "/" + info_name,
     };
     for (const auto& c : candidates) {
-        const std::string mapped = remap_darwin_path(c.c_str());
+        const std::string mapped = darwin::remap_darwin_path(c.c_str());
         if (::access(mapped.c_str(), F_OK) == 0) {
             if (out_matched) *out_matched = mapped;
             return true;
@@ -49,7 +49,7 @@ bool is_gog_dlc_installed(const char* id, std::string* out_matched) {
     }
     for (const auto& [dlc, file] : g_dlc_files) {
         if (dlc != id) continue;
-        const std::string mapped = remap_darwin_path((root + "/" + file).c_str());
+        const std::string mapped = darwin::remap_darwin_path((root + "/" + file).c_str());
         if (::access(mapped.c_str(), F_OK) == 0) {
             if (out_matched) *out_matched = mapped;
             return true;
@@ -203,7 +203,7 @@ void add_gog_dlc_file(const std::string& product_id, const std::string& file) { 
 void install_offline_gog_services(const std::string& game_root, const std::string& bundle_dir) {
     g_root = game_root;
     g_bundle = bundle_dir;
-    set_dlsym_override("libGameServicesGOG.dylib", &lookup_offline_gog_symbol);
+    darwin::set_dlsym_override("libGameServicesGOG.dylib", &lookup_offline_gog_symbol);
 }
 
-}  // namespace machlator::darwin
+}  // namespace machlator::profiles::cp2077

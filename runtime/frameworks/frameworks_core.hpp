@@ -85,6 +85,16 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st);
 // game frame generation (metal_runtime_mtlfx.inl), which must not continue a camera turn the player has let go of.
 VirtualGamepadState current_virtual_gamepad_state();
 
+// What an engine module tells the frameworks about its engine, from an image hook (engine_module.hpp) when its library is
+// mapped, before the game's first frame. The core knows no engine's names.
+// A repeating NSTimer with this selector starts the game's frames (the frame limit and the panel's pace hold it).
+void add_frame_timer_selector(const char* selector);
+// NSUserDefaults keys that start with this are not kept between runs (a window size the launcher sets at every start).
+void add_unkept_defaults_prefix(const char* prefix);
+// A pad whose value-changed handlers wait for a player index the game never sets (a plugin that has the setter and never
+// calls it) becomes this player; -1 (the default): the input is held until the game assigns one.
+void set_unassigned_pad_player(int player);
+
 // Mouse and keyboard (the Android touch scheme, docs/touch_controls.md) -> AppKit events. The game pumps them itself
 // (-nextEventMatchingMask: then -sendEvent:, 0x104eb974c) and its GameView reads deltaX / deltaY (camera),
 // locationInWindow (menu cursor), scrollingDeltaX / Y, keyCode and modifierFlags. All calls are thread-safe; the

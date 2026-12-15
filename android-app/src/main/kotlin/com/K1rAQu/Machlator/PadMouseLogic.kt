@@ -91,7 +91,7 @@ enum class PadScheme {
 
     companion object {
         /** Games that walk after the cursor; everything else starts with W A S D. */
-        fun forGame(gameId: String): PadScheme = if (gameId.startsWith("com.GGG.PathOfExile", ignoreCase = true)) WALK else WASD
+        fun forGame(gameId: String): PadScheme = if (GameProfiles.walksAfterCursor(gameId)) WALK else WASD
 
         fun named(name: String?, fallback: PadScheme): PadScheme = values().firstOrNull { it.name == name?.trim() } ?: fallback
     }

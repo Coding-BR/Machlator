@@ -1,7 +1,7 @@
 // The Unreal Engine module (runtime/game/engine_module.hpp): active for a bundle that has Contents/UE4/ (Unreal Engine 4)
 // or Contents/UE/ (Unreal Engine 5, which keeps the engine and the project there: Palworld). The Mac layer of UE 5 is
 // the one of UE 4 carried on (the same FCocoa* / FMac* classes, the same libSystem, CoreAudio and IOKit calls), so it
-// starts from the same shims; what differs is added as it is met in a run's log. The id stays "ue4".
+// starts from the same shims; what differs is added as it is met in a run's log. The id is "unreal" since 0.4.14 (it was "ue4", the folder runtime/engines/ue4).
 
 #include <dirent.h>
 #include <functional>
@@ -11,6 +11,8 @@
 
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
@@ -28,8 +30,10 @@
 #include "../../objc/objc_runtime.hpp"
 #include "../../frameworks/darwin_compat_shims.hpp"
 
-namespace machlator::game {
+namespace machlator::engines::unreal {
 namespace {
+
+using namespace machlator::game;
 
 // <dir>/<name> as a directory, the name in any case (the bundle was made for a case-insensitive file system).
 bool has_dir_any_case(const std::string& dir, const char* name) {
@@ -46,7 +50,7 @@ bool has_dir_any_case(const std::string& dir, const char* name) {
     return found;
 }
 
-constexpr const char* kTag = "MLR_UE4";
+constexpr const char* kTag = "MLR_UNREAL";
 
 // Replaces a settings file of the game as a whole: written next to it, flushed, renamed over it. A process killed in
 // between (the player swipes the app away) leaves the old file, never half of one.
@@ -415,9 +419,9 @@ void apply_user_cvars() {
     }
 }
 
-class Ue4Module final : public EngineModule {
+class UnrealModule final : public EngineModule {
 public:
-    const char* id() const override { return "ue4"; }
+    const char* id() const override { return "unreal"; }
     const char* display_name() const override { return "Unreal Engine 4 / 5"; }
 
     // Lies of P and Stray (both 4.27) keep the engine and the project under <bundle>/Contents/UE4/.
@@ -492,8 +496,37 @@ public:
     }
 };
 
-Ue4Module g_module;
+UnrealModule g_module;
 const EngineRegistration g_registration{&g_module};
 
+// An Unreal game (Contents/UE or Contents/UE4) writes its log (LogOnline, LogEOS, LogNet: why a sign-in or a session
+// failed) to Saved/Logs inside the app's private data. Unreal's -ABSLOG=<path> puts it next to the runtime's log, as
+// <log>_ue.log (0.2.20: Palworld's EOS multiplayer), unless the game was given its own -ABSLOG.
+void add_engine_log(LaunchArgs& la) {
+    if (la.contents_dir.empty() || la.log_base.empty()) return;
+    if (::access((la.contents_dir + "/UE").c_str(), F_OK) != 0 && ::access((la.contents_dir + "/UE4").c_str(), F_OK) != 0) {
+        return;
+    }
+    for (const std::string& a : *la.args) {
+        if (a.rfind("-ABSLOG=", 0) == 0 || a.rfind("-abslog=", 0) == 0) return;
+    }
+    const std::string ue_log = la.log_base + "_ue.log";
+    MLR_LOGI(kTag, "Unreal Engine: asked to write its own log to %s (-ABSLOG); checked again in 60 s", ue_log.c_str());
+    la.args->push_back("-ABSLOG=" + ue_log);
+    // A Shipping build has file logging compiled out and never creates the file (Palworld, 0.2.21 log 074652: the line
+    // above named a _ue.log that did not exist). Say so once the engine has had time to open it.
+    std::thread([path = ue_log] {
+        std::this_thread::sleep_for(std::chrono::seconds(60));
+        if (::access(path.c_str(), F_OK) == 0) {
+            MLR_LOGI(kTag, "Unreal Engine log: %s is being written", path.c_str());
+        } else {
+            MLR_LOGI(kTag, "Unreal Engine log: none after 60 s; this build writes no log of its own (a Shipping build "
+                     "has file logging compiled out), so there is no _ue.log for it");
+        }
+    }).detach();
+}
+
+const LaunchArgsHookRegistration g_args_registration{&add_engine_log};
+
 }  // namespace
-}  // namespace machlator::game
+}  // namespace machlator::engines::unreal

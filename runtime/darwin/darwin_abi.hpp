@@ -280,6 +280,14 @@ void set_game_file_override(const std::string& suffix, const std::string& host_p
 // while host_path exists, for games that find their files by listing a folder. What opening it gives is
 // set_game_file_override's. One entry per folder; call it before the game starts.
 void add_virtual_dir_entry(const std::string& dir_suffix, const std::string& name, const std::string& host_path);
+// Every listing the game reads of a folder whose path holds `folder_part` (case ignored) is logged, with its names and
+// how many end with `counted_ext` ("" = no count), again only when they change. A game profile, before the game starts.
+void add_logged_dir_listing(const std::string& folder_part, const std::string& counted_ext);
+
+// Called at every C++ throw of the game (__cxa_throw, libcxx_bridge.cpp) with the thrown object and the name of its type,
+// on the throwing thread, before the throw goes on. One observer; an engine module's (Unity's IL2CPP exceptions).
+using ThrowObserver = void (*)(void* thrown, const char* type_name);
+void set_throw_observer(ThrowObserver fn);
 
 // dlsym on the library with this file name is answered by `fn` alone (the C name without '_'; null = no such symbol).
 // Before the game starts; one library (gog_services.cpp).

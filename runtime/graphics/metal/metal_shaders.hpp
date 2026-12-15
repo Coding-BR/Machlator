@@ -36,6 +36,11 @@ struct MetallibFunction {
     std::array<uint8_t, 32> hash{};
     std::vector<uint8_t> bitcode;  // raw LLVM bitcode (0x0B17C0DE wrapper or BC\xc0\xde)
     std::vector<StageInAttr> stage_in_attrs;  // libraries from MSL source only (msl_library_from_source)
+    // Where the bitcode lies in the parsed .metallib (parse_metallib); bitcode_size 0 = not known / not from a file.
+    // A library read from a file keeps only these (parse_metallib copy_bitcode false) and the file mapped; its function
+    // objects copy the bytes when the game creates them.
+    uint64_t bitcode_offset = 0;
+    uint64_t bitcode_size = 0;
 };
 
 struct ParsedMetallib {
@@ -83,7 +88,9 @@ struct BitcodeSummary {
 };
 
 // Parses an Apple MTLB (.metallib) binary into individual functions and their LLVM bitcode slices.
-bool parse_metallib(const uint8_t* data, size_t size, ParsedMetallib& out, std::string& out_error);
+// copy_bitcode false: each function gets only bitcode_offset / bitcode_size, its bitcode stays empty.
+bool parse_metallib(const uint8_t* data, size_t size, ParsedMetallib& out, std::string& out_error,
+                    bool copy_bitcode = true);
 
 // Parses an LLVM Bitcode stream (0x0B17C0DE wrapper or raw BC\xc0\xde) and extracts
 // structural summary + value symbol table names (used by AIR->SPIR-V pipeline).

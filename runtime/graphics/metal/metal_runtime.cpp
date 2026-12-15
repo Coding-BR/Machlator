@@ -385,6 +385,9 @@ void report_pipelines_in_flight(int crash_tid, const char* dump_dir, void (*emit
 }
 
 void on_memory_trim(int level) {
+    // TRIM_MEMORY_RUNNING_LOW (10) and worse while the game runs, or any level once it is in the background: malloc's
+    // free memory too (rate-limited inside).
+    if (level >= 10) purge_malloc_heap(level >= 15 ? "onTrimMemory, running critical" : "onTrimMemory", -1);
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) {
         MLR_LOGI(kTag, "onTrimMemory(%d): no GPU device yet, nothing to trim", level);
         return;

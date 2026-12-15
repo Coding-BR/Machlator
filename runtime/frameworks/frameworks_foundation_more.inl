@@ -10,7 +10,7 @@
 extern "C" char*** darwin_NSGetArgv();
 extern "C" void* mlr_fw_set_with_objects(void*, const char*, void*, ...);
 #if defined(__aarch64__)
-// +setWithObjects: takes its objects as Darwin's anonymous arguments, on the stack (see ue4_fw_arr_with_objects).
+// +setWithObjects: takes its objects as Darwin's anonymous arguments, on the stack (see compat_fw_arr_with_objects).
 __asm__(".text\n"
         ".globl mlr_fw_set_with_objects\n"
         ".type mlr_fw_set_with_objects, %function\n"

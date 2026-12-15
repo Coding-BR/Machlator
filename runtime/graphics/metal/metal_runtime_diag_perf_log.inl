@@ -70,6 +70,53 @@ inline void bump(std::atomic<uint64_t>& c, uint64_t d = 1) {
     c.store(c.load(std::memory_order_relaxed) + d, std::memory_order_relaxed);
 }
 
+// The freed memory malloc still keeps goes back to the system, on a thread of its own: bionic's M_PURGE at most every
+// 10 s, its whole-heap M_PURGE_ALL (Android 14) at most every 60 s. Called when little memory is left (the perf log's
+// check, MemAvailable under 1 GiB) and from Android's onTrimMemory. Before 0.4.14 freed memory went back only at
+// malloc's own pace, and the vendor's memory manager killed the game in a level load first (RoboCop, MemAvailable
+// 389 MiB). Rate-limited because purges hold the heap lock: a Baldur's Gate 3 Android port saw 1.7-4.5 s stalls when
+// it purged at every onTrimMemory (about every second). How long each purge took is logged.
+void purge_malloc_heap(const char* why, long avail_mib) {
+    static std::atomic<bool> s_busy{false};
+    static std::atomic<int64_t> s_last_ns{0}, s_last_all_ns{0};
+    const int64_t now = vk::VkContext::now_ns();
+    if (now - s_last_ns.load(std::memory_order_relaxed) < 10'000'000'000LL) return;
+    if (s_busy.exchange(true, std::memory_order_acq_rel)) return;
+    s_last_ns.store(now, std::memory_order_relaxed);
+    const bool all = now - s_last_all_ns.load(std::memory_order_relaxed) >= 60'000'000'000LL;
+    if (all) s_last_all_ns.store(now, std::memory_order_relaxed);
+    std::thread([why, avail_mib, all] {
+        constexpr int kPurge = -101;     // M_PURGE
+        constexpr int kPurgeAll = -104;  // M_PURGE_ALL (Android 14; 0 before it)
+        const auto anon_kb = [] {
+            long kb = 0;
+            if (FILE* s = std::fopen("/proc/self/status", "re")) {
+                char l[128];
+                while (std::fgets(l, sizeof(l), s)) {
+                    if (std::sscanf(l, "RssAnon: %ld", &kb) == 1) break;
+                }
+                std::fclose(s);
+            }
+            return kb;
+        };
+        const long before = anon_kb();
+        const int64_t t0 = vk::VkContext::now_ns();
+        int rc = all ? mallopt(kPurgeAll, 0) : 0;
+        const bool did_all = rc == 1;
+        if (!did_all) rc = mallopt(kPurge, 0);
+        const int64_t ms = (vk::VkContext::now_ns() - t0) / 1'000'000;
+        const long after = anon_kb();
+        static std::atomic<uint32_t> s_logged{0};
+        const uint32_t n = s_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 16 || (n & (n - 1)) == 0 || ms >= 200) {
+            MLR_LOGI(kTag, "Memory: malloc's free memory given back (%s, #%u; %s; MemAvailable %ld MiB): %lld ms, rc %d, "
+                     "anonymous resident %ld -> %ld MiB", why, n, did_all ? "M_PURGE_ALL" : "M_PURGE", avail_mib,
+                     static_cast<long long>(ms), rc, before >> 10, after >> 10);
+        }
+        s_busy.store(false, std::memory_order_release);
+    }).detach();
+}
+
 template <size_t I, bool Timed, typename R, typename... A>
 struct VkThunk {
     static inline R(VKAPI_PTR* orig)(A...) = nullptr;
@@ -1180,6 +1227,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
             }
             std::fclose(f);
         }
+        // Little left: the freed memory malloc still keeps goes back to the system (purge_malloc_heap).
+        if (mem_avail >= 0 && mem_avail < (1024L << 10)) purge_malloc_heap("MemAvailable under 1 GiB", mem_avail >> 10);
         if (g_vk) {
             const vk::VkContext::MemoryStats ms = g_vk->memory_stats();
             size_t args_chunks = 0;

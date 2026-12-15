@@ -14,7 +14,7 @@ namespace machlator::frameworks {
 // and the Steam API: libsteam_api.dylib is registered as host-provided and never mapped, so the game runs offline
 // without a Steam client.
 //
-// Core code since 0.1.68 (it was the UE4 module's ue4_shims.cpp; nothing in it is Unreal's): the UE module registers it
+// Core code since 0.1.68 (it was the UE4 module's compat_shims.cpp; nothing in it is Unreal's): the UE module registers it
 // for its games, and the runner registers it for a game that has neither an engine module nor a profile (Control,
 // 0.1.67 log 174258), after every other core shim. Cyberpunk 2077 (a profile, no module) keeps the set it was tested
 // with: these registrations replace some of the core's own per library.

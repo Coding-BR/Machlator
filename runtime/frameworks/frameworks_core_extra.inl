@@ -8,15 +8,15 @@
 
 // Variadic methods: Darwin arm64 passes the anonymous arguments on the stack, so each stub hands the impl a pointer
 // to them (the stack as the caller left it: objc_msgSend tail-calls).
-extern "C" void* ue4_fw_str_with_format(void*, const char*, void*, ...);
-extern "C" void* ue4_fw_str_init_with_format(void*, const char*, void*, ...);
-extern "C" void* ue4_fw_str_append_format(void*, const char*, void*, ...);
-extern "C" void* ue4_fw_dict_with_objects_and_keys(void*, const char*, void*, ...);
-extern "C" void* ue4_fw_dict_init_with_objects_and_keys(void*, const char*, void*, ...);
-extern "C" void* ue4_fw_arr_with_objects(void*, const char*, void*, ...);
-extern "C" void* ue4_fw_predicate_with_format(void*, const char*, void*, ...);
-extern "C" void ue4_fw_exc_raise_format(void*, const char*, void*, void*, ...);
-extern "C" void ue4_fw_nslog(void*, ...);
+extern "C" void* compat_fw_str_with_format(void*, const char*, void*, ...);
+extern "C" void* compat_fw_str_init_with_format(void*, const char*, void*, ...);
+extern "C" void* compat_fw_str_append_format(void*, const char*, void*, ...);
+extern "C" void* compat_fw_dict_with_objects_and_keys(void*, const char*, void*, ...);
+extern "C" void* compat_fw_dict_init_with_objects_and_keys(void*, const char*, void*, ...);
+extern "C" void* compat_fw_arr_with_objects(void*, const char*, void*, ...);
+extern "C" void* compat_fw_predicate_with_format(void*, const char*, void*, ...);
+extern "C" void compat_fw_exc_raise_format(void*, const char*, void*, void*, ...);
+extern "C" void compat_fw_nslog(void*, ...);
 #define UE4_FW_VA_STUB(name, reg)                    \
     ".globl " #name "\n"                             \
     ".type " #name ", %function\n"                   \
@@ -25,15 +25,15 @@ extern "C" void ue4_fw_nslog(void*, ...);
     "    b " #name "_impl\n"                         \
     ".size " #name ", .-" #name "\n"
 __asm__(".text\n"
-        UE4_FW_VA_STUB(ue4_fw_str_with_format, x3)
-        UE4_FW_VA_STUB(ue4_fw_str_init_with_format, x3)
-        UE4_FW_VA_STUB(ue4_fw_str_append_format, x3)
-        UE4_FW_VA_STUB(ue4_fw_dict_with_objects_and_keys, x3)
-        UE4_FW_VA_STUB(ue4_fw_dict_init_with_objects_and_keys, x3)
-        UE4_FW_VA_STUB(ue4_fw_arr_with_objects, x3)
-        UE4_FW_VA_STUB(ue4_fw_predicate_with_format, x3)
-        UE4_FW_VA_STUB(ue4_fw_exc_raise_format, x4)
-        UE4_FW_VA_STUB(ue4_fw_nslog, x1));
+        UE4_FW_VA_STUB(compat_fw_str_with_format, x3)
+        UE4_FW_VA_STUB(compat_fw_str_init_with_format, x3)
+        UE4_FW_VA_STUB(compat_fw_str_append_format, x3)
+        UE4_FW_VA_STUB(compat_fw_dict_with_objects_and_keys, x3)
+        UE4_FW_VA_STUB(compat_fw_dict_init_with_objects_and_keys, x3)
+        UE4_FW_VA_STUB(compat_fw_arr_with_objects, x3)
+        UE4_FW_VA_STUB(compat_fw_predicate_with_format, x3)
+        UE4_FW_VA_STUB(compat_fw_exc_raise_format, x4)
+        UE4_FW_VA_STUB(compat_fw_nslog, x1));
 #undef UE4_FW_VA_STUB
 
 extern "C" int darwin_stat(const char*, machlator::darwin::DarwinStat*);
@@ -900,9 +900,16 @@ bool g_defaults_loaded = false, g_defaults_dirty = false, g_defaults_saver = fal
 std::condition_variable g_defaults_cv;
 std::mutex g_defaults_file_mtx;  // one writer of the file at a time; taken before g_defaults_mtx
 
-// Unity keeps the window's size and mode in its PlayerPrefs. Here they come from the launcher at every start, and a
-// size kept from the last run would win over the one the player chose now.
-bool default_not_kept(const std::string& key) { return key.rfind("Screenmanager ", 0) == 0; }
+// Keys an engine module named (add_unkept_defaults_prefix, g_unkept_defaults in frameworks_core.cpp): Unity keeps the
+// window's size and mode in its PlayerPrefs ("Screenmanager ..."). Here they come from the launcher at every start, and
+// a size kept from the last run would win over the one the player chose now.
+bool default_not_kept(const std::string& key) {
+    std::lock_guard lk(g_unkept_defaults_mtx);
+    for (const std::string& p : g_unkept_defaults) {
+        if (key.rfind(p, 0) == 0) return true;
+    }
+    return false;
+}
 
 void defaults_load_locked() {
     if (g_defaults_loaded) return;
@@ -997,26 +1004,26 @@ CFStringObj* make_string_of_class(const void* cls, const std::string& s) {
 bool is_mutable_string(void* self) { return self && static_cast<objc::ObjcObject*>(self)->isa == g_cls_nsmutablestring; }
 }  // namespace
 
-extern "C" void* ue4_fw_str_with_format_impl(void* cls, objc::SEL, void* fmt, const uint64_t* va) {
+extern "C" void* compat_fw_str_with_format_impl(void* cls, objc::SEL, void* fmt, const uint64_t* va) {
     return objc::autorelease_owed(make_string_of_class(cls, ns_format(cf_string_utf8(fmt).c_str(), va)));
 }
 // -[NSMutableString appendFormat:] (Project Zomboid's JavaAppLauncher builds the JVM's class path with it).
-extern "C" void ue4_fw_mstr_append_format(void*, objc::SEL, void*, ...);
-extern "C" void ue4_fw_mstr_append_format_impl(void* self, objc::SEL, void* fmt, const uint64_t* va) {
+extern "C" void compat_fw_mstr_append_format(void*, objc::SEL, void*, ...);
+extern "C" void compat_fw_mstr_append_format_impl(void* self, objc::SEL, void* fmt, const uint64_t* va) {
     if (!is_mutable_string(self)) return;
     static_cast<CFStringObj*>(self)->utf8 += ns_format(cf_string_utf8(fmt).c_str(), va);
 }
 __asm__(".text\n"
-        ".globl ue4_fw_mstr_append_format\n"
-        ".type ue4_fw_mstr_append_format, %function\n"
+        ".globl compat_fw_mstr_append_format\n"
+        ".type compat_fw_mstr_append_format, %function\n"
         ".p2align 2\nue4_fw_mstr_append_format:\n"
         "    mov x3, sp\n"
-        "    b ue4_fw_mstr_append_format_impl\n"
-        ".size ue4_fw_mstr_append_format, .-ue4_fw_mstr_append_format\n");
-extern "C" void* ue4_fw_str_init_with_format_impl(void* self, objc::SEL, void* fmt, const uint64_t* va) {
+        "    b compat_fw_mstr_append_format_impl\n"
+        ".size compat_fw_mstr_append_format, .-compat_fw_mstr_append_format\n");
+extern "C" void* compat_fw_str_init_with_format_impl(void* self, objc::SEL, void* fmt, const uint64_t* va) {
     return str_init(self, ns_format(cf_string_utf8(fmt).c_str(), va));
 }
-extern "C" void* ue4_fw_str_append_format_impl(void* self, objc::SEL, void* fmt, const uint64_t* va) {
+extern "C" void* compat_fw_str_append_format_impl(void* self, objc::SEL, void* fmt, const uint64_t* va) {
     return make_nsstring(cf_string_utf8(self) + ns_format(cf_string_utf8(fmt).c_str(), va));
 }
 namespace {
@@ -1033,7 +1040,7 @@ void dict_fill_objects_and_keys(CFDictObj* d, void* first, const uint64_t* va) {
 }
 }  // namespace
 
-extern "C" void* ue4_fw_dict_with_objects_and_keys_impl(void* cls, objc::SEL, void* first, const uint64_t* va) {
+extern "C" void* compat_fw_dict_with_objects_and_keys_impl(void* cls, objc::SEL, void* first, const uint64_t* va) {
     auto* d = new_dict(static_cast<objc::ObjcClass*>(cls));
     dict_fill_objects_and_keys(d, first, va);
     return own_if_mutable(d);
@@ -1044,14 +1051,14 @@ extern "C" void* ue4_fw_dict_with_objects_and_keys_impl(void* cls, objc::SEL, vo
 // @NO, AVLinearPCMIsNonInterleaved, @(channels), AVNumberOfChannelsKey, @(rate), AVSampleRateKey, nil] (UnityPlayer
 // 6000.3.19f1 0x130e55c). Up to and including 0.3.56 the selector was missing, the settings arrived as nil (Valheim's
 // log 20261213_121609, line 10811) and AVAssetReaderTrackOutput could not tell what had been asked for.
-extern "C" void* ue4_fw_dict_init_with_objects_and_keys_impl(void* self, objc::SEL, void* first, const uint64_t* va) {
+extern "C" void* compat_fw_dict_init_with_objects_and_keys_impl(void* self, objc::SEL, void* first, const uint64_t* va) {
     auto* d = static_cast<CFDictObj*>(self);
     if (!d) return nullptr;
     nsdict_init(d, nullptr);
     dict_fill_objects_and_keys(d, first, va);
     return own_if_mutable(d);
 }
-extern "C" void* ue4_fw_arr_with_objects_impl(void* cls, objc::SEL, void* first, const uint64_t* va) {
+extern "C" void* compat_fw_arr_with_objects_impl(void* cls, objc::SEL, void* first, const uint64_t* va) {
     auto* a = new_array(static_cast<objc::ObjcClass*>(cls));
     if (!first) return own_if_mutable(a);
     a->items.push_back(first);
@@ -1061,20 +1068,20 @@ extern "C" void* ue4_fw_arr_with_objects_impl(void* cls, objc::SEL, void* first,
 struct PredicateObj : objc::ObjcObject {
     std::string text;
 };
-extern "C" void* ue4_fw_predicate_with_format_impl(void* cls, objc::SEL, void* fmt, const uint64_t* va) {
+extern "C" void* compat_fw_predicate_with_format_impl(void* cls, objc::SEL, void* fmt, const uint64_t* va) {
     auto* c = static_cast<objc::ObjcClass*>(cls);
     auto* p = static_cast<PredicateObj*>(objc::alloc_object(c, sizeof(PredicateObj)));
     new (&p->text) std::string(ns_format(cf_string_utf8(fmt).c_str(), va));
     objc::set_object_dtor(p, +[](objc::ObjcObject* o) { static_cast<PredicateObj*>(o)->text.~basic_string(); });
     return objc::autorelease_object(p);
 }
-extern "C" void ue4_fw_nslog_impl(void* fmt, const uint64_t* va) {
+extern "C" void compat_fw_nslog_impl(void* fmt, const uint64_t* va) {
     std::string s = ns_format(cf_string_utf8(fmt).c_str(), va);
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
     MLR_LOGI(kTag, "[NSLog] %s", s.c_str());
     if (auto* fn = g_nslog_observer.load(std::memory_order_acquire)) fn(s);
 }
-extern "C" void ue4_fw_exc_raise_format_impl(void*, objc::SEL, void* name, void* fmt, const uint64_t* va) {
+extern "C" void compat_fw_exc_raise_format_impl(void*, objc::SEL, void* name, void* fmt, const uint64_t* va) {
     MLR_LOGE(kTag, "+[NSException raise:%s format:] \"%s\" (called from %p): the game raised an Objective-C exception",
              cf_string_utf8(name).c_str(), ns_format(cf_string_utf8(fmt).c_str(), va).c_str(),
              __builtin_return_address(0));
@@ -1353,7 +1360,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     CM(s, "stringWithString:", +[](ObjcClass*, SEL, void* o) -> void* {
         return objc::autorelease_owed(make_nsstring(cf_string_utf8(o)));
     });
-    CM(s, "stringWithFormat:", &ue4_fw_str_with_format);
+    CM(s, "stringWithFormat:", &compat_fw_str_with_format);
     // --- NSMutableString (Project Zomboid's JavaAppLauncher, 0.2.42: the class was unresolved and
     // +stringWithFormat: answered nil). Same storage as NSString (UTF-8 in CFStringObj); ranges and indexes are UTF-16
     // units as in Foundation. -UTF8String hands out an autoreleased copy, so a later append cannot move it.
@@ -1375,7 +1382,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         M(ms, "appendString:", +[](void* self, SEL, void* o) {
             if (is_mutable_string(self)) static_cast<CFStringObj*>(self)->utf8 += cf_string_utf8(o);
         });
-        M(ms, "appendFormat:", &ue4_fw_mstr_append_format);
+        M(ms, "appendFormat:", &compat_fw_mstr_append_format);
         M(ms, "setString:", +[](void* self, SEL, void* o) {
             if (is_mutable_string(self)) static_cast<CFStringObj*>(self)->utf8 = cf_string_utf8(o);
         });
@@ -1415,8 +1422,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             return copy->utf8.c_str();
         });
     }
-    M(s, "initWithFormat:", &ue4_fw_str_init_with_format);
-    M(s, "stringByAppendingFormat:", &ue4_fw_str_append_format);
+    M(s, "initWithFormat:", &compat_fw_str_init_with_format);
+    M(s, "stringByAppendingFormat:", &compat_fw_str_append_format);
     M(s, "initWithString:", +[](void* self, SEL, void* o) -> void* { return str_init(self, cf_string_utf8(o)); });
     M(s, "initWithBytes:length:encoding:", +[](void* self, SEL, const uint8_t* b, uint64_t n, uint64_t enc) -> void* {
         std::string out;
@@ -1768,7 +1775,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         if (o) r->items.push_back(o);
         return own_if_mutable(r);
     });
-    CM(a, "arrayWithObjects:", &ue4_fw_arr_with_objects);
+    CM(a, "arrayWithObjects:", &compat_fw_arr_with_objects);
     CM(a, "arrayWithObjects:count:", +[](ObjcClass* c, SEL, void* const* objs, uint64_t cnt) -> void* {
         auto* r = new_array(c);
         for (uint64_t i = 0; objs && i < cnt; ++i) if (objs[i]) r->items.push_back(objs[i]);
@@ -1933,13 +1940,13 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         }
         return own_if_mutable(r);
     });
-    CM(d, "dictionaryWithObjectsAndKeys:", &ue4_fw_dict_with_objects_and_keys);
+    CM(d, "dictionaryWithObjectsAndKeys:", &compat_fw_dict_with_objects_and_keys);
     CM(d, "dictionaryWithDictionary:", +[](ObjcClass* c, SEL, CFDictObj* o) -> void* {
         auto* r = new_dict(c);
         if (o && cf_kind_of(o) == CfKind::kDictionary) r->kv = o->kv;
         return own_if_mutable(r);
     });
-    M(d, "initWithObjectsAndKeys:", &ue4_fw_dict_init_with_objects_and_keys);
+    M(d, "initWithObjectsAndKeys:", &compat_fw_dict_init_with_objects_and_keys);
     M(d, "initWithObjects:forKeys:", +[](CFDictObj* self, SEL, CFArrayObj* vals, CFArrayObj* keys) -> void* {
         nsdict_init(self, nullptr);
         for (size_t i = 0; self && vals && keys && i < vals->items.size() && i < keys->items.size(); ++i) {
@@ -4221,7 +4228,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
 
     {
         ObjcClass* pred = cls_or_new("NSPredicate", nsobj, sizeof(PredicateObj));
-        CM(pred, "predicateWithFormat:", &ue4_fw_predicate_with_format);
+        CM(pred, "predicateWithFormat:", &compat_fw_predicate_with_format);
         M(pred, "predicateFormat", +[](PredicateObj* self, SEL) -> void* {
             return objc::autorelease_object(make_nsstring(self ? self->text : std::string()));
         });
@@ -4510,7 +4517,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
 
     // --- NSException -----------------------------------------------------------------------------------------------
     ObjcClass* exc = cls_or_new("NSException", nsobj);
-    CM(exc, "raise:format:", &ue4_fw_exc_raise_format);
+    CM(exc, "raise:format:", &compat_fw_exc_raise_format);
     // +exceptionWithName:reason:userInfo: / -raise (Project Zomboid's JavaAppLauncher, 0.2.42: "JRELoadError" when no
     // JLI_Launch was found; nil came back and the launcher crashed later on). -raise ends the game with the name and
     // the reason in the log, as +raise:format: does: no Objective-C exception is thrown across the runtime.
@@ -4570,6 +4577,6 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     reg_cf("_CFEqual", &cf_equal);
     // NSLog that formats its arguments (the core's prints the format string only): UE4 writes its whole log through
     // NSLog(@"[UE4] %s", ...), and the engine module's observer reads the fatal-error text from those lines.
-    resolver.register_host_library_symbol("Foundation", "_NSLog", reinterpret_cast<void*>(&ue4_fw_nslog));
+    resolver.register_host_library_symbol("Foundation", "_NSLog", reinterpret_cast<void*>(&compat_fw_nslog));
 }
 

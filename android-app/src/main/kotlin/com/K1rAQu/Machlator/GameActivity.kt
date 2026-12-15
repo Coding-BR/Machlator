@@ -1553,7 +1553,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         else tr("The gamepad works as a mouse and keys, $click is the left mouse button.",
             "Геймпад работает как мышь и клавиши, $click — левая кнопка мыши.",
             "Геймпад працює як миша й клавіші, $click — ліва кнопка миші.")
-        val where = if (intent.getStringExtra(EXTRA_PROFILE_ID) == OverlayModel.PROFILE_POE && !live.ownGamepad)
+        val where = if (GameProfiles.hasOwnGamepadSwitch(intent.getStringExtra(EXTRA_PROFILE_ID)) && !live.ownGamepad)
             tr("The game's own gamepad controls: settings, Profile", "Управление с геймпада от самой игры: настройки, «Профиль»",
                 "Керування з геймпада від самої гри: налаштування, «Профіль»")
         else tr("To change it: settings, Controls", "Изменить: настройки, «Управление»", "Змінити: налаштування, «Керування»")

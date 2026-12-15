@@ -75,12 +75,6 @@ class OverlayItem(
 }
 
 object OverlayModel {
-    /** = MachlatorJni.PROFILE_CP2077: the game whose engine variables the "game graphics" presets are made of. */
-    const val PROFILE_CP2077 = "cp2077"
-    /** Palworld: its own groups of GameGraphics (view distance, far world pieces, LOD, foliage). */
-    const val PROFILE_PALWORLD = "palworld"
-    /** Path of Exile: the switch of its own controller support (runtime/profiles/pathofexile). */
-    const val PROFILE_POE = "pathofexile"
 
     private val G = OverlaySection.GAME
     private val P = OverlaySection.PICTURE
@@ -130,9 +124,9 @@ object OverlayModel {
         OverlayItem("gyro", C),
         // The game engine's own switches: only the game they were measured in has them. A game whose profile is about
         // something else than its picture names the page after the profile (title).
-        OverlayItem("own_gamepad", X, shown = { it.profileId == PROFILE_POE }),
-        OverlayItem("gfx_groups", X, shown = { it.profileId == PROFILE_CP2077 || it.profileId == PROFILE_PALWORLD }),
-        OverlayItem("population", X, shown = { it.profileId == PROFILE_CP2077 }),
+        OverlayItem("own_gamepad", X, shown = { GameProfiles.hasOwnGamepadSwitch(it.profileId) }),
+        OverlayItem("gfx_groups", X, shown = { GameProfiles.hasGraphicsGroups(it.profileId) }),
+        OverlayItem("population", X, shown = { GameProfiles.hasPopulation(it.profileId) }),
         // Service things.
         OverlayItem("hud_pipelines", D),
         OverlayItem("wait_for_shaders", D, shown = { it.debugMode }),
@@ -183,7 +177,7 @@ object OverlayModel {
         OverlaySection.PICTURE -> tr("Picture", "Изображение", "Зображення")
         OverlaySection.PERFORMANCE -> tr("Performance", "Производительность", "Продуктивність")
         OverlaySection.CONTROLS -> tr("Controls", "Управление", "Керування")
-        OverlaySection.GAME_GRAPHICS -> if (f.profileId == PROFILE_POE) tr("Game profile", "Профиль игры", "Профіль гри")
+        OverlaySection.GAME_GRAPHICS -> if (GameProfiles.graphicsPageIsProfile(f.profileId)) tr("Game profile", "Профиль игры", "Профіль гри")
             else tr("Game graphics", "Графика игры", "Графіка гри")
         OverlaySection.DEBUG -> tr("Debug", "Отладка", "Налагодження")
     }
@@ -192,7 +186,7 @@ object OverlayModel {
     fun railTitle(s: OverlaySection, f: OverlayFacts = OverlayFacts()): String = when (s) {
         OverlaySection.PICTURE -> tr("Picture", "Картинка", "Картинка")
         OverlaySection.PERFORMANCE -> tr("Speed", "Скорость", "Швидкість")
-        OverlaySection.GAME_GRAPHICS -> if (f.profileId == PROFILE_POE) tr("Profile", "Профиль", "Профіль")
+        OverlaySection.GAME_GRAPHICS -> if (GameProfiles.graphicsPageIsProfile(f.profileId)) tr("Profile", "Профиль", "Профіль")
             else tr("Graphics", "Графика", "Графіка")
         else -> title(s)
     }

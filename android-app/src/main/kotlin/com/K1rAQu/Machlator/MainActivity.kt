@@ -1025,7 +1025,7 @@ class MainActivity : Activity() {
         gfx.addView(ui.header("04", tr("Game graphics", "Графика игры", "Графіка гри"), tr("IN GAME", "В ИГРЕ", "У ГРІ")))
         // The presets are made of Cyberpunk 2077's engine variables (GameGraphics): only that game has them in its
         // panel. Up to 0.2.90 every game's page promised them.
-        if (game.profileId == OverlayModel.PROFILE_CP2077) gfx.addView(ui.body(
+        if (GameProfiles.hasGraphicsPresetsNote(game.profileId)) gfx.addView(ui.body(
             tr("Shadows, fog, reflections, lighting, anti-aliasing and effects are switched right in the game: " +
                 "gear → Game graphics. Each group has presets from Off to Ultra; they change on the fly and the " +
                 "choice is remembered.",
@@ -1043,6 +1043,14 @@ class MainActivity : Activity() {
             }
             gfx.addView(naniteRow)
             liveSync += { if (naniteSw.isChecked != live.naniteOff) naniteSw.isChecked = live.naniteOff }
+            // r.PSOPrecaching=0 (owner, 2026-12-16): fewer pipelines in a level load (RoboCop's memory).
+            val (psoRow, psoSw) = ui.toggle(LiveSettings.PSO_PRECACHE_OFF_TITLE, LiveSettings.PSO_PRECACHE_OFF_TEXT,
+                live.psoPrecacheOff) {
+                live.psoPrecacheOff = it
+                live.save(this)
+            }
+            gfx.addView(psoRow)
+            liveSync += { if (psoSw.isChecked != live.psoPrecacheOff) psoSw.isChecked = live.psoPrecacheOff }
         }
         // The game's MetalFX upscaler: which implementation runs it (0.1.237); also in the in-game panel. Only for a game
         // that has run one (user, 2026-12-14): elsewhere the choice changes nothing and stays hidden.
@@ -1363,7 +1371,7 @@ class MainActivity : Activity() {
         gameFgBox.visibility = if (mfxFrameGen) View.VISIBLE else View.GONE
         mfxSync += { gameFgBox.visibility = if (mfxFrameGen) View.VISIBLE else View.GONE }
         // Only Cyberpunk 2077 (its profile) has this menu.
-        if (::game.isInitialized && game.profileId == OverlayModel.PROFILE_CP2077) {
+        if (::game.isInitialized && GameProfiles.hasGameFrameGeneration(game.profileId)) {
             // The game's FSR 3 frame generation: always in the game's Frame Generation menu since 0.1.243 (0.1.238-0.1.242
             // behind a launcher test switch). It needs AMD FSR 3 in Resolution Scaling (the game's own upscaler, which
             // gives the generator its sizes; always listed and the first-run default since 0.1.241).
@@ -1519,7 +1527,7 @@ class MainActivity : Activity() {
             live.padEnabled) { live.padEnabled = it; live.save(this) }
         ingame.addView(padRow)
         // Also in the game, on the panel's Profile page; here for a start that it would keep from getting that far.
-        if (this.game.profileId == OverlayModel.PROFILE_POE) {
+        if (GameProfiles.hasOwnGamepadSwitch(this.game.profileId)) {
             val (ownRow, ownSw) = ui.toggle(LiveSettings.OWN_GAMEPAD_TITLE, LiveSettings.OWN_GAMEPAD_TEXT, live.ownGamepad) {
                 live.ownGamepad = it
                 live.save(this)
@@ -1628,7 +1636,7 @@ class MainActivity : Activity() {
         liveSync += { setRamSeg(GAME_RAM_OPTIONS_MB.indexOf(gameRamMb).coerceAtLeast(0)) }
         ram.addView(ramSeg)
         val unreal = game.engine.startsWith("UE")
-        if (this.game.profileId != MachlatorJni.PROFILE_CP2077) ram.addView(ui.body(
+        if (!GameProfiles.hasOwnMemoryText(this.game.profileId)) ram.addView(ui.body(
             tr("What the game is told the machine has: its memory, and 3/8 of it for the graphics card. Many games " +
                 "size their caches and quality by it; how much a game saves is up to the game, and some ignore it. " +
                 "Auto: the phone's own memory. Applies when the game starts.",

@@ -563,6 +563,18 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
     return fn_obj;
 }
 
+// The library's function `f` with its bitcode: `f` itself, or, for a library whose file is mapped (MlrMTLLibrary::file),
+// a copy in `tmp` with the bytes read from the file. Empty bitcode when the range lies outside the file.
+const MetallibFunction& function_with_bitcode(const MlrMTLLibrary* lib, const MetallibFunction& f, MetallibFunction& tmp) {
+    if (!lib->file || !f.bitcode.empty() || f.bitcode_size == 0) return f;
+    tmp = f;
+    if (f.bitcode_offset <= lib->file->size && f.bitcode_size <= lib->file->size - f.bitcode_offset) {
+        const uint8_t* at = lib->file->data + f.bitcode_offset;
+        tmp.bitcode.assign(at, at + f.bitcode_size);
+    }
+    return tmp;
+}
+
 void* lib_new_function_with_name(MlrMTLLibrary* lib, objc::SEL, void* nsstr_name) {
     if (!lib || !nsstr_name) return nullptr;
     // Extract UTF8String via objc_msgSend
@@ -583,7 +595,8 @@ void* lib_new_function_with_name(MlrMTLLibrary* lib, objc::SEL, void* nsstr_name
     }
     for (const auto& f : lib->parsed.functions) {
         if (f.name == target || only_one) {
-            auto* fn_obj = make_function_object(f);
+            MetallibFunction tmp;
+            auto* fn_obj = make_function_object(function_with_bitcode(lib, f, tmp));
             if (!fn_obj) return nullptr;
             if (fn_obj->is_fallback && g_debug_opts.dump_all_fallback_air) {
                 std::lock_guard lock(g_dump_mtx);
@@ -665,8 +678,10 @@ void* lib_new_function_with_constants(MlrMTLLibrary* lib, objc::SEL sel, void* n
         nsstr_name, objc::register_selector("UTF8String"));
     if (!name_c) return nullptr;
     const std::string target(name_c);
-    for (const auto& f : lib->parsed.functions) {
-        if (f.name != target && lib->parsed.functions.size() != 1) continue;
+    for (const auto& lib_f : lib->parsed.functions) {
+        if (lib_f.name != target && lib->parsed.functions.size() != 1) continue;
+        MetallibFunction tmp;
+        const MetallibFunction& f = function_with_bitcode(lib, lib_f, tmp);
         MetallibFunction spec;
         make_specialized_function(f, *vals, spec);
         static std::atomic<uint64_t> s_logged{0};

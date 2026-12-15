@@ -59,6 +59,21 @@ void run_image_hooks(loader::LoadedImage& img, const RunnerConfig& cfg) {
     for (ImageHook h : image_hooks()) h(img, cfg);
 }
 
+namespace {
+std::vector<LaunchArgsHook>& launch_args_hooks() {
+    static std::vector<LaunchArgsHook> v;
+    return v;
+}
+}  // namespace
+
+void register_launch_args_hook(LaunchArgsHook hook) {
+    if (hook) launch_args_hooks().push_back(hook);
+}
+
+void run_launch_args_hooks(LaunchArgs& la) {
+    for (LaunchArgsHook h : launch_args_hooks()) h(la);
+}
+
 void register_engine(EngineModule* engine) {
     if (engine) engines().push_back(engine);
 }

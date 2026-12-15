@@ -874,8 +874,6 @@ object ControlTemplates {
     const val RTS = "rts"
     const val FPS = "fps"
     const val EMPTY = "empty"
-    /** = MachlatorJni.PROFILE_CP2077: the game profile whose keyboard layout is [KBM_CP2077]. */
-    const val PROFILE_CP2077 = "cp2077"
 
     private val B = ControlElement.Kind.BUTTON
     private val S = ControlElement.Kind.STICK
@@ -888,7 +886,7 @@ object ControlTemplates {
     private val KM = ControlProfile.Type.KBM
 
     /** The keyboard-and-mouse template a game profile brings, or the general one. */
-    fun kbmTemplateFor(profileId: String): String = if (profileId == PROFILE_CP2077) KBM_CP2077 else KBM
+    fun kbmTemplateFor(profileId: String): String = if (GameProfiles.hasOwnKeyboardLayout(profileId)) KBM_CP2077 else KBM
 
     /** What a new layout of [type] can start from: template id and its name, in the order they are offered. */
     fun choices(type: ControlProfile.Type, profileId: String): List<Pair<String, String>> {
@@ -913,7 +911,7 @@ object ControlTemplates {
                 "Шутер: вогонь із прицілом, тач-камера")
             list += MINIMAL_KBM to tr("Minimal: WASD, mouse, four keys", "Минимальный: WASD, мышь, четыре клавиши",
                 "Мінімальний: WASD, миша, чотири клавіші")
-            if (profileId == PROFILE_CP2077) list += KBM_CP2077 to "Cyberpunk 2077"
+            if (GameProfiles.hasOwnKeyboardLayout(profileId)) list += KBM_CP2077 to "Cyberpunk 2077"
         }
         return list
     }

@@ -208,7 +208,7 @@ AbbrevDef read_define_abbrev(BitReader& r) {
 
 }  // namespace
 
-bool parse_metallib(const uint8_t* data, size_t size, ParsedMetallib& out, std::string& out_error) {
+bool parse_metallib(const uint8_t* data, size_t size, ParsedMetallib& out, std::string& out_error, bool copy_bitcode) {
     out.functions.clear();
     if (!data || size < 88 || std::memcmp(data, "MTLB", 4) != 0) {
         out_error = "Invalid MTLB magic or truncated header";
@@ -271,8 +271,12 @@ bool parse_metallib(const uint8_t* data, size_t size, ParsedMetallib& out, std::
             sub_bc_sz = bc_total_sz - sub_bc_off;
         }
         if (bc_base_off + sub_bc_off + sub_bc_sz <= size && sub_bc_sz > 0) {
-            const uint8_t* bc_start = data + bc_base_off + sub_bc_off;
-            fn.bitcode.assign(bc_start, bc_start + sub_bc_sz);
+            fn.bitcode_offset = bc_base_off + sub_bc_off;
+            fn.bitcode_size = sub_bc_sz;
+            if (copy_bitcode) {
+                const uint8_t* bc_start = data + fn.bitcode_offset;
+                fn.bitcode.assign(bc_start, bc_start + sub_bc_sz);
+            }
         }
         out.functions.push_back(std::move(fn));
         pos += entry_size;

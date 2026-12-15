@@ -3,6 +3,8 @@
 #ifdef __ANDROID__
 #include <android/native_window.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "vk_driver_loader.hpp"
@@ -1950,6 +1952,30 @@ void VkContext::collect_display_timing_locked(int64_t now) {
     dt_iv_sum_ms_ = dt_iv_min_ms_ = dt_iv_max_ms_ = dt_lat_sum_ms_ = dt_lat_max_ms_ = 0.0;
 }
 
+namespace {
+// A file's bytes for one read: mapped read-only when possible, else in `heap`.
+struct FileBytes {
+    std::vector<uint8_t> heap;
+    const uint8_t* map_data = nullptr;
+    size_t map_size = 0;
+    FileBytes() = default;
+    FileBytes(const FileBytes&) = delete;
+    FileBytes& operator=(const FileBytes&) = delete;
+    ~FileBytes() {
+        if (map_data) ::munmap(const_cast<uint8_t*>(map_data), map_size);
+    }
+    void map(int fd, size_t size) {
+        void* m = fd >= 0 ? ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+        if (m == MAP_FAILED) return;
+        map_data = static_cast<const uint8_t*>(m);
+        map_size = size;
+    }
+    bool mapped() const { return map_data != nullptr; }
+    const uint8_t* data() const { return map_data ? map_data : heap.data(); }
+    size_t size() const { return map_data ? map_size : heap.size(); }
+};
+}  // namespace
+
 bool VkContext::load_pipeline_cache(const std::string& path) {
     if (device_ == VK_NULL_HANDLE || path.empty()) return false;
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -1957,7 +1983,6 @@ bool VkContext::load_pipeline_cache(const std::string& path) {
         MLR_LOGI("MLR_VK", "Pipeline cache: no file at %s (cold start)", path.c_str());
         return false;
     }
-    std::vector<uint8_t> data;
     std::fseek(f, 0, SEEK_END);
     long sz = std::ftell(f);
     std::fseek(f, 0, SEEK_SET);
@@ -1968,9 +1993,13 @@ bool VkContext::load_pipeline_cache(const std::string& path) {
                  sz >> 20, kMaxPipelineCacheFile >> 20);
         return false;
     }
-    if (sz > 32) {
-        data.resize(static_cast<size_t>(sz));
-        if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
+    // The file is mapped for the driver to read, not copied into the heap first (up to 0.4.13 a heap copy as large as
+    // the cache, ~300 MiB for RoboCop, on top of what the driver keeps). Read as before when it cannot be mapped.
+    FileBytes data;
+    if (sz > 32) data.map(fileno(f), static_cast<size_t>(sz));
+    if (!data.mapped() && sz > 32) {
+        data.heap.resize(static_cast<size_t>(sz));
+        if (std::fread(data.heap.data(), 1, data.heap.size(), f) != data.heap.size()) data.heap.clear();
     }
     std::fclose(f);
     // Header: u32 length, u32 version, u32 vendorID, u32 deviceID, u8[16] pipelineCacheUUID.
@@ -2022,27 +2051,51 @@ bool VkContext::save_pipeline_cache(const std::string& path) {
     if (sz == last_saved_cache_size_.load(std::memory_order_relaxed)) {
         return true;  // Cache binary size unchanged (all created PSOs hit existing cache entries): skip 135 MB disk write
     }
-    std::vector<uint8_t> data(sz);
-    if (vkGetPipelineCacheData(device_, pipeline_cache_, &sz, data.data()) != VK_SUCCESS) return false;
-    data.resize(sz);
     const std::string tmp = path + ".tmp";
-    FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) {
+    // The driver writes the cache straight into the temporary file's pages (a shared mapping): no heap buffer as large
+    // as the cache at every save (up to 0.4.13 ~300 MiB for RoboCop, at the moments the game loads its levels). Through
+    // a heap buffer as before when the file cannot be mapped.
+    size_t written = 0;
+    bool ok = false;
+    const int fd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
         MLR_LOGW("MLR_VK", "Pipeline cache: cannot write %s", tmp.c_str());
         return false;
     }
-    bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
-    ok = (std::fclose(f) == 0) && ok;
+    void* m = ::ftruncate(fd, static_cast<off_t>(sz)) == 0
+                  ? ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    if (m != MAP_FAILED) {
+        written = sz;
+        ok = vkGetPipelineCacheData(device_, pipeline_cache_, &written, m) == VK_SUCCESS;
+        ::munmap(m, sz);
+        // The cache may have grown between the two calls: VK_INCOMPLETE, a partial file. Not kept; the next save
+        // tries again.
+        ok = ok && written <= sz && ::ftruncate(fd, static_cast<off_t>(written)) == 0;
+    } else {
+        std::vector<uint8_t> data(sz);
+        if (vkGetPipelineCacheData(device_, pipeline_cache_, &sz, data.data()) == VK_SUCCESS) {
+            written = sz;
+            size_t off = 0;
+            while (off < written) {
+                const ssize_t n = ::write(fd, data.data() + off, written - off);
+                if (n <= 0) break;
+                off += static_cast<size_t>(n);
+            }
+            ok = off == written;
+        }
+    }
+    ok = (::close(fd) == 0) && ok;
     if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
         MLR_LOGW("MLR_VK", "Pipeline cache: write/rename failed for %s", path.c_str());
         std::remove(tmp.c_str());
         return false;
     }
-    last_saved_cache_size_.store(data.size(), std::memory_order_relaxed);
-    MLR_LOGI("MLR_VK", "Pipeline cache saved: %s (%zu KiB)", path.c_str(), data.size() / 1024);
-    if (data.size() >= static_cast<size_t>(kMaxPipelineCacheFile)) {
+    last_saved_cache_size_.store(written, std::memory_order_relaxed);
+    MLR_LOGI("MLR_VK", "Pipeline cache saved: %s (%zu KiB%s)", path.c_str(), written / 1024,
+             m != MAP_FAILED ? ", written through a mapping" : "");
+    if (written >= static_cast<size_t>(kMaxPipelineCacheFile)) {
         MLR_LOGW("MLR_VK", "Pipeline cache %s is %zu MiB, over the %ld MiB read limit: the next start ignores it",
-                 path.c_str(), data.size() >> 20, kMaxPipelineCacheFile >> 20);
+                 path.c_str(), written >> 20, kMaxPipelineCacheFile >> 20);
     }
     return true;
 }

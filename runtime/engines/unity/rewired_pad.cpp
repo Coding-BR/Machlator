@@ -1,5 +1,5 @@
 // Rewired, the input library many Unity games bring along (an IL2CPP game's copy of it, inside GameAssembly.dylib). It
-// finds controllers with IOKit's HID manager; the virtual one is in frameworks/iokit_hid.cpp. Two things are done here,
+// finds controllers with IOKit's HID manager; the virtual one is in frameworks/iokit_hid.cpp. Three things are done here,
 // for any game with the library; no game is named in the code.
 //
 // 1. A controller that is there before the game starts is there for the library from its first look, as one plugged into
@@ -281,6 +281,17 @@ void on_game_code_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
 }
 
 game::ImageHookRegistration g_registration(&on_game_code_mapped);
+
+// 3. Rewired's native plugin (Rewired_MacOS.bundle: Mono and IL2CPP games alike) installs GameController handlers and
+//    has a -setPlayerIndex: wrapper it never calls, so the input stayed held for good and the pad did nothing (issue 29,
+//    found with Vampire Survivors). macOS delivers input without a player index; once the plugin is mapped the pad is
+//    player 0, as the issue's patch of the plugin did. (In frameworks_core.cpp up to 0.4.13, looked for by image name.)
+void on_plugin_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
+    if (img.parsed.path.find("Rewired_MacOS") == std::string::npos) return;
+    frameworks::set_unassigned_pad_player(0);
+}
+
+game::ImageHookRegistration g_plugin_registration(&on_plugin_mapped);
 
 }  // namespace
 }  // namespace machlator::engines::unity

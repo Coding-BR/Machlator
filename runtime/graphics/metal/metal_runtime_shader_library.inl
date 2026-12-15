@@ -63,7 +63,40 @@ void* dev_new_library_with_file(MlrMTLDevice*, objc::SEL, void* ns_path, void** 
     auto* lib = alloc_mtl_library();
     std::string err = "the file cannot be read";
     if (path && !vfs::ensure_file(path)) MLR_LOGE(kTag, "newLibraryWithFile: the PC did not deliver %s", path);
+    // Mapped, not copied: the library keeps where each function's bitcode lies and the file's pages (up to 0.4.13 a
+    // heap copy of every function's bitcode stayed with the library while the game held it). Read into the heap as
+    // before when the file cannot be mapped.
     if (path) {
+        const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        struct stat st{};
+        if (fd >= 0 && ::fstat(fd, &st) == 0 && st.st_size > 0) {
+            void* m = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+            if (m != MAP_FAILED) {
+                auto file = std::make_shared<MappedMetallib>();
+                file->data = static_cast<const uint8_t*>(m);
+                file->size = static_cast<size_t>(st.st_size);
+                err = "no functions in it";
+                if (!parse_metallib(file->data, file->size, lib->parsed, err, /*copy_bitcode=*/false)) {
+                    MLR_LOGW(kTag, "newLibraryWithFile parse warning: %s", err.c_str());
+                }
+                if (!lib->parsed.functions.empty()) {
+                    lib->file = std::move(file);
+                    static std::atomic<uint64_t> s_mapped_bytes{0};
+                    static std::atomic<uint32_t> s_mapped_n{0};
+                    const uint64_t total = s_mapped_bytes.fetch_add(st.st_size, std::memory_order_relaxed) + st.st_size;
+                    const uint32_t n = s_mapped_n.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (n <= 32 || (n & (n - 1)) == 0) {
+                        MLR_LOGI(kTag, "newLibraryWithFile: %zu functions, file mapped (%lld KiB; %u libraries, %llu MiB "
+                                 "mapped so far, none of it copied)", lib->parsed.functions.size(),
+                                 static_cast<long long>(st.st_size / 1024), n,
+                                 static_cast<unsigned long long>(total >> 20));
+                    }
+                }
+            }
+        }
+        if (fd >= 0) ::close(fd);
+    }
+    if (path && !lib->file) {
         std::ifstream ifs(path, std::ios::binary | std::ios::ate);
         if (ifs) {
             auto sz = ifs.tellg();
@@ -72,6 +105,7 @@ void* dev_new_library_with_file(MlrMTLDevice*, objc::SEL, void* ns_path, void** 
                 ifs.seekg(0);
                 if (ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
                     err = "no functions in it";
+                    lib->parsed.functions.clear();
                     if (!parse_metallib(bytes.data(), bytes.size(), lib->parsed, err)) {
                         MLR_LOGW(kTag, "newLibraryWithFile parse warning: %s", err.c_str());
                     }

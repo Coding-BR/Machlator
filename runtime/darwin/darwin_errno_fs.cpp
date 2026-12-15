@@ -439,34 +439,51 @@ struct DarwinDirWrapper {
     std::vector<std::pair<std::string, unsigned char>> overlay_extras;
     size_t overlay_pos = 0;
     std::vector<std::string> hidden;
-    // Listing evidence for the game's archive folders (log_dir_listing): the folder and the names handed out.
+    // Listing evidence for the folders a profile named (log_dir_listing): the folder and the names handed out.
     std::string path;
     bool record = false;
+    const struct LoggedListing* listing = nullptr;
     bool read_error = false;
     std::vector<std::string> names;
 };
 
-// One line per archive folder listing the game reads, again only when the names change. The game finds its .archive
-// files by listing archive/<platform>/content and ep1; a phone where it opened only some of them while the launcher's
-// check (stat by name) found them all (nubia NX741J, log machlator_20261203_162116) needs to show what the listing held.
-bool is_archive_listing(const std::string& dir) {
+// Folders whose listings a game profile asked to have logged (add_logged_dir_listing), with the file extension counted in
+// them. Written before the game starts, read without a lock. Cyberpunk 2077 finds its .archive files by listing
+// archive/<platform>/content and ep1; a phone where it opened only some of them while the launcher's check (stat by name)
+// found them all (nubia NX741J, log machlator_20261203_162116) needed to show what the listing held (here for every game
+// up to 0.4.13).
+struct LoggedListing {
+    std::string part;  // lower case
+    std::string ext;   // counted names end with it (case ignored); "" = none counted
+};
+std::vector<LoggedListing> g_logged_listings;
+
+const LoggedListing* logged_listing(const std::string& dir) {
+    if (g_logged_listings.empty()) return nullptr;
     std::string low(dir);
     for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return low.find("/archive") != std::string::npos;
+    for (const LoggedListing& l : g_logged_listings) {
+        if (low.find(l.part) != std::string::npos) return &l;
+    }
+    return nullptr;
 }
 
+// One line per such listing the game reads, again only when the names change.
 void log_dir_listing(const DarwinDirWrapper& w) {
     static std::mutex s_mutex;
     static std::vector<std::pair<std::string, std::string>> s_seen;  // folder -> joined names last logged
     std::vector<std::string> sorted = w.names;
     std::sort(sorted.begin(), sorted.end());
     std::string joined;
-    size_t archives = 0;
+    size_t counted = 0;
+    const std::string ext = w.listing ? w.listing->ext : std::string();
     for (const auto& n : sorted) {
         if (n == "." || n == "..") continue;
         if (!joined.empty()) joined += ' ';
         joined += n;
-        if (n.size() > 8 && strcasecmp(n.c_str() + n.size() - 8, ".archive") == 0) ++archives;
+        if (!ext.empty() && n.size() > ext.size() && strcasecmp(n.c_str() + n.size() - ext.size(), ext.c_str()) == 0) {
+            ++counted;
+        }
     }
     {
         std::lock_guard lock(s_mutex);
@@ -481,8 +498,8 @@ void log_dir_listing(const DarwinDirWrapper& w) {
     }
     const size_t entries = sorted.size() - static_cast<size_t>(std::count(sorted.begin(), sorted.end(), ".")) -
                            static_cast<size_t>(std::count(sorted.begin(), sorted.end(), ".."));
-    MLR_LOGI(kTag, "Listing read by the game: '%s': %zu entries (%zu .archive)%s: %s", w.path.c_str(), entries,
-             archives, w.read_error ? " - ENDED BY A READ ERROR" : "", joined.c_str());
+    MLR_LOGI(kTag, "Listing read by the game: '%s': %zu entries (%zu %s)%s: %s", w.path.c_str(), entries, counted,
+             ext.empty() ? "counted" : ext.c_str(), w.read_error ? " - ENDED BY A READ ERROR" : "", joined.c_str());
 }
 
 // Host (bionic / Linux) errno <-> Darwin errno, matched by name. 1..34 share their numbers except 11 (Linux EAGAIN,
@@ -709,6 +726,13 @@ void add_virtual_dir_entry(const std::string& dir_suffix, const std::string& nam
     std::lock_guard lock(g_path_mutex);
     g_virtual_entries.push_back({dir_suffix, name, host_path});
     g_virtual_entry_n.store(static_cast<uint32_t>(g_virtual_entries.size()), std::memory_order_release);
+}
+
+void add_logged_dir_listing(const std::string& folder_part, const std::string& counted_ext) {
+    if (folder_part.empty()) return;
+    std::string low(folder_part);
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    g_logged_listings.push_back({std::move(low), counted_ext});
 }
 
 void set_game_file_override(const std::string& suffix, const std::string& host_path) {
@@ -2072,7 +2096,8 @@ extern "C" void* darwin_opendir(const char* name) {
         wrap->overlay_extras = std::move(plan.extras);
         wrap->hidden = std::move(plan.hidden);
     }
-    if (is_archive_listing(mapped)) {
+    if (const LoggedListing* l = logged_listing(mapped)) {
+        wrap->listing = l;
         wrap->record = true;
         wrap->path = mapped;
     }

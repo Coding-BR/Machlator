@@ -10,11 +10,15 @@
 // SystemInfo.hasHiddenSurfaceRemovalOnGPU, by the scripted pipelines. Here it is cleared once the player has filled it.
 // The picture does not change: this is how Unity draws on a Mac with an AMD or Intel GPU.
 
+#include <unistd.h>
+
 #include <atomic>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "../../core/logger.hpp"
+#include "../../frameworks/frameworks_core.hpp"
 #include "../../game/engine_module.hpp"
 #include "../../game/game_runner.hpp"
 #include "../../graphics/metal/metal_api.hpp"
@@ -95,6 +99,42 @@ void on_player_mapped(loader::LoadedImage& img, const game::RunnerConfig& cfg) {
 }
 
 game::ImageHookRegistration g_registration(&on_player_mapped);
+
+// The player writes its own log, the one that says why a scene did not load or a shader was rejected, to
+// ~/Library/Logs/<company>/<product>/Player.log: inside the app's private data, out of the player's reach (black
+// screens of 0.2.17). Unity's documented -logFile <path> puts it next to the runtime's log instead, as <log>_unity.log,
+// unless the game was given its own -logFile; its lines are copied into the runtime's log too (game::copy_game_log).
+bool exists(const std::string& path) { return ::access(path.c_str(), F_OK) == 0; }
+
+// A Unity game: the player as a library of its own (2019.3 on), or its data folder (every version; older players are
+// inside the executable).
+bool is_unity_bundle(const std::string& contents) {
+    return exists(contents + "/Frameworks/UnityPlayer.dylib") || exists(contents + "/Resources/Data/globalgamemanagers") ||
+           exists(contents + "/Resources/Data/mainData");
+}
+
+void add_player_log(game::LaunchArgs& la) {
+    if (la.contents_dir.empty() || !is_unity_bundle(la.contents_dir)) return;
+    // What the frameworks are told of the player, before its first frame:
+    //  - its frame timer, -[PlayerAppDelegate TimerTick] (-UpdatePlayer in the versions before 6000), which the frame limit
+    //    and the panel's pace hold;
+    //  - its window size and mode in PlayerPrefs ("Screenmanager ..."), which come from the launcher at every start: a size
+    //    kept from the last run would win over the one the player chose now.
+    frameworks::add_frame_timer_selector("TimerTick");
+    frameworks::add_frame_timer_selector("UpdatePlayer");
+    frameworks::add_unkept_defaults_prefix("Screenmanager ");
+    if (la.log_base.empty() || !exists(la.contents_dir + "/Frameworks/UnityPlayer.dylib")) return;
+    for (const std::string& a : *la.args) {
+        if (a == "-logFile" || a == "-logfile") return;
+    }
+    std::string log = la.log_base + "_unity.log";
+    MLR_LOGI(kTag, "Unity player: its own log goes to %s (-logFile)", log.c_str());
+    game::copy_game_log(log, "MLR_UNITY");
+    la.args->push_back("-logFile");
+    la.args->push_back(std::move(log));
+}
+
+game::LaunchArgsHookRegistration g_args_registration(&add_player_log);
 
 }  // namespace
 }  // namespace machlator::engines::unity

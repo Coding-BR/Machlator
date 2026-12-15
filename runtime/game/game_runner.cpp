@@ -49,7 +49,6 @@
 #include "../core/logger.hpp"
 #include "../core/trampoline_pool.hpp"
 #include "../darwin/darwin_abi.hpp"
-#include "../darwin/gog_services.hpp"
 #include "../darwin/playfab_party_stub.hpp"
 #include "../darwin/darwin_crt.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
@@ -1188,20 +1187,21 @@ struct GameStart {
     int ret;
 };
 
-// --- The Unity player's own log, copied into this one ----------------------------------------------------------------
-// <log>_unity.log is the file that says why a Unity game stands still (a C# exception, a library that refused to start),
-// and a player sends this log without it (Valheim, logs 20261210_212527 and 214431). Every different line goes here
-// once, up to a limit: an exception thrown every frame repeats the same lines.
-class UnityLogCopy {
+// --- A log the game writes by itself, copied into this one (copy_game_log) -------------------------------------------
+// An engine's own log is the file that says why a game stands still (Unity's <log>_unity.log: a C# exception, a library
+// that refused to start), and a player sends this log without it (Valheim, logs 20261210_212527 and 214431). Every
+// different line goes here once, up to a limit: an exception thrown every frame repeats the same lines.
+class GameLogCopy {
 public:
-    void start(const std::string& path) {
+    void start(const std::string& path, const char* tag) {
         {
             std::lock_guard lock(mtx_);
             if (!path_.empty()) return;
             path_ = path;
+            tag_ = tag && *tag ? tag : "MLR_GAMELOG";
         }
         std::thread([this] {
-            pthread_setname_np(pthread_self(), "mlr-unity-log");
+            pthread_setname_np(pthread_self(), "mlr-game-log");
             while (copy_new(false)) std::this_thread::sleep_for(std::chrono::seconds(1));
         }).detach();
     }
@@ -1240,21 +1240,22 @@ private:
     void put_line() {
         if (line_.find_first_not_of(" \t") != std::string::npos && lines_ < kMaxLines &&
             seen_.insert(std::hash<std::string>{}(line_)).second) {
-            MLR_LOGI("MLR_UNITY", "%s", line_.c_str());
-            if (++lines_ == kMaxLines) MLR_LOGI("MLR_UNITY", "(%zu lines copied, the rest is in %s)", lines_, path_.c_str());
+            MLR_LOGI(tag_.c_str(), "%s", line_.c_str());
+            if (++lines_ == kMaxLines) MLR_LOGI(tag_.c_str(), "(%zu lines copied, the rest is in %s)", lines_, path_.c_str());
         }
         line_.clear();
     }
 
     std::mutex mtx_;
     std::string path_;
+    std::string tag_;
     std::string line_;
     std::unordered_set<size_t> seen_;
     off_t pos_ = 0;
     size_t lines_ = 0;
 };
-UnityLogCopy& unity_log_copy() {
-    static auto* c = new UnityLogCopy;  // its thread runs until the process ends
+GameLogCopy& game_log_copy() {
+    static auto* c = new GameLogCopy;  // its thread runs until the process ends
     return *c;
 }
 
@@ -1265,7 +1266,7 @@ std::atomic<void (*)()> g_game_end_hook{nullptr};
 
 void on_process_end() {
     if (auto* hook = g_game_end_hook.load()) hook();
-    unity_log_copy().finish();
+    game_log_copy().finish();
     gfx::vk::restore_gpu_power_signal_safe();
     if (g_relaunch_requested.load()) {
         const std::string file = std::string(g_crash_dump_dir) + "/machlator_relaunch";
@@ -2028,6 +2029,11 @@ void disable_heap_pointer_tags() {
     }
     std::free(before);
     std::free(after);
+    // Freed memory goes back to the system about a second after it is freed (bionic's M_DECAY_TIME 1; an app's
+    // default can be 0, kept until a purge). A game frees much in a level load; the phone's memory manager counts it
+    // until then. The perf log's memory check purges as well when little is left (metal_runtime_diag_perf_log.inl).
+    constexpr int kDecayTime = -100;  // M_DECAY_TIME
+    MLR_LOGI(kTag, "malloc: freed memory returned after ~1 s (M_DECAY_TIME 1: rc %d)", mallopt(kDecayTime, 1));
 }
 
 // Pipelines recorded by earlier runs go into the VkPipelineCache before the game starts: the game's own
@@ -2310,52 +2316,20 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
             args.push_back(std::move(a));
         }
     }
-    // A Unity player (Contents/Frameworks/UnityPlayer.dylib) writes its own log, the one that says why a scene did not
-    // load or a shader was rejected, to ~/Library/Logs/<company>/<product>/Player.log: inside the app's private data,
-    // out of the player's reach (DREDGE / Road Redemption / Death Must Die black screens, 0.2.17). Unity's documented
-    // -logFile <path> puts it next to this log instead, as <log>_unity.log, unless the game was given its own -logFile.
-    if (!g_run_log_path.empty()) {
+    // What an engine adds (its own log next to this one: Unity's -logFile, Unreal's -ABSLOG): the engine modules'
+    // launch hooks (engine_module.hpp), which recognise their engine by the bundle.
+    {
         const size_t macos = exe_path.rfind("/MacOS/");
-        const bool unity = macos != std::string::npos &&
-                           access((exe_path.substr(0, macos) + "/Frameworks/UnityPlayer.dylib").c_str(), F_OK) == 0;
-        bool has_log_arg = false;
-        for (const std::string& a : args) has_log_arg |= a == "-logFile" || a == "-logfile";
-        if (unity && !has_log_arg) {
-            std::string unity_log = g_run_log_path;
-            if (unity_log.size() > 4 && unity_log.compare(unity_log.size() - 4, 4, ".log") == 0) unity_log.resize(unity_log.size() - 4);
-            unity_log += "_unity.log";
-            MLR_LOGI(kTag, "Unity player: its own log goes to %s (-logFile)", unity_log.c_str());
-            unity_log_copy().start(unity_log);
-            args.push_back("-logFile");
-            args.push_back(std::move(unity_log));
+        LaunchArgs la;
+        la.contents_dir = macos == std::string::npos ? std::string() : exe_path.substr(0, macos);
+        if (!g_run_log_path.empty()) {
+            la.log_base = g_run_log_path;
+            if (la.log_base.size() > 4 && la.log_base.compare(la.log_base.size() - 4, 4, ".log") == 0) {
+                la.log_base.resize(la.log_base.size() - 4);
+            }
         }
-        // An Unreal Engine game (Contents/UE or Contents/UE4) writes its log (LogOnline, LogEOS, LogNet: why a sign-in
-        // or a session failed) to Saved/Logs inside the app's private data. Unreal's -ABSLOG=<path> puts it next to
-        // this log, as <log>_ue.log (0.2.20: Palworld's EOS multiplayer), unless the game was given its own -ABSLOG.
-        const std::string contents = macos == std::string::npos ? std::string() : exe_path.substr(0, macos);
-        const bool unreal = !contents.empty() && (access((contents + "/UE").c_str(), F_OK) == 0 ||
-                                                  access((contents + "/UE4").c_str(), F_OK) == 0);
-        bool has_abslog = false;
-        for (const std::string& a : args) has_abslog |= a.rfind("-ABSLOG=", 0) == 0 || a.rfind("-abslog=", 0) == 0;
-        if (unreal && !has_abslog) {
-            std::string ue_log = g_run_log_path;
-            if (ue_log.size() > 4 && ue_log.compare(ue_log.size() - 4, 4, ".log") == 0) ue_log.resize(ue_log.size() - 4);
-            ue_log += "_ue.log";
-            MLR_LOGI(kTag, "Unreal Engine: asked to write its own log to %s (-ABSLOG); checked again in 60 s",
-                     ue_log.c_str());
-            args.push_back("-ABSLOG=" + ue_log);
-            // A Shipping build has file logging compiled out and never creates the file (Palworld, 0.2.21 log 074652:
-            // the line above named a _ue.log that did not exist). Say so once the engine has had time to open it.
-            std::thread([path = ue_log] {
-                std::this_thread::sleep_for(std::chrono::seconds(60));
-                if (access(path.c_str(), F_OK) == 0) {
-                    MLR_LOGI(kTag, "Unreal Engine log: %s is being written", path.c_str());
-                } else {
-                    MLR_LOGI(kTag, "Unreal Engine log: none after 60 s; this build writes no log of its own "
-                             "(a Shipping build has file logging compiled out), so there is no _ue.log for it");
-                }
-            }).detach();
-        }
+        la.args = &args;
+        run_launch_args_hooks(la);
     }
     std::vector<char*> game_argv;
     game_argv.push_back(argv0.data());
@@ -2408,6 +2382,8 @@ void enter_exec_program(const ExecRequest& request, const RunnerConfig& cfg, Gam
 
 }  // namespace
 
+void copy_game_log(const std::string& path, const char* tag) { game_log_copy().start(path, tag); }
+
 void set_relaunch_sink(void (*sink)(const char* request_file)) { g_relaunch_sink = sink; }
 void set_game_end_hook(void (*hook)()) { g_game_end_hook = hook; }
 
@@ -2449,7 +2425,6 @@ int run_game(const RunnerConfig& cfg) {
     if (profile) profile->prepare(cfg);
     const MarkerSettings markers = read_marker_settings(cfg.game_root, log_dir);
     apply_marker_switches(markers);
-    if (!markers.raw_galaxy) darwin::install_offline_gog_services(cfg.game_root, paths.bundle_dir);
     // A game that bundles Microsoft's PlayFab Party (crossplay) is kept offline: its PartyInitialize crashed the runtime.
     darwin::install_offline_playfab_party();
     // 8 GB phone simulation: the game is told an 8 GB phone's RAM (when the setting is Auto) before anything sizes

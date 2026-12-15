@@ -91,9 +91,15 @@ class LiveSettings {
     var ownGamepad = false
     /**
      * Unreal Engine 5 games: draw without Nanite (r.Nanite=0, the meshes' fallback versions through the usual path). Taken
-     * at the game's start (its saved Engine.ini, runtime/engines/ue4); off by default.
+     * at the game's start (its saved Engine.ini, runtime/engines/unreal); off by default.
      */
     var naniteOff = false
+    /**
+     * Unreal Engine 5 games: no pipeline precaching (r.PSOPrecaching=0, owner 2026-12-16): the game stops building every
+     * pipeline its loaded objects might need ahead of time (~12 000 in RoboCop, the driver's memory and the cache grow
+     * with them); pipelines are made when first drawn. Taken at the game's start ([ueCvars]); off by default.
+     */
+    var psoPrecacheOff = false
     /**
      * "Memory for the game", MiB (0 = Auto, the device's own RAM): what the game is told the machine has (hw.memsize,
      * physicalMemory, the GPU's working set). Each game its own since 0.4.13; up to 0.4.12 one launcher-wide value,
@@ -292,6 +298,7 @@ class LiveSettings {
         p.setProperty(K_PAD_MOUSE_SPEED, padMouseSpeed.toString())
         p.setProperty(K_OWN_GAMEPAD, ownGamepad.toString())
         p.setProperty(K_NANITE_OFF, naniteOff.toString())
+        p.setProperty(K_PSO_PRECACHE_OFF, psoPrecacheOff.toString())
         p.setProperty(K_GAME_RAM_MB, gameRamMb.toString())
         p.setProperty(K_PAD_SCALE, padScale.toString())
         p.setProperty(K_PAD_HAPTICS, padHaptics.toString())
@@ -380,6 +387,20 @@ class LiveSettings {
                 "шейдери, — важко для телефона. Увімкнено: гра малює звичайним шляхом спрощені версії тих самих моделей, " +
                 "які її файли зберігають для комп'ютерів без Nanite. Швидше, але краї й далекі об'єкти грубіші. Допомагає " +
                 "і тоді, коли картинка лишається чорною. Діє з наступного запуску гри.")
+        val PSO_PRECACHE_OFF_TITLE get() = tr("Without pipeline precaching", "Без предкомпиляции конвейеров",
+            "Без передкомпіляції конвеєрів")
+        val PSO_PRECACHE_OFF_TEXT get() = tr("While it loads a level, Unreal Engine 5 builds ahead of time every graphics " +
+            "pipeline its objects might need: thousands of them, many never drawn. They take the GPU driver's memory and " +
+            "make level loads heavier (memory, heat). On: a pipeline is built the first time it is drawn: less memory and " +
+            "shorter loads, but something new on screen may appear a moment late. Takes effect at the next start of the game.",
+            "При загрузке уровня Unreal Engine 5 заранее строит все графические конвейеры, которые могут понадобиться его " +
+                "объектам: тысячи штук, многие так и не рисуются. Они занимают память драйвера и утяжеляют загрузки " +
+                "(память, нагрев). Включено: конвейер строится при первой отрисовке — меньше памяти и короче загрузки, но " +
+                "новое на экране может появиться с небольшой задержкой. Действует со следующего запуска игры.",
+            "Під час завантаження рівня Unreal Engine 5 заздалегідь будує всі графічні конвеєри, які можуть знадобитися " +
+                "його об'єктам: тисячі, багато з них так і не малюються. Вони займають пам'ять драйвера й обтяжують " +
+                "завантаження (пам'ять, нагрів). Увімкнено: конвеєр будується під час першого малювання — менше пам'яті й " +
+                "коротші завантаження, але нове на екрані може з'явитися з невеликою затримкою. Діє з наступного запуску гри.")
         /**
          * The texture streaming pool (r.Streaming.PoolSize, MiB) an Unreal game gets with "Memory for the game": 0 = the
          * game's own. In proportion to the 1000 MiB of a desktop's "Epic" textures, as Cyberpunk's BLAS cache: 700 / 500 / 350.
@@ -394,6 +415,7 @@ class LiveSettings {
         /** The console variables the game's settings here ask of an Unreal game ("name=value" lines; "" = none). */
         fun ueCvars(s: LiveSettings): String = listOfNotNull(
             if (s.naniteOff) "r.Nanite=0" else null,
+            if (s.psoPrecacheOff) "r.PSOPrecaching=0" else null,
             uePoolMb(s.gameRamMb).takeIf { it > 0 }?.let { "r.Streaming.PoolSize=$it" },
         ).joinToString("\n")
         const val LOOK_SENS_MIN = 20
@@ -482,6 +504,7 @@ class LiveSettings {
         private const val K_PAD_MOUSE_SPEED = "pad_mouse_speed"
         private const val K_OWN_GAMEPAD = "own_gamepad"
         private const val K_NANITE_OFF = "nanite_off"
+        private const val K_PSO_PRECACHE_OFF = "pso_precache_off"
         private const val K_GAME_RAM_MB = "game_ram_mb"
         private const val K_PAD_SCALE = "pad_scale"
         private const val K_PAD_HAPTICS = "pad_haptics"
@@ -659,9 +682,10 @@ class LiveSettings {
             s.padMouseSpeed = int(K_PAD_MOUSE_SPEED, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
             s.ownGamepad = bool(K_OWN_GAMEPAD, false)
             s.naniteOff = bool(K_NANITE_OFF, false)
+            s.psoPrecacheOff = bool(K_PSO_PRECACHE_OFF, false)
             // Up to 0.4.12 the launcher kept one value for all games and only Cyberpunk 2077 used it: that game keeps it.
             s.gameRamMb = int(K_GAME_RAM_MB,
-                if (GameLibrary.current?.profileId == MachlatorJni.PROFILE_CP2077) old.getInt(LogStorage.KEY_GAME_RAM_MB, 0) else 0)
+                if (GameProfiles.inheritsGlobalMemorySetting(GameLibrary.current?.profileId)) old.getInt(LogStorage.KEY_GAME_RAM_MB, 0) else 0)
                 .coerceAtLeast(0)
             // Without a saved mode: the old HUD log switch of builds up to 0.1.97 if the launcher still has it,
             // otherwise the FPS line.

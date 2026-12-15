@@ -1,6 +1,6 @@
 #pragma once
 
-// An engine module: what the runtime does for every game built on one engine family (Unreal Engine 4, later 5),
+// An engine module: what the runtime does for every game built on one engine family (Unreal Engine 4 and 5),
 // between the core (all games) and a game profile (one game). It lives in runtime/engines/<id>/ and registers itself
 // (EngineRegistration at namespace scope of its own source file), so the core holds no reference to any engine and
 // builds without them.
@@ -24,7 +24,7 @@ class EngineModule {
 public:
     virtual ~EngineModule() = default;
 
-    virtual const char* id() const = 0;            // "ue4"
+    virtual const char* id() const = 0;            // "unreal"
     virtual const char* display_name() const = 0;  // for the log
 
     // True when the bundle (the .app folder, absolute path) is a game of this engine. Looks at the bundle's layout
@@ -59,5 +59,25 @@ void run_image_hooks(loader::LoadedImage& img, const RunnerConfig& cfg);
 struct ImageHookRegistration {
     explicit ImageHookRegistration(ImageHook hook) { register_image_hook(hook); }
 };
+
+// What an engine family adds to the game's command line (its own log written next to the runtime's), whatever the
+// bundle looks like: called once the game's arguments are known, before main(). The hook recognises its engine by itself.
+struct LaunchArgs {
+    std::string contents_dir;         // the bundle's Contents folder; "" when the program is not inside one
+    std::string log_base;             // the runtime's log file without ".log"; "" when there is none
+    std::vector<std::string>* args;   // the game's arguments, argv[0] left out
+};
+using LaunchArgsHook = void (*)(LaunchArgs& la);
+void register_launch_args_hook(LaunchArgsHook hook);
+void run_launch_args_hooks(LaunchArgs& la);
+
+struct LaunchArgsHookRegistration {
+    explicit LaunchArgsHookRegistration(LaunchArgsHook hook) { register_launch_args_hook(hook); }
+};
+
+// A log the game writes by itself, copied into the runtime's log while it grows: every different line once (an error
+// repeated every frame comes once), up to a limit, and what is left at the process's end. `tag` is the lines' log tag.
+// One file per run; a second call is ignored.
+void copy_game_log(const std::string& path, const char* tag);
 
 }  // namespace machlator::game

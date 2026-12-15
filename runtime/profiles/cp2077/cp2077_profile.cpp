@@ -20,7 +20,7 @@
 #include "../../audio/audio_shim.hpp"
 #include "../../core/logger.hpp"
 #include "../../darwin/darwin_abi.hpp"
-#include "../../darwin/gog_services.hpp"
+#include "gog_services.hpp"
 #include "../../game/game_profile.hpp"
 #include "../../game/game_runner.hpp"
 #include "../../game/runner_markers.hpp"
@@ -769,13 +769,18 @@ public:
         // What archive/ holds as this process lists it (case, counts, names): runs where the game opened only some
         // archives although the launcher's check found them all (log machlator_20261203_162116).
         log_game_archive_tree(cfg.game_root);
+        // ... and every listing of them the game reads (in the core for any game up to 0.4.13).
+        darwin::add_logged_dir_listing("/archive", ".archive");
         serve_user_ini(cfg.data_dir);
         register_engine_hooks();
         // Phantom Liberty (GOG product 1256837418) copied without Contents/Resources: its archives prove it.
         for (const char* f : {"archive/mac/ep1/ep1.addcont_keystone", "archive/pc/ep1/ep1.addcont_keystone",
                               "archive/mac/ep1/ep1_2_gamedata.archive", "archive/pc/ep1/ep1_2_gamedata.archive"}) {
-            darwin::add_gog_dlc_file("1256837418", f);
+            profiles::cp2077::add_gog_dlc_file("1256837418", f);
         }
+        // CD Projekt's game services library answered offline (gog_services.cpp; in the core up to 0.4.13).
+        profiles::cp2077::install_offline_gog_services(
+            cfg.game_root, cfg.app_bundle_dir.empty() ? cfg.game_root + "/" + bundle_name() : cfg.app_bundle_dir);
         prepare_fsr3_upscaler_option(cfg);
     }
 

@@ -78,22 +78,22 @@ extern "C" void* darwin_dlopen(const char* path, int mode);
 extern "C" void* darwin_dlsym(void* handle, const char* symbol);
 
 // ioctl is variadic: Darwin arm64 passes the third argument on the stack, not in x2.
-extern "C" int ue4_ioctl_impl(int fd, unsigned long request, void* arg);
-extern "C" int ue4_darwin_ioctl(int fd, unsigned long request, ...);
+extern "C" int compat_ioctl_impl(int fd, unsigned long request, void* arg);
+extern "C" int compat_darwin_ioctl(int fd, unsigned long request, ...);
 __asm__(
     ".text\n"
-    ".globl ue4_darwin_ioctl\n"
-    ".type ue4_darwin_ioctl, %function\n"
+    ".globl compat_darwin_ioctl\n"
+    ".type compat_darwin_ioctl, %function\n"
     ".p2align 2\n"
-    "ue4_darwin_ioctl:\n"
+    "compat_darwin_ioctl:\n"
     "    ldr x2, [sp]\n"
-    "    b ue4_ioctl_impl\n"
-    ".size ue4_darwin_ioctl, .-ue4_darwin_ioctl\n");
+    "    b compat_ioctl_impl\n"
+    ".size compat_darwin_ioctl, .-compat_darwin_ioctl\n");
 
 namespace machlator::frameworks {
 namespace {
 
-constexpr const char* kTag = "MLR_UE4";
+constexpr const char* kTag = "MLR_COMPAT";
 
 loader::DyldRuntime* g_dyld = nullptr;
 // The resolver of the run, for the few shims that pass a call on to another host function by its Mac name.
@@ -188,7 +188,7 @@ void before_own_sigkill(int host_signal) {
     machlator::flush_log();
 }
 
-int ue4_kill(pid_t pid, int sig) {
+int compat_kill(pid_t pid, int sig) {
     const int hs = darwin_sig_to_host(sig);
     if (hs < 0) {
         set_errno_darwin(darwin::kDarwinEINVAL);
@@ -201,7 +201,7 @@ int ue4_kill(pid_t pid, int sig) {
     if (pid == ::getpid() || pid == 0) before_own_sigkill(hs);
     return ::kill(pid, hs) == 0 ? 0 : fail_with_host_errno();
 }
-int ue4_raise(int sig) {
+int compat_raise(int sig) {
     const int hs = darwin_sig_to_host(sig);
     MLR_LOGW(kTag, "raise(Darwin signal %d -> %d) from %s", sig, hs, caller_text(__builtin_return_address(0)).c_str());
     if (hs < 0) {
@@ -211,7 +211,7 @@ int ue4_raise(int sig) {
     before_own_sigkill(hs);
     return ::raise(hs) == 0 ? 0 : fail_with_host_errno();
 }
-int ue4_pthread_kill(pthread_t t, int sig) {
+int compat_pthread_kill(pthread_t t, int sig) {
     const int hs = darwin_sig_to_host(sig);
     if (hs < 0) return darwin::kDarwinEINVAL;
     t = darwin::guest_to_host(t);
@@ -235,7 +235,7 @@ int darwin_rlimit_to_host(int res) {
     }
 }
 constexpr uint64_t kDarwinRlimInfinity = 0x7fffffffffffffffULL;
-int ue4_getrlimit(int res, uint64_t* out) {
+int compat_getrlimit(int res, uint64_t* out) {
     const int hr = darwin_rlimit_to_host(res);
     if (hr < 0 || !out) {
         set_errno_darwin(darwin::kDarwinEINVAL);
@@ -247,7 +247,7 @@ int ue4_getrlimit(int res, uint64_t* out) {
     out[1] = rl.rlim_max == RLIM_INFINITY ? kDarwinRlimInfinity : rl.rlim_max;
     return 0;
 }
-int ue4_setrlimit(int res, const uint64_t* in) {
+int compat_setrlimit(int res, const uint64_t* in) {
     const int hr = darwin_rlimit_to_host(res);
     if (hr < 0 || !in) {
         set_errno_darwin(darwin::kDarwinEINVAL);
@@ -269,16 +269,16 @@ int ue4_setrlimit(int res, const uint64_t* in) {
     return 0;
 }
 
-int ue4_getrusage(int who, rusage* ru) {  // Darwin struct rusage has the Linux layout on arm64 (timeval usec is int)
+int compat_getrusage(int who, rusage* ru) {  // Darwin struct rusage has the Linux layout on arm64 (timeval usec is int)
     return ::getrusage(who, ru) == 0 ? 0 : fail_with_host_errno();
 }
-int ue4_setpriority(int which, int who, int prio) {
+int compat_setpriority(int which, int who, int prio) {
     return ::setpriority(which, static_cast<id_t>(who), prio) == 0 ? 0 : fail_with_host_errno();
 }
-int ue4_flock(int fd, int op) { return ::flock(fd, op) == 0 ? 0 : fail_with_host_errno(); }
-pid_t ue4_getppid() { return ::getppid(); }
-int ue4_pause() { return ::pause(); }
-void ue4_exit_now(int code) {
+int compat_flock(int fd, int op) { return ::flock(fd, op) == 0 ? 0 : fail_with_host_errno(); }
+pid_t compat_getppid() { return ::getppid(); }
+int compat_pause() { return ::pause(); }
+void compat_exit_now(int code) {
     // UE4 ends a run this way (FMacPlatformMisc::RequestExit(true) and fatal-error paths): name the call chain, and
     // write the log before the process is gone (the logger writes from its own thread).
     std::string chain;
@@ -295,9 +295,9 @@ void ue4_exit_now(int code) {
     machlator::flush_log();
     ::_exit(code);
 }
-const char* ue4_getprogname() { return app_executable_name().c_str(); }
+const char* compat_getprogname() { return app_executable_name().c_str(); }
 
-int ue4_mkstemp(char* tmpl) {
+int compat_mkstemp(char* tmpl) {
     if (!tmpl) {
         set_errno_darwin(darwin::kDarwinEINVAL);
         return -1;
@@ -335,7 +335,7 @@ struct DarwinStatfs {
     uint32_t f_reserved[7];
 };
 static_assert(sizeof(DarwinStatfs) == 2168, "Darwin struct statfs is 2168 bytes");
-int ue4_statfs(const char* path, DarwinStatfs* out) {
+int compat_statfs(const char* path, DarwinStatfs* out) {
     if (!path || !out) {
         set_errno_darwin(darwin::kDarwinEFAULT);
         return -1;
@@ -358,31 +358,31 @@ int ue4_statfs(const char* path, DarwinStatfs* out) {
     return 0;
 }
 
-int ue4_tc_enotty(int, void*) {
+int compat_tc_enotty(int, void*) {
     set_errno_darwin(darwin::kDarwinENOTTY);
     return -1;
 }
-int ue4_waitid(int, int, void*, int) {
+int compat_waitid(int, int, void*, int) {
     set_errno_darwin(darwin::kDarwinECHILD);
     return -1;
 }
 
 // posix_spawn: the one path of libSystem's (darwin::spawn_program): another Mac program is started after this one ends,
 // anything else (crash reporter, shell helpers) gets macOS's error for a program that cannot run, not a hang.
-int ue4_posix_spawn(pid_t* pid, const char* path, const void*, const void*, char* const argv[], char* const[]) {
+int compat_posix_spawn(pid_t* pid, const char* path, const void*, const void*, char* const argv[], char* const[]) {
     return darwin::spawn_program(pid, path, argv, false, __builtin_return_address(0));
 }
-int ue4_spawn_obj_init(void** obj) {
+int compat_spawn_obj_init(void** obj) {
     if (obj) *obj = nullptr;
     return 0;
 }
-int ue4_spawn_ok() { return 0; }
+int compat_spawn_ok() { return 0; }
 
 // --- ioctl ------------------------------------------------------------------------------------------------------------
 }  // namespace
 }  // namespace machlator::frameworks
 
-extern "C" int ue4_ioctl_impl(int fd, unsigned long request, void* arg) {
+extern "C" int compat_ioctl_impl(int fd, unsigned long request, void* arg) {
     using namespace machlator;
     unsigned long host = 0;
     switch (static_cast<uint32_t>(request)) {
@@ -394,7 +394,7 @@ extern "C" int ue4_ioctl_impl(int fd, unsigned long request, void* arg) {
         default: {
             static std::atomic<int> s_logs{0};
             if (s_logs.fetch_add(1) < 16) {
-                MLR_LOGW("MLR_UE4", "ioctl(fd %d, request 0x%lx): Darwin request not mapped, returns ENOTTY", fd,
+                MLR_LOGW("MLR_COMPAT", "ioctl(fd %d, request 0x%lx): Darwin request not mapped, returns ENOTTY", fd,
                          request);
             }
             *darwin::darwin_errno_ptr() = darwin::kDarwinENOTTY;
@@ -473,7 +473,7 @@ bool darwin_sockopt_to_host(int level, int name, int& hlevel, int& hname) {
     }
     return true;
 }
-int ue4_setsockopt(int fd, int level, int name, const void* val, socklen_t len) {
+int compat_setsockopt(int fd, int level, int name, const void* val, socklen_t len) {
     // SO_NOSIGPIPE (0x1022): a write to a socket the peer closed must not kill the process. Linux has no such socket
     // option (send / sendto / sendmsg here pass MSG_NOSIGNAL), so for write() and SSL libraries that write() the
     // signal is ignored for the whole process, once a socket asks for it (0.2.20: the EOS SDK's web socket).
@@ -523,7 +523,7 @@ int ue4_setsockopt(int fd, int level, int name, const void* val, socklen_t len) 
     errno = e;
     return r == 0 ? 0 : fail_with_host_errno();
 }
-int ue4_getsockopt(int fd, int level, int name, void* val, socklen_t* len) {
+int compat_getsockopt(int fd, int level, int name, void* val, socklen_t* len) {
     int hl = 0, hn = 0;
     if (!darwin_sockopt_to_host(level, name, hl, hn)) {
         if (level == kDarwinSolSocket && name == 0x1020 && val && len && *len >= 4) {  // SO_NREAD
@@ -586,21 +586,21 @@ socklen_t darwin_sockaddr_to_host(const void* in, socklen_t len, sockaddr_storag
     h.ss_family = static_cast<sa_family_t>(darwin_af_to_host(b[1]));
     return n;
 }
-int ue4_getsockname(int fd, void* addr, socklen_t* len) {
+int compat_getsockname(int fd, void* addr, socklen_t* len) {
     sockaddr_storage h{};
     socklen_t hl = sizeof(h);
     if (::getsockname(fd, reinterpret_cast<sockaddr*>(&h), &hl) != 0) return fail_with_host_errno();
     if (len) *len = host_sockaddr_to_darwin(h, hl, addr, *len);
     return 0;
 }
-int ue4_getpeername(int fd, void* addr, socklen_t* len) {
+int compat_getpeername(int fd, void* addr, socklen_t* len) {
     sockaddr_storage h{};
     socklen_t hl = sizeof(h);
     if (::getpeername(fd, reinterpret_cast<sockaddr*>(&h), &hl) != 0) return fail_with_host_errno();
     if (len) *len = host_sockaddr_to_darwin(h, hl, addr, *len);
     return 0;
 }
-int ue4_getnameinfo(const void* sa, socklen_t salen, char* host, socklen_t hostlen, char* serv, socklen_t servlen,
+int compat_getnameinfo(const void* sa, socklen_t salen, char* host, socklen_t hostlen, char* serv, socklen_t servlen,
                     int flags) {
     sockaddr_storage h{};
     const socklen_t hl = darwin_sockaddr_to_host(sa, salen, h);
@@ -635,7 +635,7 @@ int host_msg_flags_to_darwin(int h) {
     if (h & MSG_CTRUNC) f |= 0x20;
     return f;
 }
-ssize_t ue4_recvmsg(int fd, DarwinMsghdr* m, int flags) {
+ssize_t compat_recvmsg(int fd, DarwinMsghdr* m, int flags) {
     if (!m) {
         set_errno_darwin(darwin::kDarwinEFAULT);
         return -1;
@@ -661,7 +661,7 @@ struct DarwinStackT {
     size_t ss_size;
     int ss_flags;
 };
-int ue4_sigaltstack(const DarwinStackT* ss, DarwinStackT* old) {
+int compat_sigaltstack(const DarwinStackT* ss, DarwinStackT* old) {
     stack_t hn{}, ho{};
     if (ss) {
         hn.ss_sp = ss->ss_sp;
@@ -677,16 +677,16 @@ int ue4_sigaltstack(const DarwinStackT* ss, DarwinStackT* old) {
     return 0;
 }
 
-int ue4_pthread_atfork(void*, void*, void*) { return 0; }
-void* ue4_pthread_from_mach_thread_np(uint32_t) { return nullptr; }
-int ue4_pthread_getschedparam(pthread_t, int* policy, int* param) {
+int compat_pthread_atfork(void*, void*, void*) { return 0; }
+void* compat_pthread_from_mach_thread_np(uint32_t) { return nullptr; }
+int compat_pthread_getschedparam(pthread_t, int* policy, int* param) {
     if (policy) *policy = 1;  // SCHED_OTHER
     if (param) *param = 31;   // default priority
     return 0;
 }
 
 // --- backtrace: frame-pointer walk (every Darwin arm64 frame keeps x29) ------------------------------------------------
-int ue4_backtrace(void** buf, int size) {
+int compat_backtrace(void** buf, int size) {
     if (!buf || size <= 0) return 0;
     int n = 0;
     auto* fp = static_cast<uintptr_t*>(__builtin_frame_address(0));
@@ -706,7 +706,7 @@ int ue4_backtrace(void** buf, int size) {
     return n;
 }
 
-void ue4_uuid_generate(uint8_t* out) {
+void compat_uuid_generate(uint8_t* out) {
     if (!out) return;
     static std::mutex s_mtx;
     static std::mt19937_64 s_rng{std::random_device{}()};
@@ -783,7 +783,7 @@ struct Sha256 {
         }
     }
 };
-uint8_t* ue4_cc_sha256(const void* data, uint32_t len, uint8_t* md) {
+uint8_t* compat_cc_sha256(const void* data, uint32_t len, uint8_t* md) {
     if (!md) return nullptr;
     Sha256 s;
     if (data && len) s.update(static_cast<const uint8_t*>(data), len);
@@ -793,18 +793,18 @@ uint8_t* ue4_cc_sha256(const void* data, uint32_t len, uint8_t* md) {
 
 // --- OSAtomic queues and spin locks -------------------------------------------------------------------------------------
 std::mutex g_osqueue_mtx;
-void ue4_osatomic_enqueue(void** head, void* item, size_t offset) {
+void compat_osatomic_enqueue(void** head, void* item, size_t offset) {
     std::lock_guard lock(g_osqueue_mtx);
     *reinterpret_cast<void**>(static_cast<char*>(item) + offset) = head[0];
     head[0] = item;
 }
-void* ue4_osatomic_dequeue(void** head, size_t offset) {
+void* compat_osatomic_dequeue(void** head, size_t offset) {
     std::lock_guard lock(g_osqueue_mtx);
     void* item = head[0];
     if (item) head[0] = *reinterpret_cast<void**>(static_cast<char*>(item) + offset);
     return item;
 }
-void ue4_osspinlock_lock(int32_t* lock) {
+void compat_osspinlock_lock(int32_t* lock) {
     auto* a = reinterpret_cast<std::atomic<int32_t>*>(lock);
     for (int spins = 0;; ++spins) {
         int32_t expected = 0;
@@ -812,7 +812,7 @@ void ue4_osspinlock_lock(int32_t* lock) {
         if (spins > 64) sched_yield();
     }
 }
-void ue4_osspinlock_unlock(int32_t* lock) {
+void compat_osspinlock_unlock(int32_t* lock) {
     reinterpret_cast<std::atomic<int32_t>*>(lock)->store(0, std::memory_order_release);
 }
 
@@ -821,48 +821,48 @@ void ue4_osspinlock_unlock(int32_t* lock) {
 // 20261206_111717: both unresolved, the unresolved stub's return value kept a retry loop spinning until the player
 // closed the game). The whole family is given here, each as the atomic operation it names; the "Barrier" variants are
 // the same operation (every one of these is sequentially consistent). The value is the last argument, as on macOS.
-void ue4_os_memory_barrier() { std::atomic_thread_fence(std::memory_order_seq_cst); }
-bool ue4_osatomic_cas32(int32_t old_value, int32_t new_value, int32_t* value) {
+void compat_os_memory_barrier() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+bool compat_osatomic_cas32(int32_t old_value, int32_t new_value, int32_t* value) {
     return reinterpret_cast<std::atomic<int32_t>*>(value)->compare_exchange_strong(old_value, new_value);
 }
-bool ue4_osatomic_cas64(int64_t old_value, int64_t new_value, int64_t* value) {
+bool compat_osatomic_cas64(int64_t old_value, int64_t new_value, int64_t* value) {
     return reinterpret_cast<std::atomic<int64_t>*>(value)->compare_exchange_strong(old_value, new_value);
 }
 // The results are the NEW values (OSAtomicAdd32 and friends), except the "Orig" bit operations.
-int32_t ue4_osatomic_add32(int32_t amount, int32_t* value) {
+int32_t compat_osatomic_add32(int32_t amount, int32_t* value) {
     return reinterpret_cast<std::atomic<int32_t>*>(value)->fetch_add(amount) + amount;
 }
-int64_t ue4_osatomic_add64(int64_t amount, int64_t* value) {
+int64_t compat_osatomic_add64(int64_t amount, int64_t* value) {
     return reinterpret_cast<std::atomic<int64_t>*>(value)->fetch_add(amount) + amount;
 }
-int32_t ue4_osatomic_inc32(int32_t* value) { return ue4_osatomic_add32(1, value); }
-int32_t ue4_osatomic_dec32(int32_t* value) { return ue4_osatomic_add32(-1, value); }
-int64_t ue4_osatomic_inc64(int64_t* value) { return ue4_osatomic_add64(1, value); }
-int64_t ue4_osatomic_dec64(int64_t* value) { return ue4_osatomic_add64(-1, value); }
-int32_t ue4_osatomic_or32(uint32_t mask, uint32_t* value) {
+int32_t compat_osatomic_inc32(int32_t* value) { return compat_osatomic_add32(1, value); }
+int32_t compat_osatomic_dec32(int32_t* value) { return compat_osatomic_add32(-1, value); }
+int64_t compat_osatomic_inc64(int64_t* value) { return compat_osatomic_add64(1, value); }
+int64_t compat_osatomic_dec64(int64_t* value) { return compat_osatomic_add64(-1, value); }
+int32_t compat_osatomic_or32(uint32_t mask, uint32_t* value) {
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_or(mask) | mask);
 }
-int32_t ue4_osatomic_and32(uint32_t mask, uint32_t* value) {
+int32_t compat_osatomic_and32(uint32_t mask, uint32_t* value) {
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_and(mask) & mask);
 }
-int32_t ue4_osatomic_xor32(uint32_t mask, uint32_t* value) {
+int32_t compat_osatomic_xor32(uint32_t mask, uint32_t* value) {
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_xor(mask) ^ mask);
 }
-int32_t ue4_osatomic_or32_orig(uint32_t mask, uint32_t* value) {
+int32_t compat_osatomic_or32_orig(uint32_t mask, uint32_t* value) {
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_or(mask));
 }
-int32_t ue4_osatomic_and32_orig(uint32_t mask, uint32_t* value) {
+int32_t compat_osatomic_and32_orig(uint32_t mask, uint32_t* value) {
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_and(mask));
 }
-int32_t ue4_osatomic_xor32_orig(uint32_t mask, uint32_t* value) {
+int32_t compat_osatomic_xor32_orig(uint32_t mask, uint32_t* value) {
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_xor(mask));
 }
 
 // --- dispatch -----------------------------------------------------------------------------------------------------------
-void ue4_dispatch_retain(void* obj) { objc::retain_object(static_cast<objc::ObjcObject*>(obj)); }
+void compat_dispatch_retain(void* obj) { objc::retain_object(static_cast<objc::ObjcObject*>(obj)); }
 // dispatch_time_t: bit 63 clear = uptime ns (mach_absolute_time, timebase 1/1 here); bits 63..62 = 11 = wall clock as
 // -ns (DISPATCH_WALLTIME_NOW = ~1). See darwin_dispatch.cpp (dispatch_timeout_remaining_ns).
-uint64_t ue4_dispatch_time(uint64_t when, int64_t delta) {
+uint64_t compat_dispatch_time(uint64_t when, int64_t delta) {
     constexpr uint64_t kForever = ~0ULL;
     if (when == kForever) return kForever;
     if (static_cast<int64_t>(when) < 0) {  // wall clock
@@ -885,7 +885,7 @@ uint64_t ue4_dispatch_time(uint64_t when, int64_t delta) {
     const uint64_t r = base + static_cast<uint64_t>(delta);
     return (r < base || static_cast<int64_t>(r) < 0) ? kForever : r;
 }
-void ue4_os_unfair_lock_lock(uint32_t* lock) { darwin_os_unfair_lock_lock_with_flags(lock, 0); }
+void compat_os_unfair_lock_lock(uint32_t* lock) { darwin_os_unfair_lock_lock_with_flags(lock, 0); }
 
 // --- dyld image API: index 0 is the main executable, as on macOS --------------------------------------------------------
 uint32_t dyld_main_index() {
@@ -901,16 +901,16 @@ uint32_t dyld_public_to_internal(uint32_t idx) {
     if (idx == 0) return main;
     return idx <= main ? idx - 1 : idx;
 }
-uint32_t ue4_dyld_image_count() { return g_dyld ? g_dyld->image_count() : 0; }
-const void* ue4_dyld_get_image_header(uint32_t idx) {
+uint32_t compat_dyld_image_count() { return g_dyld ? g_dyld->image_count() : 0; }
+const void* compat_dyld_get_image_header(uint32_t idx) {
     if (!g_dyld || idx >= g_dyld->image_count()) return nullptr;
     return g_dyld->image_header(dyld_public_to_internal(idx));
 }
-const char* ue4_dyld_get_image_name(uint32_t idx) {
+const char* compat_dyld_get_image_name(uint32_t idx) {
     if (!g_dyld || idx >= g_dyld->image_count()) return nullptr;
     return g_dyld->image_name(dyld_public_to_internal(idx));
 }
-void ue4_dyld_register_add_image(void (*cb)(const void*, intptr_t)) {
+void compat_dyld_register_add_image(void (*cb)(const void*, intptr_t)) {
     if (!g_dyld || !cb) return;
     const uint32_t n = g_dyld->image_count();
     MLR_LOGI(kTag, "_dyld_register_func_for_add_image(%p) from %s: called for the %u loaded images (images loaded later "
@@ -920,15 +920,15 @@ void ue4_dyld_register_add_image(void (*cb)(const void*, intptr_t)) {
         cb(g_dyld->image_header(k), g_dyld->image_vmaddr_slide(k));
     }
 }
-void ue4_dyld_register_remove_image(void (*)(const void*, intptr_t)) {}
+void compat_dyld_register_remove_image(void (*)(const void*, intptr_t)) {}
 
-int ue4_proc_pidpath(int pid, char* buf, uint32_t size) {
+int compat_proc_pidpath(int pid, char* buf, uint32_t size) {
     if (!buf || size == 0 || !g_dyld) return 0;
     if (pid != getpid()) {
         set_errno_darwin(darwin::kDarwinESRCH);
         return 0;
     }
-    const char* path = ue4_dyld_get_image_name(0);
+    const char* path = compat_dyld_get_image_name(0);
     if (!path) return 0;
     const size_t n = std::min<size_t>(std::strlen(path), size - 1);
     std::memcpy(buf, path, n);
@@ -944,32 +944,32 @@ constexpr int kKernSuccess = 0, kKernInvalidAddress = 1, kKernNoSpace = 3, kKern
 std::atomic<uint32_t> g_next_port{0x1103};
 uint32_t new_port_name() { return g_next_port.fetch_add(4, std::memory_order_relaxed); }
 
-uint32_t ue4_mach_host_self() { return 0x0b03; }
-uint32_t ue4_mach_thread_self() { return static_cast<uint32_t>(gettid()); }
-int ue4_mach_port_allocate(uint32_t, uint32_t right, uint32_t* name) {
+uint32_t compat_mach_host_self() { return 0x0b03; }
+uint32_t compat_mach_thread_self() { return static_cast<uint32_t>(gettid()); }
+int compat_mach_port_allocate(uint32_t, uint32_t right, uint32_t* name) {
     if (!name) return kKernInvalidArgument;
     *name = new_port_name();
     MLR_LOGI(kTag, "mach_port_allocate(right %u) -> 0x%x (no Mach IPC here) from %s", right, *name,
              caller_text(__builtin_return_address(0)).c_str());
     return kKernSuccess;
 }
-int ue4_mach_port_ok2(uint32_t, uint32_t) { return kKernSuccess; }
-int ue4_mach_port_ok3(uint32_t, uint32_t, uint32_t) { return kKernSuccess; }
-int ue4_mach_port_ok4(uint32_t, uint32_t, uint32_t, uint32_t) { return kKernSuccess; }
-int ue4_mach_port_request_notification(uint32_t, uint32_t, int, uint32_t, uint32_t, uint32_t, uint32_t* previous) {
+int compat_mach_port_ok2(uint32_t, uint32_t) { return kKernSuccess; }
+int compat_mach_port_ok3(uint32_t, uint32_t, uint32_t) { return kKernSuccess; }
+int compat_mach_port_ok4(uint32_t, uint32_t, uint32_t, uint32_t) { return kKernSuccess; }
+int compat_mach_port_request_notification(uint32_t, uint32_t, int, uint32_t, uint32_t, uint32_t, uint32_t* previous) {
     if (previous) *previous = 0;
     return kKernSuccess;
 }
-uint32_t ue4_mig_get_reply_port() {
+uint32_t compat_mig_get_reply_port() {
     thread_local uint32_t t_port = new_port_name();
     return t_port;
 }
-void ue4_mig_port_noop(uint32_t) {}
+void compat_mig_port_noop(uint32_t) {}
 
 // mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
 constexpr int kMachSendMsg = 0x1, kMachRcvMsg = 0x2, kMachRcvTimeout = 0x100;
 constexpr int kMachRcvTimedOut = 0x10004003, kMachSendInvalidDest = 0x10000003;
-int ue4_mach_msg(void* msg, int option, uint32_t send_size, uint32_t rcv_size, uint32_t rcv_name, uint32_t timeout,
+int compat_mach_msg(void* msg, int option, uint32_t send_size, uint32_t rcv_size, uint32_t rcv_name, uint32_t timeout,
                  uint32_t) {
     // Steam mode: libsteam_api.dylib's questions to the Steam client (steam_bridge.cpp).
     int steam_rc = 0;
@@ -989,22 +989,22 @@ int ue4_mach_msg(void* msg, int option, uint32_t send_size, uint32_t rcv_size, u
     }
     return kKernSuccess;  // a send: nobody listens, the message is dropped
 }
-void ue4_mach_msg_destroy(void*) {}
-int ue4_voucher_mach_msg_set(void*) { return 0; }
+void compat_mach_msg_destroy(void*) {}
+int compat_voucher_mach_msg_set(void*) { return 0; }
 
 // task_get_exception_ports(task, mask, masks, *count, ports, behaviors, flavors)
-int ue4_get_exception_ports(uint32_t, uint32_t, uint32_t*, uint32_t* count, uint32_t*, int*, int*) {
+int compat_get_exception_ports(uint32_t, uint32_t, uint32_t*, uint32_t* count, uint32_t*, int*, int*) {
     if (count) *count = 0;
     return kKernSuccess;
 }
 // task_swap_exception_ports(task, mask, new_port, behavior, flavor, masks, *count, ports, behaviors, flavors)
-int ue4_swap_exception_ports(uint32_t, uint32_t, uint32_t, int, int, uint32_t*, uint32_t* count, uint32_t*, int*,
+int compat_swap_exception_ports(uint32_t, uint32_t, uint32_t, int, int, uint32_t*, uint32_t* count, uint32_t*, int*,
                              int*) {
     if (count) *count = 0;
     UE4_ONCE("task/thread_swap_exception_ports", "accepted; no Mach exception is ever delivered here");
     return kKernSuccess;
 }
-int ue4_kern_failure() { return kKernFailure; }
+int compat_kern_failure() { return kKernFailure; }
 
 // /proc/meminfo in KiB.
 bool read_meminfo(uint64_t& total_kib, uint64_t& avail_kib) {
@@ -1036,7 +1036,7 @@ bool read_self_rss(uint64_t& rss_bytes, uint64_t& peak_bytes, uint64_t& vsize_by
 }
 
 // host_statistics(host, flavor, info, *count): HOST_VM_INFO (2) = vm_statistics (15 natural_t), HOST_CPU_LOAD_INFO (3).
-int ue4_host_statistics(uint32_t, int flavor, uint32_t* info, uint32_t* count) {
+int compat_host_statistics(uint32_t, int flavor, uint32_t* info, uint32_t* count) {
     if (!info || !count) return kKernInvalidArgument;
     if (flavor == 2) {
         uint32_t st[15] = {};
@@ -1061,7 +1061,7 @@ int ue4_host_statistics(uint32_t, int flavor, uint32_t* info, uint32_t* count) {
 }
 
 // task_info(task, flavor, info, *count)
-int ue4_task_info(uint32_t, int flavor, uint32_t* info, uint32_t* count) {
+int compat_task_info(uint32_t, int flavor, uint32_t* info, uint32_t* count) {
     if (!info || !count) return kKernInvalidArgument;
     uint64_t rss = 0, peak = 0, vsize = 0;
     read_self_rss(rss, peak, vsize);
@@ -1121,7 +1121,7 @@ int ue4_task_info(uint32_t, int flavor, uint32_t* info, uint32_t* count) {
              caller_text(__builtin_return_address(0)).c_str());
     return kKernInvalidArgument;
 }
-int ue4_task_threads(uint32_t, void** list, uint32_t* count) {
+int compat_task_threads(uint32_t, void** list, uint32_t* count) {
     if (list) *list = nullptr;
     if (count) *count = 0;
     UE4_ONCE("task_threads", "not supported (KERN_FAILURE)");
@@ -1169,8 +1169,8 @@ int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask) {
     *addr = start;
     return kKernSuccess;
 }
-int ue4_mach_vm_allocate(uint32_t, uint64_t* addr, uint64_t size, int flags) { return vm_alloc(addr, size, flags, 0); }
-int ue4_mach_vm_deallocate(uint32_t, uint64_t addr, uint64_t size) {
+int compat_mach_vm_allocate(uint32_t, uint64_t* addr, uint64_t size, int flags) { return vm_alloc(addr, size, flags, 0); }
+int compat_mach_vm_deallocate(uint32_t, uint64_t addr, uint64_t size) {
     if (size == 0) return kKernSuccess;
     if (addr < (uint64_t{1} << 32)) {
         UE4_ONCE("mach_vm_deallocate below 4 GiB", "refused (KERN_INVALID_ADDRESS): ART's heap lives there");
@@ -1179,7 +1179,7 @@ int ue4_mach_vm_deallocate(uint32_t, uint64_t addr, uint64_t size) {
     return ::munmap(reinterpret_cast<void*>(addr), round_page(size)) == 0 ? kKernSuccess : kKernInvalidArgument;
 }
 // mach_vm_map(task, *addr, size, mask, flags, object, offset, copy, cur_prot, max_prot, inheritance)
-int ue4_mach_vm_map(uint32_t, uint64_t* addr, uint64_t size, uint64_t mask, int flags, uint32_t object, uint64_t,
+int compat_mach_vm_map(uint32_t, uint64_t* addr, uint64_t size, uint64_t mask, int flags, uint32_t object, uint64_t,
                     int, int cur_prot, int, int) {
     if (object != 0) {
         MLR_LOGW(kTag, "mach_vm_map of memory object 0x%x (size %llu) from %s: not supported (KERN_FAILURE)", object,
@@ -1192,14 +1192,14 @@ int ue4_mach_vm_map(uint32_t, uint64_t* addr, uint64_t size, uint64_t mask, int 
     }
     return rc;
 }
-int ue4_mach_make_memory_entry_64(uint32_t, uint64_t* size, uint64_t, int, uint32_t* handle, uint32_t) {
+int compat_mach_make_memory_entry_64(uint32_t, uint64_t* size, uint64_t, int, uint32_t* handle, uint32_t) {
     if (handle) *handle = 0;
     (void)size;
     UE4_ONCE("mach_make_memory_entry_64", "no Mach memory objects here (KERN_FAILURE)");
     return kKernFailure;
 }
 // mach_vm_read_overwrite(task, addr, size, data, *outsize): PLCrashReporter's fault-safe memory read.
-int ue4_mach_vm_read_overwrite(uint32_t, uint64_t addr, uint64_t size, uint64_t data, uint64_t* outsize) {
+int compat_mach_vm_read_overwrite(uint32_t, uint64_t addr, uint64_t size, uint64_t data, uint64_t* outsize) {
     iovec local{reinterpret_cast<void*>(data), static_cast<size_t>(size)};
     iovec remote{reinterpret_cast<void*>(addr), static_cast<size_t>(size)};
     const ssize_t n = ::process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
@@ -1210,7 +1210,7 @@ int ue4_mach_vm_read_overwrite(uint32_t, uint64_t addr, uint64_t size, uint64_t 
     if (outsize) *outsize = size;
     return kKernSuccess;
 }
-int ue4_vm_allocate(uint32_t t, uint64_t* addr, uint64_t size, int flags) { return ue4_mach_vm_allocate(t, addr, size, flags); }
+int compat_vm_allocate(uint32_t t, uint64_t* addr, uint64_t size, int flags) { return compat_mach_vm_allocate(t, addr, size, flags); }
 
 // --- malloc zones: one zone record whose functions are the process heap ---------------------------------------------------
 struct DarwinMallocZone {
@@ -1264,25 +1264,25 @@ DarwinMallocZone* new_zone(const char* name) {
     z->pressure_relief = &zone_pressure_relief;
     return z;
 }
-DarwinMallocZone* ue4_malloc_create_zone(size_t, unsigned) { return new_zone("MachlatorZone"); }
+DarwinMallocZone* compat_malloc_create_zone(size_t, unsigned) { return new_zone("MachlatorZone"); }
 // malloc_default_zone(): one record for the process heap, as on macOS (zone name "DefaultMallocZone"). Control
 // imports it (0.1.73: unresolved).
-DarwinMallocZone* ue4_malloc_default_zone() {
+DarwinMallocZone* compat_malloc_default_zone() {
     static DarwinMallocZone* const zone = new_zone("DefaultMallocZone");
     return zone;
 }
-void ue4_malloc_destroy_zone(DarwinMallocZone*) {}  // the record stays: memory from it may still be freed
-size_t ue4_malloc_size(const void* p) { return p ? malloc_usable_size(const_cast<void*>(p)) : 0; }
-int ue4_malloc_zone_check(DarwinMallocZone*) { return 1; }
+void compat_malloc_destroy_zone(DarwinMallocZone*) {}  // the record stays: memory from it may still be freed
+size_t compat_malloc_size(const void* p) { return p ? malloc_usable_size(const_cast<void*>(p)) : 0; }
+int compat_malloc_zone_check(DarwinMallocZone*) { return 1; }
 
-int ue4_notify_register_dispatch(const char* name, int* token, void*, void*) {
+int compat_notify_register_dispatch(const char* name, int* token, void*, void*) {
     static std::atomic<int> s_next{1};
     if (token) *token = s_next.fetch_add(1);
     MLR_LOGI(kTag, "notify_register_dispatch('%s'): registered, never posted here", name ? name : "(null)");
     return 0;
 }
-int ue4_notify_cancel(int) { return 0; }
-void ue4_os_log_internal(void*, void*, uint8_t, const char*, ...) {}
+int compat_notify_cancel(int) { return 0; }
+void compat_os_log_internal(void*, void*, uint8_t, const char*, ...) {}
 
 // --- os_log ----------------------------------------------------------------------------------------------------------
 // _os_log_impl(dso, log, type, format, buf, size): the compiler packs the arguments into `buf` (libtrace layout:
@@ -1412,7 +1412,7 @@ void os_log_emit(void* log, uint8_t type, const char* fmt, const uint8_t* buf, u
     if (type >= 0x10) MLR_LOGW("MLR_OSLOG", "%s(%s) %s", prefix.c_str(), kind, msg.c_str());
     else MLR_LOGI("MLR_OSLOG", "%s(%s) %s", prefix.c_str(), kind, msg.c_str());
 }
-int ue4_check_fd_set_overflow(int, const void*, int) { return 1; }
+int compat_check_fd_set_overflow(int, const void*, int) { return 1; }
 
 // =====================================================================================================================
 // CFRunLoop / NSRunLoop / NSThread (UE4 Mac: FCocoaGameThread, FCocoaRunLoopSource, MainThreadCall / GameThreadCall)
@@ -1529,10 +1529,10 @@ void main_loop_extra_tick() {
     if (n > 0) g_main_handled.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
 }
 
-void* ue4_cf_runloop_get_current() { return current_run_loop(); }
-void* ue4_cf_runloop_get_main() { return g_main_rl; }
+void* compat_cf_runloop_get_current() { return current_run_loop(); }
+void* compat_cf_runloop_get_main() { return g_main_rl; }
 
-void* ue4_cf_runloop_source_create(void*, long, const uintptr_t* context) {
+void* compat_cf_runloop_source_create(void*, long, const uintptr_t* context) {
     if (!context) return nullptr;
     if (context[0] != 0) {
         MLR_LOGW(kTag, "CFRunLoopSourceCreate: version %lu context (Mach port source) is not supported, from %s",
@@ -1547,7 +1547,7 @@ void* ue4_cf_runloop_source_create(void*, long, const uintptr_t* context) {
     }
     return s;
 }
-void ue4_cf_runloop_add_source(void* rl_raw, void* src_raw, void* mode_obj) {
+void compat_cf_runloop_add_source(void* rl_raw, void* src_raw, void* mode_obj) {
     RunLoopObj* rl = as_run_loop(rl_raw);
     if (!rl || !src_raw) return;
     auto* s = static_cast<RlSource*>(src_raw);
@@ -1566,7 +1566,7 @@ void ue4_cf_runloop_add_source(void* rl_raw, void* src_raw, void* mode_obj) {
     }
     if (s->ctx[7]) reinterpret_cast<void (*)(void*, void*, void*)>(s->ctx[7])(s->info(), rl, mode_obj);
 }
-void ue4_cf_runloop_remove_source(void* rl_raw, void* src_raw, void* mode_obj) {
+void compat_cf_runloop_remove_source(void* rl_raw, void* src_raw, void* mode_obj) {
     RunLoopObj* rl = as_run_loop(rl_raw);
     if (!rl || !src_raw) return;
     auto* s = static_cast<RlSource*>(src_raw);
@@ -1594,7 +1594,7 @@ void wake_loop(RunLoopObj* rl) {
     rl->cv.notify_all();
     if (rl->is_main) wake_main_run_loop_now();
 }
-void ue4_cf_runloop_source_signal(void* src_raw) {
+void compat_cf_runloop_source_signal(void* src_raw) {
     if (!src_raw) return;
     auto* s = static_cast<RlSource*>(src_raw);
     s->signaled.store(true, std::memory_order_release);
@@ -1608,10 +1608,10 @@ void ue4_cf_runloop_source_signal(void* src_raw) {
         if (rl->is_main) wake_main_run_loop_now();
     }
 }
-void ue4_cf_runloop_wakeup(void* rl_raw) {
+void compat_cf_runloop_wakeup(void* rl_raw) {
     if (RunLoopObj* rl = as_run_loop(rl_raw)) wake_loop(rl);
 }
-void* ue4_cf_runloop_copy_current_mode(void* rl_raw) {
+void* compat_cf_runloop_copy_current_mode(void* rl_raw) {
     RunLoopObj* rl = as_run_loop(rl_raw);
     if (!rl) return nullptr;
     std::lock_guard lock(rl->mtx);
@@ -1676,7 +1676,7 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
     }
     return result;
 }
-int32_t ue4_cf_runloop_run_in_mode(void* mode_obj, double seconds, bool return_after_source) {
+int32_t compat_cf_runloop_run_in_mode(void* mode_obj, double seconds, bool return_after_source) {
     return run_in_mode(mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode, seconds, return_after_source);
 }
 // CFRunLoopRun: the default mode until CFRunLoopStop, or until the loop has no source in it (kCFRunLoopRunFinished),
@@ -1720,7 +1720,7 @@ void nsrl_run(objc::ObjcObject*, objc::SEL) {
         if (run_in_mode(kDefaultMode, 1.0e7, false) == kRunFinished) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
-void* nsrl_current_mode(objc::ObjcObject* self, objc::SEL) { return ue4_cf_runloop_copy_current_mode(self); }
+void* nsrl_current_mode(objc::ObjcObject* self, objc::SEL) { return compat_cf_runloop_copy_current_mode(self); }
 
 // NSThread: state in a side table (a guest subclass, FCocoaGameThread, lays its ivars out after Apple's NSThread).
 struct ThreadInfo {
@@ -2013,9 +2013,9 @@ void* nsbundle_url_for_resource(objc::ObjcObject*, objc::SEL, void* name, void* 
     return path_to_url(path);
 }
 
-void* ue4_cf_bundle_get_main() { return main_bundle(); }
-void* ue4_cf_bundle_get_info_value(void*, void* key) { return info_value(key); }
-void* ue4_cf_bundle_copy_resource_url(void*, void* name, void* type, void* subdir) {
+void* compat_cf_bundle_get_main() { return main_bundle(); }
+void* compat_cf_bundle_get_info_value(void*, void* key) { return info_value(key); }
+void* compat_cf_bundle_copy_resource_url(void*, void* name, void* type, void* subdir) {
     return path_to_url(resource_path_for(name, type, subdir));
 }
 // Loadable bundles of the game (Contents/PlugIns/<name>.bundle, native plugins of Unity and Mono's P/Invoke):
@@ -2073,7 +2073,7 @@ bool plugin_load_locked(PluginBundle& p) {
     return p.handle != nullptr;
 }
 
-void* ue4_cf_bundle_create(void*, void* url) {
+void* compat_cf_bundle_create(void*, void* url) {
     const std::string path = url ? cf_string_utf8(msg(url, "path")) : std::string();
     std::string dir = path;
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
@@ -2131,13 +2131,13 @@ void* cf_bundle_lookup(void* bundle, void* name, const char* what) {
              caller_text(__builtin_return_address(0)).c_str());
     return nullptr;
 }
-void* ue4_cf_bundle_get_function(void* bundle, void* name) {
+void* compat_cf_bundle_get_function(void* bundle, void* name) {
     return cf_bundle_lookup(bundle, name, "CFBundleGetFunctionPointerForName");
 }
 void* cf_bundle_get_data(void* bundle, void* name) {
     return cf_bundle_lookup(bundle, name, "CFBundleGetDataPointerForName");
 }
-void* ue4_cf_url_copy_file_system_path(void* url, long) {
+void* compat_cf_url_copy_file_system_path(void* url, long) {
     if (!url) return nullptr;
     void* p = msg(url, "path");
     if (p) objc::retain_object(static_cast<objc::ObjcObject*>(p));
@@ -2145,12 +2145,12 @@ void* ue4_cf_url_copy_file_system_path(void* url, long) {
 }
 
 void* g_locale = nullptr;
-void* ue4_cf_locale_copy_current() {
+void* compat_cf_locale_copy_current() {
     if (!g_locale) g_locale = make_opaque();
     objc::retain_object(static_cast<objc::ObjcObject*>(g_locale));
     return g_locale;
 }
-void* ue4_cf_locale_get_value(void*, void* key) {
+void* compat_cf_locale_get_value(void*, void* key) {
     const std::string k = key ? cf_string_utf8(key) : "";
     static std::unordered_map<std::string, void*> s_cache;
     static std::mutex s_mtx;
@@ -2185,15 +2185,15 @@ void* ue4_cf_locale_get_value(void*, void* key) {
 struct CfUuidObj : objc::ObjcObject {
     uint8_t bytes[16];
 };
-void* ue4_cf_uuid_create(void*) {
+void* compat_cf_uuid_create(void*) {
     auto* u = static_cast<CfUuidObj*>(objc::alloc_object(g_cls_opaque, sizeof(CfUuidObj)));
-    ue4_uuid_generate(u->bytes);
+    compat_uuid_generate(u->bytes);
     return u;
 }
 struct CfUuidBytes {
     uint8_t b[16];
 };
-CfUuidBytes ue4_cf_uuid_get_bytes(void* uuid) {
+CfUuidBytes compat_cf_uuid_get_bytes(void* uuid) {
     CfUuidBytes r{};
     if (uuid) std::memcpy(r.b, static_cast<CfUuidObj*>(uuid)->bytes, 16);
     return r;
@@ -2205,17 +2205,17 @@ CfUuidBytes ue4_cf_uuid_get_bytes(void* uuid) {
 struct NSRectD {
     double x, y, w, h;
 };
-bool ue4_ns_contains_rect(NSRectD a, NSRectD b) {
+bool compat_ns_contains_rect(NSRectD a, NSRectD b) {
     return b.w > 0 && b.h > 0 && a.x <= b.x && a.y <= b.y && a.x + a.w >= b.x + b.w && a.y + a.h >= b.y + b.h;
 }
-bool ue4_ns_equal_rects(NSRectD a, NSRectD b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
-NSRectD ue4_ns_intersection_rect(NSRectD a, NSRectD b) {
+bool compat_ns_equal_rects(NSRectD a, NSRectD b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
+NSRectD compat_ns_intersection_rect(NSRectD a, NSRectD b) {
     const double x0 = std::max(a.x, b.x), y0 = std::max(a.y, b.y);
     const double x1 = std::min(a.x + a.w, b.x + b.w), y1 = std::min(a.y + a.h, b.y + b.h);
     if (x1 <= x0 || y1 <= y0) return NSRectD{0, 0, 0, 0};
     return NSRectD{x0, y0, x1 - x0, y1 - y0};
 }
-NSRectD ue4_ns_union_rect(NSRectD a, NSRectD b) {
+NSRectD compat_ns_union_rect(NSRectD a, NSRectD b) {
     if (a.w <= 0 || a.h <= 0) return b;
     if (b.w <= 0 || b.h <= 0) return a;
     const double x0 = std::min(a.x, b.x), y0 = std::min(a.y, b.y);
@@ -2226,13 +2226,13 @@ std::string home_dir() {
     const char* h = getenv("HOME");
     return h ? h : "/data/local/tmp";
 }
-void* ue4_ns_home_directory() { return cf_make_string(home_dir()); }
-void* ue4_ns_user_name() { return cf_make_string("player"); }
-void* ue4_ns_string_from_selector(objc::SEL sel) { return sel ? cf_make_string(sel) : nullptr; }
+void* compat_ns_home_directory() { return cf_make_string(home_dir()); }
+void* compat_ns_user_name() { return cf_make_string("player"); }
+void* compat_ns_string_from_selector(objc::SEL sel) { return sel ? cf_make_string(sel) : nullptr; }
 void (*g_uncaught_handler)(void*) = nullptr;
-void ue4_ns_set_uncaught_exception_handler(void (*fn)(void*)) { g_uncaught_handler = fn; }
+void compat_ns_set_uncaught_exception_handler(void (*fn)(void*)) { g_uncaught_handler = fn; }
 // NSSearchPathForDirectoriesInDomains(directory, domainMask, expandTilde): the user domain under HOME.
-void* ue4_ns_search_path(uint64_t dir, uint64_t, bool) {
+void* compat_ns_search_path(uint64_t dir, uint64_t, bool) {
     const std::string home = home_dir();
     std::string path;
     switch (dir) {
@@ -2250,10 +2250,10 @@ void* ue4_ns_search_path(uint64_t dir, uint64_t, bool) {
     }
     return make_array({cf_make_string(path)});
 }
-void ue4_ns_accessibility_noop(void*, void*) {}
-void ue4_ns_accessibility_noop3(void*, void*, void*) {}
-void* ue4_ns_accessibility_role_description(void*, void*) { return cf_make_string(""); }
-long ue4_ns_run_informational_alert_panel(void* title, void* fmt, void*, void*, void*) {
+void compat_ns_accessibility_noop(void*, void*) {}
+void compat_ns_accessibility_noop3(void*, void*, void*) {}
+void* compat_ns_accessibility_role_description(void*, void*) { return cf_make_string(""); }
+long compat_ns_run_informational_alert_panel(void* title, void* fmt, void*, void*, void*) {
     MLR_LOGW(kTag, "NSRunInformationalAlertPanel('%s': '%s') from %s: logged, answers the default button",
              title ? cf_string_utf8(title).c_str() : "", fmt ? cf_string_utf8(fmt).c_str() : "",
              caller_text(__builtin_return_address(0)).c_str());
@@ -2263,12 +2263,12 @@ long ue4_ns_run_informational_alert_panel(void* title, void* fmt, void*, void*, 
 // =====================================================================================================================
 // CoreGraphics
 // =====================================================================================================================
-int ue4_cg_acquire_fade(float, uint32_t* token) {
+int compat_cg_acquire_fade(float, uint32_t* token) {
     if (token) *token = 1;
     return 0;
 }
-int ue4_cg_ok1(uint32_t) { return 0; }
-int ue4_cg_display_fade(uint32_t, float, float, float, float, float, float, int) { return 0; }
+int compat_cg_ok1(uint32_t) { return 0; }
+int compat_cg_display_fade(uint32_t, float, float, float, float, float, float, int) { return 0; }
 // CGColor: an object with its colour space name and components (red, green, blue, alpha for the RGB spaces), read
 // back by CGColorGetComponents / GetNumberOfComponents / GetAlpha. Retain and release are CFRetain / CFRelease's.
 struct CGColorObj {
@@ -2291,34 +2291,34 @@ void* make_cg_color(const char* space, const double* comps, long count) {
 bool is_cg_color(const void* c) {
     return c && g_cls_cgcolor && objc::object_class(c) == g_cls_cgcolor;
 }
-void* ue4_cg_color_create(void*, const double* comps) { return make_cg_color("kCGColorSpaceDeviceRGB", comps, 4); }
-void* ue4_cg_color_space_rgb() { return make_opaque(); }
+void* compat_cg_color_create(void*, const double* comps) { return make_cg_color("kCGColorSpaceDeviceRGB", comps, 4); }
+void* compat_cg_color_space_rgb() { return make_opaque(); }
 // Hiding the cursor nests on macOS: each CGDisplayHideCursor needs a CGDisplayShowCursor (the count: cursor_hide).
-bool ue4_cg_cursor_is_visible() { return cursor_mode() != kCursorLocked && !cursor_hidden(); }
-int ue4_cg_hide_cursor(uint32_t) {
+bool compat_cg_cursor_is_visible() { return cursor_mode() != kCursorLocked && !cursor_hidden(); }
+int compat_cg_hide_cursor(uint32_t) {
     cursor_hide();
     return 0;
 }
-int ue4_cg_show_cursor(uint32_t) {
+int compat_cg_show_cursor(uint32_t) {
     cursor_unhide();
     return 0;
 }
-void* ue4_cg_display_mode_retain(void* mode) {
+void* compat_cg_display_mode_retain(void* mode) {
     objc::retain_object(static_cast<objc::ObjcObject*>(mode));
     return mode;
 }
-int ue4_cg_register_reconfig(void*, void*) { return 0; }
+int compat_cg_register_reconfig(void*, void*) { return 0; }
 struct CGSizeD {
     double w, h;
 };
-CGSizeD ue4_cg_display_screen_size(uint32_t) { return CGSizeD{527.0, 296.0}; }  // a 24" panel, in millimetres
-int ue4_cg_display_set_mode(uint32_t display, void*, void*) {
+CGSizeD compat_cg_display_screen_size(uint32_t) { return CGSizeD{527.0, 296.0}; }  // a 24" panel, in millimetres
+int compat_cg_display_set_mode(uint32_t display, void*, void*) {
     MLR_LOGI(kTag, "CGDisplaySetDisplayMode(display %u): accepted, the Android screen keeps its mode", display);
     return 0;
 }
-void* ue4_cg_null1(void*) { return nullptr; }
-void* ue4_cg_null2(void*, uint32_t) { return nullptr; }
-void* ue4_cg_session_dict() { return make_empty_dict(); }
+void* compat_cg_null1(void*) { return nullptr; }
+void* compat_cg_null2(void*, uint32_t) { return nullptr; }
+void* compat_cg_session_dict() { return make_empty_dict(); }
 
 // =====================================================================================================================
 // CoreVideo: CVDisplayLink (UE4's frame pacer), CVMetalTextureCache / CVPixelBuffer (movies: av_media, av_objects)
@@ -2412,19 +2412,19 @@ void start_panel_watch() {
 void start_panel_watch() {}
 #endif
 
-int32_t ue4_cv_display_link_create(void** out) {
+int32_t compat_cv_display_link_create(void** out) {
     if (!out) return -6661;  // kCVReturnInvalidArgument
     *out = objc::make_object<DisplayLinkObj>(g_cls_display_link);
     return 0;
 }
-int32_t ue4_cv_display_link_set_callback(void* link, CVOutputCallback cb, void* ctx) {
+int32_t compat_cv_display_link_set_callback(void* link, CVOutputCallback cb, void* ctx) {
     if (!link) return -6661;
     auto* l = static_cast<DisplayLinkObj*>(link);
     l->context.store(ctx);
     l->callback.store(cb);
     return 0;
 }
-int32_t ue4_cv_display_link_start(void* link) {
+int32_t compat_cv_display_link_start(void* link) {
     if (!link) return -6661;
     auto* l = static_cast<DisplayLinkObj*>(link);
     if (l->running.exchange(true)) return 0;
@@ -2526,15 +2526,15 @@ int32_t ue4_cv_display_link_start(void* link) {
     }).detach();
     return 0;
 }
-int32_t ue4_cv_display_link_stop(void* link) {
+int32_t compat_cv_display_link_stop(void* link) {
     if (link) static_cast<DisplayLinkObj*>(link)->running.store(false);
     return 0;
 }
-double ue4_cv_display_link_period(void*) { return 1.0 / refresh_hz(); }
+double compat_cv_display_link_period(void*) { return 1.0 / refresh_hz(); }
 // CVDisplayLinkCreateWithCGDisplay: the one display (Unity's player, UnityPlayer.dylib +0x7ac800, then asks the
 // nominal period for the screen's refresh rate).
 int32_t cv_display_link_create_with_display(uint32_t display, void** out) {
-    const int32_t r = ue4_cv_display_link_create(out);
+    const int32_t r = compat_cv_display_link_create(out);
     if (r == 0 && out && *out) static_cast<DisplayLinkObj*>(*out)->display = display;
     return r;
 }
@@ -2548,29 +2548,29 @@ struct CVTime {
 CVTime cv_display_link_nominal_period(void*) {
     return CVTime{1000, static_cast<int32_t>(std::lround(refresh_hz() * 1000.0)), 0};
 }
-uint32_t ue4_cv_display_link_get_display(void* link) { return link ? static_cast<DisplayLinkObj*>(link)->display : 0; }
-int32_t ue4_cv_display_link_set_display(void* link, uint32_t d) {
+uint32_t compat_cv_display_link_get_display(void* link) { return link ? static_cast<DisplayLinkObj*>(link)->display : 0; }
+int32_t compat_cv_display_link_set_display(void* link, uint32_t d) {
     if (link) static_cast<DisplayLinkObj*>(link)->display = d;
     return 0;
 }
-void ue4_cv_release(void* obj) { objc::release_object(static_cast<objc::ObjcObject*>(obj)); }
+void compat_cv_release(void* obj) { objc::release_object(static_cast<objc::ObjcObject*>(obj)); }
 
 // =====================================================================================================================
 // IOKit: power management, registry (errors); HID is iokit_hid.cpp
 // =====================================================================================================================
 constexpr int32_t kIOReturnError = static_cast<int32_t>(0xE00002BC);
-void* ue4_io_null1(void*) { return nullptr; }
-void* ue4_io_null2(void*, void*) { return nullptr; }
-int32_t ue4_iohid_accel(void*, void*, double* out) {
+void* compat_io_null1(void*) { return nullptr; }
+void* compat_io_null2(void*, void*) { return nullptr; }
+int32_t compat_iohid_accel(void*, void*, double* out) {
     if (out) *out = 0.0;
     return kIOReturnError;
 }
-int32_t ue4_iohid_set_accel(void*, void*, double) { return kIOReturnError; }
-int32_t ue4_io_master_port(uint32_t, uint32_t* out) {
+int32_t compat_iohid_set_accel(void*, void*, double) { return kIOReturnError; }
+int32_t compat_io_master_port(uint32_t, uint32_t* out) {
     if (out) *out = 0x0c03;
     return 0;
 }
-int32_t ue4_iopm_assertion_create(void* type, uint32_t, void* name, uint32_t* id) {
+int32_t compat_iopm_assertion_create(void* type, uint32_t, void* name, uint32_t* id) {
     static std::atomic<uint32_t> s_next{1};
     if (id) *id = s_next.fetch_add(1);
     MLR_LOGI(kTag, "IOPMAssertionCreateWithName(%s, '%s'): accepted", type ? cf_string_utf8(type).c_str() : "",
@@ -2580,7 +2580,7 @@ int32_t ue4_iopm_assertion_create(void* type, uint32_t, void* name, uint32_t* id
 // IOPMAssertionCreateWithDescription(type, name, details, reason, bundle path, double timeout, timeout action, &id):
 // Rewired_OSX P/Invokes it (and IOPMAssertionRelease) to keep the screen saver off while a pad is used; missing, it was
 // an EntryPointNotFoundException inside Rewired's Update (issue 29). The timeout comes in d0, the rest in x0-x6.
-int32_t ue4_iopm_assertion_create_desc(void* type, void* name, void*, void*, void*, double, void*, uint32_t* id) {
+int32_t compat_iopm_assertion_create_desc(void* type, void* name, void*, void*, void*, double, void*, uint32_t* id) {
     static std::atomic<uint32_t> s_next{0x10000};
     if (id) *id = s_next.fetch_add(1);
     static std::atomic<uint32_t> s_logs{0};
@@ -2590,10 +2590,10 @@ int32_t ue4_iopm_assertion_create_desc(void* type, void* name, void*, void*, voi
     }
     return 0;
 }
-int32_t ue4_iopm_assertion_release(uint32_t) { return 0; }
-void* ue4_iops_copy_info() { return make_empty_dict(); }
-void* ue4_iops_copy_list(void*) { return make_array({}); }
-void* ue4_iops_get_description(void*, void*) { return nullptr; }
+int32_t compat_iopm_assertion_release(uint32_t) { return 0; }
+void* compat_iops_copy_info() { return make_empty_dict(); }
+void* compat_iops_copy_list(void*) { return make_array({}); }
+void* compat_iops_get_description(void*, void*) { return nullptr; }
 // --- A two-entry IORegistry: the GPU of an Apple-silicon Mac --------------------------------------------------------
 // FMacPlatformGPUManager (behind FMacPlatformMisc::GetGPUDescriptors) lists IOServiceMatching("AppleARMIODevice"),
 // keeps the entry whose "device_type" data starts with "sgx", walks its IOService children for the one whose
@@ -2677,14 +2677,14 @@ void* io_entry_properties(uint32_t entry) {
     if (entry == kHidPadService) return hid_service_properties();  // the virtual pad's IOHIDDevice (iokit_hid.cpp)
     return nullptr;
 }
-void* ue4_io_service_matching(const char* name) {
+void* compat_io_service_matching(const char* name) {
     return io_make_dict({{"IOProviderClass", cf_make_string(name ? name : "")}});
 }
 // IOBSDNameMatching(mainPort, options, bsdName): the matching dictionary { IOBSDName = name }, as IOKit's.
-void* ue4_io_bsd_name_matching(uint32_t, uint32_t, const char* name) {
+void* compat_io_bsd_name_matching(uint32_t, uint32_t, const char* name) {
     return io_make_dict({{"IOBSDName", cf_make_string(name ? name : "")}});
 }
-int32_t ue4_io_service_get_matching_services(uint32_t, void* matching, uint32_t* it) {
+int32_t compat_io_service_get_matching_services(uint32_t, void* matching, uint32_t* it) {
     auto value_of = [&](const char* key) -> std::string {
         const void* v = (matching && g_cf_dict_get_value) ? g_cf_dict_get_value(matching, cf_make_string(key)) : nullptr;
         return v ? cf_string_utf8(v) : std::string();
@@ -2713,29 +2713,29 @@ int32_t ue4_io_service_get_matching_services(uint32_t, void* matching, uint32_t*
     if (it) *it = io_make_iterator(std::move(items));
     return 0;
 }
-uint32_t ue4_io_iterator_next(uint32_t it) {
+uint32_t compat_io_iterator_next(uint32_t it) {
     std::lock_guard<std::mutex> lock(g_io_mtx);
     auto found = g_io_iterators.find(it);
     if (found == g_io_iterators.end() || found->second.pos >= found->second.items.size()) return 0;
     return found->second.items[found->second.pos++];
 }
-int32_t ue4_io_object_release(uint32_t obj) {
+int32_t compat_io_object_release(uint32_t obj) {
     std::lock_guard<std::mutex> lock(g_io_mtx);
     g_io_iterators.erase(obj);
     return 0;
 }
-int32_t ue4_io_registry_create_properties(uint32_t entry, void** props, void*, uint32_t) {
+int32_t compat_io_registry_create_properties(uint32_t entry, void** props, void*, uint32_t) {
     void* d = io_entry_properties(entry);
     if (props) *props = d;
     return d ? 0 : kIOReturnError;
 }
-int32_t ue4_io_registry_child_iterator(uint32_t entry, const char*, uint32_t* it) {
+int32_t compat_io_registry_child_iterator(uint32_t entry, const char*, uint32_t* it) {
     std::vector<uint32_t> items;
     if (entry == kIoGpuEntry) items.push_back(kIoAccelEntry);
     if (it) *it = io_make_iterator(std::move(items));
     return 0;
 }
-void* ue4_io_registry_search_property(uint32_t entry, const char*, void* key, void*, uint32_t) {
+void* compat_io_registry_search_property(uint32_t entry, const char*, void* key, void*, uint32_t) {
     void* d = io_entry_properties(entry);
     if (!d) return nullptr;
     if (!key) {
@@ -2753,7 +2753,7 @@ void* ue4_io_registry_search_property(uint32_t entry, const char*, void* key, vo
 }
 // IORegistryEntryCreateCFProperty(entry, key, allocator, options): the entry's own property (no parent search), a
 // Copy-rule result; NULL for a property the entry does not have, as IOKit.
-void* ue4_io_registry_create_property(uint32_t entry, void* key, void*, uint32_t) {
+void* compat_io_registry_create_property(uint32_t entry, void* key, void*, uint32_t) {
     void* d = io_entry_properties(entry);
     if (!d) return nullptr;
     if (!key) {
@@ -2765,7 +2765,7 @@ void* ue4_io_registry_create_property(uint32_t entry, void* key, void*, uint32_t
     objc::release_object(static_cast<objc::ObjcObject*>(d));
     return v;
 }
-int32_t ue4_io_registry_entry_id(uint32_t entry, uint64_t* id) {
+int32_t compat_io_registry_entry_id(uint32_t entry, uint64_t* id) {
     const bool known = entry == kIoGpuEntry || entry == kIoAccelEntry || entry == kIoEn0Entry || entry == kHidPadService;
     if (id) {
         *id = !known                    ? 0
@@ -2814,7 +2814,7 @@ int32_t io_registry_entry_get_path(uint32_t entry, const char* plane, char* path
     char name[128];
     if (!path || io_registry_entry_get_name(entry, name) != 0) return kIOReturnError;
     uint64_t id = 0;
-    ue4_io_registry_entry_id(entry, &id);
+    compat_io_registry_entry_id(entry, &id);
     std::snprintf(path, 512, "%s:/%s@%llx", plane && *plane ? plane : "IOService", name, static_cast<unsigned long long>(id));
     return 0;
 }
@@ -2824,7 +2824,7 @@ int32_t io_registry_entry_get_parent(uint32_t entry, const char*, uint32_t* pare
     if (entry == kHidPadService) UE4_ONCE("IORegistryEntryGetParentEntry", "the virtual pad has no parent entry (kIOReturnNoDevice)");
     return static_cast<int32_t>(0xE00002C0);
 }
-int32_t ue4_io_service_open(uint32_t, uint32_t, uint32_t, uint32_t* connect) {
+int32_t compat_io_service_open(uint32_t, uint32_t, uint32_t, uint32_t* connect) {
     if (connect) *connect = 0;
     UE4_ONCE("IOServiceOpen", "no IOKit services here (kIOReturnError)");
     return kIOReturnError;
@@ -2847,12 +2847,12 @@ void* tis_source() {
     });
     return g_tis_source;
 }
-void* ue4_tis_copy_current_layout() {
+void* compat_tis_copy_current_layout() {
     void* s = tis_source();
     objc::retain_object(static_cast<objc::ObjcObject*>(s));
     return s;
 }
-void* ue4_tis_get_property(void* source, void* key) {
+void* compat_tis_get_property(void* source, void* key) {
     if (!source) return nullptr;
     tis_source();
     const std::string k = key ? cf_string_utf8(key) : "";
@@ -2870,8 +2870,8 @@ void* ue4_tis_get_property(void* source, void* key) {
     else MLR_LOGW(kTag, "TISGetInputSourceProperty('%s'): not a property of this input source (NULL)", k.c_str());
     return v;
 }
-uint8_t ue4_lm_get_kbd_type() { return 40; }  // gestaltUSBAndyANSIKbd: an ANSI keyboard
-int32_t ue4_uc_key_translate(const void* layout, uint16_t code, uint16_t action, uint32_t mods, uint32_t kbd_type,
+uint8_t compat_lm_get_kbd_type() { return 40; }  // gestaltUSBAndyANSIKbd: an ANSI keyboard
+int32_t compat_uc_key_translate(const void* layout, uint16_t code, uint16_t action, uint32_t mods, uint32_t kbd_type,
                              uint32_t options, uint32_t* dead_key_state, unsigned long max_len,
                              unsigned long* actual_length, uint16_t* chars) {
     const int32_t r =
@@ -2896,7 +2896,7 @@ struct CMTimeD {
     int64_t epoch;
 };
 static_assert(sizeof(CMTimeD) == 24);
-CMTimeD ue4_cm_time_make_with_seconds(double seconds, int32_t timescale) {
+CMTimeD compat_cm_time_make_with_seconds(double seconds, int32_t timescale) {
     CMTimeD t{};
     if (timescale <= 0) timescale = 600;
     if (!std::isfinite(seconds)) {
@@ -2908,13 +2908,13 @@ CMTimeD ue4_cm_time_make_with_seconds(double seconds, int32_t timescale) {
     t.flags = 1;  // kCMTimeFlags_Valid
     return t;
 }
-double ue4_cm_time_get_seconds(CMTimeD t) {
+double compat_cm_time_get_seconds(CMTimeD t) {
     if (!(t.flags & 1)) return NAN;
     if (t.flags & 0x4) return INFINITY;
     if (t.flags & 0x8) return -INFINITY;
     return t.timescale ? static_cast<double>(t.value) / t.timescale : 0.0;
 }
-void* ue4_cm_null1(void*) { return nullptr; }
+void* compat_cm_null1(void*) { return nullptr; }
 constexpr int32_t kErrSecCSUnimplemented = -67072;
 
 // --- Code signatures: SecStaticCode / SecCode / SecRequirement (code_signature.hpp) --------------------------------
@@ -3070,56 +3070,56 @@ int32_t sec_requirement_create(void* text, uint32_t, void** out) {
     }
     return kErrSecCSUnimplemented;
 }
-void* ue4_sec_null1(void*) { return nullptr; }
-void* ue4_sec_null2(void*, void** error) {
+void* compat_sec_null1(void*) { return nullptr; }
+void* compat_sec_null2(void*, void** error) {
     if (error) *error = nullptr;
     return nullptr;
 }
-void* ue4_sec_policy_basic() { return make_opaque(); }
-int32_t ue4_sec_trust_create(void*, void*, void** out) {
+void* compat_sec_policy_basic() { return make_opaque(); }
+int32_t compat_sec_trust_create(void*, void*, void** out) {
     if (out) *out = nullptr;
     return -25300;  // errSecItemNotFound
 }
-bool ue4_sec_trust_evaluate(void*, void** error) {
+bool compat_sec_trust_evaluate(void*, void** error) {
     if (error) *error = nullptr;
     return false;
 }
 
 constexpr int32_t kAudioUnspecifiedError = 0x77686174;  // 'what'
-int32_t ue4_au_ok1(void*) { return 0; }
-int32_t ue4_au_ok2(void*, int32_t) { return 0; }
-int32_t ue4_au_ok3(void*, int32_t, uint32_t) { return 0; }
-int32_t ue4_au_graph_update(void*, int32_t* out) {
+int32_t compat_au_ok1(void*) { return 0; }
+int32_t compat_au_ok2(void*, int32_t) { return 0; }
+int32_t compat_au_ok3(void*, int32_t, uint32_t) { return 0; }
+int32_t compat_au_graph_update(void*, int32_t* out) {
     if (out) *out = 0;
     return 0;
 }
-void* ue4_audio_component_register(const void*, void*, uint32_t, void*) { return nullptr; }
-int32_t ue4_audio_converter_new(const void*, const void*, void** out) {
+void* compat_audio_component_register(const void*, void*, uint32_t, void*) { return nullptr; }
+int32_t compat_audio_converter_new(const void*, const void*, void** out) {
     if (out) *out = nullptr;
     UE4_ONCE("AudioConverterNew", "not supported ('fmt?')");
     return 0x666d743f;  // 'fmt?'
 }
-int32_t ue4_audio_converter_fill(void*, void*, void*, uint32_t*, void*, void*) { return 0x666d743f; }
-int32_t ue4_audio_unit_render(void*, uint32_t*, const void*, uint32_t, uint32_t, void*) { return -10867; }
-int32_t ue4_audio_device_create_ioproc(uint32_t, void*, void*, void** out) {
+int32_t compat_audio_converter_fill(void*, void*, void*, uint32_t*, void*, void*) { return 0x666d743f; }
+int32_t compat_audio_unit_render(void*, uint32_t*, const void*, uint32_t, uint32_t, void*) { return -10867; }
+int32_t compat_audio_device_create_ioproc(uint32_t, void*, void*, void** out) {
     if (out) *out = nullptr;
     UE4_ONCE("AudioDeviceCreateIOProcID", "not supported (audio goes through the AudioUnit path)");
     return kAudioUnspecifiedError;
 }
-int32_t ue4_audio_device_ok2(uint32_t, void*) { return 0; }
-bool ue4_audio_object_has_property(uint32_t, const void*) { return false; }
-int32_t ue4_audio_object_listener(uint32_t, const void*, void*, void*) { return 0; }
+int32_t compat_audio_device_ok2(uint32_t, void*) { return 0; }
+bool compat_audio_object_has_property(uint32_t, const void*) { return false; }
+int32_t compat_audio_object_listener(uint32_t, const void*, void*, void*) { return 0; }
 
 // =====================================================================================================================
 // Steam API (libsteam_api.dylib is never mapped): no Steam client, the game runs offline
 // =====================================================================================================================
 bool g_steam_drm_free = false;
 
-bool ue4_steam_restart_app(uint32_t appid) {
+bool compat_steam_restart_app(uint32_t appid) {
     MLR_LOGI(kTag, "SteamAPI_RestartAppIfNecessary(%u) -> false (no Steam client here)", appid);
     return false;
 }
-bool ue4_steam_init() {
+bool compat_steam_init() {
     if (g_steam_drm_free) {
         MLR_LOGI(kTag, "SteamAPI_Init -> true (Steam DRM-free: the game believes Steam is here)");
         return true;
@@ -3131,7 +3131,7 @@ bool ue4_steam_init() {
 // ESteamAPIInitResult SteamInternal_SteamAPI_Init(const char* interface_versions, SteamErrMsg* out_err /* char[1024] */).
 // The same answer as SteamAPI_Init above: k_ESteamAPIInitResult_NoSteamClient (2) with its message -- a failure, nothing
 // is faked; without the export the game got EntryPointNotFoundException and its start stopped there.
-int32_t ue4_steam_internal_init(const char*, char* out_err) {
+int32_t compat_steam_internal_init(const char*, char* out_err) {
     if (g_steam_drm_free) {
         MLR_LOGI(kTag, "SteamInternal_SteamAPI_Init -> OK (Steam DRM-free: the game believes Steam is here)");
         if (out_err) out_err[0] = '\0';
@@ -3145,7 +3145,7 @@ int32_t ue4_steam_internal_init(const char*, char* out_err) {
 // answers them. Saleblazers (Unity IL2CPP, 0.2.22): BaseGameInstance.SetupOnlineSubsystems calls
 // SteamAPI_IsSteamRunning first; without the export it got EntryPointNotFoundException (earlier SteamAPI_GetHSteamPipe)
 // and NullReferenceExceptions after it.
-bool ue4_steam_is_running() {
+bool compat_steam_is_running() {
     static std::atomic<bool> s_logged{false};
     if (g_steam_drm_free) {
         if (!s_logged.exchange(true)) MLR_LOGI(kTag, "SteamAPI_IsSteamRunning -> true (Steam DRM-free)");
@@ -3155,7 +3155,7 @@ bool ue4_steam_is_running() {
     return false;
 }
 // ESteamAPIInitResult SteamAPI_InitFlat(SteamErrMsg* out_err): the same failure as SteamInternal_SteamAPI_Init.
-int32_t ue4_steam_init_flat(char* out_err) {
+int32_t compat_steam_init_flat(char* out_err) {
     if (g_steam_drm_free) {
         MLR_LOGI(kTag, "SteamAPI_InitFlat -> OK (Steam DRM-free: the game believes Steam is here)");
         if (out_err) out_err[0] = '\0';
@@ -3165,59 +3165,59 @@ int32_t ue4_steam_init_flat(char* out_err) {
     if (out_err) std::snprintf(out_err, 1024, "%s", "Steam client is not running");
     return 2;
 }
-bool ue4_steam_false() { return false; }
-void ue4_steam_void_pipe(int32_t) {}
+bool compat_steam_false() { return false; }
+void compat_steam_void_pipe(int32_t) {}
 // SteamAPI_ManualDispatch_GetNextCallback(HSteamPipe, CallbackMsg_t*): no pipe, so never a callback.
-bool ue4_steam_no_callback(int32_t, void*) { return false; }
+bool compat_steam_no_callback(int32_t, void*) { return false; }
 // SteamAPI_ManualDispatch_GetAPICallResult(pipe, call, out, size, expected, failed*): no call ever completes.
-bool ue4_steam_no_call_result(int32_t, uint64_t, void*, int32_t, int32_t, bool* failed) {
+bool compat_steam_no_call_result(int32_t, uint64_t, void*, int32_t, int32_t, bool* failed) {
     if (failed) *failed = true;
     return false;
 }
-void ue4_steam_void_ptr_u64(void*, uint64_t) {}
-void* ue4_steam_null0() { return nullptr; }
-uint64_t ue4_steam_zero64() { return 0; }
-void ue4_steam_void() {}
-void ue4_steam_void2(void*, int) {}
-void ue4_steam_void1(void*) {}
-int32_t ue4_steam_zero() { return 0; }
-bool ue4_steam_false4(uint32_t, uint16_t, uint16_t, int) { return false; }
-void* ue4_steam_null2(int32_t, const char*) { return nullptr; }
-void* ue4_steam_null1(const char*) { return nullptr; }
+void compat_steam_void_ptr_u64(void*, uint64_t) {}
+void* compat_steam_null0() { return nullptr; }
+uint64_t compat_steam_zero64() { return 0; }
+void compat_steam_void() {}
+void compat_steam_void2(void*, int) {}
+void compat_steam_void1(void*) {}
+int32_t compat_steam_zero() { return 0; }
+bool compat_steam_false4(uint32_t, uint16_t, uint16_t, int) { return false; }
+void* compat_steam_null2(int32_t, const char*) { return nullptr; }
+void* compat_steam_null1(const char*) { return nullptr; }
 // DRM-free: Steamworks.NET checks GetHSteamPipe/SteamClient after SteamAPI_Init and considers
 // init failed when they return 0/null.  Return non-zero handles and a non-null sentinel so the
 // managed wrapper sets s_bInitialized = true and the game proceeds past the Steam check screen.
 static uint8_t g_steam_drm_sentinel[64] = {};
-int32_t ue4_steam_drm_handle() { return g_steam_drm_free ? 1 : 0; }
-void* ue4_steam_drm_iface() { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
-void* ue4_steam_drm_iface1(const char*) { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
-void* ue4_steam_drm_iface2(int32_t, const char*) { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
+int32_t compat_steam_drm_handle() { return g_steam_drm_free ? 1 : 0; }
+void* compat_steam_drm_iface() { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
+void* compat_steam_drm_iface1(const char*) { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
+void* compat_steam_drm_iface2(int32_t, const char*) { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
 // Steamworks.NET's CSteamAPIContext.Init() asks the ISteamClient for every interface through the flat accessor
 // SteamAPI_ISteamClient_GetISteam<Iface>(ISteamClient*, HSteamUser, HSteamPipe, version) (a few take only the pipe --
 // the unread integer is harmless on arm64). Hand each the sentinel so Init() stores non-null interface pointers and
 // returns true; without them the managed P/Invoke threw EntryPointNotFoundException and SteamManager.Awake() failed.
-void* ue4_steam_drm_client_iface(void*, int32_t, int32_t, const char*) {
+void* compat_steam_drm_client_iface(void*, int32_t, int32_t, const char*) {
     return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr;
 }
 // GetAuthSessionTicket(self, pTicket, cbMaxTicket, pcbTicket, ...): offline, no ticket -> zero the out length and
 // return k_HAuthTicketInvalid (0), so the caller gets an empty, invalid ticket instead of reading uninitialized memory.
-uint32_t ue4_steam_drm_auth_ticket(void*, void*, int32_t, uint32_t* pcb) {
+uint32_t compat_steam_drm_auth_ticket(void*, void*, int32_t, uint32_t* pcb) {
     if (pcb) *pcb = 0;
     return 0;
 }
 // Flat-API stubs for the functions Steamworks.NET P/Invokes after a successful init.
-bool ue4_steam_drm_true_v(void*) { return g_steam_drm_free; }
-uint64_t ue4_steam_drm_steamid(void*) { return g_steam_drm_free ? 76561198000000001ULL : 0; }
-const char* ue4_steam_drm_name(void*) { return "Player"; }
-const char* ue4_steam_drm_lang(void*) { return "english"; }
-bool ue4_steam_drm_false_v(void*) { return false; }
-void ue4_steam_drm_void_v(void*) {}
-bool ue4_steam_drm_set_rich(void*, const char*, const char*) { return g_steam_drm_free; }
-int ue4_steam_drm_zero_v(void*) { return 0; }
-int ue4_steam_drm_zero_vi(void*, int) { return 0; }
+bool compat_steam_drm_true_v(void*) { return g_steam_drm_free; }
+uint64_t compat_steam_drm_steamid(void*) { return g_steam_drm_free ? 76561198000000001ULL : 0; }
+const char* compat_steam_drm_name(void*) { return "Player"; }
+const char* compat_steam_drm_lang(void*) { return "english"; }
+bool compat_steam_drm_false_v(void*) { return false; }
+void compat_steam_drm_void_v(void*) {}
+bool compat_steam_drm_set_rich(void*, const char*, const char*) { return g_steam_drm_free; }
+int compat_steam_drm_zero_v(void*) { return 0; }
+int compat_steam_drm_zero_vi(void*, int) { return 0; }
 // SteamInternal_ContextInit: { void (*init)(void* ctx); uintptr_t counter; ctx }: the init runs once (it asks for the
 // interfaces, which are all NULL here) and the context address is returned.
-void* ue4_steam_context_init(void* data) {
+void* compat_steam_context_init(void* data) {
     if (!data) return nullptr;
     auto* words = static_cast<uintptr_t*>(data);
     if (words[1] != 1) {
@@ -3269,7 +3269,7 @@ std::string read_tchar_global(const char* symbol, uint64_t vmaddr_1_5_0, size_t 
     }
     return out;
 }
-void ue4_nslog_observer(const std::string& text) {
+void compat_nslog_observer(const std::string& text) {
     static std::atomic<bool> s_reported{false};
     if (text.find("fatal error") == std::string::npos || s_reported.exchange(true)) return;
     const std::string hist = read_tchar_global("_GErrorHist", 0x10638b5e0ULL, 16384);
@@ -3357,23 +3357,23 @@ void* rl_source_create_host(void* info, void (*perform)(void*)) {
     uintptr_t ctx[10] = {};
     ctx[1] = reinterpret_cast<uintptr_t>(info);
     ctx[9] = reinterpret_cast<uintptr_t>(perform);
-    return ue4_cf_runloop_source_create(nullptr, 0, ctx);
+    return compat_cf_runloop_source_create(nullptr, 0, ctx);
 }
 void rl_source_schedule_host(void* run_loop, void* source, void* mode, bool add) {
     if (add) {
-        ue4_cf_runloop_add_source(run_loop, source, mode);
+        compat_cf_runloop_add_source(run_loop, source, mode);
     } else {
-        ue4_cf_runloop_remove_source(run_loop, source, mode);
+        compat_cf_runloop_remove_source(run_loop, source, mode);
     }
 }
-void rl_source_signal_host(void* source) { ue4_cf_runloop_source_signal(source); }
+void rl_source_signal_host(void* source) { compat_cf_runloop_source_signal(source); }
 
 // =====================================================================================================================
 void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) {
     g_dyld = &dyld;
     g_resolver = &resolver;
     g_main_pthread = pthread_self();
-    set_nslog_observer(&ue4_nslog_observer);
+    set_nslog_observer(&compat_nslog_observer);
     g_cf_array_create = reinterpret_cast<decltype(g_cf_array_create)>(
         resolver.resolve("CoreFoundation", "_CFArrayCreate", true));
     g_cf_dict_create = reinterpret_cast<decltype(g_cf_dict_create)>(
@@ -4226,7 +4226,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         (void)flags;
         return (remove_fn && path) ? remove_fn(path) : -1;
     });
-    reg(sys, "_malloc_zone_from_ptr", +[](const void* p) -> void* { return p ? ue4_malloc_default_zone() : nullptr; });
+    reg(sys, "_malloc_zone_from_ptr", +[](const void* p) -> void* { return p ? compat_malloc_default_zone() : nullptr; });
     // host_info(HOST_BASIC_INFO = 1): processors and memory; other flavors are refused and named in the log.
     reg(sys, "_host_info", +[](uint32_t, int flavor, int32_t* info, uint32_t* count) -> int {
         if (flavor != 1 || !info || !count || *count < 12) {
@@ -4272,48 +4272,48 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_frexpf", static_cast<float (*)(float, int*)>(&::frexpf));
     reg(sys, "_sinhf", static_cast<float (*)(float)>(&::sinhf));
     reg(sys, "_srand", &::srand);
-    reg(sys, "_getppid", &ue4_getppid);
-    reg(sys, "_pause", &ue4_pause);
-    reg(sys, "__Exit", &ue4_exit_now);
-    reg(sys, "_flock", &ue4_flock);
-    reg(sys, "_mkstemp", &ue4_mkstemp);
-    reg(sys, "_getrusage", &ue4_getrusage);
-    reg(sys, "_getprogname", &ue4_getprogname);
-    reg(sys, "_kill", &ue4_kill);
-    reg(sys, "_raise", &ue4_raise);
-    reg(sys, "_pthread_kill", &ue4_pthread_kill);
-    reg(sys, "_getrlimit", &ue4_getrlimit);
-    reg(sys, "_setrlimit", &ue4_setrlimit);
-    reg(sys, "_setpriority", &ue4_setpriority);
-    reg(sys, "_statfs", &ue4_statfs);
-    reg(sys, "_ioctl", &ue4_darwin_ioctl);
-    reg(sys, "_tcgetattr", &ue4_tc_enotty);
+    reg(sys, "_getppid", &compat_getppid);
+    reg(sys, "_pause", &compat_pause);
+    reg(sys, "__Exit", &compat_exit_now);
+    reg(sys, "_flock", &compat_flock);
+    reg(sys, "_mkstemp", &compat_mkstemp);
+    reg(sys, "_getrusage", &compat_getrusage);
+    reg(sys, "_getprogname", &compat_getprogname);
+    reg(sys, "_kill", &compat_kill);
+    reg(sys, "_raise", &compat_raise);
+    reg(sys, "_pthread_kill", &compat_pthread_kill);
+    reg(sys, "_getrlimit", &compat_getrlimit);
+    reg(sys, "_setrlimit", &compat_setrlimit);
+    reg(sys, "_setpriority", &compat_setpriority);
+    reg(sys, "_statfs", &compat_statfs);
+    reg(sys, "_ioctl", &compat_darwin_ioctl);
+    reg(sys, "_tcgetattr", &compat_tc_enotty);
     reg(sys, "_tcsetattr", +[](int, int, void*) -> int {
         set_errno_darwin(darwin::kDarwinENOTTY);
         return -1;
     });
-    reg(sys, "_waitid", &ue4_waitid);
-    reg(sys, "_posix_spawn", &ue4_posix_spawn);
-    reg(sys, "_posix_spawn_file_actions_init", &ue4_spawn_obj_init);
-    reg(sys, "_posix_spawn_file_actions_destroy", &ue4_spawn_ok);
-    reg(sys, "_posix_spawn_file_actions_adddup2", &ue4_spawn_ok);
-    reg(sys, "_posix_spawn_file_actions_addchdir_np", &ue4_spawn_ok);
-    reg(sys, "_posix_spawnattr_init", &ue4_spawn_obj_init);
-    reg(sys, "_posix_spawnattr_destroy", &ue4_spawn_ok);
-    reg(sys, "_posix_spawnattr_setflags", &ue4_spawn_ok);
-    reg(sys, "_setsockopt", &ue4_setsockopt);
-    reg(sys, "_getsockopt", &ue4_getsockopt);
-    reg(sys, "_getsockname", &ue4_getsockname);
-    reg(sys, "_getpeername", &ue4_getpeername);
-    reg(sys, "_getnameinfo", &ue4_getnameinfo);
-    reg(sys, "_recvmsg", &ue4_recvmsg);
-    reg(sys, "_sigaltstack", &ue4_sigaltstack);
-    reg(sys, "_pthread_atfork", &ue4_pthread_atfork);
-    reg(sys, "_pthread_from_mach_thread_np", &ue4_pthread_from_mach_thread_np);
-    reg(sys, "_pthread_getschedparam", &ue4_pthread_getschedparam);
-    reg(sys, "_backtrace", &ue4_backtrace);
-    reg(sys, "_uuid_generate", &ue4_uuid_generate);
-    reg(sys, "_CC_SHA256", &ue4_cc_sha256);
+    reg(sys, "_waitid", &compat_waitid);
+    reg(sys, "_posix_spawn", &compat_posix_spawn);
+    reg(sys, "_posix_spawn_file_actions_init", &compat_spawn_obj_init);
+    reg(sys, "_posix_spawn_file_actions_destroy", &compat_spawn_ok);
+    reg(sys, "_posix_spawn_file_actions_adddup2", &compat_spawn_ok);
+    reg(sys, "_posix_spawn_file_actions_addchdir_np", &compat_spawn_ok);
+    reg(sys, "_posix_spawnattr_init", &compat_spawn_obj_init);
+    reg(sys, "_posix_spawnattr_destroy", &compat_spawn_ok);
+    reg(sys, "_posix_spawnattr_setflags", &compat_spawn_ok);
+    reg(sys, "_setsockopt", &compat_setsockopt);
+    reg(sys, "_getsockopt", &compat_getsockopt);
+    reg(sys, "_getsockname", &compat_getsockname);
+    reg(sys, "_getpeername", &compat_getpeername);
+    reg(sys, "_getnameinfo", &compat_getnameinfo);
+    reg(sys, "_recvmsg", &compat_recvmsg);
+    reg(sys, "_sigaltstack", &compat_sigaltstack);
+    reg(sys, "_pthread_atfork", &compat_pthread_atfork);
+    reg(sys, "_pthread_from_mach_thread_np", &compat_pthread_from_mach_thread_np);
+    reg(sys, "_pthread_getschedparam", &compat_pthread_getschedparam);
+    reg(sys, "_backtrace", &compat_backtrace);
+    reg(sys, "_uuid_generate", &compat_uuid_generate);
+    reg(sys, "_CC_SHA256", &compat_cc_sha256);
     {
         namespace cc = darwin::cc;
         reg(sys, "_CC_MD4", &cc::md4);
@@ -4344,35 +4344,35 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         reg(sys, "_CC_SHA512_Update", &cc::sha512_update);
         reg(sys, "_CC_SHA512_Final", &cc::sha512_final);
     }
-    reg(sys, "_OSAtomicEnqueue", &ue4_osatomic_enqueue);
-    reg(sys, "_OSAtomicDequeue", &ue4_osatomic_dequeue);
-    reg(sys, "_OSSpinLockLock", &ue4_osspinlock_lock);
-    reg(sys, "_OSSpinLockUnlock", &ue4_osspinlock_unlock);
-    reg(sys, "_OSMemoryBarrier", &ue4_os_memory_barrier);
+    reg(sys, "_OSAtomicEnqueue", &compat_osatomic_enqueue);
+    reg(sys, "_OSAtomicDequeue", &compat_osatomic_dequeue);
+    reg(sys, "_OSSpinLockLock", &compat_osspinlock_lock);
+    reg(sys, "_OSSpinLockUnlock", &compat_osspinlock_unlock);
+    reg(sys, "_OSMemoryBarrier", &compat_os_memory_barrier);
     for (const char* n : {"_OSAtomicCompareAndSwap32", "_OSAtomicCompareAndSwap32Barrier", "_OSAtomicCompareAndSwapInt",
-                          "_OSAtomicCompareAndSwapIntBarrier"}) reg(sys, n, &ue4_osatomic_cas32);
+                          "_OSAtomicCompareAndSwapIntBarrier"}) reg(sys, n, &compat_osatomic_cas32);
     for (const char* n : {"_OSAtomicCompareAndSwap64", "_OSAtomicCompareAndSwap64Barrier", "_OSAtomicCompareAndSwapLong",
                           "_OSAtomicCompareAndSwapLongBarrier", "_OSAtomicCompareAndSwapPtr", "_OSAtomicCompareAndSwapPtrBarrier"}) {
-        reg(sys, n, &ue4_osatomic_cas64);  // long and pointers are 64 bits on arm64
+        reg(sys, n, &compat_osatomic_cas64);  // long and pointers are 64 bits on arm64
     }
-    for (const char* n : {"_OSAtomicAdd32", "_OSAtomicAdd32Barrier"}) reg(sys, n, &ue4_osatomic_add32);
-    for (const char* n : {"_OSAtomicAdd64", "_OSAtomicAdd64Barrier"}) reg(sys, n, &ue4_osatomic_add64);
-    for (const char* n : {"_OSAtomicIncrement32", "_OSAtomicIncrement32Barrier"}) reg(sys, n, &ue4_osatomic_inc32);
-    for (const char* n : {"_OSAtomicDecrement32", "_OSAtomicDecrement32Barrier"}) reg(sys, n, &ue4_osatomic_dec32);
-    for (const char* n : {"_OSAtomicIncrement64", "_OSAtomicIncrement64Barrier"}) reg(sys, n, &ue4_osatomic_inc64);
-    for (const char* n : {"_OSAtomicDecrement64", "_OSAtomicDecrement64Barrier"}) reg(sys, n, &ue4_osatomic_dec64);
-    for (const char* n : {"_OSAtomicOr32", "_OSAtomicOr32Barrier"}) reg(sys, n, &ue4_osatomic_or32);
-    for (const char* n : {"_OSAtomicAnd32", "_OSAtomicAnd32Barrier"}) reg(sys, n, &ue4_osatomic_and32);
-    for (const char* n : {"_OSAtomicXor32", "_OSAtomicXor32Barrier"}) reg(sys, n, &ue4_osatomic_xor32);
-    for (const char* n : {"_OSAtomicOr32Orig", "_OSAtomicOr32OrigBarrier"}) reg(sys, n, &ue4_osatomic_or32_orig);
-    for (const char* n : {"_OSAtomicAnd32Orig", "_OSAtomicAnd32OrigBarrier"}) reg(sys, n, &ue4_osatomic_and32_orig);
-    for (const char* n : {"_OSAtomicXor32Orig", "_OSAtomicXor32OrigBarrier"}) reg(sys, n, &ue4_osatomic_xor32_orig);
+    for (const char* n : {"_OSAtomicAdd32", "_OSAtomicAdd32Barrier"}) reg(sys, n, &compat_osatomic_add32);
+    for (const char* n : {"_OSAtomicAdd64", "_OSAtomicAdd64Barrier"}) reg(sys, n, &compat_osatomic_add64);
+    for (const char* n : {"_OSAtomicIncrement32", "_OSAtomicIncrement32Barrier"}) reg(sys, n, &compat_osatomic_inc32);
+    for (const char* n : {"_OSAtomicDecrement32", "_OSAtomicDecrement32Barrier"}) reg(sys, n, &compat_osatomic_dec32);
+    for (const char* n : {"_OSAtomicIncrement64", "_OSAtomicIncrement64Barrier"}) reg(sys, n, &compat_osatomic_inc64);
+    for (const char* n : {"_OSAtomicDecrement64", "_OSAtomicDecrement64Barrier"}) reg(sys, n, &compat_osatomic_dec64);
+    for (const char* n : {"_OSAtomicOr32", "_OSAtomicOr32Barrier"}) reg(sys, n, &compat_osatomic_or32);
+    for (const char* n : {"_OSAtomicAnd32", "_OSAtomicAnd32Barrier"}) reg(sys, n, &compat_osatomic_and32);
+    for (const char* n : {"_OSAtomicXor32", "_OSAtomicXor32Barrier"}) reg(sys, n, &compat_osatomic_xor32);
+    for (const char* n : {"_OSAtomicOr32Orig", "_OSAtomicOr32OrigBarrier"}) reg(sys, n, &compat_osatomic_or32_orig);
+    for (const char* n : {"_OSAtomicAnd32Orig", "_OSAtomicAnd32OrigBarrier"}) reg(sys, n, &compat_osatomic_and32_orig);
+    for (const char* n : {"_OSAtomicXor32Orig", "_OSAtomicXor32OrigBarrier"}) reg(sys, n, &compat_osatomic_xor32_orig);
     reg(sys, "__Block_copy", &darwin_Block_copy);
     reg(sys, "__Block_release", &darwin_Block_release);
-    reg(sys, "_dispatch_retain", &ue4_dispatch_retain);
-    reg(sys, "_dispatch_time", &ue4_dispatch_time);
-    reg(sys, "_os_unfair_lock_lock", &ue4_os_unfair_lock_lock);
-    reg(sys, "__os_log_internal", &ue4_os_log_internal);
+    reg(sys, "_dispatch_retain", &compat_dispatch_retain);
+    reg(sys, "_dispatch_time", &compat_dispatch_time);
+    reg(sys, "_os_unfair_lock_lock", &compat_os_unfair_lock_lock);
+    reg(sys, "__os_log_internal", &compat_os_log_internal);
     reg(sys, "__os_log_default", &g_os_log_default);
     reg(sys, "_os_log_create", +[](const char* subsystem, const char* category) -> void* {
         return new OsLogObj{subsystem ? subsystem : "", category ? category : ""};  // os_log objects live for the run
@@ -4388,17 +4388,17 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             os_log_emit(log, type, fmt, buf, size);
         });
     }
-    reg(sys, "___darwin_check_fd_set_overflow", &ue4_check_fd_set_overflow);
-    reg(sys, "_voucher_mach_msg_set", &ue4_voucher_mach_msg_set);
-    reg(sys, "_notify_register_dispatch", &ue4_notify_register_dispatch);
-    reg(sys, "_notify_cancel", &ue4_notify_cancel);
-    reg(sys, "_proc_pidpath", &ue4_proc_pidpath);
+    reg(sys, "___darwin_check_fd_set_overflow", &compat_check_fd_set_overflow);
+    reg(sys, "_voucher_mach_msg_set", &compat_voucher_mach_msg_set);
+    reg(sys, "_notify_register_dispatch", &compat_notify_register_dispatch);
+    reg(sys, "_notify_cancel", &compat_notify_cancel);
+    reg(sys, "_proc_pidpath", &compat_proc_pidpath);
     // dyld
-    reg(sys, "__dyld_image_count", &ue4_dyld_image_count);
-    reg(sys, "__dyld_get_image_header", &ue4_dyld_get_image_header);
-    reg(sys, "__dyld_get_image_name", &ue4_dyld_get_image_name);
-    reg(sys, "__dyld_register_func_for_add_image", &ue4_dyld_register_add_image);
-    reg(sys, "__dyld_register_func_for_remove_image", &ue4_dyld_register_remove_image);
+    reg(sys, "__dyld_image_count", &compat_dyld_image_count);
+    reg(sys, "__dyld_get_image_header", &compat_dyld_get_image_header);
+    reg(sys, "__dyld_get_image_name", &compat_dyld_get_image_name);
+    reg(sys, "__dyld_register_func_for_add_image", &compat_dyld_register_add_image);
+    reg(sys, "__dyld_register_func_for_remove_image", &compat_dyld_register_remove_image);
     // IL2CPP (GameAssembly.dylib +0x18d1f8 .. +0x18d2b4, il2cpp::os::Image): the slide of its own image and its
     // __TEXT,__text section, read from the mapped header (addr + slide = where the code is).
     reg(sys, "__dyld_get_image_vmaddr_slide", +[](uint32_t idx) -> intptr_t {
@@ -4433,10 +4433,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return nullptr;
     });
     // Mach
-    reg(sys, "_mach_host_self", &ue4_mach_host_self);
-    reg(sys, "_mach_thread_self", &ue4_mach_thread_self);
-    reg(sys, "_mach_port_allocate", &ue4_mach_port_allocate);
-    reg(sys, "_mach_port_deallocate", &ue4_mach_port_ok2);
+    reg(sys, "_mach_host_self", &compat_mach_host_self);
+    reg(sys, "_mach_thread_self", &compat_mach_thread_self);
+    reg(sys, "_mach_port_allocate", &compat_mach_port_allocate);
+    reg(sys, "_mach_port_deallocate", &compat_mach_port_ok2);
     // mach_port_type(task, name, &type): libsteam_api asks it of its ipctool ports (Civilization VI 1.4.6, unresolved
     // until 0.2.89: the type was left unset). Every name here is a port this process holds both rights to.
     reg(sys, "_mach_port_type", +[](uint32_t, uint32_t name, uint32_t* type) -> int {
@@ -4444,41 +4444,41 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (type) *type = 0x30000u;              // MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE
         return 0;
     });
-    reg(sys, "_mach_port_insert_right", &ue4_mach_port_ok4);
-    reg(sys, "_mach_port_mod_refs", &ue4_mach_port_ok4);
-    reg(sys, "_mach_port_move_member", &ue4_mach_port_ok3);
-    reg(sys, "_mach_port_request_notification", &ue4_mach_port_request_notification);
-    reg(sys, "_mig_get_reply_port", &ue4_mig_get_reply_port);
-    reg(sys, "_mig_put_reply_port", &ue4_mig_port_noop);
-    reg(sys, "_mig_dealloc_reply_port", &ue4_mig_port_noop);
-    reg(sys, "_mach_msg", &ue4_mach_msg);
-    reg(sys, "_mach_msg_destroy", &ue4_mach_msg_destroy);
-    reg(sys, "_task_get_exception_ports", &ue4_get_exception_ports);
-    reg(sys, "_thread_get_exception_ports", &ue4_get_exception_ports);
-    reg(sys, "_task_swap_exception_ports", &ue4_swap_exception_ports);
-    reg(sys, "_thread_swap_exception_ports", &ue4_swap_exception_ports);
-    reg(sys, "_exception_raise", &ue4_kern_failure);
-    reg(sys, "_exception_raise_state", &ue4_kern_failure);
-    reg(sys, "_exception_raise_state_identity", &ue4_kern_failure);
-    reg(sys, "_thread_get_state", &ue4_kern_failure);
-    reg(sys, "_thread_suspend", &ue4_kern_failure);
-    reg(sys, "_thread_resume", &ue4_kern_failure);
-    reg(sys, "_task_threads", &ue4_task_threads);
-    reg(sys, "_task_info", &ue4_task_info);
-    reg(sys, "_host_statistics", &ue4_host_statistics);
-    reg(sys, "_mach_vm_allocate", &ue4_mach_vm_allocate);
-    reg(sys, "_mach_vm_deallocate", &ue4_mach_vm_deallocate);
-    reg(sys, "_vm_allocate", &ue4_vm_allocate);
-    reg(sys, "_vm_deallocate", &ue4_mach_vm_deallocate);
-    reg(sys, "_mach_vm_map", &ue4_mach_vm_map);
-    reg(sys, "_mach_make_memory_entry_64", &ue4_mach_make_memory_entry_64);
-    reg(sys, "_mach_vm_read_overwrite", &ue4_mach_vm_read_overwrite);
+    reg(sys, "_mach_port_insert_right", &compat_mach_port_ok4);
+    reg(sys, "_mach_port_mod_refs", &compat_mach_port_ok4);
+    reg(sys, "_mach_port_move_member", &compat_mach_port_ok3);
+    reg(sys, "_mach_port_request_notification", &compat_mach_port_request_notification);
+    reg(sys, "_mig_get_reply_port", &compat_mig_get_reply_port);
+    reg(sys, "_mig_put_reply_port", &compat_mig_port_noop);
+    reg(sys, "_mig_dealloc_reply_port", &compat_mig_port_noop);
+    reg(sys, "_mach_msg", &compat_mach_msg);
+    reg(sys, "_mach_msg_destroy", &compat_mach_msg_destroy);
+    reg(sys, "_task_get_exception_ports", &compat_get_exception_ports);
+    reg(sys, "_thread_get_exception_ports", &compat_get_exception_ports);
+    reg(sys, "_task_swap_exception_ports", &compat_swap_exception_ports);
+    reg(sys, "_thread_swap_exception_ports", &compat_swap_exception_ports);
+    reg(sys, "_exception_raise", &compat_kern_failure);
+    reg(sys, "_exception_raise_state", &compat_kern_failure);
+    reg(sys, "_exception_raise_state_identity", &compat_kern_failure);
+    reg(sys, "_thread_get_state", &compat_kern_failure);
+    reg(sys, "_thread_suspend", &compat_kern_failure);
+    reg(sys, "_thread_resume", &compat_kern_failure);
+    reg(sys, "_task_threads", &compat_task_threads);
+    reg(sys, "_task_info", &compat_task_info);
+    reg(sys, "_host_statistics", &compat_host_statistics);
+    reg(sys, "_mach_vm_allocate", &compat_mach_vm_allocate);
+    reg(sys, "_mach_vm_deallocate", &compat_mach_vm_deallocate);
+    reg(sys, "_vm_allocate", &compat_vm_allocate);
+    reg(sys, "_vm_deallocate", &compat_mach_vm_deallocate);
+    reg(sys, "_mach_vm_map", &compat_mach_vm_map);
+    reg(sys, "_mach_make_memory_entry_64", &compat_mach_make_memory_entry_64);
+    reg(sys, "_mach_vm_read_overwrite", &compat_mach_vm_read_overwrite);
     // malloc zones
-    reg(sys, "_malloc_create_zone", &ue4_malloc_create_zone);
-    reg(sys, "_malloc_default_zone", &ue4_malloc_default_zone);
-    reg(sys, "_malloc_destroy_zone", &ue4_malloc_destroy_zone);
-    reg(sys, "_malloc_size", &ue4_malloc_size);
-    reg(sys, "_malloc_zone_check", &ue4_malloc_zone_check);
+    reg(sys, "_malloc_create_zone", &compat_malloc_create_zone);
+    reg(sys, "_malloc_default_zone", &compat_malloc_default_zone);
+    reg(sys, "_malloc_destroy_zone", &compat_malloc_destroy_zone);
+    reg(sys, "_malloc_size", &compat_malloc_size);
+    reg(sys, "_malloc_zone_check", &compat_malloc_zone_check);
     reg(sys, "_malloc_zone_malloc", &zone_malloc);
     reg(sys, "_malloc_zone_free", &zone_free);
     reg(sys, "_malloc_zone_realloc", &zone_realloc);
@@ -4512,22 +4512,22 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
 
     // --- CoreFoundation ---------------------------------------------------------------------------------------------
     const char* cf = "CoreFoundation";
-    reg(cf, "_CFRunLoopGetCurrent", &ue4_cf_runloop_get_current);
-    reg(cf, "_CFRunLoopGetMain", &ue4_cf_runloop_get_main);
-    reg(cf, "_CFRunLoopSourceCreate", &ue4_cf_runloop_source_create);
-    reg(cf, "_CFRunLoopAddSource", &ue4_cf_runloop_add_source);
-    reg(cf, "_CFRunLoopRemoveSource", &ue4_cf_runloop_remove_source);
-    reg(cf, "_CFRunLoopSourceSignal", &ue4_cf_runloop_source_signal);
-    reg(cf, "_CFRunLoopWakeUp", &ue4_cf_runloop_wakeup);
-    reg(cf, "_CFRunLoopCopyCurrentMode", &ue4_cf_runloop_copy_current_mode);
-    reg(cf, "_CFRunLoopRunInMode", &ue4_cf_runloop_run_in_mode);
+    reg(cf, "_CFRunLoopGetCurrent", &compat_cf_runloop_get_current);
+    reg(cf, "_CFRunLoopGetMain", &compat_cf_runloop_get_main);
+    reg(cf, "_CFRunLoopSourceCreate", &compat_cf_runloop_source_create);
+    reg(cf, "_CFRunLoopAddSource", &compat_cf_runloop_add_source);
+    reg(cf, "_CFRunLoopRemoveSource", &compat_cf_runloop_remove_source);
+    reg(cf, "_CFRunLoopSourceSignal", &compat_cf_runloop_source_signal);
+    reg(cf, "_CFRunLoopWakeUp", &compat_cf_runloop_wakeup);
+    reg(cf, "_CFRunLoopCopyCurrentMode", &compat_cf_runloop_copy_current_mode);
+    reg(cf, "_CFRunLoopRunInMode", &compat_cf_runloop_run_in_mode);
     reg(cf, "_CFRunLoopRun", &cf_runloop_run);
     reg(cf, "_CFRunLoopStop", &cf_runloop_stop);
-    reg(cf, "_CFBundleGetMainBundle", &ue4_cf_bundle_get_main);
-    reg(cf, "_CFBundleGetValueForInfoDictionaryKey", &ue4_cf_bundle_get_info_value);
-    reg(cf, "_CFBundleCopyResourceURL", &ue4_cf_bundle_copy_resource_url);
-    reg(cf, "_CFBundleCreate", &ue4_cf_bundle_create);
-    reg(cf, "_CFBundleGetFunctionPointerForName", &ue4_cf_bundle_get_function);
+    reg(cf, "_CFBundleGetMainBundle", &compat_cf_bundle_get_main);
+    reg(cf, "_CFBundleGetValueForInfoDictionaryKey", &compat_cf_bundle_get_info_value);
+    reg(cf, "_CFBundleCopyResourceURL", &compat_cf_bundle_copy_resource_url);
+    reg(cf, "_CFBundleCreate", &compat_cf_bundle_create);
+    reg(cf, "_CFBundleGetFunctionPointerForName", &compat_cf_bundle_get_function);
     reg(cf, "_CFBundleGetDataPointerForName", &cf_bundle_get_data);
     reg(cf, "_CFBundleLoadExecutable", &cf_bundle_load_executable);
     reg(cf, "_CFBundleLoadExecutableAndReturnError", +[](void* bundle, void** error) -> uint8_t {
@@ -4535,39 +4535,39 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return cf_bundle_load_executable(bundle);
     });
     reg(cf, "_CFBundleIsExecutableLoaded", &cf_bundle_is_executable_loaded);
-    reg(cf, "_CFURLCopyFileSystemPath", &ue4_cf_url_copy_file_system_path);
-    reg(cf, "_CFLocaleCopyCurrent", &ue4_cf_locale_copy_current);
-    reg(cf, "_CFLocaleGetValue", &ue4_cf_locale_get_value);
-    reg(cf, "_CFUUIDCreate", &ue4_cf_uuid_create);
-    reg(cf, "_CFUUIDGetUUIDBytes", &ue4_cf_uuid_get_bytes);
+    reg(cf, "_CFURLCopyFileSystemPath", &compat_cf_url_copy_file_system_path);
+    reg(cf, "_CFLocaleCopyCurrent", &compat_cf_locale_copy_current);
+    reg(cf, "_CFLocaleGetValue", &compat_cf_locale_get_value);
+    reg(cf, "_CFUUIDCreate", &compat_cf_uuid_create);
+    reg(cf, "_CFUUIDGetUUIDBytes", &compat_cf_uuid_get_bytes);
 
     // --- Foundation / AppKit ----------------------------------------------------------------------------------------
     const char* fnd = "Foundation";
-    reg(fnd, "_NSContainsRect", &ue4_ns_contains_rect);
-    reg(fnd, "_NSEqualRects", &ue4_ns_equal_rects);
-    reg(fnd, "_NSIntersectionRect", &ue4_ns_intersection_rect);
-    reg(fnd, "_NSUnionRect", &ue4_ns_union_rect);
-    reg(fnd, "_NSHomeDirectory", &ue4_ns_home_directory);
-    reg(fnd, "_NSUserName", &ue4_ns_user_name);
-    reg(fnd, "_NSStringFromSelector", &ue4_ns_string_from_selector);
-    reg(fnd, "_NSSetUncaughtExceptionHandler", &ue4_ns_set_uncaught_exception_handler);
-    reg(fnd, "_NSSearchPathForDirectoriesInDomains", &ue4_ns_search_path);
+    reg(fnd, "_NSContainsRect", &compat_ns_contains_rect);
+    reg(fnd, "_NSEqualRects", &compat_ns_equal_rects);
+    reg(fnd, "_NSIntersectionRect", &compat_ns_intersection_rect);
+    reg(fnd, "_NSUnionRect", &compat_ns_union_rect);
+    reg(fnd, "_NSHomeDirectory", &compat_ns_home_directory);
+    reg(fnd, "_NSUserName", &compat_ns_user_name);
+    reg(fnd, "_NSStringFromSelector", &compat_ns_string_from_selector);
+    reg(fnd, "_NSSetUncaughtExceptionHandler", &compat_ns_set_uncaught_exception_handler);
+    reg(fnd, "_NSSearchPathForDirectoriesInDomains", &compat_ns_search_path);
     const char* ak = "AppKit";
-    reg(ak, "_NSAccessibilityPostNotification", &ue4_ns_accessibility_noop);
-    reg(ak, "_NSAccessibilityPostNotificationWithUserInfo", &ue4_ns_accessibility_noop3);
-    reg(ak, "_NSAccessibilityRoleDescription", &ue4_ns_accessibility_role_description);
-    reg(ak, "_NSRunInformationalAlertPanel", &ue4_ns_run_informational_alert_panel);
+    reg(ak, "_NSAccessibilityPostNotification", &compat_ns_accessibility_noop);
+    reg(ak, "_NSAccessibilityPostNotificationWithUserInfo", &compat_ns_accessibility_noop3);
+    reg(ak, "_NSAccessibilityRoleDescription", &compat_ns_accessibility_role_description);
+    reg(ak, "_NSRunInformationalAlertPanel", &compat_ns_run_informational_alert_panel);
 
     // --- CoreGraphics -----------------------------------------------------------------------------------------------
     const char* cg = "CoreGraphics";
-    reg(cg, "_CGAcquireDisplayFadeReservation", &ue4_cg_acquire_fade);
-    reg(cg, "_CGReleaseDisplayFadeReservation", &ue4_cg_ok1);
-    reg(cg, "_CGDisplayFade", &ue4_cg_display_fade);
-    reg(cg, "_CGColorCreate", &ue4_cg_color_create);
-    reg(cg, "_CGColorSpaceCreateDeviceRGB", &ue4_cg_color_space_rgb);
-    reg(cg, "_CGCursorIsVisible", &ue4_cg_cursor_is_visible);
-    reg(cg, "_CGDisplayHideCursor", &ue4_cg_hide_cursor);
-    reg(cg, "_CGDisplayShowCursor", &ue4_cg_show_cursor);
+    reg(cg, "_CGAcquireDisplayFadeReservation", &compat_cg_acquire_fade);
+    reg(cg, "_CGReleaseDisplayFadeReservation", &compat_cg_ok1);
+    reg(cg, "_CGDisplayFade", &compat_cg_display_fade);
+    reg(cg, "_CGColorCreate", &compat_cg_color_create);
+    reg(cg, "_CGColorSpaceCreateDeviceRGB", &compat_cg_color_space_rgb);
+    reg(cg, "_CGCursorIsVisible", &compat_cg_cursor_is_visible);
+    reg(cg, "_CGDisplayHideCursor", &compat_cg_hide_cursor);
+    reg(cg, "_CGDisplayShowCursor", &compat_cg_show_cursor);
     g_cls_cgcolor = objc::register_class("__CGColor", nsobj, sizeof(CGColorObj));
     reg(cg, "_CGColorCreateSRGB", +[](double r, double g, double b, double a) -> void* {
         const double c[4] = {r, g, b, a};
@@ -4610,28 +4610,28 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             return CAFrameRateRangeF{mn, mx, pref};
         });
     }
-    reg(cg, "_CGDisplayModeRetain", &ue4_cg_display_mode_retain);
-    reg(cg, "_CGDisplayRegisterReconfigurationCallback", &ue4_cg_register_reconfig);
-    reg(cg, "_CGDisplayRemoveReconfigurationCallback", &ue4_cg_register_reconfig);
-    reg(cg, "_CGDisplayScreenSize", &ue4_cg_display_screen_size);
-    reg(cg, "_CGDisplaySetDisplayMode", &ue4_cg_display_set_mode);
-    reg(cg, "_CGFontCreateWithFontName", &ue4_cg_null1);
-    reg(cg, "_CGFontCopyTableTags", &ue4_cg_null1);
-    reg(cg, "_CGFontCopyTableForTag", &ue4_cg_null2);
-    reg(cg, "_CGSessionCopyCurrentDictionary", &ue4_cg_session_dict);
+    reg(cg, "_CGDisplayModeRetain", &compat_cg_display_mode_retain);
+    reg(cg, "_CGDisplayRegisterReconfigurationCallback", &compat_cg_register_reconfig);
+    reg(cg, "_CGDisplayRemoveReconfigurationCallback", &compat_cg_register_reconfig);
+    reg(cg, "_CGDisplayScreenSize", &compat_cg_display_screen_size);
+    reg(cg, "_CGDisplaySetDisplayMode", &compat_cg_display_set_mode);
+    reg(cg, "_CGFontCreateWithFontName", &compat_cg_null1);
+    reg(cg, "_CGFontCopyTableTags", &compat_cg_null1);
+    reg(cg, "_CGFontCopyTableForTag", &compat_cg_null2);
+    reg(cg, "_CGSessionCopyCurrentDictionary", &compat_cg_session_dict);
 
     // --- CoreVideo --------------------------------------------------------------------------------------------------
     const char* cv = "CoreVideo";
-    reg(cv, "_CVDisplayLinkCreateWithActiveCGDisplays", &ue4_cv_display_link_create);
-    reg(cv, "_CVDisplayLinkSetOutputCallback", &ue4_cv_display_link_set_callback);
-    reg(cv, "_CVDisplayLinkStart", &ue4_cv_display_link_start);
-    reg(cv, "_CVDisplayLinkStop", &ue4_cv_display_link_stop);
-    reg(cv, "_CVDisplayLinkRelease", &ue4_cv_release);
-    reg(cv, "_CVDisplayLinkGetActualOutputVideoRefreshPeriod", &ue4_cv_display_link_period);
+    reg(cv, "_CVDisplayLinkCreateWithActiveCGDisplays", &compat_cv_display_link_create);
+    reg(cv, "_CVDisplayLinkSetOutputCallback", &compat_cv_display_link_set_callback);
+    reg(cv, "_CVDisplayLinkStart", &compat_cv_display_link_start);
+    reg(cv, "_CVDisplayLinkStop", &compat_cv_display_link_stop);
+    reg(cv, "_CVDisplayLinkRelease", &compat_cv_release);
+    reg(cv, "_CVDisplayLinkGetActualOutputVideoRefreshPeriod", &compat_cv_display_link_period);
     reg(cv, "_CVDisplayLinkCreateWithCGDisplay", &cv_display_link_create_with_display);
     reg(cv, "_CVDisplayLinkGetNominalOutputVideoRefreshPeriod", &cv_display_link_nominal_period);
-    reg(cv, "_CVDisplayLinkGetCurrentCGDisplay", &ue4_cv_display_link_get_display);
-    reg(cv, "_CVDisplayLinkSetCurrentCGDisplay", &ue4_cv_display_link_set_display);
+    reg(cv, "_CVDisplayLinkGetCurrentCGDisplay", &compat_cv_display_link_get_display);
+    reg(cv, "_CVDisplayLinkSetCurrentCGDisplay", &compat_cv_display_link_set_display);
     reg(cv, "_CVMetalTextureCacheCreate", &av::metal_texture_cache_create);
     reg(cv, "_CVMetalTextureCacheCreateTextureFromImage", &av::metal_texture_from_image);
     reg(cv, "_CVMetalTextureCacheFlush", &av::metal_texture_cache_flush);
@@ -4671,8 +4671,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     // for a buffer that is not one).
     reg(cv, "_CVPixelBufferLockBaseAddress", +[](const void* pb, uint64_t) -> int32_t { return view(pb).base[0] ? 0 : -6661; });
     reg(cv, "_CVPixelBufferUnlockBaseAddress", +[](const void* pb, uint64_t) -> int32_t { return view(pb).base[0] ? 0 : -6661; });
-    reg(cv, "_CVPixelBufferRelease", &ue4_cv_release);
-    reg(cv, "_CVBufferRelease", &ue4_cv_release);
+    reg(cv, "_CVPixelBufferRelease", &compat_cv_release);
+    reg(cv, "_CVBufferRelease", &compat_cv_release);
     reg(cv, "_CVPixelBufferRetain", +[](void* pb) -> void* { if (pb) objc::retain_object(static_cast<objc::ObjcObject*>(pb)); return pb; });
     reg(cv, "_CVBufferRetain", +[](void* pb) -> void* { if (pb) objc::retain_object(static_cast<objc::ObjcObject*>(pb)); return pb; });
 
@@ -4689,24 +4689,24 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (notifier) *notifier = 0;
         return 0;
     });
-    reg(io, "_IONotificationPortGetRunLoopSource", &ue4_io_null1);
-    reg(io, "_IOHIDGetAccelerationWithKey", &ue4_iohid_accel);
-    reg(io, "_IOHIDSetAccelerationWithKey", &ue4_iohid_set_accel);
-    reg(io, "_IOMasterPort", &ue4_io_master_port);
-    reg(io, "_IOPMAssertionCreateWithName", &ue4_iopm_assertion_create);
-    reg(io, "_IOPMAssertionCreateWithDescription", &ue4_iopm_assertion_create_desc);
-    reg(io, "_IOPMAssertionRelease", &ue4_iopm_assertion_release);
-    reg(io, "_IOPSCopyPowerSourcesInfo", &ue4_iops_copy_info);
-    reg(io, "_IOPSCopyPowerSourcesList", &ue4_iops_copy_list);
-    reg(io, "_IOPSGetPowerSourceDescription", &ue4_iops_get_description);
-    reg(io, "_IORegistryEntryCreateCFProperties", &ue4_io_registry_create_properties);
-    reg(io, "_IORegistryEntrySearchCFProperty", &ue4_io_registry_search_property);
-    reg(io, "_IOServiceMatching", &ue4_io_service_matching);
-    reg(io, "_IOBSDNameMatching", &ue4_io_bsd_name_matching);
-    reg(io, "_IORegistryEntryCreateCFProperty", &ue4_io_registry_create_property);
-    reg(io, "_IOServiceGetMatchingServices", &ue4_io_service_get_matching_services);
-    reg(io, "_IOIteratorNext", &ue4_io_iterator_next);
-    reg(io, "_IOObjectRelease", &ue4_io_object_release);
+    reg(io, "_IONotificationPortGetRunLoopSource", &compat_io_null1);
+    reg(io, "_IOHIDGetAccelerationWithKey", &compat_iohid_accel);
+    reg(io, "_IOHIDSetAccelerationWithKey", &compat_iohid_set_accel);
+    reg(io, "_IOMasterPort", &compat_io_master_port);
+    reg(io, "_IOPMAssertionCreateWithName", &compat_iopm_assertion_create);
+    reg(io, "_IOPMAssertionCreateWithDescription", &compat_iopm_assertion_create_desc);
+    reg(io, "_IOPMAssertionRelease", &compat_iopm_assertion_release);
+    reg(io, "_IOPSCopyPowerSourcesInfo", &compat_iops_copy_info);
+    reg(io, "_IOPSCopyPowerSourcesList", &compat_iops_copy_list);
+    reg(io, "_IOPSGetPowerSourceDescription", &compat_iops_get_description);
+    reg(io, "_IORegistryEntryCreateCFProperties", &compat_io_registry_create_properties);
+    reg(io, "_IORegistryEntrySearchCFProperty", &compat_io_registry_search_property);
+    reg(io, "_IOServiceMatching", &compat_io_service_matching);
+    reg(io, "_IOBSDNameMatching", &compat_io_bsd_name_matching);
+    reg(io, "_IORegistryEntryCreateCFProperty", &compat_io_registry_create_property);
+    reg(io, "_IOServiceGetMatchingServices", &compat_io_service_get_matching_services);
+    reg(io, "_IOIteratorNext", &compat_io_iterator_next);
+    reg(io, "_IOObjectRelease", &compat_io_object_release);
     reg(io, "_IOObjectRetain", &io_object_retain);
     reg(io, "_IOObjectGetClass", &io_object_get_class);
     reg(io, "_IOObjectConformsTo", &io_object_conforms_to);
@@ -4714,24 +4714,24 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(io, "_IORegistryEntryGetName", &io_registry_entry_get_name);
     reg(io, "_IORegistryEntryGetPath", &io_registry_entry_get_path);
     reg(io, "_IORegistryEntryGetParentEntry", &io_registry_entry_get_parent);
-    reg(io, "_IORegistryEntryGetChildIterator", &ue4_io_registry_child_iterator);
-    reg(io, "_IORegistryEntryGetRegistryEntryID", &ue4_io_registry_entry_id);
-    reg(io, "_IOServiceOpen", &ue4_io_service_open);
-    reg(io, "_KextManagerCopyLoadedKextInfo", &ue4_io_null2);
-    reg(io, "_KextManagerCreateURLForBundleIdentifier", &ue4_io_null2);
+    reg(io, "_IORegistryEntryGetChildIterator", &compat_io_registry_child_iterator);
+    reg(io, "_IORegistryEntryGetRegistryEntryID", &compat_io_registry_entry_id);
+    reg(io, "_IOServiceOpen", &compat_io_service_open);
+    reg(io, "_KextManagerCopyLoadedKextInfo", &compat_io_null2);
+    reg(io, "_KextManagerCreateURLForBundleIdentifier", &compat_io_null2);
 
     // --- Carbon / CoreServices --------------------------------------------------------------------------------------
-    reg("Carbon", "_TISCopyCurrentKeyboardLayoutInputSource", &ue4_tis_copy_current_layout);
-    reg("Carbon", "_TISCopyCurrentKeyboardInputSource", &ue4_tis_copy_current_layout);
-    reg("Carbon", "_TISCopyCurrentASCIICapableKeyboardLayoutInputSource", &ue4_tis_copy_current_layout);
-    reg("Carbon", "_TISGetInputSourceProperty", &ue4_tis_get_property);
-    reg("Carbon", "_LMGetKbdType", &ue4_lm_get_kbd_type);
-    reg("CoreServices", "_UCKeyTranslate", &ue4_uc_key_translate);
+    reg("Carbon", "_TISCopyCurrentKeyboardLayoutInputSource", &compat_tis_copy_current_layout);
+    reg("Carbon", "_TISCopyCurrentKeyboardInputSource", &compat_tis_copy_current_layout);
+    reg("Carbon", "_TISCopyCurrentASCIICapableKeyboardLayoutInputSource", &compat_tis_copy_current_layout);
+    reg("Carbon", "_TISGetInputSourceProperty", &compat_tis_get_property);
+    reg("Carbon", "_LMGetKbdType", &compat_lm_get_kbd_type);
+    reg("CoreServices", "_UCKeyTranslate", &compat_uc_key_translate);
 
     // --- CoreMedia / MediaToolbox / Security --------------------------------------------------------------------------
-    reg("CoreMedia", "_CMTimeMakeWithSeconds", &ue4_cm_time_make_with_seconds);
-    reg("CoreMedia", "_CMTimeGetSeconds", &ue4_cm_time_get_seconds);
-    reg("CoreMedia", "_CMFormatDescriptionGetExtensions", &ue4_cm_null1);
+    reg("CoreMedia", "_CMTimeMakeWithSeconds", &compat_cm_time_make_with_seconds);
+    reg("CoreMedia", "_CMTimeGetSeconds", &compat_cm_time_get_seconds);
+    reg("CoreMedia", "_CMFormatDescriptionGetExtensions", &compat_cm_null1);
     // Format descriptions of a movie's tracks from the AVFoundation shim (frameworks/av_media).
     reg("CoreMedia", "_CMFormatDescriptionGetMediaSubType", +[](const void* fd) -> uint32_t {
         const auto* d = av::format_description(fd);
@@ -4779,11 +4779,11 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sec, "_SecCodeCheckValidityWithErrors", &sec_code_check_with_errors);
     reg(sec, "_SecCodeCopySelf", &sec_code_copy_self);
     reg(sec, "_SecCodeCopyDesignatedRequirement", &sec_copy_requirement);
-    reg(sec, "_SecKeyCopyAttributes", &ue4_sec_null1);
-    reg(sec, "_SecKeyCopyExternalRepresentation", &ue4_sec_null2);
-    reg(sec, "_SecPolicyCreateBasicX509", &ue4_sec_policy_basic);
-    reg(sec, "_SecTrustCreateWithCertificates", &ue4_sec_trust_create);
-    reg(sec, "_SecTrustEvaluateWithError", &ue4_sec_trust_evaluate);
+    reg(sec, "_SecKeyCopyAttributes", &compat_sec_null1);
+    reg(sec, "_SecKeyCopyExternalRepresentation", &compat_sec_null2);
+    reg(sec, "_SecPolicyCreateBasicX509", &compat_sec_policy_basic);
+    reg(sec, "_SecTrustCreateWithCertificates", &compat_sec_trust_create);
+    reg(sec, "_SecTrustEvaluateWithError", &compat_sec_trust_evaluate);
     // Keychain identities and the CDSA (CSSM) key API. Control's libCoherentGTCore.dylib (the UI's WebKit) imports them
     // for two paths only (who calls what: tools in docs/control_unresolved_imports.txt): WebCore's
     // signedPublicKeyAndChallengeString (the HTML <keygen> element: SecKeyCreatePair, SecAsn1*, CSSM_*,
@@ -4893,23 +4893,23 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
 
     // --- AudioToolbox / CoreAudio: what the shared audio shim does not cover ---------------------------------------
     const char* at = "AudioToolbox";
-    reg(at, "_AUGraphDisconnectNodeInput", &ue4_au_ok3);
-    reg(at, "_AUGraphRemoveNode", &ue4_au_ok2);
-    reg(at, "_AUGraphUpdate", &ue4_au_graph_update);
-    reg(at, "_AudioComponentRegister", &ue4_audio_component_register);
-    reg(at, "_AudioConverterNew", &ue4_audio_converter_new);
-    reg(at, "_AudioConverterDispose", &ue4_au_ok1);
-    reg(at, "_AudioConverterReset", &ue4_au_ok1);
-    reg(at, "_AudioConverterFillComplexBuffer", &ue4_audio_converter_fill);
-    reg(at, "_AudioUnitRender", &ue4_audio_unit_render);
+    reg(at, "_AUGraphDisconnectNodeInput", &compat_au_ok3);
+    reg(at, "_AUGraphRemoveNode", &compat_au_ok2);
+    reg(at, "_AUGraphUpdate", &compat_au_graph_update);
+    reg(at, "_AudioComponentRegister", &compat_audio_component_register);
+    reg(at, "_AudioConverterNew", &compat_audio_converter_new);
+    reg(at, "_AudioConverterDispose", &compat_au_ok1);
+    reg(at, "_AudioConverterReset", &compat_au_ok1);
+    reg(at, "_AudioConverterFillComplexBuffer", &compat_audio_converter_fill);
+    reg(at, "_AudioUnitRender", &compat_audio_unit_render);
     const char* ca = "CoreAudio";
-    reg(ca, "_AudioDeviceCreateIOProcID", &ue4_audio_device_create_ioproc);
-    reg(ca, "_AudioDeviceDestroyIOProcID", &ue4_audio_device_ok2);
-    reg(ca, "_AudioDeviceStart", &ue4_audio_device_ok2);
-    reg(ca, "_AudioDeviceStop", &ue4_audio_device_ok2);
-    reg(ca, "_AudioObjectHasProperty", &ue4_audio_object_has_property);
-    reg(ca, "_AudioObjectAddPropertyListener", &ue4_audio_object_listener);
-    reg(ca, "_AudioObjectRemovePropertyListener", &ue4_audio_object_listener);
+    reg(ca, "_AudioDeviceCreateIOProcID", &compat_audio_device_create_ioproc);
+    reg(ca, "_AudioDeviceDestroyIOProcID", &compat_audio_device_ok2);
+    reg(ca, "_AudioDeviceStart", &compat_audio_device_ok2);
+    reg(ca, "_AudioDeviceStop", &compat_audio_device_ok2);
+    reg(ca, "_AudioObjectHasProperty", &compat_audio_object_has_property);
+    reg(ca, "_AudioObjectAddPropertyListener", &compat_audio_object_listener);
+    reg(ca, "_AudioObjectRemovePropertyListener", &compat_audio_object_listener);
 
     // --- Steam API --------------------------------------------------------------------------------------------------
     // Steam mode (the launcher's per-game choice, steam_bridge.cpp): the game's own libsteam_api.dylib is mapped and
@@ -4917,116 +4917,116 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     if (!register_steam_bridge(resolver, dyld)) {
     dyld.add_host_provided_dylib("libsteam_api.dylib");
     const char* st = "libsteam_api.dylib";
-    reg(st, "_SteamAPI_RestartAppIfNecessary", &ue4_steam_restart_app);
-    reg(st, "_SteamAPI_Init", &ue4_steam_init);
-    reg(st, "_SteamInternal_SteamAPI_Init", &ue4_steam_internal_init);
-    reg(st, "_SteamAPI_Shutdown", &ue4_steam_void);
-    reg(st, "_SteamAPI_RunCallbacks", &ue4_steam_void);
-    reg(st, "_SteamAPI_RegisterCallback", &ue4_steam_void2);
-    reg(st, "_SteamAPI_UnregisterCallback", &ue4_steam_void1);
-    reg(st, "_SteamAPI_GetHSteamUser", &ue4_steam_drm_handle);
+    reg(st, "_SteamAPI_RestartAppIfNecessary", &compat_steam_restart_app);
+    reg(st, "_SteamAPI_Init", &compat_steam_init);
+    reg(st, "_SteamInternal_SteamAPI_Init", &compat_steam_internal_init);
+    reg(st, "_SteamAPI_Shutdown", &compat_steam_void);
+    reg(st, "_SteamAPI_RunCallbacks", &compat_steam_void);
+    reg(st, "_SteamAPI_RegisterCallback", &compat_steam_void2);
+    reg(st, "_SteamAPI_UnregisterCallback", &compat_steam_void1);
+    reg(st, "_SteamAPI_GetHSteamUser", &compat_steam_drm_handle);
     // Steamworks.NET's flat API before / around init (handles 0 = none, as the real library returns without Steam).
-    reg(st, "_SteamAPI_IsSteamRunning", &ue4_steam_is_running);
-    reg(st, "_SteamAPI_InitSafe", &ue4_steam_init);
-    reg(st, "_SteamAPI_InitFlat", &ue4_steam_init_flat);
-    reg(st, "_SteamAPI_GetHSteamPipe", &ue4_steam_drm_handle);
-    reg(st, "_SteamGameServer_GetHSteamPipe", &ue4_steam_zero);
-    reg(st, "_SteamAPI_ReleaseCurrentThreadMemory", &ue4_steam_void);
-    reg(st, "_SteamAPI_SetTryCatchCallbacks", &ue4_steam_void1);
-    reg(st, "_SteamAPI_RegisterCallResult", &ue4_steam_void_ptr_u64);
-    reg(st, "_SteamAPI_UnregisterCallResult", &ue4_steam_void_ptr_u64);
-    reg(st, "_SteamAPI_ManualDispatch_Init", &ue4_steam_void);
-    reg(st, "_SteamAPI_ManualDispatch_RunFrame", &ue4_steam_void_pipe);
-    reg(st, "_SteamAPI_ManualDispatch_GetNextCallback", &ue4_steam_no_callback);
-    reg(st, "_SteamAPI_ManualDispatch_FreeLastCallback", &ue4_steam_void_pipe);
-    reg(st, "_SteamAPI_ManualDispatch_GetAPICallResult", &ue4_steam_no_call_result);
-    reg(st, "_SteamClient", &ue4_steam_drm_iface);
-    reg(st, "_SteamInternal_CreateInterface", &ue4_steam_drm_iface1);
-    reg(st, "_SteamGameServer_BSecure", &ue4_steam_false);
-    reg(st, "_SteamGameServer_GetSteamID", &ue4_steam_zero64);
-    reg(st, "_SteamGameServer_GetHSteamUser", &ue4_steam_zero);
-    reg(st, "_SteamGameServer_RunCallbacks", &ue4_steam_void);
-    reg(st, "_SteamGameServer_Shutdown", &ue4_steam_void);
-    reg(st, "_SteamInternal_ContextInit", &ue4_steam_context_init);
-    reg(st, "_SteamInternal_FindOrCreateUserInterface", &ue4_steam_drm_iface2);
-    reg(st, "_SteamInternal_FindOrCreateGameServerInterface", &ue4_steam_drm_iface2);
-    reg(st, "_SteamInternal_GameServer_Init", &ue4_steam_false4);
+    reg(st, "_SteamAPI_IsSteamRunning", &compat_steam_is_running);
+    reg(st, "_SteamAPI_InitSafe", &compat_steam_init);
+    reg(st, "_SteamAPI_InitFlat", &compat_steam_init_flat);
+    reg(st, "_SteamAPI_GetHSteamPipe", &compat_steam_drm_handle);
+    reg(st, "_SteamGameServer_GetHSteamPipe", &compat_steam_zero);
+    reg(st, "_SteamAPI_ReleaseCurrentThreadMemory", &compat_steam_void);
+    reg(st, "_SteamAPI_SetTryCatchCallbacks", &compat_steam_void1);
+    reg(st, "_SteamAPI_RegisterCallResult", &compat_steam_void_ptr_u64);
+    reg(st, "_SteamAPI_UnregisterCallResult", &compat_steam_void_ptr_u64);
+    reg(st, "_SteamAPI_ManualDispatch_Init", &compat_steam_void);
+    reg(st, "_SteamAPI_ManualDispatch_RunFrame", &compat_steam_void_pipe);
+    reg(st, "_SteamAPI_ManualDispatch_GetNextCallback", &compat_steam_no_callback);
+    reg(st, "_SteamAPI_ManualDispatch_FreeLastCallback", &compat_steam_void_pipe);
+    reg(st, "_SteamAPI_ManualDispatch_GetAPICallResult", &compat_steam_no_call_result);
+    reg(st, "_SteamClient", &compat_steam_drm_iface);
+    reg(st, "_SteamInternal_CreateInterface", &compat_steam_drm_iface1);
+    reg(st, "_SteamGameServer_BSecure", &compat_steam_false);
+    reg(st, "_SteamGameServer_GetSteamID", &compat_steam_zero64);
+    reg(st, "_SteamGameServer_GetHSteamUser", &compat_steam_zero);
+    reg(st, "_SteamGameServer_RunCallbacks", &compat_steam_void);
+    reg(st, "_SteamGameServer_Shutdown", &compat_steam_void);
+    reg(st, "_SteamInternal_ContextInit", &compat_steam_context_init);
+    reg(st, "_SteamInternal_FindOrCreateUserInterface", &compat_steam_drm_iface2);
+    reg(st, "_SteamInternal_FindOrCreateGameServerInterface", &compat_steam_drm_iface2);
+    reg(st, "_SteamInternal_GameServer_Init", &compat_steam_false4);
     // DRM-free: global interface accessors (Steamworks.NET checks these after init).
-    reg(st, "_SteamUser", &ue4_steam_drm_iface);
-    reg(st, "_SteamFriends", &ue4_steam_drm_iface);
-    reg(st, "_SteamUtils", &ue4_steam_drm_iface);
-    reg(st, "_SteamMatchmaking", &ue4_steam_drm_iface);
-    reg(st, "_SteamUserStats", &ue4_steam_drm_iface);
-    reg(st, "_SteamApps", &ue4_steam_drm_iface);
-    reg(st, "_SteamNetworking", &ue4_steam_drm_iface);
-    reg(st, "_SteamRemoteStorage", &ue4_steam_drm_iface);
-    reg(st, "_SteamScreenshots", &ue4_steam_drm_iface);
-    reg(st, "_SteamHTTP", &ue4_steam_drm_iface);
-    reg(st, "_SteamController", &ue4_steam_drm_iface);
-    reg(st, "_SteamUGC", &ue4_steam_drm_iface);
-    reg(st, "_SteamMusic", &ue4_steam_drm_iface);
-    reg(st, "_SteamInput", &ue4_steam_drm_iface);
+    reg(st, "_SteamUser", &compat_steam_drm_iface);
+    reg(st, "_SteamFriends", &compat_steam_drm_iface);
+    reg(st, "_SteamUtils", &compat_steam_drm_iface);
+    reg(st, "_SteamMatchmaking", &compat_steam_drm_iface);
+    reg(st, "_SteamUserStats", &compat_steam_drm_iface);
+    reg(st, "_SteamApps", &compat_steam_drm_iface);
+    reg(st, "_SteamNetworking", &compat_steam_drm_iface);
+    reg(st, "_SteamRemoteStorage", &compat_steam_drm_iface);
+    reg(st, "_SteamScreenshots", &compat_steam_drm_iface);
+    reg(st, "_SteamHTTP", &compat_steam_drm_iface);
+    reg(st, "_SteamController", &compat_steam_drm_iface);
+    reg(st, "_SteamUGC", &compat_steam_drm_iface);
+    reg(st, "_SteamMusic", &compat_steam_drm_iface);
+    reg(st, "_SteamInput", &compat_steam_drm_iface);
     // DRM-free: the flat ISteamClient accessors CSteamAPIContext.Init() resolves, one per interface. Init() stops at
     // the first one it cannot find, so the whole set is registered (the game only uses the ones it actually calls).
-    reg(st, "_SteamAPI_ISteamClient_GetISteamUser", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamFriends", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamUtils", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamMatchmaking", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamMatchmakingServers", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamUserStats", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamApps", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamNetworking", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamRemoteStorage", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamScreenshots", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamHTTP", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamController", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamUGC", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamAppList", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamMusic", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamMusicRemote", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamHTMLSurface", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamInventory", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamVideo", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamParentalSettings", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamInput", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamParties", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamRemotePlay", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_GetISteamGameSearch", &ue4_steam_drm_client_iface);
-    reg(st, "_SteamAPI_ISteamClient_SetWarningMessageHook", &ue4_steam_drm_void_v);  // debug hook: ignored
+    reg(st, "_SteamAPI_ISteamClient_GetISteamUser", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamFriends", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamUtils", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamMatchmaking", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamMatchmakingServers", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamUserStats", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamApps", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamNetworking", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamRemoteStorage", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamScreenshots", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamHTTP", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamController", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamUGC", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamAppList", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamMusic", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamMusicRemote", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamHTMLSurface", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamInventory", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamVideo", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamParentalSettings", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamInput", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamParties", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamRemotePlay", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamGameSearch", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_SetWarningMessageHook", &compat_steam_drm_void_v);  // debug hook: ignored
     // DRM-free: Steamworks.NET flat API stubs (the first functions called after successful init).
-    reg(st, "_SteamAPI_ISteamUserStats_RequestCurrentStats", &ue4_steam_drm_true_v);
-    reg(st, "_SteamAPI_ISteamUser_GetSteamID", &ue4_steam_drm_steamid);
-    reg(st, "_SteamAPI_ISteamUser_BLoggedOn", &ue4_steam_drm_true_v);
-    reg(st, "_SteamAPI_ISteamUser_GetAuthSessionTicket", &ue4_steam_drm_auth_ticket);
-    reg(st, "_SteamAPI_ISteamFriends_GetPersonaName", &ue4_steam_drm_name);
-    reg(st, "_SteamAPI_ISteamFriends_SetRichPresence", &ue4_steam_drm_set_rich);
-    reg(st, "_SteamAPI_ISteamFriends_GetFriendCount", &ue4_steam_drm_zero_v);
-    reg(st, "_SteamAPI_ISteamApps_GetCurrentGameLanguage", &ue4_steam_drm_lang);
-    reg(st, "_SteamAPI_ISteamApps_BIsSubscribed", &ue4_steam_drm_true_v);
-    reg(st, "_SteamAPI_ISteamApps_BIsSubscribedApp", &ue4_steam_drm_true_v);
-    reg(st, "_SteamAPI_ISteamApps_GetDLCCount", &ue4_steam_drm_zero_v);
-    reg(st, "_SteamAPI_ISteamUtils_GetAppID", &ue4_steam_drm_zero_v);
-    reg(st, "_SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck", &ue4_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamUserStats_RequestCurrentStats", &compat_steam_drm_true_v);
+    reg(st, "_SteamAPI_ISteamUser_GetSteamID", &compat_steam_drm_steamid);
+    reg(st, "_SteamAPI_ISteamUser_BLoggedOn", &compat_steam_drm_true_v);
+    reg(st, "_SteamAPI_ISteamUser_GetAuthSessionTicket", &compat_steam_drm_auth_ticket);
+    reg(st, "_SteamAPI_ISteamFriends_GetPersonaName", &compat_steam_drm_name);
+    reg(st, "_SteamAPI_ISteamFriends_SetRichPresence", &compat_steam_drm_set_rich);
+    reg(st, "_SteamAPI_ISteamFriends_GetFriendCount", &compat_steam_drm_zero_v);
+    reg(st, "_SteamAPI_ISteamApps_GetCurrentGameLanguage", &compat_steam_drm_lang);
+    reg(st, "_SteamAPI_ISteamApps_BIsSubscribed", &compat_steam_drm_true_v);
+    reg(st, "_SteamAPI_ISteamApps_BIsSubscribedApp", &compat_steam_drm_true_v);
+    reg(st, "_SteamAPI_ISteamApps_GetDLCCount", &compat_steam_drm_zero_v);
+    reg(st, "_SteamAPI_ISteamUtils_GetAppID", &compat_steam_drm_zero_v);
+    reg(st, "_SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck", &compat_steam_drm_false_v);
     // Not in Big Picture mode. Valheim asks on every click into a text field and when it is submitted
     // (GuiInputField.VirtualKeyboardAvailable): without the export Mono threw EntryPointNotFoundException out of the
     // click handler, so the field did not take the click (log 2026-12-13 022054).
-    reg(st, "_SteamAPI_ISteamUtils_IsSteamInBigPictureMode", &ue4_steam_drm_false_v);
-    reg(st, "_SteamAPI_ISteamUserStats_GetStat", &ue4_steam_drm_false_v);
-    reg(st, "_SteamAPI_ISteamUserStats_SetStat", &ue4_steam_drm_false_v);
-    reg(st, "_SteamAPI_ISteamUserStats_StoreStats", &ue4_steam_drm_false_v);
-    reg(st, "_SteamAPI_ISteamUserStats_GetAchievement", &ue4_steam_drm_false_v);
-    reg(st, "_SteamAPI_ISteamUserStats_SetAchievement", &ue4_steam_drm_false_v);
-    reg(st, "_SteamAPI_ISteamRemoteStorage_FileWrite", &ue4_steam_drm_false_v);
-    reg(st, "_SteamAPI_ISteamRemoteStorage_FileRead", &ue4_steam_drm_zero_vi);
-    reg(st, "_SteamAPI_ISteamRemoteStorage_FileExists", &ue4_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamUtils_IsSteamInBigPictureMode", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamUserStats_GetStat", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamUserStats_SetStat", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamUserStats_StoreStats", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamUserStats_GetAchievement", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamUserStats_SetAchievement", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_FileWrite", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_FileRead", &compat_steam_drm_zero_vi);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_FileExists", &compat_steam_drm_false_v);
     // Cloud off (local saves): SteamCloud.IsEnabled -> FileHelpers.CloudStorageSupportedAndEnabled decides the save path
     // in PlatformInitializer.InitializeSaveDataStorage(); an unresolved accessor there aborted platform init (black screen).
-    reg(st, "_SteamAPI_ISteamRemoteStorage_IsCloudEnabledForAccount", &ue4_steam_drm_false_v);
-    reg(st, "_SteamAPI_ISteamRemoteStorage_IsCloudEnabledForApp", &ue4_steam_drm_false_v);
-    reg(st, "_SteamAPI_ISteamRemoteStorage_BeginFileWriteBatch", &ue4_steam_drm_true_v);
-    reg(st, "_SteamAPI_ISteamRemoteStorage_EndFileWriteBatch", &ue4_steam_drm_true_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_IsCloudEnabledForAccount", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_IsCloudEnabledForApp", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_BeginFileWriteBatch", &compat_steam_drm_true_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_EndFileWriteBatch", &compat_steam_drm_true_v);
     // SteamManager.Awake() calls this right after init; offline -> availability "unknown" (0), no auth attempted.
-    reg(st, "_SteamAPI_ISteamNetworkingSockets_InitAuthentication", &ue4_steam_drm_zero_v);
+    reg(st, "_SteamAPI_ISteamNetworkingSockets_InitAuthentication", &compat_steam_drm_zero_v);
     }
 
     // --- Run loops and threads --------------------------------------------------------------------------------------
@@ -5089,7 +5089,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     darwin::register_libsystem_ext(resolver);
     register_core_haptics(resolver);
 
-    MLR_LOGI(kTag, "Lies of P shims registered: libSystem / Mach / malloc zones, CFRunLoop + NSThread (main thread tid "
+    MLR_LOGI(kTag, "Darwin compatibility shims registered: libSystem / Mach / malloc zones, CFRunLoop + NSThread (main thread tid "
              "%d), CoreVideo display link, IOKit, Carbon, CoreMedia, Security, Steam API (%s)",
              static_cast<int>(gettid()), g_steam_drm_free ? "offline, DRM-free" : "offline");
 }

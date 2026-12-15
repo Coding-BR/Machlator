@@ -18,9 +18,9 @@ package com.K1rAQu.Machlator
 object GameGraphics {
     const val BOOL = 1
     const val FLOAT = 3
-    /** The game profiles that have groups here (= the profile ids of runtime/profiles). */
-    const val PROFILE_CP2077 = "cp2077"
-    const val PROFILE_PALWORLD = "palworld"
+    /** The game profiles that have groups here (GameProfiles.hasGraphicsGroups). */
+    const val PROFILE_CP2077 = GameProfiles.CP2077
+    const val PROFILE_PALWORLD = GameProfiles.PALWORLD
     private const val FT = "Developer/FeatureToggles"
     private const val SH = "Rendering/Shadows"
 
@@ -318,7 +318,7 @@ object GameGraphics {
             val level = live.gfxLevel(g)
             if (level != g.ultra) apply(g, level)
         }
-        if (profileId == PROFILE_CP2077 && live.population != 100) applyPopulation(live.population)
+        if (GameProfiles.hasPopulation(profileId) && live.population != 100) applyPopulation(live.population)
         return true
     }
 }

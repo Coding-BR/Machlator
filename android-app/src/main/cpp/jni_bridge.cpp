@@ -451,7 +451,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetMacAddress(JNIEnv* env, jclass /
     g_mac_address = jstring_to_std(env, address);
 }
 
-// The console variables of the game's settings for an Unreal game (runtime/engines/ue4: apply_user_cvars reads
+// The console variables of the game's settings for an Unreal game (runtime/engines/unreal: apply_user_cvars reads
 // MACHLATOR_UE_PROFILE_CVARS when the engine module registers, before the game's code runs).
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetUeCvars(JNIEnv* env, jclass /*clazz*/, jstring lines) {

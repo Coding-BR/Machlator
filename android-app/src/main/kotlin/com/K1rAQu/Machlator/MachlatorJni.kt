@@ -155,9 +155,6 @@ object MachlatorJni {
         bundleId: String,
     ): Int
 
-    /** The profile of Cyberpunk 2077 (runtime/profiles/cp2077): the launcher's game file check belongs to it. */
-    const val PROFILE_CP2077 = "cp2077"
-
     // --- Games run from a PC over the local network (runtime/vfs, tools/machlator_host.py; NetHosts.kt) ---
     // A paired PC is passed as address, port, client id and key (hex). Results that may fail are "ok\t..." or
     // "err\t<reason>" text; the reason starts with a code word ("unreachable:", "auth_failed:" ...; NetHosts.reason).

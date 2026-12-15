@@ -250,8 +250,25 @@ struct MlrMTLFunction : objc::ObjcObject {
     char trace_tag[32];  // "<stage>:<hash12>[(stub)]", set once at creation (set_fn_trace_tag); "" = not set yet
 };
 
-struct MlrMTLLibrary : objc::ObjcObject {  // objc::make_object: `parsed` is destroyed with the library
+// A .metallib file mapped read-only (newLibraryWithFile:). Its pages are the file's: the kernel drops and re-reads them
+// as it needs, where a copy in the heap went to swap (RoboCop, 0.4.13 logs: ~2.8 GB of heap, nearly all swapped, while
+// the game held its chunk libraries).
+struct MappedMetallib {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    MappedMetallib() = default;
+    MappedMetallib(const MappedMetallib&) = delete;
+    MappedMetallib& operator=(const MappedMetallib&) = delete;
+    ~MappedMetallib() {
+        if (data) ::munmap(const_cast<uint8_t*>(data), size);
+    }
+};
+
+struct MlrMTLLibrary : objc::ObjcObject {  // objc::make_object: `parsed` and `file` are destroyed with the library
     ParsedMetallib parsed;
+    // Set: `parsed` holds no bitcode (parse_metallib copy_bitcode false); a function's bytes are read from here when
+    // the game creates it (function_with_bitcode).
+    std::shared_ptr<const MappedMetallib> file;
 };
 
 struct MlrMTLRenderPassColorAttachment : objc::ObjcObject {

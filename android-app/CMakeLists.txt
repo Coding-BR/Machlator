@@ -37,7 +37,6 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/darwin/thread_placement.cpp"
     "${RUNTIME_DIR}/darwin/darwin_dispatch.cpp"
     "${RUNTIME_DIR}/darwin/darwin_sysctl_env.cpp"
-    "${RUNTIME_DIR}/darwin/gog_services.cpp"
     "${RUNTIME_DIR}/darwin/playfab_party_stub.cpp"
     "${RUNTIME_DIR}/darwin/darwin_signals.cpp"
     "${RUNTIME_DIR}/darwin/darwin_crt.cpp"
@@ -114,10 +113,12 @@ add_library(machlator SHARED
 
 # Engine modules (runtime/engines/<id>/) and game profiles.
 target_sources(machlator PRIVATE
-    "${RUNTIME_DIR}/engines/ue4/ue4_module.cpp"
+    "${RUNTIME_DIR}/engines/unreal/unreal_module.cpp"
     "${RUNTIME_DIR}/engines/unity/unity_player.cpp"
     "${RUNTIME_DIR}/engines/unity/rewired_pad.cpp"
+    "${RUNTIME_DIR}/engines/unity/il2cpp_exceptions.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_profile.cpp"
+    "${RUNTIME_DIR}/profiles/cp2077/gog_services.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_build.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_cvars.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_engine.cpp"
