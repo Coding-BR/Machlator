@@ -594,6 +594,21 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
             MLR_LOGI(kTag, "Attachment-less render pass %ux%u layers=%u", ext.width, ext.height, fb_layers);
         }
     }
+    // renderTargetWidth / renderTargetHeight below the attachments' size: the pass covers only that corner, and its load
+    // actions (a clear above all) leave the texels outside it alone. Cyberpunk 2077 keeps its advertisement widgets in
+    // one 2048x2048 atlas next to widgets it redraws every frame, and clears only their 1024x1024 part that way: with
+    // the whole texture cleared the billboards were black (issue #11).
+    VkExtent2D area = ext;
+    if (rpd->rt_width && rpd->rt_width < area.width) area.width = static_cast<uint32_t>(rpd->rt_width);
+    if (rpd->rt_height && rpd->rt_height < area.height) area.height = static_cast<uint32_t>(rpd->rt_height);
+    const bool partial_area = area.width != ext.width || area.height != ext.height;
+    if (partial_area) {
+        static std::atomic<uint32_t> s_part{0};
+        if (s_part.fetch_add(1, std::memory_order_relaxed) < 5) {
+            MLR_LOGI(kTag, "Render pass covers %ux%u of its %ux%u attachments (renderTargetWidth / Height)", area.width,
+                     area.height, ext.width, ext.height);
+        }
+    }
     const uint32_t n_color = sig.color_count();
     // Framebuffer fetch ([[color(n)]] read in a fragment shader): once a pipeline that reads its colour attachments
     // was created, every pass with colour attachments is made a fetch pass (its colour attachments are also its input
@@ -804,7 +819,8 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         ad.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         const VkImageLayout cur = layout_now(tex->vk_img);
-        ad.initialLayout = (ad.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && cur != VK_IMAGE_LAYOUT_UNDEFINED)
+        // A pass over a part of the texture keeps the rest of it: UNDEFINED would let the driver drop all of it.
+        ad.initialLayout = ((ad.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || partial_area) && cur != VK_IMAGE_LAYOUT_UNDEFINED)
                                ? cur
                                : VK_IMAGE_LAYOUT_UNDEFINED;
         ad.finalLayout = tex_home_layout(tex);
@@ -834,7 +850,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         ad.stencilStoreOp = !has_s ? VK_ATTACHMENT_STORE_OP_DONT_CARE : (sa ? ds_store_op(sa->store_action) : VK_ATTACHMENT_STORE_OP_STORE);
         const bool loads = ad.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
         const VkImageLayout cur = layout_now(ds_tex->vk_img);
-        ad.initialLayout = (loads && cur != VK_IMAGE_LAYOUT_UNDEFINED) ? cur : VK_IMAGE_LAYOUT_UNDEFINED;
+        ad.initialLayout = ((loads || partial_area) && cur != VK_IMAGE_LAYOUT_UNDEFINED) ? cur : VK_IMAGE_LAYOUT_UNDEFINED;
         ad.finalLayout = tex_home_layout(ds_tex);
         dref.attachment = static_cast<uint32_t>(ads.size());
         ads.push_back(ad);
@@ -1034,7 +1050,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
             const uint64_t screen = g_drawable_size.load(std::memory_order_relaxed);
             enc->pass_redrawn = g_pass_history.redrawn(
                 g_present_count.load(std::memory_order_relaxed), h, reinterpret_cast<uint64_t>(dsv),
-                depth_op != VK_ATTACHMENT_LOAD_OP_LOAD,
+                depth_op != VK_ATTACHMENT_LOAD_OP_LOAD && !partial_area,
                 view_shaped(ext.width, ext.height, static_cast<uint32_t>(screen >> 32), static_cast<uint32_t>(screen)));
         }
         // Diagnostics that look at what a draw reads from its encoder while the draw is recorded.
@@ -1067,7 +1083,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rpbi.renderPass = rp;
     rpbi.framebuffer = enc->active_fb;
-    rpbi.renderArea = {{0, 0}, ext};
+    rpbi.renderArea = {{0, 0}, area};
     rpbi.clearValueCount = static_cast<uint32_t>(clears.size());
     rpbi.pClearValues = clears.data();
     vis_pool_begin_locked(enc, cb);  // occlusion queries: reset outside the pass
@@ -1096,7 +1112,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     // Flip viewport Y (Vulkan 1.1+ negative height) so Metal top-left NDC matches Vulkan.
     VkViewport vp{0.0f, static_cast<float>(ext.height), static_cast<float>(ext.width),
                   -static_cast<float>(ext.height), 0.0f, 1.0f};
-    VkRect2D sc{{0, 0}, ext};
+    VkRect2D sc{{0, 0}, area};
     enc->cur_vp = vp;
     enc->cur_sc = sc;
     enc->ubo_pushed.valid = false;  // nothing of this encoder is in set kUboSet yet (command buffers are pooled)
