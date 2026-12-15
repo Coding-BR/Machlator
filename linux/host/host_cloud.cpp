@@ -69,11 +69,12 @@ bool get(const std::vector<uint8_t>& in, size_t& at, T& v) {
 }
 
 // The home as one file: magic, then per file (sorted by path) u32 path length, path, i64 mtime, u64 size, bytes.
-std::vector<uint8_t> pack(const fs::path& home, size_t* files) {
-    std::vector<uint8_t> out(kMagic, kMagic + sizeof(kMagic));
+// False when a file of the home could not be read: an archive without it would delete it on the other devices.
+bool pack(const fs::path& home, std::vector<uint8_t>& out, size_t* files) {
+    out.assign(kMagic, kMagic + sizeof(kMagic));
     *files = 0;
     std::error_code ec;
-    if (!fs::is_directory(home, ec)) return out;
+    if (!fs::is_directory(home, ec)) return true;
     std::vector<std::string> rels;
     for (auto it = fs::recursive_directory_iterator(home, fs::directory_options::skip_permission_denied, ec);
          !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
@@ -81,12 +82,20 @@ std::vector<uint8_t> pack(const fs::path& home, size_t* files) {
         const std::string rel = fs::relative(it->path(), home, ec).generic_string();
         if (!ec && !rel.empty() && !skipped(rel)) rels.push_back(rel);
     }
+    if (ec) {
+        say("the home could not be listed (%s)", ec.message().c_str());
+        return false;
+    }
     std::sort(rels.begin(), rels.end());
     for (const std::string& rel : rels) {
         const fs::path p = home / rel;
         std::ifstream f(p, std::ios::binary);
-        if (!f) continue;
-        std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        std::vector<uint8_t> data;
+        if (f) data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        if (!f && !f.eof()) {
+            say("%s could not be read", rel.c_str());
+            return false;
+        }
         struct stat st {};
         const int64_t mtime = ::stat(p.c_str(), &st) == 0 ? static_cast<int64_t>(st.st_mtime) : 0;
         put(out, static_cast<uint32_t>(rel.size()));
@@ -96,7 +105,33 @@ std::vector<uint8_t> pack(const fs::path& home, size_t* files) {
         out.insert(out.end(), data.begin(), data.end());
         ++*files;
     }
-    return out;
+    return true;
+}
+
+// Written beside the target and moved in, so a failed write leaves no half file.
+bool write_file(const std::string& path, const std::vector<uint8_t>& data) {
+    const std::string tmp = path + ".part";
+    {
+        std::error_code dir_ec;
+        fs::create_directories(fs::path(path).parent_path(), dir_ec);
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        f.close();
+        if (!f) {
+            std::error_code ec;
+            fs::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::error_code ec;
+    fs::rename(tmp, path, ec);
+    return !ec;
+}
+
+// The home as this device had it, kept in the data folder. False when it could not be written.
+bool keep_conflict(const std::string& data_dir, const std::vector<uint8_t>& local, std::string& path) {
+    path = data_dir + "/cloud-conflict-" + std::to_string(std::time(nullptr)) + ".mlrcloud";
+    return write_file(path, local);
 }
 
 bool safe_rel(const std::string& rel) {
@@ -353,17 +388,28 @@ void cloud_pull(const std::string& data_dir, const std::string& bundle_id) {
     }
     const fs::path home = fs::path(data_dir) / "home";
     size_t local_files = 0;
-    const std::vector<uint8_t> local = pack(home, &local_files);
+    std::vector<uint8_t> local;
+    if (!pack(home, local, &local_files)) {
+        say("the cloud's home was not taken: the home here could not be backed up first");
+        return;
+    }
     if (fnv1a(local) == cloud_hash) {
         write_state(cloud_hash);
         return;
     }
     if (local_files > 0 && fnv1a(local) != synced) {
         // Changed here as well (or never synced): kept beside the home before the cloud's copy replaces it.
-        const std::string keep = data_dir + "/cloud-conflict-" + std::to_string(std::time(nullptr)) + ".mlrcloud";
-        std::ofstream(keep, std::ios::binary).write(reinterpret_cast<const char*>(local.data()),
-                                                    static_cast<std::streamsize>(local.size()));
+        std::string keep;
+        if (!keep_conflict(data_dir, local, keep)) {
+            say("the cloud's home was not taken: the home changed here too and could not be kept as %s", keep.c_str());
+            return;
+        }
         say("the home changed here too: kept as %s", keep.c_str());
+    }
+    // Taking the cloud's copy replaces and removes files: the home as it was stays in one backup, whatever happened here.
+    if (!write_file(data_dir + "/cloud-backup.mlrcloud", local)) {
+        say("the cloud's home was not taken: %s/cloud-backup.mlrcloud could not be written", data_dir.c_str());
+        return;
     }
     if (const char* err = unpack(cloud, entries, home)) {
         say("the cloud's home was not taken: %s", err);
@@ -377,13 +423,35 @@ void cloud_push() {
     std::lock_guard lk(g_mu);
     if (g_pushed || g_data_dir.empty()) return;
     g_pushed = true;
-    if (read_state() == 0) import_windows_saves(fs::path(g_data_dir) / "home");
+    const uint64_t synced = read_state();
+    if (synced == 0) import_windows_saves(fs::path(g_data_dir) / "home");
     size_t files = 0;
-    const std::vector<uint8_t> local = pack(fs::path(g_data_dir) / "home", &files);
+    std::vector<uint8_t> local;
+    if (!pack(fs::path(g_data_dir) / "home", local, &files)) {
+        say("not uploaded: the cloud would lose the files that could not be read");
+        return;
+    }
     const uint64_t h = fnv1a(local);
-    if (files == 0 || h == read_state()) return;
+    if (files == 0 || h == synced) return;
     Steam steam;
     if (!steam.connect()) return;
+    // The cloud's copy is only replaced when it is the one this device last took or uploaded. Otherwise (this device never
+    // took it, or another device uploaded since) the upload would delete the other device's saves.
+    if (steam.exists()) {
+        std::vector<uint8_t> cloud;
+        const bool read = steam.read(cloud);
+        if (read && fnv1a(cloud) == h) {
+            write_state(h);
+            return;
+        }
+        if (!read || fnv1a(cloud) != synced) {
+            std::string keep;
+            const bool kept = keep_conflict(g_data_dir, local, keep);
+            say("not uploaded: %s; this home %s %s", read ? "the cloud's home is not the one this device last took" :
+                "the cloud's home could not be read", kept ? "is kept as" : "could not be kept as", keep.c_str());
+            return;
+        }
+    }
     if (steam.write(local)) {
         write_state(h);
         say("home kept in the cloud: %zu file(s), %zu bytes", files, local.size());

@@ -21,6 +21,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Steam Cloud sync between two devices (stand-in Steam client)
+        run: sh linux/tests/cloud_test.sh
+
       - uses: docker/setup-buildx-action@v3
 
       - name: Cross image (libc++ in the NDK's namespace; cached between runs)
