@@ -1,5 +1,6 @@
 # The Linux (glibc, aarch64) runtime as a Steam compatibility tool. Pull requests and main build it so a runtime
-# change that breaks the Linux host shows up before a release. The tool is kept as a workflow artifact.
+# change that breaks the Linux host shows up before a release. The tool is kept as the workflow artifact
+# machlator-linux-arm64; release.yml calls this workflow and attaches that artifact to the release.
 name: Linux Steam compatibility tool
 
 on:
@@ -7,13 +8,14 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
   group: linux-steam-tool-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   build:

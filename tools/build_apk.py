@@ -124,6 +124,18 @@ def next_version() -> tuple[int, str]:
     return code, version_name_for(code)
 
 
+def current_version() -> tuple[int, str]:
+    """The version AndroidManifest.xml already has (a release build of a committed version: nothing is written back)."""
+    text = MANIFEST.read_text(encoding="utf-8")
+    code = re.search(r'android:versionCode="(\d+)"', text)
+    name = re.search(r'android:versionName="([^"]*)"', text)
+    if not code or not name:
+        raise SystemExit(f"versionCode / versionName not found in {MANIFEST}")
+    if name.group(1) != version_name_for(int(code.group(1))):
+        raise SystemExit(f"{MANIFEST}: versionName {name.group(1)} is not the one of versionCode {code.group(1)}")
+    return int(code.group(1)), name.group(1)
+
+
 def store_version(code: int, name: str) -> None:
     """Записывает версию в манифест и build.gradle.kts только после успешной сборки."""
     replacements = [
@@ -421,6 +433,9 @@ def main() -> int:
                             help=f"Also build the same APK under the package name {package} (\"{label}\"): some vendor "
                                  "firmwares give full performance to packages they know")
     parser.add_argument("--clean", action="store_true", help="Drop the object cache: recompile every source")
+    parser.add_argument("--keep-version", action="store_true",
+                        help="Build the version AndroidManifest.xml already has and write nothing back (the release "
+                             "workflow builds a committed version this way)")
     parser.add_argument("--core-only", action="store_true",
                         help="Check that the core builds without any game profile: compile and link the sources of "
                              "add_library(machlator ...) alone (no target_sources), then stop. No APK, no new version")
@@ -438,7 +453,7 @@ def main() -> int:
         print("Toolchain complete.")
         return 0
 
-    version_code, version_name = next_version()
+    version_code, version_name = current_version() if args.keep_version else next_version()
     if args.core_only:
         version_name = "core-only"
         print("== Core-only check: libmachlator.so without game profiles (no APK, no new version) ==")
@@ -674,7 +689,8 @@ def main() -> int:
                  if getattr(args, tag)]
     for tag, package, label, out_apk in variants:
         package_apk(tag, package, label, out_apk, base_package, version_code, version_name, native_libs, keystore)
-    store_version(version_code, version_name)
+    if not args.keep_version:
+        store_version(version_code, version_name)
     print()
     for tag, package, _label, out_apk in variants:
         print(f"Built signed APK [{tag}]: {out_apk} ({out_apk.stat().st_size} bytes), package {package}, "
