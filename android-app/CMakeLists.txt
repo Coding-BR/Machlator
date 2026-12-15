@@ -125,6 +125,7 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/profiles/cp2077/bink_trace.cpp"
     "${RUNTIME_DIR}/profiles/palworld/palworld_profile.cpp"
     "${RUNTIME_DIR}/profiles/pathofexile/poe_profile.cpp"
+    "${RUNTIME_DIR}/profiles/civilization/civ_profile.cpp"
 )
 
 target_include_directories(machlator PRIVATE "${RUNTIME_DIR}")

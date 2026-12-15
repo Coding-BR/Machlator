@@ -20,7 +20,8 @@
 // GameController (UE4, Cyberpunk, Control: they would get every press twice). An engine module can have it shown from the
 // start, for a library that reads controllers here and nowhere else (set_hid_game_hooks). Callbacks run on the run loops the game
 // scheduled the manager / device / queue on (version-0 run loop sources of darwin_compat_shims), as IOKit does;
-// IOHIDDeviceGetValue and the queues work from any thread.
+// IOHIDDeviceGetValue and the queues work from any thread. States come from the main run loop (pump_hid_gamepad in
+// frameworks_core.cpp), with a short press held long enough for a game that looks once a frame (pad_tap_logic.hpp).
 
 #include <algorithm>
 #include <array>

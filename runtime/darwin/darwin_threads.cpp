@@ -1476,6 +1476,13 @@ extern "C" int darwin_os_sync_wake_by_address_all(void* addr, size_t size, uint3
 // and the next call (a wait loop only re-checks its condition in between); a later call, or one from another call
 // site, starts a new run. Both modes count the calls of each stage and the call sites of runs that went past 64 calls
 // (the "Darwin yield" line, with darwin_thread_stats); the plain mode is the old sched_yield plus those counters.
+//
+// Plain mode (the default) sleeps too, but only once a run has lasted kYieldLongWaitNs: a wait that has gone on for a
+// millisecond does not end within microseconds, and 50 us more is nothing next to it. Before 0.4.13 such a wait span
+// on sched_yield for its whole length: Civilization VI's thread waiting in libtbb for the next frame (2026-12-15, log
+// 231539, 30 fps limit) called it 3.9 million times a second, one core at 98 % and the phone at 80 C, though the
+// frame rate limit had left the GPU and the other threads nearly idle. Games that wait this way are not few (TBB,
+// spin locks with a yield back-off), so this is for every game; short waits keep the plain sched_yield.
 namespace {
 
 constexpr uint32_t kYieldPauseCalls = 4;
@@ -1483,6 +1490,7 @@ constexpr uint32_t kYieldSyscallCalls = 64;
 constexpr uint64_t kYieldPauseNs = 300;
 constexpr long kYieldSleepNs = 50'000;
 constexpr uint64_t kYieldRunGapNs = 20'000;
+constexpr uint64_t kYieldLongWaitNs = 1'000'000;
 constexpr uint32_t kYieldShards = 16;
 constexpr size_t kYieldSites = 32;
 
@@ -1553,6 +1561,7 @@ YieldSite* yield_site(uintptr_t caller) {
 
 struct YieldThread {
     uint64_t last = 0;        // yield_clock() when the previous call returned
+    uint64_t run_start = 0;   // yield_clock() at the first call of the current run
     uintptr_t caller = 0;     // its call site
     uint32_t run = 0;         // calls in the current run
     uint32_t shard = UINT32_MAX;
@@ -1626,11 +1635,12 @@ void log_yield_stats() {
                  d(n.syscalls, p.syscalls), d(n.sleeps, p.sleeps), kYieldSleepNs / 1000, d(n.long_runs, p.long_runs),
                  kYieldSyscallCalls, sites.empty() ? "none" : sites_txt, full ? " (+ sites not tracked)" : "");
     } else {
-        MLR_LOGI("MLR_THR", "Darwin yield %.1fs: %llu sched_yield calls (plain, staged mode off); %llu runs went past %u "
-                 "calls in a row (staged mode would sleep there) | call sites of long runs (whole run, vm address "
-                 "runs): %s%s",
-                 secs, d(n.calls, p.calls), d(n.long_runs, p.long_runs), kYieldSyscallCalls,
-                 sites.empty() ? "none" : sites_txt, full ? " (+ sites not tracked)" : "");
+        MLR_LOGI("MLR_THR", "Darwin yield %.1fs: %llu sched_yield calls (plain): %llu passed on, %llu slept %ld us (a "
+                 "wait past %llu ms); %llu runs went past %u calls in a row | call sites of long runs (whole run, vm "
+                 "address runs/sleeps): %s%s",
+                 secs, d(n.calls, p.calls), d(n.syscalls, p.syscalls), d(n.sleeps, p.sleeps), kYieldSleepNs / 1000,
+                 static_cast<unsigned long long>(kYieldLongWaitNs / 1'000'000), d(n.long_runs, p.long_runs),
+                 kYieldSyscallCalls, sites.empty() ? "none" : sites_txt, full ? " (+ sites not tracked)" : "");
     }
 }
 
@@ -1643,8 +1653,11 @@ extern "C" int darwin_sched_yield() {
     YieldShard& sh = g_yield_shards[t.shard];
     bump(sh.calls);
     static const uint64_t s_gap_ticks = yield_ticks(kYieldRunGapNs);
-    if (caller != t.caller || yield_clock() - t.last > s_gap_ticks) t.run = 0;
+    static const uint64_t s_long_ticks = yield_ticks(kYieldLongWaitNs);
+    const uint64_t now = yield_clock();
+    if (caller != t.caller || now - t.last > s_gap_ticks) t.run = 0;
     t.caller = caller;
+    if (t.run == 0) t.run_start = now;
     if (t.run < UINT32_MAX) ++t.run;
     const uint32_t n = t.run;
     if (n == kYieldSyscallCalls + 1) {
@@ -1652,8 +1665,15 @@ extern "C" int darwin_sched_yield() {
         if (YieldSite* s = yield_site(caller)) bump(s->long_runs);
     }
     if (!g_staged_yield.load(std::memory_order_relaxed)) {
-        bump(sh.syscalls);
-        sched_yield();
+        if (now - t.run_start >= s_long_ticks) {
+            bump(sh.sleeps);
+            if (YieldSite* s = yield_site(caller)) bump(s->sleeps);
+            const timespec ts{0, kYieldSleepNs};
+            nanosleep(&ts, nullptr);
+        } else {
+            bump(sh.syscalls);
+            sched_yield();
+        }
     } else if (n <= kYieldPauseCalls) {
         bump(sh.pauses);
         static const uint64_t s_pause_ticks = yield_ticks(kYieldPauseNs);

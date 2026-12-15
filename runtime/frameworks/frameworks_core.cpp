@@ -256,6 +256,7 @@ void note_frame_timer(int64_t due_ns, int64_t now_ns, int64_t period_ns, double 
 }
 
 void pump_virtual_gamepad();
+void pump_hid_gamepad();
 void pump_virtual_mouse();
 void pump_virtual_keyboard();
 void deliver_pending_window_events();
@@ -267,6 +268,7 @@ void (*g_main_loop_extra_tick)() = nullptr;  // set_main_run_loop_extra_tick: e.
 void tick_run_loop_timers() {
     objc::AutoreleasePoolScope pool;
     darwin_dispatch_drain_main_queue();
+    pump_hid_gamepad();  // before the run loop sources: a queue it fills is read in this same turn
     if (g_main_loop_extra_tick) g_main_loop_extra_tick();
     pump_virtual_gamepad();
     pump_virtual_mouse();
@@ -334,14 +336,18 @@ void wake_main_run_loop() {
     g_wake_cv.notify_one();
 }
 
-// When pump_virtual_gamepad has something to show next: the release of a short press (pad_tap_logic.hpp); 0 = nothing.
+// When pump_virtual_gamepad / pump_hid_gamepad has something to show next: the release of a short press
+// (pad_tap_logic.hpp); 0 = nothing.
 std::atomic<int64_t> g_gp_due_ns{0};
+std::atomic<int64_t> g_hid_due_ns{0};
 
 // Waits at most cap_ms, less if an NSTimer comes due sooner; returns at once if a wake-up came since the last wait.
 void wait_main_run_loop(int64_t cap_ms) {
     int64_t wait_ns = cap_ms * 1'000'000;
-    if (const int64_t due = g_gp_due_ns.load(std::memory_order_acquire); due != 0) {
-        wait_ns = std::min(wait_ns, std::max<int64_t>(due - now_steady_ns(), 1'000'000));
+    for (const std::atomic<int64_t>* d : {&g_gp_due_ns, &g_hid_due_ns}) {
+        if (const int64_t due = d->load(std::memory_order_acquire); due != 0) {
+            wait_ns = std::min(wait_ns, std::max<int64_t>(due - now_steady_ns(), 1'000'000));
+        }
     }
     {
         const int64_t now = now_steady_ns();
@@ -520,6 +526,26 @@ NSPoint current_mouse_location() {
 
 double event_timestamp() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// -lastEventTimestamp of the virtual pad, mouse and keyboard (GCPhysicalInputProfile): the event_timestamp() of the
+// device's last real input, 0 before any, as on macOS. Up to 0.4.12 all three answered "now" at every call, so a game
+// that takes the device with the newest event as the one in use (button prompts, which input a menu listens to) saw
+// three devices used at once, and which one won depended on when the millisecond turned. Seen while reading Control's
+// log of 2026-12-15 (in-game menu pages take a pad press only after many tries, with every kind of input); whether
+// Control asks is in the log line below.
+enum GcDevice { kGcDevPad = 0, kGcDevMouse = 1, kGcDevKeyboard = 2 };
+std::atomic<double> g_gc_last_event_s[3]{};
+void gc_note_event(GcDevice d) { g_gc_last_event_s[d].store(event_timestamp(), std::memory_order_relaxed); }
+double gc_last_event(GcDevice d) {
+    static std::atomic<bool> s_logged[3]{};
+    static constexpr const char* kName[3] = {"pad", "mouse", "keyboard"};
+    const double t = g_gc_last_event_s[d].load(std::memory_order_relaxed);
+    if (!s_logged[d].exchange(true, std::memory_order_relaxed)) {
+        MLR_LOGI(kTag, "GameController: the game reads the %s's lastEventTimestamp (first call: %s)", kName[d],
+                 t > 0.0 ? "an input came already" : "no input yet, 0");
+    }
+    return t;
 }
 
 // Caller holds g_input_mtx. Consecutive moves / scrolls of one kind merge (AppKit coalesces mouse moves too).
@@ -2492,6 +2518,11 @@ void gc_fire_button(GCElementObj* e, float ov, float nv) {
 // Under g_gp_mtx: the changes the game has not been shown yet (pad_tap_logic.hpp).
 PadButtonTaps g_gp_buttons;
 PadTriggerTap g_gp_lt, g_gp_rt;
+// The same for the pad as a HID device (iokit_hid.cpp), kept apart: GameController input can be held back until the
+// game sets a player index, the HID pad never is.
+PadButtonTaps g_hid_buttons;
+PadTriggerTap g_hid_lt, g_hid_rt;
+uint32_t g_hid_seen_seq = 0;  // main thread only
 
 // One line for every button that goes down or up, 40 a minute at most; stick and trigger movement has its own few lines
 // at the start. Up to 0.3.97 the first 24 states were logged whatever they were, and a moving stick used them up.
@@ -2636,9 +2667,35 @@ void pump_virtual_gamepad() {
     s_in_pump = false;
 }
 
+// The pad as a HID game pad (iokit_hid.cpp), once a turn of the main run loop, with the same short-press rule as above.
+// Up to 0.4.12 every state went there straight from the input thread: a press and its release that came between two
+// frames of the game (a tap, or any press while the game stood still loading) reached a library that reads the queue on
+// the main run loop together, and one that looks at the button once a frame (Rewired) never saw it. Seen in The Long
+// Dark (logs of 2026-12-15): a press during a 4.2 s load was taken by the game with its release in the same millisecond.
+void pump_hid_gamepad() {
+    const uint32_t seq = g_gp_seq.load(std::memory_order_acquire);
+    const int64_t now_ns = now_steady_ns();
+    const int64_t was_due = g_hid_due_ns.load(std::memory_order_relaxed);
+    if (seq == g_hid_seen_seq && (was_due == 0 || now_ns < was_due)) return;
+    VirtualGamepadState st;
+    {
+        std::lock_guard lock(g_gp_mtx);
+        st = g_gp_pending;
+        int64_t due_ns = 0;
+        st.buttons = g_hid_buttons.shown(now_ns, due_ns);
+        st.lt = g_hid_lt.shown(st.lt, now_ns, due_ns);
+        st.rt = g_hid_rt.shown(st.rt, now_ns, due_ns);
+        g_hid_due_ns.store(due_ns, std::memory_order_release);
+        g_hid_seen_seq = seq;
+    }
+    hid_gamepad_feed(st);  // a state equal to the last one changes nothing there
+}
+
 // Pointer input for GCMouse, from the Android thread (push_mouse_*): deltas and wheel accumulate until the main run
 // loop pump hands them to the game. `button` < 0: no button change.
 void gc_mouse_feed(double dx, double dy, int button, bool down, double sx, double sy) {
+    // The touch scheme's zero moves (a cursor-lock check now and then) are no input of the player's.
+    if (dx != 0.0 || dy != 0.0 || button >= 0 || sx != 0.0 || sy != 0.0) gc_note_event(kGcDevMouse);
     std::lock_guard lock(g_ms_mtx);
     g_ms_dx += dx;
     g_ms_dy += dy;
@@ -2764,6 +2821,7 @@ uint8_t mac_key_to_hid(uint16_t k) {
 void gc_keyboard_feed(uint16_t mac_key, bool down) {
     const uint8_t hid = mac_key_to_hid(mac_key);
     if (!hid) return;
+    gc_note_event(kGcDevKeyboard);
     std::lock_guard lock(g_kb_mtx);
     if (g_kb_pending.size() < 512) g_kb_pending.emplace_back(hid, down);
 }
@@ -2961,7 +3019,7 @@ void register_virtual_game_controller() {
         return g ? __atomic_load_n(&g->value_handler, __ATOMIC_ACQUIRE) : nullptr;
     }));
     objc::register_method(cls_gp, "lastEventTimestamp", reinterpret_cast<IMP>(+[](GCGamepadObj*, objc::SEL) -> double {
-        return static_cast<double>(now_steady_ms()) / 1000.0;
+        return gc_last_event(kGcDevPad);
     }));
     objc::register_method(cls_gp, "hasRemappedElements", reinterpret_cast<IMP>(+[](GCGamepadObj*, objc::SEL) -> bool { return false; }));
     // GCXboxGamepad: the Elite paddles and the Series share button are nil on an Xbox One controller.
@@ -3001,7 +3059,7 @@ void register_virtual_game_controller() {
             return m ? __atomic_load_n(&m->moved_handler, __ATOMIC_ACQUIRE) : nullptr;
         }));
         objc::register_method(cls_min, "lastEventTimestamp", reinterpret_cast<IMP>(+[](GCMouseInputObj*, objc::SEL) -> double {
-            return static_cast<double>(now_steady_ms()) / 1000.0;
+            return gc_last_event(kGcDevMouse);
         }));
         objc::register_method(cls_min, "hasRemappedElements", reinterpret_cast<IMP>(+[](GCMouseInputObj*, objc::SEL) -> bool { return false; }));
         objc::register_class_method(cls_mouse, "mice", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* {
@@ -3063,7 +3121,7 @@ void register_virtual_game_controller() {
         }));
         objc::register_method(cls_kin, "device", reinterpret_cast<IMP>(+[](GCKeyboardInputObj* k, objc::SEL) -> void* { return k ? k->keyboard : nullptr; }));
         objc::register_method(cls_kin, "lastEventTimestamp", reinterpret_cast<IMP>(+[](GCKeyboardInputObj*, objc::SEL) -> double {
-            return static_cast<double>(now_steady_ms()) / 1000.0;
+            return gc_last_event(kGcDevKeyboard);
         }));
         objc::register_method(cls_kin, "hasRemappedElements", reinterpret_cast<IMP>(+[](GCKeyboardInputObj*, objc::SEL) -> bool { return false; }));
         objc::register_class_method(cls_kb, "coalescedKeyboard", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* { return g_vkeyboard; }));
@@ -3431,14 +3489,23 @@ void request_display_resize(uint32_t width, uint32_t height) {
 void set_virtual_gamepad_state(const VirtualGamepadState& st) {
     {
         std::lock_guard lock(g_gp_mtx);
+        const VirtualGamepadState& o = g_gp_pending;
+        if (o.buttons != st.buttons || o.lx != st.lx || o.ly != st.ly || o.rx != st.rx || o.ry != st.ry ||
+            o.lt != st.lt || o.rt != st.rt) {
+            gc_note_event(kGcDevPad);
+        }
         g_gp_pending = st;
         g_gp_buttons.feed(st.buttons);
         g_gp_lt.feed(st.lt);
         g_gp_rt.feed(st.rt);
+        g_hid_buttons.feed(st.buttons);
+        g_hid_lt.feed(st.lt);
+        g_hid_rt.feed(st.rt);
     }
     g_gp_seq.fetch_add(1, std::memory_order_release);
+    // The main run loop shows it to the game: as a GameController pad (pump_virtual_gamepad) and as a HID game pad
+    // (pump_hid_gamepad), for games that look for it there.
     wake_main_run_loop();
-    hid_gamepad_feed(st);  // the same pad as a HID game pad (iokit_hid.cpp), for games that look for it there
 }
 
 bool gc_gamepad_read_by_game() { return g_gc_pad_read.load(std::memory_order_acquire); }

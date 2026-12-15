@@ -1,4 +1,5 @@
-// Short presses of the virtual gamepad, as the game sees them (frameworks_core.cpp, pump_virtual_gamepad).
+// Short presses of the virtual gamepad, as the game sees them (frameworks_core.cpp: pump_virtual_gamepad for the
+// GameController pad, pump_hid_gamepad for the HID one; each has its own copy).
 //
 // A game that asks "is the button down?" once a frame sees a press only if it lasts over one of its frames: at 30 fps a
 // tap of 20 ms falls between two of them two times out of five. So what the game is shown keeps every press, and every

@@ -271,7 +271,8 @@ object GameLibrary {
 
     /**
      * Games the player confirmed playable on the phone (2026-12-07: Cyberpunk 2077, Lies of P, Control; 2026-12-10:
-     * Civilization VI; 2026-12-14: the others; 2026-12-15: Path of Exile), by bundle id; Cyberpunk 2077 in its GOG copy.
+     * Civilization VI; 2026-12-14: the others; 2026-12-15: Path of Exile, Fallout: New Vegas), by bundle id; Cyberpunk
+     * 2077 in its GOG copy.
      * The README's table names the same games. Others are shown as experimental.
      */
     val CONFIRMED: Set<String> = setOf(
@@ -287,6 +288,7 @@ object GameLibrary {
         "com.zaumstudio.discoelysium",  // Disco Elysium
         "com.Realm-Archive.Death-Must-Die",
         "com.GGG.PathOfExile",
+        "dev.fnvmac.game",              // Fallout: New Vegas, a fan-made native Mac port
     )
 
     fun isConfirmed(e: GameEntry): Boolean = e.bundleId in CONFIRMED

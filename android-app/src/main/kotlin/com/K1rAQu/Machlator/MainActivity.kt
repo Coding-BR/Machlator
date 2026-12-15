@@ -144,8 +144,12 @@ class MainActivity : Activity() {
     private var splitDraws = MachlatorJni.SPLIT_DRAWS_AUTO  // Debug: split large indexed draws (Auto / Off / On)
     private var perfDiag = false
     private var abFlags = 0  // MachlatorJni.AB_*: old code paths for A/B runs (debug mode only)
-    /** Memory the game is told the machine has, MiB; 0 = the device's real RAM. */
-    private var gameRamMb = 0
+    /** Memory the game is told the machine has, MiB; 0 = the device's real RAM. This game's own (LiveSettings). */
+    private var gameRamMb: Int
+        get() = live.gameRamMb.let { if (it in GAME_RAM_OPTIONS_MB) it else 0 }
+        set(v) {
+            live.gameRamMb = v
+        }
     private var discordStub = true
     private var steamDrmFree = false
     /** Mac App Store game: the en0 address of the Mac it was downloaded on (RunnerConfig::mac_address); "" = none. */
@@ -471,7 +475,6 @@ class MainActivity : Activity() {
             // Switches retired in the 2026-12-08 clean-up are dropped, so a saved one cannot stay on unseen.
             g and MachlatorJni.DEBUG_FLAGS_KNOWN
         }
-        gameRamMb = p.getInt(LogStorage.KEY_GAME_RAM_MB, 0).let { if (it in GAME_RAM_OPTIONS_MB) it else 0 }
         discordStub = p.getBoolean(LogStorage.KEY_DISCORD_STUB, true)
         steamDrmFree = p.getBoolean(LogStorage.KEY_STEAM_DRM_FREE, false)
         macAddress = p.getString(LogStorage.KEY_MAC_ADDRESS, "") ?: ""
@@ -524,7 +527,6 @@ class MainActivity : Activity() {
             .putBoolean(LogStorage.KEY_GPU_BREADCRUMBS, gpuBreadcrumbs)
             .putInt(LogStorage.KEY_SPLIT_DRAWS, splitDraws)
             .putInt(LogStorage.KEY_AB_FLAGS, abFlags)
-            .putInt(LogStorage.KEY_GAME_RAM_MB, gameRamMb)
             .putBoolean(LogStorage.KEY_DISCORD_STUB, discordStub)
             .putBoolean(LogStorage.KEY_STEAM_DRM_FREE, steamDrmFree)
             .putString(LogStorage.KEY_MAC_ADDRESS, macAddress)
@@ -1617,13 +1619,33 @@ class MainActivity : Activity() {
 
         val ram = ui.panel(Ui.DANGER)
         ram.addView(ui.header("04", tr("Memory for the game", "Память для игры", "Пам'ять для гри"), "RAM"))
-        val (ramSeg, _) = ui.segmented(GAME_RAM_LABELS, GAME_RAM_OPTIONS_MB.indexOf(gameRamMb).coerceAtLeast(0)) { i ->
+        // Each game its own since 0.4.13 (LiveSettings.gameRamMb); up to 0.4.12 one value, shown for Cyberpunk 2077 only.
+        val (ramSeg, setRamSeg) = ui.segmented(GAME_RAM_LABELS, GAME_RAM_OPTIONS_MB.indexOf(gameRamMb).coerceAtLeast(0)) { i ->
             gameRamMb = GAME_RAM_OPTIONS_MB[i]
-            savePrefs()
+            live.save(this)
             refreshStatus()
         }
+        liveSync += { setRamSeg(GAME_RAM_OPTIONS_MB.indexOf(gameRamMb).coerceAtLeast(0)) }
         ram.addView(ramSeg)
-        ram.addView(ui.body(
+        val unreal = game.engine.startsWith("UE")
+        if (this.game.profileId != MachlatorJni.PROFILE_CP2077) ram.addView(ui.body(
+            tr("What the game is told the machine has: its memory, and 3/8 of it for the graphics card. Many games " +
+                "size their caches and quality by it; how much a game saves is up to the game, and some ignore it. " +
+                "Auto: the phone's own memory. Applies when the game starts.",
+                "Сколько памяти игре сообщается у компьютера: вся память и 3/8 от неё для видеокарты. Многие игры " +
+                "подбирают по ней размер кэшей и качество; сколько удастся сэкономить, решает сама игра, а некоторые " +
+                "её не учитывают. «Авто» — память телефона. Применяется при запуске игры.",
+                "Скільки пам'яті грі повідомляється в комп'ютера: уся пам'ять і 3/8 від неї для відеокарти. Багато ігор " +
+                "підбирають за нею розмір кешів і якість; скільки вдасться заощадити, вирішує сама гра, а деякі її не " +
+                "враховують. «Авто» — пам'ять телефона. Застосовується під час запуску гри.") +
+                if (unreal) tr(" Unreal games also get a limit on their texture pool (r.Streaming.PoolSize): 8 GB 700 MiB, " +
+                    "6 GB 500 MiB, 4 GB 350 MiB; textures then come in at a lower detail sooner.",
+                    " Игры на Unreal вдобавок получают предел пула текстур (r.Streaming.PoolSize): 8 ГБ — 700 МиБ, " +
+                    "6 ГБ — 500 МиБ, 4 ГБ — 350 МиБ; текстуры тогда раньше переходят на меньшую детализацию.",
+                    " Ігри на Unreal ще й отримують межу пулу текстур (r.Streaming.PoolSize): 8 ГБ — 700 МіБ, " +
+                    "6 ГБ — 500 МіБ, 4 ГБ — 350 МіБ; текстури тоді раніше переходять на меншу деталізацію.") else "",
+            Ui.DIM, 11f,
+        )) else ram.addView(ui.body(
             tr("How much memory the game may use. Below 10 GB the game turns on its low-memory mode (shorter " +
                 "resource cache, less vegetation, fewer people and cars). On top of that the texture detail is " +
                 "capped: 8 GB at most Medium, 6 GB at most Low, 4 GB one step below Low (each step needs about 4 " +
@@ -1647,9 +1669,9 @@ class MainActivity : Activity() {
                 "Застосовується під час запуску гри."),
             Ui.DIM, 11f,
         ))
-        // The budgets behind this setting are Cyberpunk 2077's (its profile patches the texture detail and the ray
-        // tracing cache); another game would only be told a smaller machine.
-        if (this.game.profileId == MachlatorJni.PROFILE_CP2077) col.addView(ram, ui.panelLp()) else gameRamMb = 0
+        // Cyberpunk 2077's profile turns the setting into budgets the game keeps (texture detail, ray tracing cache); an
+        // Unreal game gets a texture pool limit (LiveSettings.ueCvars); any other game is told a smaller machine.
+        col.addView(ram, ui.panelLp())
 
         val cpu = ui.panel(Ui.ACCENT)
         cpu.addView(ui.header("05", tr("CPU cores", "Ядра CPU", "Ядра CPU"), "AFFINITY"))

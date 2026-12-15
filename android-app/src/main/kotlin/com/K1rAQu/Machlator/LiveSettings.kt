@@ -94,6 +94,13 @@ class LiveSettings {
      * at the game's start (its saved Engine.ini, runtime/engines/ue4); off by default.
      */
     var naniteOff = false
+    /**
+     * "Memory for the game", MiB (0 = Auto, the device's own RAM): what the game is told the machine has (hw.memsize,
+     * physicalMemory, the GPU's working set). Each game its own since 0.4.13; up to 0.4.12 one launcher-wide value,
+     * offered for Cyberpunk 2077 only (its profile scales budgets with it). An Unreal game also gets a texture pool
+     * limit from it ([ueCvars]).
+     */
+    var gameRamMb = 0
     /** Size of every on-screen control, percent of what the layout says. */
     var padScale = 100
     /** Vibration when a control takes a press: 0 off, 1 light, 2 strong. */
@@ -285,6 +292,7 @@ class LiveSettings {
         p.setProperty(K_PAD_MOUSE_SPEED, padMouseSpeed.toString())
         p.setProperty(K_OWN_GAMEPAD, ownGamepad.toString())
         p.setProperty(K_NANITE_OFF, naniteOff.toString())
+        p.setProperty(K_GAME_RAM_MB, gameRamMb.toString())
         p.setProperty(K_PAD_SCALE, padScale.toString())
         p.setProperty(K_PAD_HAPTICS, padHaptics.toString())
         p.setProperty(K_GYRO_MODE, gyroMode.toString())
@@ -372,8 +380,22 @@ class LiveSettings {
                 "шейдери, — важко для телефона. Увімкнено: гра малює звичайним шляхом спрощені версії тих самих моделей, " +
                 "які її файли зберігають для комп'ютерів без Nanite. Швидше, але краї й далекі об'єкти грубіші. Допомагає " +
                 "і тоді, коли картинка лишається чорною. Діє з наступного запуску гри.")
+        /**
+         * The texture streaming pool (r.Streaming.PoolSize, MiB) an Unreal game gets with "Memory for the game": 0 = the
+         * game's own. In proportion to the 1000 MiB of a desktop's "Epic" textures, as Cyberpunk's BLAS cache: 700 / 500 / 350.
+         */
+        fun uePoolMb(gameRamMb: Int): Int = when {
+            gameRamMb <= 0 -> 0
+            gameRamMb >= 8192 -> 700
+            gameRamMb >= 6144 -> 500
+            else -> 350
+        }
+
         /** The console variables the game's settings here ask of an Unreal game ("name=value" lines; "" = none). */
-        fun ueCvars(s: LiveSettings): String = if (s.naniteOff) "r.Nanite=0" else ""
+        fun ueCvars(s: LiveSettings): String = listOfNotNull(
+            if (s.naniteOff) "r.Nanite=0" else null,
+            uePoolMb(s.gameRamMb).takeIf { it > 0 }?.let { "r.Streaming.PoolSize=$it" },
+        ).joinToString("\n")
         const val LOOK_SENS_MIN = 20
         const val LOOK_SENS_MAX = 300
         val AUTO_HIDE_SECONDS = listOf(0, 3, 5, 10)
@@ -460,6 +482,7 @@ class LiveSettings {
         private const val K_PAD_MOUSE_SPEED = "pad_mouse_speed"
         private const val K_OWN_GAMEPAD = "own_gamepad"
         private const val K_NANITE_OFF = "nanite_off"
+        private const val K_GAME_RAM_MB = "game_ram_mb"
         private const val K_PAD_SCALE = "pad_scale"
         private const val K_PAD_HAPTICS = "pad_haptics"
         private const val K_GYRO_MODE = "gyro_mode"
@@ -636,6 +659,10 @@ class LiveSettings {
             s.padMouseSpeed = int(K_PAD_MOUSE_SPEED, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
             s.ownGamepad = bool(K_OWN_GAMEPAD, false)
             s.naniteOff = bool(K_NANITE_OFF, false)
+            // Up to 0.4.12 the launcher kept one value for all games and only Cyberpunk 2077 used it: that game keeps it.
+            s.gameRamMb = int(K_GAME_RAM_MB,
+                if (GameLibrary.current?.profileId == MachlatorJni.PROFILE_CP2077) old.getInt(LogStorage.KEY_GAME_RAM_MB, 0) else 0)
+                .coerceAtLeast(0)
             // Without a saved mode: the old HUD log switch of builds up to 0.1.97 if the launcher still has it,
             // otherwise the FPS line.
             val hudFallback = when {
