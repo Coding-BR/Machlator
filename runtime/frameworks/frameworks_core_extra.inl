@@ -1016,7 +1016,7 @@ extern "C" void compat_fw_mstr_append_format_impl(void* self, objc::SEL, void* f
 __asm__(".text\n"
         ".globl compat_fw_mstr_append_format\n"
         ".type compat_fw_mstr_append_format, %function\n"
-        ".p2align 2\nue4_fw_mstr_append_format:\n"
+        ".p2align 2\ncompat_fw_mstr_append_format:\n"
         "    mov x3, sp\n"
         "    b compat_fw_mstr_append_format_impl\n"
         ".size compat_fw_mstr_append_format, .-compat_fw_mstr_append_format\n");

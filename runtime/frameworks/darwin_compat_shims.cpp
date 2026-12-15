@@ -3298,7 +3298,7 @@ void compat_nslog_observer(const std::string& text) {
 // makes a rep with initWithBitmapDataPlanes:NULL ..., copies the cursor PNG's pixels to -bitmapData and hands it to
 // NSImage / NSCursor (the game's cursor images are not drawn on the phone; the mouse mode of the on-screen controls
 // draws an arrow of its own).
-void register_ue4_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
+void register_compat_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
     (void)resolver;
     (void)nsobj;
     if (objc::ObjcClass* img = objc::lookup_class("NSImage")) {
@@ -5047,7 +5047,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         resolver.register_host_symbol("_OBJC_CLASS_$_NSThread", g_cls_nsthread);
         resolver.register_host_symbol("_OBJC_METACLASS_$_NSThread", g_cls_nsthread->isa);
     }
-    register_ue4_appkit_extras(resolver, nsobj);
+    register_compat_appkit_extras(resolver, nsobj);
     objc::register_class_method(g_cls_nsthread, "currentThread", reinterpret_cast<objc::IMP>(&nsthread_current));
     objc::register_class_method(g_cls_nsthread, "mainThread", reinterpret_cast<objc::IMP>(&nsthread_main_thread));
     objc::register_class_method(g_cls_nsthread, "isMainThread", reinterpret_cast<objc::IMP>(&nsthread_cls_is_main));
