@@ -1638,7 +1638,7 @@ bool VkContext::acquire_next_image(uint32_t& out_image_idx, VkSemaphore signal_s
     // "Forever" (UINT64_MAX, the default) is waited for in slices of kAcquireForeverSliceNs: Vulkan does not allow
     // UINT64_MAX on a surface that cannot guarantee forward progress, and a swapchain that stops handing out images is
     // then logged (note_acquire_result) instead of hanging without a word. The caller still sees one call that returns
-    // with an image or an error, never VK_TIMEOUT. (The Metal runtime's callers pass short timeouts and retry.)
+    // with an image or an error, never VK_TIMEOUT. (The Metal runtime's callers pass timeout 0 and retry.)
     const bool forever = timeout_ns == UINT64_MAX;
     VkResult r = VK_TIMEOUT;
     for (;;) {
@@ -1754,7 +1754,7 @@ bool VkContext::present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_
 }
 
 // Acquire results, for the log: a run of VK_TIMEOUT / VK_NOT_READY with no image in between (the callers retry
-// short timeouts back to back while they wait) is reported once it lasts kAcquireStallLogNs, then at every doubling,
+// with timeout 0 while they wait) is reported once it lasts kAcquireStallLogNs, then at every doubling,
 // and its end once it had been reported. A pause of more than kAcquireStallGapNs between two attempts (nobody was
 // waiting) starts a new run. The fields are atomics: acquires come from the presenting and the pacer thread.
 void VkContext::note_acquire_result(VkResult r) {

@@ -710,6 +710,10 @@ void record_drawable_composite(MlrMTLCommandBuffer* cb, MlrCAMetalDrawable* d) M
 // one core for as long as the game waited for an image (log 120254: "AcquireNextImageKHR 1023.6/frame, avg 2 us"),
 // heat that the GPU shares. An attempt that returned well before its slice sleeps out the rest (acquire_retry_pause):
 // ~2 attempts per millisecond of waiting, at most half a millisecond later than the image came free.
+//
+// Mesa's WSI on Linux does wait the timeout out, with g_swapchain_op_mtx held, and the loop can then take the lock
+// again before the present that would free an image (Stray under gamescope: 1 fps). So an attempt only asks (timeout
+// 0), and acquire_retry_pause does the waiting, without the lock.
 constexpr int64_t kAcquireRetrySliceNs = 500'000;
 inline void acquire_retry_pause(int64_t attempt_t0) {
     const int64_t spent = mono_now_ns() - attempt_t0;
@@ -778,7 +782,7 @@ bool acquire_drawable_image(uint32_t& idx, VkSemaphore& sem, VkResult& res, Acqu
                 note_acquired_from(idx, from);
                 return true;
             }
-            if (g_vk->acquire_next_image(idx, sem, &res, 2'000'000)) {
+            if (g_vk->acquire_next_image(idx, sem, &res, 0)) {
                 note_acquired_from(idx, from);
                 return true;
             }
@@ -828,12 +832,6 @@ namespace fg_present {
 constexpr uint32_t kMaxGen = 2;  // x3: two generated frames per game frame
 // How long the game waited for swapchain images since its last frame (own_pace reads and clears it).
 std::atomic<int64_t> g_image_wait_ns{0};
-// One attempt at a swapchain image for a generated frame. The swapchain is FIFO: an image comes free when the
-// display takes a queued one, i.e. once per refresh, so the whole wait is one refresh interval plus a margin
-// (plan()). It is cut into short attempts because the lock that serialises acquire and present is held during each,
-// and the pacer's present of the previous real frame must get in between them. (0.1.100 waited 4 ms in total, under
-// the recording lock: on the phone 1334 of 3274 generated frames were left out for lack of an image.)
-constexpr uint64_t kAcquireSliceNs = 2'000'000;
 
 struct Target {
     vk::VkAllocatedImage img{};
@@ -1105,6 +1103,8 @@ void plan(MlrMTLCommandBuffer* cb, Frame& out) {
     out.planned = planned;
 
     VkDevice dev = g_vk->device();
+    // The swapchain is FIFO: an image comes free once per refresh, so the whole wait is one refresh interval plus a
+    // margin. Attempts only ask (timeout 0): the pacer's present of the previous real frame needs the lock in between.
     const int64_t budget_ns = framegen::display_period_ns() + 1'000'000;
     const int64_t images_t0 = mono_now_ns();
     for (uint32_t got = 0; got < planned; ++got) {
@@ -1124,7 +1124,7 @@ void plan(MlrMTLCommandBuffer* cb, Frame& out) {
                 if (d->swap_gen != g_swapchain_gen.load(std::memory_order_relaxed)) {
                     stale = true;
                 } else {
-                    acquired = g_vk->acquire_next_image(idx, sem, &res, kAcquireSliceNs);
+                    acquired = g_vk->acquire_next_image(idx, sem, &res, 0);
                     if (acquired) {
                         const auto& imgs = g_vk->swapchain_images();
                         acquired_image = idx < imgs.size() ? imgs[idx] : VkImage{VK_NULL_HANDLE};
@@ -1133,7 +1133,7 @@ void plan(MlrMTLCommandBuffer* cb, Frame& out) {
             }
             if (stale) break;
             if (acquired || (res != VK_TIMEOUT && res != VK_NOT_READY) || mono_now_ns() >= deadline) break;
-            acquire_retry_pause(t0);  // the slice is not waited out either (see acquire_drawable_image)
+            acquire_retry_pause(t0);  // the wait, without the lock (see acquire_drawable_image)
         }
         if (!acquired) {
             vkDestroySemaphore(dev, sem, nullptr);
