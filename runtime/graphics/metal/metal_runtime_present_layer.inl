@@ -94,7 +94,7 @@ std::atomic<uint64_t> g_swapchain_gen{0};
 // swapchain is replaced or destroyed. Presents come from the presenting thread and, with frame generation (LSFG or the
 // game's own), from the pacer thread on its own schedule; frame generation acquires its images before the recording
 // lock (fg_present::plan), and surface_lost() destroys the swapchain from the activity's thread. So every acquire,
-// present and swapchain change holds this lock; the drawable's acquire polls with a short timeout instead of blocking
+// present and swapchain change holds this lock; the drawable's acquire polls (timeout 0) instead of blocking
 // inside it, so that a present waiting for the lock (which is what frees an image) runs between the attempts.
 std::mutex g_swapchain_op_mtx;
 std::mutex g_surface_mtx;
