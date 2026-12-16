@@ -435,4 +435,68 @@ void apply_cpu_compat_patches(loader::LoadedImage* img) {
     patch_tpidrro_reads(img);
 }
 
+// Clang compiles C++ acquire loads for Apple M1 to LDAPR, which a core may complete before an earlier STLR; an LDAR it
+// may not. Unity 2021.3's threaded command stream announces that it sleeps with a release store, then checks for work
+// with an acquire load: reordered, both threads sleep for ever (A Short Hike freezes at its first frame). LDAR takes
+// the same operands. LDAPUR (with an offset) has no one-word equivalent and is only counted.
+void strengthen_acquire_loads(loader::LoadedImage* img) {
+#if defined(__aarch64__)
+    const DataInCode data(img);
+    const uintptr_t page_sz = static_cast<uintptr_t>(getpagesize());
+    size_t rewritten = 0, refused = 0, with_offset = 0;
+    std::vector<uint32_t*> sites;
+    for (const auto& seg : img->parsed.segments) {
+        // Mach-O r-x (VM_PROT_READ | VM_PROT_EXECUTE, the same bits): its pages are given r-x back below.
+        if (seg.initprot != (PROT_READ | PROT_EXEC)) continue;
+        for (const auto& sec : seg.sections) {
+            if ((sec.flags & 0x80000400u) == 0 || sec.size < 4) continue;  // S_ATTR_(PURE|SOME)_INSTRUCTIONS
+            auto* host = static_cast<uint32_t*>(img->vm_to_host(sec.addr));
+            if (!host) continue;
+            const size_t n = static_cast<size_t>(sec.size / 4);
+            sites.clear();
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t w = host[i];
+                // LDAPR / LDAPRB / LDAPRH: size 111000 101 11111 110000 Rn Rt
+                const bool ldapr = (w & 0x3FFFFC00u) == 0x38BFC000u;
+                // LDAPUR and its byte, halfword and signed forms: size 011001 opc 0 imm9 00 Rn Rt, opc 00 is STLUR
+                const bool ldapur = (w & 0x3F200C00u) == 0x19000000u && (w & 0x00C00000u) != 0;
+                if ((!ldapr && !ldapur) || data.covers(host + i)) continue;
+                if (ldapr) {
+                    sites.push_back(host + i);
+                } else {
+                    ++with_offset;
+                }
+            }
+            if (sites.empty()) continue;
+            // One mprotect pair for the section; apply_patch_group would make one per page.
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(host) & ~(page_sz - 1);
+            const uintptr_t hi = (reinterpret_cast<uintptr_t>(host + n) + page_sz - 1) & ~(page_sz - 1);
+            auto* range = reinterpret_cast<void*>(lo);
+            if (mprotect(range, hi - lo, PROT_READ | PROT_WRITE) == 0) {
+                // LDAR / LDARB / LDARH: size 001000 110 11111 111111 Rn Rt
+                for (uint32_t* p : sites) *p = (*p & 0xC00003FFu) | 0x08DFFC00u;
+                rewritten += sites.size();
+            } else {
+                MLR_LOGW(kTag, "Acquire loads: mprotect(%s, RW) failed (errno %d)", sec.sectname.c_str(), errno);
+                refused += sites.size();
+            }
+            if (mprotect(range, hi - lo, PROT_READ | PROT_EXEC) != 0) {
+                MLR_LOGE(kTag, "Acquire loads: restoring r-x on %s failed (errno %d); its code will fault",
+                         sec.sectname.c_str(), errno);
+            }
+            __builtin___clear_cache(reinterpret_cast<char*>(host), reinterpret_cast<char*>(host + n));
+        }
+    }
+    if (rewritten) {
+        MLR_LOGI(kTag, "Acquire loads: %zu LDAPR in %s now run as LDAR", rewritten, img->parsed.path.c_str());
+    }
+    if (refused || with_offset) {
+        MLR_LOGW(kTag, "Acquire loads in %s: %zu LDAPR NOT patched, %zu LDAPUR left as they are",
+                 img->parsed.path.c_str(), refused, with_offset);
+    }
+#else
+    (void)img;
+#endif
+}
+
 }  // namespace machlator::game

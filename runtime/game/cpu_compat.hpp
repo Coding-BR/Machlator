@@ -14,4 +14,8 @@ namespace machlator::game {
 // any of its code runs.
 void apply_cpu_compat_patches(loader::LoadedImage* img);
 
+// Rewrites every LDAPR in the image's code to LDAR. Call it before any of that code runs, but after the profile's own
+// patches: they find their places by the original instructions (one Cyberpunk 2077 signature is anchored on an LDAPRB).
+void strengthen_acquire_loads(loader::LoadedImage* img);
+
 }  // namespace machlator::game
