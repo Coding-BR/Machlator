@@ -3298,21 +3298,23 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }));
     objc::register_method(g_cls_render_enc, "setVertexTexture:atIndex:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLTexture* tex, uint64_t idx) {
-            if (!enc || idx >= 64) return;
+            if (!enc || idx >= kMaxStageTextures) return;
             const uint32_t slot = (tex && tex->gpu_id >= 0x10000001ULL) ? static_cast<uint32_t>(tex->gpu_id - 0x10000001ULL) : 0u;
-            if (enc->vs_args.textures[idx] != slot) {
-                enc->vs_args.textures[idx] = slot;
+            note_high_texture(idx, slot);
+            if (enc->vs_args.texture(idx) != slot) {
+                enc->vs_args.texture(idx) = slot;
                 enc->vs_args_dirty = true;
             }
         }));
     objc::register_method(g_cls_render_enc, "setVertexTextures:withRange:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLTexture* const* texs, NSRange r) {
             if (!enc) return;
-            for (uint64_t i = 0; i < r.length && (r.location + i) < 64; ++i) {
+            for (uint64_t i = 0; i < r.length && (r.location + i) < kMaxStageTextures; ++i) {
                 MlrMTLTexture* t = texs ? texs[i] : nullptr;
                 const uint32_t slot = (t && t->gpu_id >= 0x10000001ULL) ? static_cast<uint32_t>(t->gpu_id - 0x10000001ULL) : 0u;
-                if (enc->vs_args.textures[r.location + i] != slot) {
-                    enc->vs_args.textures[r.location + i] = slot;
+                note_high_texture(r.location + i, slot);
+                if (enc->vs_args.texture(r.location + i) != slot) {
+                    enc->vs_args.texture(r.location + i) = slot;
                     enc->vs_args_dirty = true;
                 }
             }
@@ -3400,11 +3402,12 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }));
     objc::register_method(g_cls_render_enc, "setFragmentTexture:atIndex:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLTexture* tex, uint64_t idx) {
-            if (!enc || idx >= 64) return;
+            if (!enc || idx >= kMaxStageTextures) return;
             if (idx < 4) enc->fs_tex_obj[idx] = tex;
             const uint32_t slot = (tex && tex->gpu_id >= 0x10000001ULL) ? static_cast<uint32_t>(tex->gpu_id - 0x10000001ULL) : 0u;
-            if (enc->fs_args.textures[idx] != slot) {
-                enc->fs_args.textures[idx] = slot;
+            note_high_texture(idx, slot);
+            if (enc->fs_args.texture(idx) != slot) {
+                enc->fs_args.texture(idx) = slot;
                 enc->fs_args_dirty = true;
                 cube_trace::note_bind("fragment", enc->cmd_buf, enc, tex, idx);
             }
@@ -3412,12 +3415,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_render_enc, "setFragmentTextures:withRange:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLTexture* const* texs, NSRange r) {
             if (!enc) return;
-            for (uint64_t i = 0; i < r.length && (r.location + i) < 64; ++i) {
+            for (uint64_t i = 0; i < r.length && (r.location + i) < kMaxStageTextures; ++i) {
                 MlrMTLTexture* t = texs ? texs[i] : nullptr;
                 if (r.location + i < 4) enc->fs_tex_obj[r.location + i] = t;
                 const uint32_t slot = (t && t->gpu_id >= 0x10000001ULL) ? static_cast<uint32_t>(t->gpu_id - 0x10000001ULL) : 0u;
-                if (enc->fs_args.textures[r.location + i] != slot) {
-                    enc->fs_args.textures[r.location + i] = slot;
+                note_high_texture(r.location + i, slot);
+                if (enc->fs_args.texture(r.location + i) != slot) {
+                    enc->fs_args.texture(r.location + i) = slot;
                     enc->fs_args_dirty = true;
                     cube_trace::note_bind("fragment", enc->cmd_buf, enc, t, r.location + i);
                 }
@@ -3576,8 +3580,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }));
     objc::register_method(g_cls_compute_enc, "setTexture:atIndex:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLTexture* tex, uint64_t idx) {
-            if (!enc || idx >= 64) return;
-            cenc_set_table_word(enc, enc->cs_args.textures[idx],
+            if (!enc || idx >= kMaxStageTextures) return;
+            note_high_texture(idx, tex ? 1u : 0u);
+            cenc_set_table_word(enc, enc->cs_args.texture(idx),
                                 (tex && tex->gpu_id >= 0x10000001ULL) ? static_cast<uint32_t>(tex->gpu_id - 0x10000001ULL)
                                                                       : 0u);
             cube_trace::note_bind("compute", enc->cmd_buf, enc, tex, idx);
@@ -3585,9 +3590,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_compute_enc, "setTextures:withRange:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLTexture* const* texs, NSRange r) {
             if (!enc) return;
-            for (uint64_t i = 0; i < r.length && (r.location + i) < 64; ++i) {
+            for (uint64_t i = 0; i < r.length && (r.location + i) < kMaxStageTextures; ++i) {
                 MlrMTLTexture* t = texs ? texs[i] : nullptr;
-                cenc_set_table_word(enc, enc->cs_args.textures[r.location + i],
+                note_high_texture(r.location + i, t ? 1u : 0u);
+                cenc_set_table_word(enc, enc->cs_args.texture(r.location + i),
                                     (t && t->gpu_id >= 0x10000001ULL) ? static_cast<uint32_t>(t->gpu_id - 0x10000001ULL)
                                                                       : 0u);
                 cube_trace::note_bind("compute", enc->cmd_buf, enc, t, r.location + i);
