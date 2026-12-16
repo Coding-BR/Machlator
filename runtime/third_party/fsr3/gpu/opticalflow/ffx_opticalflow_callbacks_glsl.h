@@ -217,6 +217,16 @@ FfxFloat32x4 LoadInputColor(FfxUInt32x2 iPxHistory)
 {
     return texelFetch(r_input_color, FfxInt32x2(iPxHistory), 0);
 }
+
+// Machlator: the colour is larger than the size the flow runs at (half of it, rounded up).
+FfxBoolean MlrHalfSizeFlow()
+{
+    return textureSize(r_input_color, 0).x > DisplaySize().x;
+}
+FfxFloat32x3 MlrLoadInputColorClamped(FfxInt32x2 iPxPos)
+{
+    return texelFetch(r_input_color, min(iPxPos, textureSize(r_input_color, 0) - 1), 0).rgb;
+}
 #endif
 
 #if defined(FFX_OPTICALFLOW_BIND_SRV_INPUT_MOTION_VECTORS)

@@ -40,7 +40,8 @@ the exception contained, the LSFG code:
     format (`FFX_FRAMEINTERPOLATION_OUTPUT_FORMAT`: rgba8 or rgba16f, one permutation of the two storing passes each)
     instead of AMD's unformatted one; its three accessors swap red and blue when the constant buffer's spare word
     (AMD's `_pad1`) is set, for a frame that is then copied as raw bytes into a BGRA texture; `rw_mlr_ui_mask` (`r8ui`,
-    binding 11 of `ffx_frameinterpolation_pass.glsl`) holds per-pixel static UI confidence across frames;
+    binding 11 of `ffx_frameinterpolation_pass.glsl`) holds per-pixel static UI confidence across frames; the distortion
+    field is read only where specialization constant 1 says there is one (2026-12-16);
   - `fsr3/gpu/frameinterpolation/ffx_frameinterpolation_common.h`, `ffx_frameinterpolation.h` and
     `ffx_frameinterpolation_inpainting.h`: optional shader-side UI stabilization flag
     (`FFX_FRAMEINTERPOLATION_DISPATCH_MLR_UI_GUARD` in `dispatchFlags`, off by default) — prevents 3D disocclusion and
@@ -50,17 +51,27 @@ the exception contained, the LSFG code:
     `fsr3/passes/ffx_opticalflow_compute_optical_flow_advanced_pass_v5.glsl`: `BlockSad64` and
     `SadMapMinReduction256` reduce over the work group through one shared word and atomics instead of subgroup (wave)
     operations (AMD's code is right only where a subgroup holds 32 or 64 invocations; phones differ), and the pass no
-    longer defines `FFX_WAVE` or requires `GL_KHR_shader_subgroup_basic`.
+    longer defines `FFX_WAVE` or requires `GL_KHR_shader_subgroup_basic`;
+  - `fsr3/gpu/frameinterpolation/ffx_frameinterpolation.h` (2026-12-16): `SampleTextureBilinear` is one sample through the
+    linear sampler instead of four texel reads;
+  - `fsr3/gpu/opticalflow/ffx_opticalflow_callbacks_glsl.h` and `ffx_opticalflow_prepare_luma.h` (2026-12-16): when the
+    flow's size is below the frame's (the runtime's half-size motion search), the luma is the mean of 2x2 frame pixels.
 
-  The upscaler's one changed file is
-  `fsr3/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h` (changes marked "Machlator"):
+  The upscaler's changed files are `fsr3/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h` and, for the last point,
+  `ffx_fsr3upscaler_reproject.h` (changes marked "Machlator"):
   - colour, depth and motion vectors are `texture2DArray` (the game's textures only have 2D-array views), read with
     coordinates clamped to the render size;
   - standard (non-reversed) depth is flipped by specialization constant 0;
   - NaN/Inf in colour and motion vectors become 0, and colour is clamped to 65000;
   - the output is an `image2DArray`, written only inside the output size;
   - the two samplers moved from bindings 1000/1001 to 13/14;
-  - the luma history is declared `rgba16f`, which matches its allocation.
+  - the luma history is declared `rgba16f`, which matches its allocation;
+  - (2026-12-16) the game's exposure and reactive mask are `texture2DArray` as well; a missing or unusable exposure counts
+    as 1, and the value is multiplied by a new last word of the constant buffer (1 / pre-exposure); the reactive and the composition mask are read only where specialization constants 1 and 2 say the game gives
+    them; the NaN/Inf test of the colour is one comparison;
+  - (2026-12-16) with `FFX_FSR3UPSCALER_MLR_CUBIC_HISTORY` (the pass `accumulate_cubic`) the history is read by one sample
+    through the device's cubic filter (`VK_EXT_filter_cubic`, sampler at binding 15) at a slightly moved position instead of
+    sixteen texel reads with Lanczos weights; the clamp to the four nearest texels stays.
 
 ## What this means for the licence
 

@@ -80,7 +80,18 @@ void PrepareLuma(FfxInt32x2 iGlobalId, FfxInt32 iLocalIndex)
             FfxInt32x2 iPxHrPos = pos;
             FfxFloat32 fY = 0.0;
 
-            FfxFloat32x3 inputColor = LoadInputColor(iPxHrPos).rgb;
+            // Machlator: the flow may run at half the frame's size (the runtime's choice, cbOF's size): each of its pixels
+            // is then the mean of the four frame pixels under it.
+            FfxFloat32x3 inputColor;
+            if (MlrHalfSizeFlow())
+            {
+                inputColor = (MlrLoadInputColorClamped(iPxHrPos * 2) + MlrLoadInputColorClamped(iPxHrPos * 2 + FfxInt32x2(1, 0)) +
+                              MlrLoadInputColorClamped(iPxHrPos * 2 + FfxInt32x2(0, 1)) + MlrLoadInputColorClamped(iPxHrPos * 2 + FfxInt32x2(1, 1))) * 0.25f;
+            }
+            else
+            {
+                inputColor = LoadInputColor(iPxHrPos).rgb;
+            }
 
             FfxUInt32 backbufferTransferFunction = BackbufferTransferFunction();
             if (backbufferTransferFunction == 0)

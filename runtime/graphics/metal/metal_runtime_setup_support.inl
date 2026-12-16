@@ -69,6 +69,15 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
             }));
     }
 
+    // A scaler holds its exposure texture and reactive mask (MetalFX's properties are strong): a game may set them once
+    // and drop its own reference, and FSR 3.1 reads them at every encode.
+    static auto hold = [](MlrMTLTexture*& slot, MlrMTLTexture* t) {
+        if (slot == t) return;
+        if (t) objc::retain_object(t);
+        if (slot) objc::release_object(slot);
+        slot = t;
+    };
+
     // -newTemporalScalerWithDevice: / -newSpatialScalerWithDevice: (+ the ...compiler: forms of macOS 26).
     static auto make_scaler = [](D* d, bool temporal) -> void* {
         if (!d) return nullptr;
@@ -79,6 +88,13 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         *static_cast<objc::ObjcObject*>(&s->desc) = hdr;
         s->temporal = temporal;
         s->reset = true;
+        objc::set_object_dtor(s, +[](objc::ObjcObject* o) {
+            auto* sc = static_cast<S*>(o);
+            hold(sc->exposure, nullptr);
+            hold(sc->reactive, nullptr);
+            mtlfx::fsr3::retire_state(sc->fsr3);  // until 0.4.16 FSR 3.1's images stayed behind with every scaler released
+            sc->fsr3 = nullptr;
+        });
         MLR_LOGI(kTag,
                  "MTLFX: new %s scaler in=%llux%llu out=%llux%llu fmt color=%llu depth=%llu motion=%llu out=%llu "
                  "autoExposure=%d contentProps=%d scale=[%.2f,%.2f] reactive=%d",
@@ -127,6 +143,10 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         MLR_FX_OBJ(cls, S, MlrMTLTexture, "outputTexture", "setOutputTexture:", output);
         MLR_FX_OBJ(cls, S, MlrMTLTexture, "exposureTexture", "setExposureTexture:", exposure);
         MLR_FX_OBJ(cls, S, MlrMTLTexture, "reactiveMaskTexture", "setReactiveMaskTexture:", reactive);
+        objc::register_method(cls, "setExposureTexture:",
+            reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL, MlrMTLTexture* t) { if (s) hold(s->exposure, t); }));
+        objc::register_method(cls, "setReactiveMaskTexture:",
+            reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL, MlrMTLTexture* t) { if (s) hold(s->reactive, t); }));
         MLR_FX_OBJ(cls, S, void, "fence", "setFence:", fence);
         MLR_FX_F32(cls, S, "preExposure", "setPreExposure:", pre_exposure);
         MLR_FX_F32(cls, S, "jitterOffsetX", "setJitterOffsetX:", jitter_x);

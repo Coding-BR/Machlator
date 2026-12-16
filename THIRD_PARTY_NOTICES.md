@@ -243,16 +243,20 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
   `gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h`: the game's colour, depth and motion vectors are read from
   2D-array views with clamped coordinates, standard depth is flipped by a specialization constant, NaN/Inf in the
   inputs are cleaned, the output is a 2D-array storage image written only inside the output size, the two samplers
-  moved to bindings 13 and 14, and the luma history is declared rgba16f.
+  moved to bindings 13 and 14, the luma history is declared rgba16f, the game's exposure and reactive mask are read from
+  2D-array views, and masks the game does not give are not read; with `gpu/fsr3upscaler/ffx_fsr3upscaler_reproject.h`, an
+  optional permutation reads the history through the device's cubic filter.
 - Frame interpolation and optical flow power the "FSR 3.1" frame generation (the game's own frame generation and frame
   generation at present). Changed (marked "Machlator"):
   `gpu/frameinterpolation/ffx_frameinterpolation_callbacks_glsl.h`: the game's depth and motion vectors are read from
   2D-array views with clamped coordinates, standard depth is flipped by a specialization constant, non-finite motion is
   cleaned, the sampler moved to binding 20, the output image has a fixed format (rgba8 or rgba16f, two permutations)
   and can hold its colour in BGRA byte order (the constant buffer's spare word says so);
-  `gpu/frameinterpolation/ffx_frameinterpolation.h`: an optional guard for a UI drawn into the frame;
+  `gpu/frameinterpolation/ffx_frameinterpolation.h`: an optional guard for a UI drawn into the frame, and bilinear reads
+  through the linear sampler;
   `gpu/frameinterpolation/ffx_frameinterpolation_inpainting.h`: a translucent UI is put over the generated scene by the
   share of the scene seen through it;
+  `gpu/opticalflow/ffx_opticalflow_callbacks_glsl.h` and `ffx_opticalflow_prepare_luma.h`: an input of half the frame's size;
   `gpu/opticalflow/ffx_opticalflow_compute_optical_flow_v5.h` and
   `passes/ffx_opticalflow_compute_optical_flow_advanced_pass_v5.glsl`: the two reductions over the work group use
   shared memory and atomics instead of subgroup (wave) operations, so the pass does not depend on the GPU's subgroup

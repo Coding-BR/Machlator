@@ -516,6 +516,11 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         dev_exts.push_back(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
         has_depth_clip_control_ = true;
     }
+    // The texture unit's cubic filter: FSR 3.1 reads its history through it (metal_runtime_mtlfx.inl, kAccumulateCubic).
+    if (avail_set.count(VK_EXT_FILTER_CUBIC_EXTENSION_NAME)) {
+        dev_exts.push_back(VK_EXT_FILTER_CUBIC_EXTENSION_NAME);
+        has_filter_cubic_ = true;
+    }
     if (avail_set.count(VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME)) {
         dev_exts.push_back(VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME);
     }

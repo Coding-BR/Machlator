@@ -63,7 +63,9 @@ void ComputeReprojectedUVs(FFX_PARAMETER_INOUT AccumulationPassCommonParams para
 void ReprojectHistoryColor(const AccumulationPassCommonParams params, FFX_PARAMETER_INOUT AccumulationPassData data)
 
 {
-#if FFX_HALF && FFX_FSR3UPSCALER_OPTION_REPROJECT_SAMPLERS_USE_DATA_HALF
+#if defined(FFX_FSR3UPSCALER_MLR_CUBIC_HISTORY)  // Machlator: the device's cubic filter (the callbacks)
+    const FfxFloat32x4 fReprojectedHistory = SampleHistoryCubic(params.fReprojectedHrUv, PreviousFrameUpscaleSize());
+#elif FFX_HALF && FFX_FSR3UPSCALER_OPTION_REPROJECT_SAMPLERS_USE_DATA_HALF
     const FfxFloat32x4 fReprojectedHistory = FfxFloat32x4(HistorySample16(params.fReprojectedHrUv, UpscaleSize()));
 #else
     const FfxFloat32x4 fReprojectedHistory = HistorySample(params.fReprojectedHrUv, PreviousFrameUpscaleSize());

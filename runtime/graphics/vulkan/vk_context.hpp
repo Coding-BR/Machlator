@@ -129,6 +129,8 @@ public:
     uint32_t accel_scratch_alignment() const { return accel_scratch_align_; }
     // Caller holds queue_mutex() (and has checked that `image_idx` belongs to the current swapchain).
     bool present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_result = nullptr);
+    // VK_EXT_filter_cubic is on: samplers may use VK_FILTER_CUBIC_EXT with formats that have the feature bit.
+    bool has_filter_cubic() const { return has_filter_cubic_; }
     // VK_GOOGLE_display_timing is on: presents carry ids and a "Display timing" line reports their times on screen.
     bool has_display_timing() const { return has_display_timing_; }
     // The swapchain's refresh cycle (vkGetRefreshCycleDurationGOOGLE), ns; 0 = unknown.
@@ -625,6 +627,7 @@ private:
 
     // VK_GOOGLE_display_timing (present / collect_display_timing_locked; all dt_ fields under queue_mtx_).
     bool has_display_timing_ = false;
+    bool has_filter_cubic_ = false;
     PFN_vkGetRefreshCycleDurationGOOGLE get_refresh_cycle_ = nullptr;
     PFN_vkGetPastPresentationTimingGOOGLE get_past_timing_ = nullptr;
     std::atomic<int64_t> refresh_cycle_ns_{0};

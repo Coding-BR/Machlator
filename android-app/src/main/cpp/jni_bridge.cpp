@@ -1161,6 +1161,14 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFsrUiFix(JNIEnv* /*env*/, jclass
     machlator::gfx::metal::set_present_fg_fsr_ui(hudless == JNI_TRUE, shader_guard == JNI_TRUE);
 }
 
+// FSR 3.1's options (gfx::metal::set_fsr3_options): before the game starts or while it runs.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFsr3Options(JNIEnv* /*env*/, jclass /*clazz*/, jint sharpness_pct,
+                                                            jboolean device_filter, jboolean half_flow) {
+    machlator::gfx::metal::set_fsr3_options(static_cast<uint32_t>(std::max(0, static_cast<int>(sharpness_pct))),
+                                            device_filter == JNI_TRUE, half_flow == JNI_TRUE);
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetFrameGenStatus(JNIEnv* env, jclass /*clazz*/) {
     // Built from ASCII and Cyrillic literals plus the engine's ASCII reason: valid (modified) UTF-8. The line of the

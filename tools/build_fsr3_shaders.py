@@ -69,10 +69,12 @@ UPSCALER = Set(
         "-DFFX_FSR3UPSCALER_OPTION_POSTPROCESSLOCKSTATUS_SAMPLERS_USE_DATA_HALF=0",
         "-DFFX_FSR3UPSCALER_OPTION_UPSAMPLE_USE_LANCZOS_TYPE=2",
     ],
-    # Order = dispatch order (ffx_fsr3upscaler.cpp, fsr3upscalerDispatch).
+    # Order = dispatch order (ffx_fsr3upscaler.cpp, fsr3upscalerDispatch); then the permutation of accumulate that reads
+    # the history through the device's cubic filter (VK_EXT_filter_cubic), for devices that have it.
     passes=[Pass(n, f"ffx_fsr3upscaler_{n}_pass.glsl") for n in (
         "prepare_inputs", "luma_pyramid", "shading_change_pyramid", "shading_change", "prepare_reactivity",
-        "luma_instability", "accumulate", "rcas")],
+        "luma_instability", "accumulate", "rcas")]
+    + [Pass("accumulate_cubic", "ffx_fsr3upscaler_accumulate_pass.glsl", ["-DFFX_FSR3UPSCALER_MLR_CUBIC_HISTORY=1"])],
 )
 
 # The generated frame is stored through an image of a fixed format (the callbacks' FFX_FRAMEINTERPOLATION_OUTPUT_FORMAT):

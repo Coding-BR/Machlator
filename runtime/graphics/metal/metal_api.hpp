@@ -383,11 +383,18 @@ void set_dispatch_guard(const uint8_t hash[6], DispatchGuardFn fn);
 //   1 = AMD FSR 3.1 frame generation (built in). One frame per game frame (x3 counts as x2). It needs the game's
 //       motion vectors and depth, which the runtime sees only while the game runs the MetalFX temporal upscaler;
 //       without them, or when the game is faster than half the display rate, no frame is made (the status line says
-//       why). The final frame is interpolated with its interface, which AMD's passes cannot tell from the scene.
+//       why). The final frame is interpolated with its interface, which AMD's passes cannot tell from the scene, unless
+//       the scene without it was caught (set_present_fg_fsr_ui, hudless).
 void set_present_fg_engine(uint32_t engine);
 uint32_t present_fg_engine();
-// Two independent UI stabilization switches for FSR 3.1 frame generation at present (both off by default; toggled live
-// from the in-game overlay for A/B testing):
+// FSR 3.1's options, the player's (launcher settings before the run, the in-game panel during it; any thread):
+//   * sharpness_pct: the upscaler's RCAS sharpening, 0..100 of AMD's scale (60: the fixed value until 0.4.16);
+//   * device_filter: the upscaler reads its history through the device's cubic filter (about a quarter less work in its
+//     heaviest pass) instead of AMD's sixteen reads with a Lanczos filter; AMD's way where the device has no such filter;
+//   * half_flow: the frame generator looks for motion in the picture at half the frame's size (a quarter of the work).
+void set_fsr3_options(uint32_t sharpness_pct, bool device_filter, bool half_flow);
+// Two independent UI stabilization switches for FSR 3.1 frame generation at present (toggled live from the in-game
+// overlay for A/B testing; hudless on by default since 0.4.17, shader_guard off):
 //   * hudless: captures the tone-mapped scene before the first UI Load render pass and enables AMD's HUDLess composition;
 //   * shader_guard: shader-side UI stabilization (optical-flow disocclusion/reset trust + per-pixel static HUD mask).
 void set_present_fg_fsr_ui(bool hudless, bool shader_guard);

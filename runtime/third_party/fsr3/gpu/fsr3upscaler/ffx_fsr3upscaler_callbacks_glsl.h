@@ -65,6 +65,7 @@
         FfxFloat32    fShadingChangeScale;
         FfxFloat32    fAccumulationAddedPerFrame;
         FfxFloat32    fMinDisocclusionAccumulation;
+        FfxFloat32    fMlrExposureScale;  // Machlator: the exposure texture's value times this is the colour's exposure
 	} cbFSR3Upscaler;
 
 
@@ -284,6 +285,10 @@ FfxUInt32x2 SPD_RenderSize()
 // its highest binding number.
 layout (set = 0, binding = 13) uniform sampler s_PointClamp;
 layout (set = 0, binding = 14) uniform sampler s_LinearClamp;
+#if defined(FFX_FSR3UPSCALER_MLR_CUBIC_HISTORY)
+// Machlator: the device's own cubic filter (VK_EXT_filter_cubic: Catmull-Rom), for the history (SampleHistoryCubic).
+layout (set = 0, binding = 15) uniform sampler s_CubicClamp;
+#endif
 
 #if defined(FSR3UPSCALER_BIND_SRV_SPD_MIPS)
 layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_SPD_MIPS) uniform texture2D  r_spd_mips;
@@ -307,6 +312,12 @@ FfxFloat32x2 SampleSPDMipLevel(FfxFloat32x2 fUV, FfxUInt32 mipLevel)
 // compiled with.
 layout (constant_id = 0) const bool kMlrStandardDepth = false;
 
+// Machlator: the game gives a reactive mask (specialization constant 1; MTLFXTemporalScaler's reactiveMaskTexture) / a
+// transparency and composition mask (constant 2; MetalFX has none, so never so far). Without them AMD reads nine texels
+// and a sample of a 1x1 zero per pixel: the constants take those reads out.
+layout (constant_id = 1) const bool kMlrReactiveGiven = false;
+layout (constant_id = 2) const bool kMlrCompositionGiven = false;
+
 #if defined(FSR3UPSCALER_BIND_CB_FSR3UPSCALER)
 FfxInt32x2 MlrClampToRender(FfxInt32x2 iPxPos)
 {
@@ -325,11 +336,14 @@ FfxFloat32 LoadInputDepth(FfxInt32x2 iPxPos)
 #endif
 
 #if defined(FSR3UPSCALER_BIND_SRV_REACTIVE_MASK)
-layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_REACTIVE_MASK) uniform texture2D  r_reactive_mask;
+layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_REACTIVE_MASK) uniform texture2DArray  r_reactive_mask;  // Machlator: an array, as the game's other textures
 
 FfxFloat32 LoadReactiveMask(FfxInt32x2 iPxPos)
 {
-	return texelFetch(r_reactive_mask, FfxInt32x2(iPxPos), 0).r * cbFSR3Upscaler.fReactivenessScale;
+	if (!kMlrReactiveGiven) return 0.0;
+	// Machlator: a NaN counts as no reactivity (min and max may return either operand for one).
+	const FfxFloat32 m = texelFetch(r_reactive_mask, FfxInt32x3(MlrClampToRender(iPxPos), 0), 0).r;
+	return (m > 0.0 ? min(m, 1.0) : 0.0) * cbFSR3Upscaler.fReactivenessScale;
 }
 
 FfxInt32x2 GetReactiveMaskResourceDimensions()
@@ -339,7 +353,7 @@ FfxInt32x2 GetReactiveMaskResourceDimensions()
 
 FfxFloat32 SampleReactiveMask(FfxFloat32x2 fUV)
 {
-	return textureLod(sampler2D(r_reactive_mask, s_LinearClamp), fUV, 0.0).x * cbFSR3Upscaler.fReactivenessScale;
+	return textureLod(sampler2DArray(r_reactive_mask, s_LinearClamp), FfxFloat32x3(fUV, 0.0), 0.0).x * cbFSR3Upscaler.fReactivenessScale;
 }
 #endif
 
@@ -358,6 +372,7 @@ FfxInt32x2 GetTransparencyAndCompositionMaskResourceDimensions()
 
 FfxFloat32 SampleTransparencyAndCompositionMask(FfxFloat32x2 fUV)
 {
+    if (!kMlrCompositionGiven) return 0.0;
     return textureLod(sampler2D(r_transparency_and_composition_mask, s_LinearClamp), fUV, 0.0).x;
 }
 #endif
@@ -368,7 +383,8 @@ layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_INPUT_COLOR) uniform texture2DA
 FfxFloat32x3 LoadInputColor(FfxInt32x2 iPxPos)
 {
 	const FfxFloat32x3 c = texelFetch(r_input_color_jittered, FfxInt32x3(MlrClampToRender(iPxPos), 0), 0).rgb;
-	return (any(isnan(c)) || any(isinf(c))) ? FfxFloat32x3(0, 0, 0) : min(c, FfxFloat32x3(65000.0, 65000.0, 65000.0));
+	// One test for NaN and Inf in any channel: either makes the sum fail the comparison (nine texels per output pixel).
+	return (abs(c.r) + abs(c.g) + abs(c.b) < 3.0e38) ? min(c, FfxFloat32x3(65000.0, 65000.0, 65000.0)) : FfxFloat32x3(0, 0, 0);
 }
 #endif
 
@@ -402,6 +418,32 @@ FfxFloat32x4 SampleHistory(FfxFloat32x2 fUV)
 {
     return textureLod(sampler2D(r_internal_upscaled_color, s_LinearClamp), fUV, 0.0);
 }
+
+#if defined(FFX_FSR3UPSCALER_MLR_CUBIC_HISTORY)
+// Machlator: HistorySample (ffx_fsr3upscaler_reproject.h) with the device's filter: one cubic sample in place of sixteen
+// texel reads and their Lanczos weights. Its Catmull-Rom weights differ from AMD's normalised Lanczos 2 ones by at most
+// 0.014, but the history goes through the filter once a frame and the difference adds up: fine detail falls behind the
+// motion where AMD's weights, whose centre lies up to 0.03 texels further on, carry it along (about 1 dB in slow pans).
+// The read position is moved by the same shape, which brings the two within 0.1 - 0.3 dB of each other on the test scenes
+// (0.2 - 0.3 is the best factor). The position is held where all sixteen texels lie inside the history (AMD clamps each
+// texel to the same border), and the result is clamped to the four nearest texels as in AMD's Lanczos2 (its deringing).
+FfxFloat32x4 SampleHistoryCubic(FfxFloat32x2 fUv, FfxInt32x2 iHistorySize)
+{
+    const FfxFloat32x2 fPx = clamp(fUv * FfxFloat32x2(iHistorySize), FfxFloat32x2(1.5, 1.5), FfxFloat32x2(iHistorySize) - 1.5);
+    const FfxFloat32x2 fTexUv = fPx / FfxFloat32x2(MaxUpscaleSize());  // the history image's size
+    const FfxFloat32x4 r = textureGather(sampler2D(r_internal_upscaled_color, s_LinearClamp), fTexUv, 0);
+    const FfxFloat32x4 g = textureGather(sampler2D(r_internal_upscaled_color, s_LinearClamp), fTexUv, 1);
+    const FfxFloat32x4 b = textureGather(sampler2D(r_internal_upscaled_color, s_LinearClamp), fTexUv, 2);
+    const FfxFloat32x4 a = textureGather(sampler2D(r_internal_upscaled_color, s_LinearClamp), fTexUv, 3);
+    const FfxFloat32x4 fLow  = min(min(FfxFloat32x4(r.x, g.x, b.x, a.x), FfxFloat32x4(r.y, g.y, b.y, a.y)),
+                                   min(FfxFloat32x4(r.z, g.z, b.z, a.z), FfxFloat32x4(r.w, g.w, b.w, a.w)));
+    const FfxFloat32x4 fHigh = max(max(FfxFloat32x4(r.x, g.x, b.x, a.x), FfxFloat32x4(r.y, g.y, b.y, a.y)),
+                                   max(FfxFloat32x4(r.z, g.z, b.z, a.z), FfxFloat32x4(r.w, g.w, b.w, a.w)));
+    const FfxFloat32x2 f = fract(fPx - 0.5);
+    const FfxFloat32x2 fCubicUv = (fPx + 0.25 * f * (1.0 - f) * (1.0 - 2.0 * f)) / FfxFloat32x2(MaxUpscaleSize());
+    return clamp(textureLod(sampler2D(r_internal_upscaled_color, s_CubicClamp), fCubicUv, 0.0), fLow, fHigh);
+}
+#endif
 #endif
 
 #if defined(FSR3UPSCALER_BIND_UAV_LUMA_HISTORY)
@@ -720,17 +762,19 @@ FfxFloat32 SampleDilatedDepth(FfxFloat32x2 fUV)
 #endif
 
 #if defined(FSR3UPSCALER_BIND_SRV_INPUT_EXPOSURE)
-layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_INPUT_EXPOSURE) uniform texture2D  r_input_exposure;
+layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_INPUT_EXPOSURE) uniform texture2DArray  r_input_exposure;  // Machlator: an array, as the game's other textures
 
 FfxFloat32 Exposure()
 {
-	FfxFloat32 exposure = texelFetch(r_input_exposure, FfxInt32x2(0, 0), 0).x;
+	FfxFloat32 exposure = texelFetch(r_input_exposure, FfxInt32x3(0, 0, 0), 0).x;
 
-	if (exposure == 0.0) {
+	// Machlator: the value may come from the game's texture: not only 0 but anything that is no exposure (negative, NaN,
+	// Inf) counts as none.
+	if (!(exposure > 0.0 && exposure < 1.0e30)) {
 		exposure = 1.0;
 	}
 
-	return exposure;
+	return exposure * cbFSR3Upscaler.fMlrExposureScale;
 }
 #endif
 

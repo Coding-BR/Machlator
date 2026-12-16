@@ -43,30 +43,19 @@ InterpolationSourceColor SampleTextureBilinear(FfxBoolean isCurrent, FfxFloat32x
 {
     InterpolationSourceColor result = NewInterpolationSourceColor();
 
-    FfxFloat32x2 fReprojectedUv = fUv + fMotionVector;
-    BilinearSamplingData bilinearInfo = GetBilinearSamplingData(fReprojectedUv, texSize);
+    // Machlator: the texture unit's bilinear filter instead of AMD's four reads and weights. Dropping the texels outside
+    // the rectangle and dividing by the remaining weights is the same as holding the position at the centres of the border
+    // texels. The sum of weights is only compared with zero below: it is zero once the position lies half a texel or more
+    // outside.
+    const FfxFloat32x2 fSize = FfxFloat32x2(texSize);
+    const FfxFloat32x2 fPx = (fUv + fMotionVector) * fSize;
+    const FfxFloat32x2 fRectMin = FfxFloat32x2(InterpolationRectBase());
+    const FfxFloat32x2 fRectMax = fRectMin + FfxFloat32x2(InterpolationRectSize());
+    const FfxFloat32x2 fSampleUv = clamp(fPx, fRectMin + 0.5f, fRectMax - 0.5f) / fSize;
 
-    FfxFloat32x3 fColor = FfxFloat32x3(0.0, 0.0, 0.0);
-    FfxFloat32 fWeightSum = 0.0f;
-    for (FfxInt32 iSampleIndex = 0; iSampleIndex < 4; iSampleIndex++) {
-
-        const FfxInt32x2 iOffset = bilinearInfo.iOffsets[iSampleIndex];
-        const FfxInt32x2 iSamplePos = bilinearInfo.iBasePos + iOffset;
-
-        if (IsInRect(iSamplePos, InterpolationRectBase(), InterpolationRectSize()))
-        {
-            FfxFloat32 fWeight = bilinearInfo.fWeights[iSampleIndex];
-
-            if (isCurrent)
-                fColor += LoadCurrentBackbuffer(iSamplePos).rgb * fWeight;
-            else
-                fColor += LoadPreviousBackbuffer(iSamplePos).rgb * fWeight;
-            fWeightSum += fWeight;
-        }
-    }
-
-    //normalize colors
-    fColor = (fWeightSum != 0.0f) ? fColor / fWeightSum : FfxFloat32x3(0.0f, 0.0f, 0.0f);
+    const FfxFloat32 fWeightSum =
+        (all(FFX_GREATER_THAN(fPx, fRectMin - 0.5f)) && all(FFX_LESS_THAN(fPx, fRectMax + 0.5f))) ? 1.0f : 0.0f;
+    FfxFloat32x3 fColor = (isCurrent ? SampleCurrentBackbuffer(fSampleUv) : SamplePreviousBackbuffer(fSampleUv)) * fWeightSum;
 
     result.fRaw               = fColor;
     result.fLinear            = RawRGBToLinear(fColor);

@@ -237,6 +237,10 @@ FfxFloat32x4 MlrOutputOrder(FfxFloat32x4 v)
 // INVERTED_DEPTH path it was compiled with.
 layout (constant_id = 0) const bool kMlrStandardDepth = false;
 
+// Machlator: the runtime gives a lens distortion field (specialization constant 1; it never does so far). Without one AMD
+// samples a 1x1 zero at every depth read: the constant takes those samples out.
+layout (constant_id = 1) const bool kMlrDistortionGiven = false;
+
   ///////////////////////////////////////////////
  // declare SRVs and SRV accessors
 ///////////////////////////////////////////////
@@ -502,6 +506,7 @@ layout (constant_id = 0) const bool kMlrStandardDepth = false;
     layout(set = 0, binding = FFX_FRAMEINTERPOLATION_BIND_SRV_DISTORTION_FIELD) uniform texture2D  r_input_distortion_field;
     FfxFloat32x2 SampleDistortionField(FFX_PARAMETER_IN FfxFloat32x2 fUv)
     {
+        if (!kMlrDistortionGiven) return FfxFloat32x2(0.0, 0.0);
         return textureLod(sampler2D(r_input_distortion_field, s_LinearClamp), fUv, 0.0).xy;
     }
 #endif

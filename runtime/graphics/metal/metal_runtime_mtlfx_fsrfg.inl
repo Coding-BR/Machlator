@@ -123,6 +123,8 @@ constexpr Binding kOfBindings[] = {
 };
 
 constexpr uint32_t kLevels = 7;    // AMD's OpticalFlowMaxPyramidLevels (its advancedAlgorithmIterations)
+// Levels searched when the flow runs at half the frame's size (set_half_flow): one fewer reaches as far, 512 pixels.
+constexpr uint32_t kHalfLevels = kLevels - 1;
 constexpr uint32_t kPyrMips = 12;  // rw_inpainting_pyramid0..11 (the passes bind no more)
 
 // What a binding is given. kOfLevel*: per pyramid level (and pass) of the optical flow, see of_level_view().
@@ -239,9 +241,14 @@ struct Camera {
 constexpr uint32_t kPresentLsfg = 0, kPresentFsr = 1;
 constexpr uint32_t kDispatchUiGuardBit = 1u << 16;  // FFX_FRAMEINTERPOLATION_DISPATCH_MLR_UI_GUARD
 std::atomic<uint32_t> g_present_engine{kPresentLsfg};  // set_present_fg_engine
-std::atomic<bool> g_ui_hudless{false};                 // Auto-HUDLess capture before first UI Load pass (off by default)
+std::atomic<bool> g_ui_hudless{true};                  // Auto-HUDLess capture before first UI Load pass (on since 0.4.17)
 std::atomic<bool> g_ui_shader{false};                  // Shader-side UI stabilization (off by default)
 std::atomic<bool> g_ui_reset_pending{false};           // UI switch flipped from JNI: restart history on present thread
+// The optical flow works on a picture of half the frame's width and height (set_fsr3_options): a quarter of the block
+// search, vectors in steps of two frame pixels instead of one. It is AMD's pass set with a smaller input: prepare luma
+// averages 2x2 pixels (MlrHalfSizeFlow), the interpolation is told the flow's scale (FiConstants::flow_scale).
+std::atomic<bool> g_half_flow{true};
+bool set_half_flow(bool on) { return g_half_flow.exchange(on, std::memory_order_relaxed); }
 // The present path asks for FSR frame generation (the engine and a multiplier: FSR makes one frame, x3 counts as x2).
 bool present_on() {
     return g_present_engine.load(std::memory_order_relaxed) == kPresentFsr && framegen::multiplier() >= 2;
@@ -987,6 +994,8 @@ bool tagged_prep(uint64_t seq, PrepView& v, int& miss, uint64_t& consumed) {
 // `owner` tells them apart, a change restarts the history.
 struct State {
     uint32_t dw = 0, dh = 0;  // AMD's display size: the colour's
+    uint32_t lw = 0, lh = 0;  // the optical flow's input: the same, or half of it (g_half_flow when the state was made)
+    uint32_t levels = kLevels;  // pyramid levels searched (kHalfLevels at half size)
     uint32_t rw = 0, rh = 0;  // AMD's max render size: the prepared images'
     VkFormat src_fmt = VK_FORMAT_UNDEFINED;
     uint64_t owner = 0;
@@ -1072,7 +1081,9 @@ void release_state(State* st) {
 // The state for a colour of dw x dh in `src_fmt` and prepared images of rw x rh; a new one when any of them changed.
 State* ensure_state(uint32_t dw, uint32_t dh, uint32_t rw, uint32_t rh, VkFormat src_fmt, uint64_t owner) {
     State* st = g_state;
-    if (st && st->dw == dw && st->dh == dh && st->rw == rw && st->rh == rh && st->src_fmt == src_fmt) {
+    const bool half = g_half_flow.load(std::memory_order_relaxed) && dw >= 256 && dh >= 256;
+    const uint32_t lw = half ? (dw + 1) / 2 : dw, lh = half ? (dh + 1) / 2 : dh;
+    if (st && st->dw == dw && st->dh == dh && st->rw == rw && st->rh == rh && st->src_fmt == src_fmt && st->lw == lw) {
         if (st->owner != owner) {
             st->owner = owner;
             st->history = false;
@@ -1098,16 +1109,19 @@ State* ensure_state(uint32_t dw, uint32_t dh, uint32_t rw, uint32_t rh, VkFormat
     st->rh = rh;
     st->src_fmt = src_fmt;
     st->owner = owner;
+    st->lw = lw;
+    st->lh = lh;
+    st->levels = half ? kHalfLevels : kLevels;
     // AMD's optical flow sizes: 8x8 blocks at level 0, each further level half of it (rounded up).
-    st->of_w[0] = (dw + 7) / 8;
-    st->of_h[0] = (dh + 7) / 8;
+    st->of_w[0] = (lw + 7) / 8;
+    st->of_h[0] = (lh + 7) / 8;
     for (uint32_t l = 1; l < kLevels; ++l) {
         st->of_w[l] = (st->of_w[l - 1] + 1) / 2;
         st->of_h[l] = (st->of_h[l - 1] + 1) / 2;
     }
     const uint32_t pw = std::max(1u, dw / 2), ph = std::max(1u, dh / 2);
     while ((std::max(pw, ph) >> st->pyr_levels) != 0) ++st->pyr_levels;  // the full chain, as AMD's mipCount 0
-    // The optical-flow vector fields are AMD's "max render size" images but hold one entry per 8x8 block of the frame.
+    // The optical-flow vector fields are AMD's "max render size" images but hold one entry per 8x8 block of the flow's input.
     const uint32_t fw = std::max(rw, round16(st->of_w[0])), fh = std::max(rh, round16(st->of_h[0]));
     const VkImageUsageFlags copy = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -1129,7 +1143,7 @@ State* ensure_state(uint32_t dw, uint32_t dh, uint32_t rw, uint32_t rh, VkFormat
               make(st->scd_out, 3, 1, VK_FORMAT_R32_UINT, "scene change output");
     for (int h = 0; h < 2 && ok; ++h) {
         for (uint32_t l = 0; l < kLevels && ok; ++l) {
-            ok = make(st->of_in[h][l], dw >> l, dh >> l, VK_FORMAT_R8_UINT, "optical flow input") &&
+            ok = make(st->of_in[h][l], lw >> l, lh >> l, VK_FORMAT_R8_UINT, "optical flow input") &&
                  make(st->of_flow[h][l], st->of_w[l], st->of_h[l], VK_FORMAT_R16G16_SINT, "optical flow level");
         }
     }
@@ -1149,9 +1163,10 @@ State* ensure_state(uint32_t dw, uint32_t dh, uint32_t rw, uint32_t rh, VkFormat
         release_state(st);
         return nullptr;
     }
-    MLR_LOGI(kTag, "FSR frame generation: images for a %ux%u frame (VkFormat %d), depth / motion %ux%u, optical flow "
-             "%ux%u in %u levels, inpainting pyramid %ux%u with %u mips", dw, dh, static_cast<int>(src_fmt), rw, rh,
-             st->of_w[0], st->of_h[0], kLevels, pw, ph, st->pyr_levels);
+    MLR_LOGI(kTag, "FSR frame generation: images for a %ux%u frame (VkFormat %d), depth / motion %ux%u, optical flow on "
+             "%ux%u%s: %ux%u blocks in %u levels, inpainting pyramid %ux%u with %u mips", dw, dh, static_cast<int>(src_fmt),
+             rw, rh, lw, lh, half ? " (half the frame's size)" : "", st->of_w[0], st->of_h[0], st->levels, pw, ph,
+             st->pyr_levels);
     g_state = st;
     return st;
 }
@@ -1283,8 +1298,10 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
     c.delta_time = in.dt;
     c.hudless = use_hudless ? 1 : 0;
     c.distortion_size[0] = c.distortion_size[1] = 1;
-    c.flow_scale[0] = 1.0f / static_cast<float>(dw);  // optical flow vectors are in pixels of the frame
-    c.flow_scale[1] = 1.0f / static_cast<float>(dh);
+    // Optical flow vectors are in pixels of the flow's input. The passes get the number of blocks back as int(1 / scale / 8):
+    // a hair below 1 / size keeps a size that is a multiple of 8 from losing its last column to rounding.
+    c.flow_scale[0] = (1.0f - 3e-7f) / static_cast<float>(st->lw);
+    c.flow_scale[1] = (1.0f - 3e-7f) / static_cast<float>(st->lh);
     c.flow_block = 8;
     c.dispatch_flags = in.ui_shader_guard ? kDispatchUiGuardBit : 0u;
     c.max_render[0] = static_cast<int32_t>(st->rw);
@@ -1310,10 +1327,10 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
     spd(kBlkPyrColor, dw, dh, color_groups);
     for (uint32_t l = 0; l < kLevels; ++l) {
         OfConstants oc{};
-        oc.luma_size[0] = static_cast<int32_t>(dw);
-        oc.luma_size[1] = static_cast<int32_t>(dh);
+        oc.luma_size[0] = static_cast<int32_t>(st->lw);
+        oc.luma_size[1] = static_cast<int32_t>(st->lh);
         oc.level = l;
-        oc.level_count = kLevels;
+        oc.level_count = st->levels;
         oc.frame_index = st->of_frame_index;
         oc.transfer = in.transfer;
         oc.min_max_luminance[0] = in.min_lum;
@@ -1381,6 +1398,7 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
         if ((p == kFiInterp16 || p == kFiInpaint16) && !in.target16) continue;
         for (uint32_t inst = 0; inst < instances(p); ++inst) {
             if (p == kOfScale && inst == 0) continue;  // level 0 has no level below
+            if (inst >= st->levels) continue;          // not searched at half size
             for (const Use& u : g_uses[p]) {
                 if (u.kind != kSampled && u.kind != kStorage) continue;
                 const VkImageView v = view_of(p, inst, u.res);
@@ -1436,13 +1454,13 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
 
     // Step 2: optical flow (ffx_opticalflow.cpp, dispatch): luma of the frame, its pyramid, scene change detection,
     // then from the coarsest level down: block search, median filter, scale to the level below.
-    run(kOfLuma, 0, ((dw + 1) / 2 + 15) / 16, ((dh + 1) / 2 + 15) / 16);
-    run(kOfPyramid, 0, (dw - 1) / 64 + 1, (dh - 1) / 64 + 1);
-    run(kOfScdHist, 0, ((dw / 4) / 3 + 31) / 32, 16, 9);
+    run(kOfLuma, 0, ((st->lw + 1) / 2 + 15) / 16, ((st->lh + 1) / 2 + 15) / 16);
+    run(kOfPyramid, 0, (st->lw - 1) / 64 + 1, (st->lh - 1) / 64 + 1);
+    run(kOfScdHist, 0, ((st->lw / 4) / 3 + 31) / 32, 16, 9);
     run(kOfScdDiv, 0, 9, 3);
-    for (int32_t l = static_cast<int32_t>(kLevels) - 1; l >= 0; --l) {
-        const uint32_t lw = std::max(1u, dw >> l), lh = std::max(1u, dh >> l);
-        run(kOfSearch, static_cast<uint32_t>(l), ((lw + 3) / 4 * 16 + 63) / 64, (lh + 15) / 16);
+    for (int32_t l = static_cast<int32_t>(st->levels) - 1; l >= 0; --l) {
+        const uint32_t w = std::max(1u, st->lw >> l), h = std::max(1u, st->lh >> l);
+        run(kOfSearch, static_cast<uint32_t>(l), ((w + 3) / 4 * 16 + 63) / 64, (h + 15) / 16);
         run(kOfFilter, static_cast<uint32_t>(l), (st->of_w[l] + 15) / 16, (st->of_h[l] + 3) / 4);
         if (l > 0) run(kOfScale, static_cast<uint32_t>(l), (st->of_w[l - 1] + 3) / 4, (st->of_h[l - 1] + 3) / 4);
     }
@@ -1450,14 +1468,14 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
     // Step 3: interpolation (ffx_frameinterpolation.cpp, ffxFrameInterpolationDispatch).
     if (interpolate) {
         const uint32_t rgx = (cw + 7) / 8, rgy = (ch + 7) / 8, dgx = (dw + 7) / 8, dgy = (dh + 7) / 8;
-        // The setup pass also zeroes the optical-flow vector fields (one entry per 8x8 block of the frame), which may
-        // be wider than the render size.
+        // The setup pass also zeroes the optical-flow vector fields (one entry per 8x8 block of the flow's input), which
+        // may be wider than the render size.
         run(kFiSetup, 0, std::max(rgx, (st->of_w[0] + 7) / 8), std::max(rgy, (st->of_h[0] + 7) / 8));
         if (!reset) {  // AMD: the data preparation passes run only without a reset
             run(kFiReconDepth, 0, rgx, rgy);
             run(kFiGameField, 0, rgx, rgy);
             run(kFiGamePyramid, 0, game_groups[0], game_groups[1]);
-            // One thread per optical flow texel (8x8 groups) over the whole level-0 field: of_w = ceil(dw / 8). Until
+            // One thread per optical flow texel (8x8 groups) over the whole level-0 field: of_w = ceil(lw / 8). Until
             // 2026-12-09 floor(dw / 8 + 7) / 8, one group column / row short when dw % 64 is 1..7 (the shader's writes
             // are bounds-checked, so the extra threads are harmless).
             run(kFiFlowField, 0, (st->of_w[0] + 7) / 8, (st->of_h[0] + 7) / 8);
@@ -1670,6 +1688,36 @@ bool room_for_frame(int64_t now) {
     return room;
 }
 
+// Whether this frame may be made from its interface-free picture (`caught`: there is one). A history of frames with the
+// interface does not go with one without it, so every change of kind restarts it, and the frame made then is a copy of the
+// game's. A game whose interface pass is caught only now and then would restart it all the time: the picture without the
+// interface is used once it came for s_need frames in a row, and each time it stops coming soon after, four times as many
+// are asked for. Presenting thread only.
+bool hudless_steady(bool caught) {
+    constexpr uint32_t kNeedMin = 4, kNeedMax = 1024, kHeldWell = 600;
+    static bool s_on = false;
+    static uint32_t s_run = 0, s_need = kNeedMin, s_held = 0;
+    static uint64_t s_changes = 0;
+    const bool was = s_on;
+    if (!caught) {
+        if (s_on) s_need = s_held >= kHeldWell ? kNeedMin : std::min(s_need * 4, kNeedMax);
+        s_on = false;
+        s_run = 0;
+    } else if (s_on) {
+        ++s_held;
+    } else if (++s_run >= s_need) {
+        s_on = true;
+        s_held = 0;
+    }
+    if (s_on != was && (++s_changes <= 8 || (s_changes & (s_changes - 1)) == 0)) {
+        MLR_LOGI(kTag, "FSR frame generation: Auto-HUDLess: the frames are made %s (change %llu%s)",
+                 s_on ? "from the picture without the interface" : "from the whole picture: this frame's interface pass was not "
+                                                                   "caught",
+                 static_cast<unsigned long long>(s_changes), s_on ? "" : "; the history restarts");
+    }
+    return s_on;
+}
+
 // How the present path paired frames with their depth / motion (present thread; logged every 10 s while FSR is on).
 struct PairStats {
     uint64_t tagged = 0, newest = 0, no_set = 0, repeat = 0, overwritten = 0;
@@ -1788,9 +1836,10 @@ void present_plan(MlrMTLTexture* src, bool& feed, bool& generate, bool& target16
     transfer_of(src_fmt, in);
     in.target16 = out16;
     const bool want_hudless = g_ui_hudless.load(std::memory_order_relaxed);
-    in.hudless = want_hudless && in.prep.has_hudless && in.prep.hudless_img != VK_NULL_HANDLE &&
-                 in.prep.hw == src->vk_img.width && in.prep.hh == src->vk_img.height &&
-                 in.prep.hudless_fmt == src_fmt;
+    in.hudless = want_hudless &&
+                 hudless_steady(in.prep.has_hudless && in.prep.hudless_img != VK_NULL_HANDLE &&
+                                in.prep.hw == src->vk_img.width && in.prep.hh == src->vk_img.height &&
+                                in.prep.hudless_fmt == src_fmt);
     in.ui_shader_guard = g_ui_shader.load(std::memory_order_relaxed);
     g_pending.st = st;
     g_pending.in = in;
@@ -1843,8 +1892,8 @@ bool present_record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView tar
     if (bc_wanted(cb)) {
         cenc_finish_dispatch(cmd);  // the passes' writes before the breadcrumb (as after every compute unit)
         char d[96];
-        std::snprintf(d, sizeof(d), "FSR 3.1 frame generation %ux%u (vectors %ux%u)%s", st->dw, st->dh, in.prep.cw,
-                      in.prep.ch, target == VK_NULL_HANDLE ? ", optical flow only" : "");
+        std::snprintf(d, sizeof(d), "FSR 3.1 frame generation %ux%u (vectors %ux%u, flow on %ux%u)%s", st->dw, st->dh,
+                      in.prep.cw, in.prep.ch, st->lw, st->lh, target == VK_NULL_HANDLE ? ", optical flow only" : "");
         breadcrumb(cb, cmd, d);  // its own unit in the GPU profile
     }
     static std::atomic<uint64_t> s_n{0};

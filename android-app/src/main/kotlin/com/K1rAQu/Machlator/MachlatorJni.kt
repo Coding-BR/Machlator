@@ -516,10 +516,15 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetFrameGenEngine(engine: Int)
 
-    // UI stabilization switches for built-in FSR 3.1 frame generation at present (both off by default; toggled live
-    // from the in-game overlay): Auto-HUDLess scene capture before the first UI Load pass, and shader-side UI guard.
+    // UI stabilization switches for built-in FSR 3.1 frame generation at present (toggled live from the in-game
+    // overlay): Auto-HUDLess scene capture before the first UI Load pass, and shader-side UI guard.
     @JvmStatic
     external fun nativeSetFsrUiFix(hudless: Boolean, shaderGuard: Boolean)
+
+    // FSR 3.1's options, before the run or during it: the upscaler's sharpness (0..100 of AMD's scale), its history
+    // through the GPU's cubic filter (false: AMD's Lanczos reads), the generator's motion search at half the frame's size.
+    @JvmStatic
+    external fun nativeSetFsr3Options(sharpnessPct: Int, deviceFilter: Boolean, halfFlow: Boolean)
 
     // The display switched its refresh rate while the game runs (Hz): frame pacing follows it. Any time.
     @JvmStatic

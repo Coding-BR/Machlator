@@ -945,11 +945,15 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
 //     with the near plane at 0.1, standard depth (flipped in the shader) with near 0.1 and far 1000; one view unit is
 //     one metre. They only move FSR's depth-based thresholds (disocclusion, small-motion cut-off);
 //   * frame time: measured between encodes (clamped to 1 s, as AMD does);
-//   * exposure: FSR's own (luma pyramid) when the scaler was made with autoExposure, otherwise 1 (the game's exposure
-//     texture is not read); pre-exposure: the scaler's preExposure (the ratio to the previous frame's);
-//   * no reactive / transparency mask (AMD's defaults: 0), sharpening as ours (RCAS, 0.8 stops).
+//   * exposure: FSR's own (luma pyramid) when the scaler was made with autoExposure, else the game's exposureTexture, 1
+//     without one; pre-exposure: the scaler's preExposure (the ratio to the previous frame's, and the game's exposure is
+//     divided by it: the colour already carries it);
+//   * the game's reactive mask when the scaler was made for one (reactiveMaskTextureEnabled), else none (AMD's default: 0);
+//     MetalFX has no transparency and composition mask; sharpening: RCAS by the player's setting (set_fsr3_options).
+// The history is read through the device's cubic filter where it has one (kAccumulateCubic, VK_EXT_filter_cubic; the
+// player can go back to AMD's sixteen reads with a Lanczos filter, set_fsr3_options).
 // Per scaler its images (about 20, AMD's list in fsr3upscalerCreate) are made on the first FSR 3 encode for the colour
-// texture's and the output's size; a size change replaces them all (the old ones go to the deferred release four FSR 3
+// texture's and the output's size; a size change replaces them all (the old ones go to the deferred release eight FSR 3
 // encodes later).
 namespace fsr3 {
 
@@ -977,19 +981,24 @@ constexpr uint32_t kAccumulateSpv[] = {
 constexpr uint32_t kRcasSpv[] = {
 #include "shaders/fsr3_rcas.spv.inc"
 };
+constexpr uint32_t kAccumulateCubicSpv[] = {
+#include "shaders/fsr3_accumulate_cubic.spv.inc"
+};
 
-// Dispatch order = the order of PASSES in tools/build_fsr3_shaders.py (the pass numbers of fsr3_bindings.inc).
+// Dispatch order = the order of PASSES in tools/build_fsr3_shaders.py (the pass numbers of fsr3_bindings.inc). The last
+// one is no step of its own: it stands in for kAccumulate where the device has a cubic filter (g_cubic).
 enum Pass : uint32_t {
     kPrepareInputs, kLumaPyramid, kShadingChangePyramid, kShadingChange, kPrepareReactivity, kLumaInstability,
-    kAccumulate, kRcas, kPasses
+    kAccumulate, kRcas, kSteps, kAccumulateCubic = kSteps, kPasses
 };
 constexpr const uint32_t* kSpv[kPasses] = {kPrepareInputsSpv,  kLumaPyramidSpv,      kShadingChangePyramidSpv,
                                            kShadingChangeSpv,  kPrepareReactivitySpv, kLumaInstabilitySpv,
-                                           kAccumulateSpv,     kRcasSpv};
+                                           kAccumulateSpv,     kRcasSpv,              kAccumulateCubicSpv};
 constexpr size_t kSpvBytes[kPasses] = {sizeof(kPrepareInputsSpv),  sizeof(kLumaPyramidSpv),
                                        sizeof(kShadingChangePyramidSpv), sizeof(kShadingChangeSpv),
                                        sizeof(kPrepareReactivitySpv), sizeof(kLumaInstabilitySpv),
-                                       sizeof(kAccumulateSpv),     sizeof(kRcasSpv)};
+                                       sizeof(kAccumulateSpv),     sizeof(kRcasSpv),
+                                       sizeof(kAccumulateCubicSpv)};
 
 enum Kind : uint8_t { kSampled, kStorage, kSampler, kUniform };
 struct Binding {
@@ -1006,7 +1015,7 @@ enum Res : uint8_t {
     kColor, kDepth, kMotion, kOutput, kExposure, kNoMask, kDilatedMv, kDilatedDepth, kReconDepth, kIntermediate,
     kCurLuma, kPrevLuma, kSpdAtomic, kFrameInfo, kSpdMips, kSpdMip0, kFarMip1 = kSpdMip0 + 6, kShading, kAccumRead,
     kAccumWrite, kReactiveMasks, kNewLocks, kLumaHistRead, kLumaHistWrite, kUpscaledRead, kUpscaledWrite, kCbMain,
-    kCbSpd, kCbRcas, kLinearSampler, kResCount
+    kCbSpd, kCbRcas, kLinearSampler, kNoReactive, kCubicSampler, kResCount
 };
 struct Named {
     const char* name;
@@ -1015,7 +1024,7 @@ struct Named {
 // AMD's names (ffx_fsr3upscaler_callbacks_glsl.h) and the resource identifiers ffx_fsr3upscaler.cpp gives them.
 constexpr Named kNames[] = {
     {"r_input_color_jittered", kColor}, {"r_input_depth", kDepth}, {"r_input_motion_vectors", kMotion},
-    {"rw_upscaled_output", kOutput}, {"r_input_exposure", kExposure}, {"r_reactive_mask", kNoMask},
+    {"rw_upscaled_output", kOutput}, {"r_input_exposure", kExposure}, {"r_reactive_mask", kNoReactive},
     {"r_transparency_and_composition_mask", kNoMask}, {"r_dilated_motion_vectors", kDilatedMv},
     {"rw_dilated_motion_vectors", kDilatedMv}, {"r_dilated_depth", kDilatedDepth}, {"rw_dilated_depth", kDilatedDepth},
     {"r_reconstructed_previous_nearest_depth", kReconDepth}, {"rw_reconstructed_previous_nearest_depth", kReconDepth},
@@ -1030,7 +1039,7 @@ constexpr Named kNames[] = {
     {"rw_dilated_reactive_masks", kReactiveMasks}, {"r_new_locks", kNewLocks}, {"rw_new_locks", kNewLocks},
     {"r_luma_history", kLumaHistRead}, {"rw_luma_history", kLumaHistWrite}, {"r_internal_upscaled_color", kUpscaledRead},
     {"rw_internal_upscaled_color", kUpscaledWrite}, {"r_rcas_input", kUpscaledWrite}, {"cbFSR3Upscaler", kCbMain},
-    {"cbSPD", kCbSpd}, {"cbRCAS", kCbRcas}, {"s_LinearClamp", kLinearSampler},
+    {"cbSPD", kCbSpd}, {"cbRCAS", kCbRcas}, {"s_LinearClamp", kLinearSampler}, {"s_CubicClamp", kCubicSampler},
 };
 
 // cbFSR3Upscaler (std140) = AMD's Fsr3UpscalerConstants (ffx_fsr3upscaler_private.h).
@@ -1043,8 +1052,9 @@ struct Constants {
     float tan_half_fov, jitter_phases;
     float delta_time, delta_pre_exposure, meters_factor, frame_index;
     float velocity_factor, reactiveness_scale, shading_change_scale, accumulation_per_frame, min_disocclusion;
+    float exposure_scale;  // Machlator's: what the exposure texture's value is multiplied by
 };
-static_assert(sizeof(Constants) == 148, "must match cbFSR3Upscaler in ffx_fsr3upscaler_callbacks_glsl.h");
+static_assert(sizeof(Constants) == 152, "must match cbFSR3Upscaler in ffx_fsr3upscaler_callbacks_glsl.h");
 struct SpdConstants {
     uint32_t mips, groups, offset[2], render[2];
 };
@@ -1056,7 +1066,10 @@ constexpr VkDeviceSize kBlock = 256, kSlotBytes = 3 * kBlock;
 
 constexpr float kTanHalfFovX = 0.8391f;  // tan(40 degrees)
 constexpr float kNear = 0.1f, kFar = 1000.0f;
-constexpr float kSharpness = 0.6f;  // AMD's 0..1; RCAS gets 2 - 2 * 0.6 = 0.8 stops, ours' amount (kRcasSharp)
+// set_fsr3_options (the launcher / the in-game panel). Sharpness in percent of AMD's 0..1: RCAS gets 2 - 2 * sharpness
+// stops (60 = 0.8 stops, kRcasSharp's amount and the fixed value until 0.4.16).
+std::atomic<uint32_t> g_sharpness_pct{60};
+std::atomic<bool> g_device_filter{true};  // the history through the device's cubic filter, where it has one
 
 struct Img {
     vk::VkAllocatedImage img{};  // img.view: 2D view of all its mips
@@ -1067,6 +1080,8 @@ struct State {
     Img no_mask, def_exposure, frame_info, out;
     VkImageView spd_mip[6]{};
     VkImageView out_array = VK_NULL_HANDLE;  // 2D-array view of `out` (the output binding is an image2DArray)
+    // ... and of what stands in for the game's exposure texture and reactive mask (texture2DArray bindings).
+    VkImageView no_mask_array = VK_NULL_HANDLE, def_exposure_array = VK_NULL_HANDLE, frame_info_array = VK_NULL_HANDLE;
     uint32_t rw = 0, rh = 0, uw = 0, uh = 0;  // AMD's max render / upscale size: the size of the images
     uint32_t frame = 0;      // AMD's resourceFrameIndex: its parity picks the ping-pong halves
     bool cleared = false;    // the images have been cleared once (their memory starts undefined)
@@ -1080,10 +1095,13 @@ std::mutex g_pmtx;
 VkDevice g_dev = VK_NULL_HANDLE;
 bool g_ready = false, g_failed = false;
 VkSampler g_sampler = VK_NULL_HANDLE;  // AMD's s_LinearClamp: linear, clamp, all mips (r_spd_mips is read per mip)
+VkSampler g_cubic_sampler = VK_NULL_HANDLE;  // VK_FILTER_CUBIC_EXT, clamp: the history in kAccumulateCubic
+bool g_cubic = false;                        // the device has the filter for RGBA16F and the pass was made
 VkDescriptorSetLayout g_dsl[kPasses]{};
 VkPipelineLayout g_layout[kPasses]{};
 VkPipeline g_pipe[kPasses]{};
 VkPipeline g_pipe_std_depth = VK_NULL_HANDLE;  // prepare inputs for standard (not reversed) depth
+VkPipeline g_pipe_reactive = VK_NULL_HANDLE;   // prepare reactivity for a game that gives its reactive mask
 VkDescriptorPool g_pool = VK_NULL_HANDLE;
 VkDescriptorSet g_sets[kPasses][kSetRing]{};
 vk::VkAllocatedBuffer g_ubo{};  // kSetRing slots of kSlotBytes, host-coherent
@@ -1149,9 +1167,10 @@ bool ensure() {
     if (g_dev != dev) {
         g_dev = dev;
         g_ready = g_failed = false;
-        g_sampler = VK_NULL_HANDLE;
+        g_sampler = g_cubic_sampler = VK_NULL_HANDLE;
+        g_cubic = false;
         g_pool = VK_NULL_HANDLE;
-        g_pipe_std_depth = VK_NULL_HANDLE;
+        g_pipe_std_depth = g_pipe_reactive = VK_NULL_HANDLE;
         g_ubo = {};
         for (uint32_t p = 0; p < kPasses; ++p) {
             g_dsl[p] = VK_NULL_HANDLE;
@@ -1184,9 +1203,19 @@ bool ensure() {
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sci.maxLod = VK_LOD_CLAMP_NONE;
     bool ok = vkCreateSampler(dev, &sci, nullptr, &g_sampler) == VK_SUCCESS;
+    // The device's cubic filter for the history (RGBA16F). Without it kAccumulateCubic is not made at all.
+    if (g_vk->has_filter_cubic() &&
+        (vk_format_features(VK_FORMAT_R16G16B16A16_SFLOAT) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT)) {
+        VkSamplerCreateInfo cci = sci;
+        cci.magFilter = cci.minFilter = VK_FILTER_CUBIC_EXT;
+        cci.maxLod = 0.0f;
+        g_cubic = vkCreateSampler(dev, &cci, nullptr, &g_cubic_sampler) == VK_SUCCESS;
+    }
+    const auto unused = [](uint32_t p) { return p == kAccumulateCubic && !g_cubic; };
 
     uint32_t counts[4]{};
     for (uint32_t p = 0; p < kPasses && ok; ++p) {
+        if (unused(p)) continue;
         VkDescriptorSetLayoutBinding lb[16]{};
         VkDescriptorBindingFlags bf[16]{};
         const uint32_t n = static_cast<uint32_t>(g_uses[p].size());
@@ -1194,7 +1223,7 @@ bool ensure() {
         for (uint32_t i = 0; i < n; ++i) {
             const Use& u = g_uses[p][i];
             lb[i] = {u.binding, vk_type(u.kind), 1, VK_SHADER_STAGE_COMPUTE_BIT,
-                     u.kind == kSampler ? &g_sampler : nullptr};
+                     u.kind == kSampler ? (u.res == kCubicSampler ? &g_cubic_sampler : &g_sampler) : nullptr};
             // Images change every frame in a ring slot that an older command buffer may still use: update-after-bind
             // (as ours and SGSR 2). The uniform buffer descriptors are written once and the sampler is immutable.
             bf[i] = (u.kind == kSampled || u.kind == kStorage) ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0;
@@ -1213,11 +1242,12 @@ bool ensure() {
         ok = ok && vkCreatePipelineLayout(dev, &plci, nullptr, &g_layout[p]) == VK_SUCCESS;
     }
 
-    // Specialization constant 0 of the callbacks: standard depth, flipped on load (one more prepare-inputs pipeline).
-    const VkSpecializationMapEntry spec_entry{0, 0, sizeof(VkBool32)};
-    const VkBool32 spec_values[2] = {VK_FALSE, VK_TRUE};
-    VkSpecializationInfo spec[2] = {{1, &spec_entry, sizeof(VkBool32), &spec_values[0]},
-                                    {1, &spec_entry, sizeof(VkBool32), &spec_values[1]}};
+    // Specialization constants of the callbacks: 0 = standard depth, flipped on load (one more prepare-inputs pipeline);
+    // 1 = the game gives a reactive mask (one more prepare-reactivity pipeline).
+    const VkSpecializationMapEntry spec_entries[2] = {{0, 0, sizeof(VkBool32)}, {1, sizeof(VkBool32), sizeof(VkBool32)}};
+    const VkBool32 spec_values[3][2] = {{VK_FALSE, VK_FALSE}, {VK_TRUE, VK_FALSE}, {VK_FALSE, VK_TRUE}};
+    VkSpecializationInfo spec[3];
+    for (uint32_t i = 0; i < 3; ++i) spec[i] = {2, spec_entries, sizeof(spec_values[i]), spec_values[i]};
     VkShaderModule sm[kPasses]{};
     for (uint32_t p = 0; p < kPasses && ok; ++p) {
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -1226,18 +1256,24 @@ bool ensure() {
         ok = vkCreateShaderModule(dev, &smci, nullptr, &sm[p]) == VK_SUCCESS;
     }
     if (ok) {
-        VkComputePipelineCreateInfo cpci[kPasses + 1]{};
-        for (uint32_t i = 0; i <= kPasses; ++i) {
-            const uint32_t p = i < kPasses ? i : static_cast<uint32_t>(kPrepareInputs);
-            cpci[i].sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-            cpci[i].stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
-                             sm[p], "main", &spec[i < kPasses ? 0 : 1]};
-            cpci[i].layout = g_layout[p];
+        VkComputePipelineCreateInfo cpci[kPasses + 2]{};
+        VkPipeline* into[kPasses + 2]{};
+        uint32_t np = 0;
+        const auto want = [&](uint32_t p, uint32_t variant, VkPipeline& out) {
+            cpci[np].sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            cpci[np].stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
+                              sm[p], "main", &spec[variant]};
+            cpci[np].layout = g_layout[p];
+            into[np++] = &out;
+        };
+        for (uint32_t p = 0; p < kPasses; ++p) {
+            if (!unused(p)) want(p, 0, g_pipe[p]);
         }
-        VkPipeline pipes[kPasses + 1]{};
-        ok = vkCreateComputePipelines(dev, g_vk->pipeline_cache(), kPasses + 1, cpci, nullptr, pipes) == VK_SUCCESS;
-        for (uint32_t p = 0; p < kPasses; ++p) g_pipe[p] = pipes[p];
-        g_pipe_std_depth = pipes[kPasses];
+        want(kPrepareInputs, 1, g_pipe_std_depth);
+        want(kPrepareReactivity, 2, g_pipe_reactive);
+        VkPipeline pipes[kPasses + 2]{};
+        ok = vkCreateComputePipelines(dev, g_vk->pipeline_cache(), np, cpci, nullptr, pipes) == VK_SUCCESS;
+        for (uint32_t i = 0; i < np; ++i) *into[i] = pipes[i];
     }
     for (VkShaderModule m : sm) {
         if (m != VK_NULL_HANDLE) vkDestroyShaderModule(dev, m, nullptr);
@@ -1257,6 +1293,7 @@ bool ensure() {
         ok = vkCreateDescriptorPool(dev, &dpci, nullptr, &g_pool) == VK_SUCCESS;
     }
     for (uint32_t p = 0; p < kPasses && ok; ++p) {
+        if (unused(p)) continue;
         VkDescriptorSetLayout layouts[kSetRing];
         for (VkDescriptorSetLayout& l : layouts) l = g_dsl[p];
         VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, g_pool, kSetRing, layouts};
@@ -1272,6 +1309,7 @@ bool ensure() {
         infos.reserve(kPasses * kSetRing * 2);
         for (uint32_t slot = 0; slot < kSetRing; ++slot) {
             for (uint32_t p = 0; p < kPasses; ++p) {
+                if (unused(p)) continue;
                 for (const Use& u : g_uses[p]) {
                     if (u.kind != kUniform) continue;
                     const VkDeviceSize block = u.res == kCbMain ? 0 : (u.res == kCbSpd ? 1 : 2);
@@ -1298,8 +1336,10 @@ bool ensure() {
     g_ready = true;
     size_t spv = 0;
     for (size_t b : kSpvBytes) spv += b;
-    MLR_LOGI(kTag, "MTLFX FSR 3: %u-pass compute pipeline ready (%zu bytes of SPIR-V, %zu bindings)",
-             static_cast<unsigned>(kPasses), spv, std::size(kBindings));
+    MLR_LOGI(kTag, "MTLFX FSR 3: %u-pass compute pipeline ready (%zu bytes of SPIR-V, %zu bindings); history filter: %s",
+             static_cast<unsigned>(kSteps), spv, std::size(kBindings),
+             g_cubic ? "the device's cubic one (VK_EXT_filter_cubic), AMD's Lanczos by the player's choice"
+                     : "AMD's Lanczos (no VK_EXT_filter_cubic for RGBA16F)");
     return true;
 }
 
@@ -1327,20 +1367,23 @@ void release_state(State* st) {
         give(st->upscaled[i].img, {});
     }
     for (Img* m : {&st->intermediate, &st->shading, &st->new_locks, &st->far_mip1, &st->spd_atomic, &st->reactive_masks,
-                   &st->dil_depth, &st->dil_mv, &st->recon_depth, &st->no_mask, &st->def_exposure, &st->frame_info}) {
+                   &st->dil_depth, &st->dil_mv, &st->recon_depth}) {
         give(m->img, {});
     }
+    give(st->no_mask.img, {st->no_mask_array});
+    give(st->def_exposure.img, {st->def_exposure_array});
+    give(st->frame_info.img, {st->frame_info_array});
     give(st->spd.img, {st->spd_mip[0], st->spd_mip[1], st->spd_mip[2], st->spd_mip[3], st->spd_mip[4], st->spd_mip[5]});
     give(st->out.img, {st->out_array});
     delete st;
 }
 
-// A replaced state may still be named by a command buffer that is being recorded: it waits four FSR 3 encodes.
+// A replaced state may still be named by a command buffer that is being recorded or drawn: it waits eight FSR 3 encodes.
 void sweep() {
     const uint64_t e = g_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
     std::lock_guard lock(g_rmtx);
     for (size_t i = 0; i < g_retired.size();) {
-        if (g_retired[i].epoch + 4 <= e) {
+        if (g_retired[i].epoch + 8 <= e) {
             release_state(g_retired[i].st);
             g_retired[i] = g_retired.back();
             g_retired.pop_back();
@@ -1406,10 +1449,15 @@ State* ensure_state(MlrMTLFXScaler* s, uint32_t rw, uint32_t rh, uint32_t uw, ui
                                               std::min(m, spd_mips - 1), 0, VK_IMAGE_VIEW_TYPE_2D);
         ok = st->spd_mip[m] != VK_NULL_HANDLE;
     }
-    if (ok) {
-        st->out_array = create_2d_array_view(st->out.img.image, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
-        ok = st->out_array != VK_NULL_HANDLE;
-    }
+    const auto array_of = [&](const Img& m, VkFormat fmt, VkImageView& out) {
+        if (!ok) return;
+        out = create_2d_array_view(m.img.image, fmt, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
+        ok = out != VK_NULL_HANDLE;
+    };
+    array_of(st->out, VK_FORMAT_R16G16B16A16_SFLOAT, st->out_array);
+    array_of(st->no_mask, VK_FORMAT_R8_UNORM, st->no_mask_array);
+    array_of(st->def_exposure, VK_FORMAT_R32G32_SFLOAT, st->def_exposure_array);
+    array_of(st->frame_info, VK_FORMAT_R32G32B32A32_SFLOAT, st->frame_info_array);
     if (!ok) {
         MLR_LOGE(kTag, "MTLFX FSR 3: images for %ux%u -> %ux%u not made; the temporal scaler stays ours", rw, rh, uw, uh);
         std::lock_guard lock(g_rmtx);
@@ -1477,6 +1525,13 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     const bool reset = s->reset || !st->history || !st->cleared;
     const bool standard_depth = !s->depth_reversed;
     const bool auto_exposure = s->desc.auto_exposure;
+    // The game's own exposure (a 1x1 texture; the colour times it is what the filter weighs) and reactive mask.
+    const auto readable = [](const MlrMTLTexture* t) {
+        return t && t->array_view != VK_NULL_HANDLE && t->tbuf_vk == VK_NULL_HANDLE && t->width > 0 && t->height > 0;
+    };
+    MlrMTLTexture* const exposure = !auto_exposure && readable(s->exposure) ? s->exposure : nullptr;
+    MlrMTLTexture* const reactive = s->desc.reactive_enabled && readable(s->reactive) ? s->reactive : nullptr;
+    const bool cubic = g_cubic && g_device_filter.load(std::memory_order_relaxed);
 
     // --- constants (fsr3upscalerDispatch) ---
     Constants& c = st->c;
@@ -1506,6 +1561,8 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     const float pre = s->pre_exposure > 0.0f ? s->pre_exposure : 1.0f;
     c.delta_pre_exposure = st->pre_exposure > 0.0f ? pre / st->pre_exposure : 1.0f;
     st->pre_exposure = pre;
+    // The game's exposure is the scene's; the colour already carries the pre-exposure (MetalFX divides by it).
+    c.exposure_scale = exposure ? 1.0f / pre : 1.0f;
     // MetalFX's motionVectorScale takes a vector to input pixels (prev = cur + mv); FSR wants UV units, same direction.
     c.mv_scale[0] = s->mv_scale_x / static_cast<float>(cw);
     c.mv_scale[1] = s->mv_scale_y / static_cast<float>(ch);
@@ -1537,21 +1594,25 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     spd.render[0] = cw;
     spd.render[1] = ch;
     RcasConstants rcas{};
-    const float sharp = std::exp2(-(2.0f - 2.0f * kSharpness));  // FsrRcasCon(-2 * sharpness + 2)
+    const float sharpness = static_cast<float>(g_sharpness_pct.load(std::memory_order_relaxed)) / 100.0f;
+    const float sharp = std::exp2(-(2.0f - 2.0f * sharpness));  // FsrRcasCon(-2 * sharpness + 2)
     std::memcpy(&rcas.con[0], &sharp, 4);
     rcas.con[1] = static_cast<uint32_t>(to_half(sharp)) | (static_cast<uint32_t>(to_half(sharp)) << 16);
 
     const uint64_t n = s->encodes++;
     g_stat_mtlfx_temporal.fetch_add(1, std::memory_order_relaxed);
     if (n < 4 || (n & 1023) == 0) {
-        char cd[64], m[64], d[64], o[64];
+        char cd[64], m[64], d[64], o[64], e[64], r[64];
         MLR_LOGI(kTag,
                  "MTLFX encode #%llu temporal FSR 3: color=%s depth=%s(rev=%d) motion=%s output=%s content=%ux%u out=%ux%u "
-                 "jitter=(%.3f,%.3f) mvscale=(%.3f,%.3f) preExposure(game)=%.3f autoExposure=%d reset=%d write=%s",
+                 "jitter=(%.3f,%.3f) mvscale=(%.3f,%.3f) preExposure(game)=%.3f autoExposure=%d exposure(game)=%s%s "
+                 "reactive(game)=%s%s sharpness=%.2f history filter=%s reset=%d write=%s",
                  static_cast<unsigned long long>(n), tex_desc(s->color, cd, sizeof(cd)), tex_desc(depth, d, sizeof(d)),
                  s->depth_reversed ? 1 : 0, tex_desc(motion, m, sizeof(m)), tex_desc(s->output, o, sizeof(o)), cw, ch,
                  out_w, out_h, s->jitter_x, s->jitter_y, s->mv_scale_x, s->mv_scale_y, s->pre_exposure,
-                 auto_exposure ? 1 : 0, reset ? 1 : 0, direct_out ? "storage" : "blit");
+                 auto_exposure ? 1 : 0, tex_desc(s->exposure, e, sizeof(e)), s->exposure && !exposure ? " (not used)" : "",
+                 tex_desc(s->reactive, r, sizeof(r)), s->reactive && !reactive ? " (not used)" : "", sharpness,
+                 cubic ? "device cubic" : "Lanczos", reset ? 1 : 0, direct_out ? "storage" : "blit");
     }
 
     // --- uniform blocks and image descriptors of this ring slot ---
@@ -1570,7 +1631,8 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     res[kDepth] = game(depth);
     res[kMotion] = game(motion);
     res[kOutput] = general(direct_out ? s->output->storage_view : st->out_array);
-    res[kExposure] = general(auto_exposure ? st->frame_info.img.view : st->def_exposure.img.view);
+    res[kExposure] = exposure ? game(exposure) : general(auto_exposure ? st->frame_info_array : st->def_exposure_array);
+    res[kNoReactive] = reactive ? game(reactive) : general(st->no_mask_array);
     res[kNoMask] = general(st->no_mask.img.view);
     res[kDilatedMv] = general(st->dil_mv.img.view);
     res[kDilatedDepth] = general(st->dil_depth.img.view);
@@ -1595,6 +1657,7 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     VkWriteDescriptorSet writes[kPasses * 16]{};
     uint32_t nw = 0;
     for (uint32_t p = 0; p < kPasses; ++p) {
+        if (p == (cubic ? kAccumulate : kAccumulateCubic)) continue;  // the one of the two that does not run
         for (const Use& u : g_uses[p]) {
             if (u.kind != kSampled && u.kind != kStorage) continue;
             VkWriteDescriptorSet& w = writes[nw++];
@@ -1616,6 +1679,8 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     interp_to_home(cmd, s->color);
     interp_to_home(cmd, motion);
     interp_to_home(cmd, depth);
+    if (exposure) interp_to_home(cmd, exposure);
+    if (reactive) interp_to_home(cmd, reactive);
     if (out_storage) interp_to_home(cmd, s->output);  // also when FSR 4 blits into it (copy_to_output expects home)
     Img* const all[] = {&st->accum[0], &st->accum[1], &st->luma[0], &st->luma[1], &st->luma_hist[0], &st->luma_hist[1],
                         &st->upscaled[0], &st->upscaled[1], &st->intermediate, &st->shading, &st->new_locks, &st->spd,
@@ -1667,22 +1732,25 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
 
     const uint32_t src_x = (cw + 7) / 8, src_y = (ch + 7) / 8;
     const uint32_t dst_x = (out_w + 7) / 8, dst_y = (out_h + 7) / 8;
-    const uint32_t groups[kPasses][2] = {
+    const uint32_t groups[kSteps][2] = {
         {src_x, src_y}, {spd_gx, spd_gy}, {spd_gx, spd_gy}, {(cw / 2 + 7) / 8, (ch / 2 + 7) / 8},
         {src_x, src_y}, {src_x, src_y},   {dst_x, dst_y},   {(out_w + 15) / 16, (out_h + 15) / 16},
     };
-    for (uint32_t p = 0; p < kPasses; ++p) {
-        if (p != 0) {
+    for (uint32_t step = 0; step < kSteps; ++step) {
+        if (step != 0) {
             VkMemoryBarrier pb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             pb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             pb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &pb,
                                  0, nullptr, 0, nullptr);
         }
+        const uint32_t p = step == kAccumulate && cubic ? static_cast<uint32_t>(kAccumulateCubic) : step;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                          p == kPrepareInputs && standard_depth ? g_pipe_std_depth : g_pipe[p]);
+                          p == kPrepareInputs && standard_depth  ? g_pipe_std_depth
+                          : p == kPrepareReactivity && reactive ? g_pipe_reactive
+                                                                : g_pipe[p]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_layout[p], 0, 1, &g_sets[p][slot], 0, nullptr);
-        vkCmdDispatch(cmd, groups[p][0], groups[p][1], 1);
+        vkCmdDispatch(cmd, groups[step][0], groups[step][1], 1);
     }
 
     // FSR 4: the network over FSR 3.1's result (its own barriers; nothing recorded when it cannot run).
@@ -1694,13 +1762,21 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     cenc_finish_dispatch(cmd);
     if (bc_wanted(cb)) {
         char d[96];
-        std::snprintf(d, sizeof(d), "MetalFX temporal upscale FSR 3 %ux%u->%ux%u", cw, ch, out_w, out_h);
+        std::snprintf(d, sizeof(d), "MetalFX temporal upscale FSR 3%s %ux%u->%ux%u", cubic ? " (device filter)" : "", cw, ch,
+                      out_w, out_h);
         breadcrumb(cb, cmd, d);
     }
     st->frame = (st->frame + 1) % 16;  // AMD's FSR3UPSCALER_MAX_QUEUED_FRAMES
     st->history = true;
     s->reset = false;
     return true;
+}
+
+// The scaler goes (its last reference was released): its images wait for the command buffers that may still name them.
+void retire_state(State* st) {
+    if (!st) return;
+    std::lock_guard lock(g_rmtx);
+    g_retired.push_back({st, g_epoch.load(std::memory_order_relaxed)});
 }
 
 }  // namespace fsr3
@@ -3680,6 +3756,18 @@ void set_present_fg_engine(uint32_t engine) {
 
 void set_present_fg_fsr_ui(bool hudless, bool shader_guard) {
     mtlfx::fsrfg::set_ui_options(hudless, shader_guard);
+}
+
+void set_fsr3_options(uint32_t sharpness_pct, bool device_filter, bool half_flow) {
+    sharpness_pct = std::min(sharpness_pct, 100u);
+    const uint32_t s0 = mtlfx::fsr3::g_sharpness_pct.exchange(sharpness_pct, std::memory_order_relaxed);
+    const bool f0 = mtlfx::fsr3::g_device_filter.exchange(device_filter, std::memory_order_relaxed);
+    const bool h0 = mtlfx::fsrfg::set_half_flow(half_flow);
+    if (s0 != sharpness_pct || f0 != device_filter || h0 != half_flow) {
+        MLR_LOGI(kTag, "FSR 3.1 options: sharpness %u -> %u %%, history through the device's cubic filter %s -> %s, optical flow "
+                 "of the generated frames at half size %s -> %s", s0, sharpness_pct, f0 ? "on" : "off",
+                 device_filter ? "on" : "off", h0 ? "on" : "off", half_flow ? "on" : "off");
+    }
 }
 
 uint32_t present_fg_engine() { return mtlfx::fsrfg::g_present_engine.load(std::memory_order_relaxed); }

@@ -150,9 +150,21 @@ class LiveSettings {
      */
     var spatialUpscaler = SPATIAL_OFF
     var spatialSharpness = 80
-    /** FSR 3.1 present FG UI stabilization switches (off by default, toggled in the in-game overlay for A/B testing). */
-    var fsrUiHudless = false
+    /**
+     * FSR 3.1 present FG UI stabilization switches (the in-game overlay). Auto-HUDLess, the generated frame made from the
+     * scene without the interface, is on by default since 0.4.17 (the owner, 2026-12-16), hence its new key: a "false" saved
+     * before was the old default more often than a choice.
+     */
+    var fsrUiHudless = true
     var fsrUiShader = false
+    /**
+     * FSR 3.1's options (MachlatorJni.nativeSetFsr3Options, the in-game overlay): the upscaler's sharpening in percent of
+     * AMD's scale; its history through the GPU's own cubic filter; the frame generator's motion search at half the frame's
+     * size.
+     */
+    var fsrSharpness = FSR_SHARPNESS_DEFAULT
+    var fsrDeviceFilter = true
+    var fsrHalfFlow = true
     /**
      * The game's own frame generation (its Frame Generation setting, "MetalFX"; 0.1.201): what makes the generated
      * frame (GAME_FG_CHOICES). Every generator interpolates: the frame lies between the previous and the real frame
@@ -321,6 +333,9 @@ class LiveSettings {
         p.setProperty(K_FG_ENGINE, fgEngine.toString())
         p.setProperty(K_FSR_UI_HUDLESS, fsrUiHudless.toString())
         p.setProperty(K_FSR_UI_SHADER, fsrUiShader.toString())
+        p.setProperty(K_FSR_SHARPNESS, fsrSharpness.toString())
+        p.setProperty(K_FSR_DEVICE_FILTER, fsrDeviceFilter.toString())
+        p.setProperty(K_FSR_HALF_FLOW, fsrHalfFlow.toString())
         p.setProperty(K_GAME_FG_ENGINE, gameFgEngine.toString())
         p.setProperty(K_CPU_MASK, cpuMask.toString())
         p.setProperty(K_FPS_LIMIT, fpsLimit.toString())
@@ -539,8 +554,13 @@ class LiveSettings {
         // ("fg_engine" and "game_fg_extrapolate2" of 0.1.202-0.1.234 are no longer read; the next save drops them.
         // The engine choice of 2026-12-08, LSFG or FSR 3.1, has a key of its own.)
         private const val K_FG_ENGINE = "fg_present_engine"
-        private const val K_FSR_UI_HUDLESS = "fsr_ui_hudless"
+        /** The fixed sharpness until 0.4.16 (0.8 stops of RCAS). */
+        const val FSR_SHARPNESS_DEFAULT = 60
+        private const val K_FSR_UI_HUDLESS = "fsr_fg_hudless"  // "fsr_ui_hudless" until 0.4.16, off by default
         private const val K_FSR_UI_SHADER = "fsr_ui_shader"
+        private const val K_FSR_SHARPNESS = "fsr_sharpness"
+        private const val K_FSR_DEVICE_FILTER = "fsr_device_filter"
+        private const val K_FSR_HALF_FLOW = "fsr_half_flow"
         private const val K_GAME_FG_ENGINE = "game_fg_engine"
         private const val K_CPU_MASK = "cpu_mask"
         private const val K_FPS_LIMIT = "fps_limit"
@@ -721,8 +741,11 @@ class LiveSettings {
             // Before 0.2.x the multiplier was only frameGen: an LSFG run carries it over.
             s.lsfgMultiplier = int(K_LSFG_MULT, if (s.fgEngine == FG_ENGINE_LSFG && s.frameGen in LSFG_MULTIPLIERS) s.frameGen else 2)
                 .let { if (it in LSFG_MULTIPLIERS) it else 2 }
-            s.fsrUiHudless = bool(K_FSR_UI_HUDLESS, false)
+            s.fsrUiHudless = bool(K_FSR_UI_HUDLESS, true)
             s.fsrUiShader = bool(K_FSR_UI_SHADER, false)
+            s.fsrSharpness = (int(K_FSR_SHARPNESS, FSR_SHARPNESS_DEFAULT).coerceIn(0, 100) / 5) * 5
+            s.fsrDeviceFilter = bool(K_FSR_DEVICE_FILTER, true)
+            s.fsrHalfFlow = bool(K_FSR_HALF_FLOW, true)
             s.gameFgEngine = int(K_GAME_FG_ENGINE, GAME_FG_AUTO).let { if (it in GAME_FG_CHOICES) it else GAME_FG_AUTO }
             // A mask that names every core, or none of this device's, means "no restriction".
             s.cpuMask = (p.getProperty(K_CPU_MASK)?.trim()?.toLongOrNull() ?: 0L) and allCoresMask()

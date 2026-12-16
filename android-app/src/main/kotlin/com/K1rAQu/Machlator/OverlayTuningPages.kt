@@ -83,6 +83,9 @@ internal object PicturePage {
         val choices = MtlfxUpscaler.choices(debug)
         fun chosen() = choices.indexOf(live.upscalerInUse()).coerceAtLeast(0)
         lateinit var row: OverlayRow
+        // FSR 3.1's own options (FSR 4 works on its picture): shown while it is the one that runs the upscaler.
+        val fsrRows = ArrayList<OverlayRow>()
+        fun fsrOptions() = MachlatorJni.nativeSetFsr3Options(live.fsrSharpness, live.fsrDeviceFilter, live.fsrHalfFlow)
         fun fsr4Note(active: Boolean): String {
             if (!active || live.upscalerInUse() != MtlfxUpscaler.FSR4) return ""
             val us = st[7]
@@ -120,6 +123,8 @@ internal object PicturePage {
                 impl != inUse -> Ui.WARN
                 else -> Ui.MUTED
             })
+            val fsr = inUse == MtlfxUpscaler.FSR3 || inUse == MtlfxUpscaler.FSR4
+            fsrRows.forEach { it.shown = fsr }
         }
         val select = h.selectRow(tr("Upscaler", "Апскейлер", "Апскейлер"), "", choices.map { MtlfxUpscaler.label(it) }, chosen(),
             enabled = { i -> choices[i] != MtlfxUpscaler.FSR4 || Components.fsr4Available(h.activity, live) },
@@ -130,6 +135,20 @@ internal object PicturePage {
             refresh()
         }
         row = select.row
+        fsrRows += h.sliderRow(tr("FSR 3.1 sharpness", "Резкость FSR 3.1", "Різкість FSR 3.1"), "", 0, 100, live.fsrSharpness, 5, { "$it %" },
+            onChange = { v ->
+                live.fsrSharpness = v
+                fsrOptions()
+            },
+            onDone = { h.save() }).first
+        fsrRows += h.switchRow(tr("GPU filter for FSR 3.1", "Фильтр видеоядра для FSR 3.1", "Фільтр відеоядра для FSR 3.1"),
+            tr("Less work for the GPU, nearly the same picture. Off: AMD's own filter.",
+                "Меньше работы видеоядру, картинка почти та же. Выключено — фильтр AMD.",
+                "Менше роботи відеоядру, картинка майже та сама. Вимкнено — фільтр AMD."), live.fsrDeviceFilter) { on ->
+            live.fsrDeviceFilter = on
+            fsrOptions()
+            h.save()
+        }.first
         if (debug) {
             h.switchRow(tr("FSR 4 speed test", "Тест скорости FSR 4", "Тест швидкості FSR 4"),
                 tr("The network runs with random weights; the picture stays FSR 3.1's.", "Сеть работает со случайными весами; картинка остаётся от FSR 3.1.",
@@ -306,6 +325,14 @@ internal object PicturePage {
                 "Знімок сцени до першого проходу інтерфейсу: HUD тремтить менше."), live.fsrUiHudless) { on ->
             live.fsrUiHudless = on
             apply()
+        }.first
+        fsrRows += h.switchRow(tr("Fast motion search", "Быстрый поиск движения", "Швидкий пошук руху"),
+            tr("At half the frame's size: less GPU work, shadows and particles a little rougher.",
+                "В половину размера кадра: меньше работы видеоядру, тени и частицы чуть грубее.",
+                "У половину розміру кадру: менше роботи відеоядру, тіні й частинки трохи грубіші."), live.fsrHalfFlow) { on ->
+            live.fsrHalfFlow = on
+            MachlatorJni.nativeSetFsr3Options(live.fsrSharpness, live.fsrDeviceFilter, live.fsrHalfFlow)
+            h.save()
         }.first
         fsrRows += h.switchRow(tr("Shader interface guard", "Шейдерная защита интерфейса", "Шейдерний захист інтерфейсу"),
             tr("Pins static HUD pixels over a moving background.", "Фиксирует статичные пиксели HUD поверх движущегося фона.",

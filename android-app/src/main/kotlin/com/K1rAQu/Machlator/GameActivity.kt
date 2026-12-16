@@ -1705,6 +1705,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // made with the two extra images its generated frames need (LSFG gets them through its DLL).
         MachlatorJni.nativeSetFrameGenEngine(if (psoWarmupOnly) LiveSettings.FG_ENGINE_LSFG else LiveSettings.effectiveFgEngine(live.fgEngine, mfxRan))
         MachlatorJni.nativeSetFsrUiFix(!psoWarmupOnly && live.fsrUiHudless, !psoWarmupOnly && live.fsrUiShader)
+        MachlatorJni.nativeSetFsr3Options(live.fsrSharpness, live.fsrDeviceFilter, live.fsrHalfFlow)
         // FSR 4 and its speed test apply only in debug mode (outside it a saved FSR 4 runs as FSR 3.1).
         MachlatorJni.nativeSetMtlfxUpscaler(live.upscalerInUse())
         // The spatial upscaler (a game that runs no MetalFX upscaler): the surface already has the screen's size for it.
