@@ -39,14 +39,19 @@ the exception contained, the LSFG code:
     constant 0; non-finite motion becomes 0; the sampler moved from binding 1000 to 20; the output image has a fixed
     format (`FFX_FRAMEINTERPOLATION_OUTPUT_FORMAT`: rgba8 or rgba16f, one permutation of the two storing passes each)
     instead of AMD's unformatted one; its three accessors swap red and blue when the constant buffer's spare word
-    (AMD's `_pad1`) is set, for a frame that is then copied as raw bytes into a BGRA texture; `rw_mlr_ui_mask` (`r8ui`,
-    binding 11 of `ffx_frameinterpolation_pass.glsl`) holds per-pixel static UI confidence across frames; the distortion
-    field is read only where specialization constant 1 says there is one (2026-12-16);
-  - `fsr3/gpu/frameinterpolation/ffx_frameinterpolation_common.h`, `ffx_frameinterpolation.h` and
-    `ffx_frameinterpolation_inpainting.h`: optional shader-side UI stabilization flag
-    (`FFX_FRAMEINTERPOLATION_DISPATCH_MLR_UI_GUARD` in `dispatchFlags`, off by default) — prevents 3D disocclusion and
-    post-reset warm-up from overriding clean optical-flow matches, pins stationary HUD pixels/strokes against moving 3D
-    motion vectors via `rw_mlr_ui_mask`, and tightens anti-aliased glyph edges when combined with `HUDLess`;
+    (AMD's `_pad1`) is set, for a frame that is then copied as raw bytes into a BGRA texture; the distortion field is
+    read only where specialization constant 1 says there is one (2026-12-16); accessors of the interface mask
+    (`r_mlr_hud_mask`, `rw_mlr_hud_mask`: `r8`, kept across frames; 2026-12-16);
+  - `fsr3/passes/mlr_frameinterpolation_hud_mask_pass.glsl` is not AMD's but ours (MIT; 2026-12-16): for a frame that can
+    only be had with its interface in it, it marks the pixels that stand still while the game's motion vectors say the
+    scene there moves;
+  - `fsr3/gpu/frameinterpolation/ffx_frameinterpolation_common.h`, `ffx_frameinterpolation.h`,
+    `ffx_frameinterpolation_inpainting.h`, `fsr3/passes/ffx_frameinterpolation_pass.glsl` and
+    `ffx_frameinterpolation_inpainting_pass.glsl` (2026-12-16): with the flag
+    `FFX_FRAMEINTERPOLATION_DISPATCH_MLR_HUD_MASK` in `dispatchFlags` the marked pixels keep the current frame's colour,
+    and neither the interpolation nor the inpainting takes the scene's colour from them (in place of an earlier guard);
+  - `fsr3/gpu/frameinterpolation/ffx_frameinterpolation_inpainting.h`: with a frame without the interface
+    (`HUDLess`) a translucent interface is put over the generated scene by the share of the scene seen through it;
   - `fsr3/gpu/opticalflow/ffx_opticalflow_compute_optical_flow_v5.h` and
     `fsr3/passes/ffx_opticalflow_compute_optical_flow_advanced_pass_v5.glsl`: `BlockSad64` and
     `SadMapMinReduction256` reduce over the work group through one shared word and atomics instead of subgroup (wave)

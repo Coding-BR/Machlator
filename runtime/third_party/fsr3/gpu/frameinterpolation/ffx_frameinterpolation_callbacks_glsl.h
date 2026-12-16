@@ -437,6 +437,23 @@ layout (constant_id = 1) const bool kMlrDistortionGiven = false;
     }
 #endif
 
+// Machlator: where the interface is, in a frame that can only be had with its interface in it
+// (passes/mlr_frameinterpolation_hud_mask_pass.glsl; FFX_FRAMEINTERPOLATION_DISPATCH_MLR_HUD_MASK): 0 = scene, above one
+// half = interface. One mask serves both frames: what it marks stood still between them.
+#ifdef FFX_FRAMEINTERPOLATION_BIND_SRV_MLR_HUD_MASK
+    layout (set = 0, binding = FFX_FRAMEINTERPOLATION_BIND_SRV_MLR_HUD_MASK)  uniform texture2D  r_mlr_hud_mask;
+
+    FfxBoolean MlrIsHud(FfxInt32x2 iPxPos)
+    {
+        return texelFetch(r_mlr_hud_mask, iPxPos, 0).r > 0.5f;
+    }
+    // Whether a bilinear sample of either frame at fUv takes anything from the interface.
+    FfxBoolean MlrTouchesHud(FfxFloat32x2 fUv)
+    {
+        return textureLod(sampler2D(r_mlr_hud_mask, s_LinearClamp), fUv, 0.0).r > 0.02f;
+    }
+#endif
+
 #ifdef FFX_FRAMEINTERPOLATION_BIND_SRV_PRESENT_BACKBUFFER
     layout (set = 0, binding = FFX_FRAMEINTERPOLATION_BIND_SRV_PRESENT_BACKBUFFER)  uniform texture2D  r_present_backbuffer;
 
@@ -528,18 +545,18 @@ layout (constant_id = 1) const bool kMlrDistortionGiven = false;
     }
 #endif
 
-#ifdef FFX_FRAMEINTERPOLATION_BIND_UAV_MLR_UI_MASK
-    // Machlator: per-pixel static UI confidence (0..255 -> 0..1) kept across frames for the optional UI shader guard.
-    layout(set = 0, binding = FFX_FRAMEINTERPOLATION_BIND_UAV_MLR_UI_MASK, r8ui) uniform uimage2D rw_mlr_ui_mask;
+#ifdef FFX_FRAMEINTERPOLATION_BIND_UAV_MLR_HUD_MASK
+    // Machlator: the interface mask as the pass that makes it sees it: kept across frames, each pixel its own.
+    layout(set = 0, binding = FFX_FRAMEINTERPOLATION_BIND_UAV_MLR_HUD_MASK, r8) uniform image2D rw_mlr_hud_mask;
 
-    FfxFloat32 MlrLoadUiMask(FFX_PARAMETER_IN FfxInt32x2 iPxPos)
+    FfxFloat32 MlrLoadHudMask(FFX_PARAMETER_IN FfxInt32x2 iPxPos)
     {
-        return FfxFloat32(imageLoad(rw_mlr_ui_mask, iPxPos).x) * (1.0f / 255.0f);
+        return imageLoad(rw_mlr_hud_mask, iPxPos).x;
     }
 
-    void MlrStoreUiMask(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FfxFloat32 val)
+    void MlrStoreHudMask(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FfxFloat32 val)
     {
-        imageStore(rw_mlr_ui_mask, iPxPos, FfxUInt32x4(FfxUInt32(ffxSaturate(val) * 255.0f + 0.5f), 0u, 0u, 0u));
+        imageStore(rw_mlr_hud_mask, iPxPos, FfxFloat32x4(val, 0.0f, 0.0f, 0.0f));
     }
 #endif
 

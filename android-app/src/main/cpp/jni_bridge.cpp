@@ -1157,8 +1157,8 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFrameGenEngine(JNIEnv* /*env*/, 
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFsrUiFix(JNIEnv* /*env*/, jclass /*clazz*/, jboolean hudless,
-                                                         jboolean shader_guard) {
-    machlator::gfx::metal::set_present_fg_fsr_ui(hudless == JNI_TRUE, shader_guard == JNI_TRUE);
+                                                         jboolean hud_mask) {
+    machlator::gfx::metal::set_present_fg_fsr_ui(hudless == JNI_TRUE, hud_mask == JNI_TRUE);
 }
 
 // FSR 3.1's options (gfx::metal::set_fsr3_options): before the game starts or while it runs.

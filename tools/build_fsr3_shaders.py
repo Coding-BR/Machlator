@@ -106,6 +106,7 @@ FRAME_INTERPOLATION = Set(
         Pass("inpainting", _FI + "inpainting_pass.glsl", _RGBA8),
         Pass("interpolation_f16", _FI + "pass.glsl", _RGBA16F),
         Pass("inpainting_f16", _FI + "inpainting_pass.glsl", _RGBA16F),
+        Pass("hud_mask", "mlr_frameinterpolation_hud_mask_pass.glsl"),  # Machlator's own: before the interpolation
     ],
 )
 

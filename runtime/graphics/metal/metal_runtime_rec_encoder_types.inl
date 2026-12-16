@@ -191,7 +191,6 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     // Auto-HUDLess capture (FSR 3.1 present FG): single colour target of a pass without depth/stencil, noted at pass end.
     MlrMTLTexture* fg_color0 = nullptr;
     bool fg_color0_load = false;
-    bool fg_color0_clear = false;
     // Per-draw breadcrumbs (forensic mode with VK_AMD_buffer_marker, draw_breadcrumb_locked): this encoder's draws in
     // recording order. A sub-encoder's list joins its root's when the parallel encoder ends; the root's (or a plain
     // encoder's) goes to its render-pass breadcrumb at endEncoding. Null until the first marked draw.

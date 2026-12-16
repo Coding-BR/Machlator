@@ -3728,8 +3728,8 @@ bool fsr_hudless_wanted() { return mtlfx::fsrfg::hudless_wanted(); }
 void fsr_maybe_capture_hudless(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex) {
     mtlfx::fsrfg::maybe_capture_hudless(cb, tex);
 }
-void fsr_note_pass_end(MlrMTLTexture* tex, bool was_load, bool was_clear, uint32_t draws) {
-    mtlfx::fsrfg::note_pass_end(tex, was_load, was_clear, draws);
+void fsr_note_pass_end(MlrMTLTexture* tex, bool was_load, uint32_t draws) {
+    mtlfx::fsrfg::note_pass_end(tex, was_load, draws);
 }
 void fsr_note_copy_write(MlrMTLTexture* dst) { mtlfx::fsrfg::note_copy_write(dst); }
 }  // namespace
@@ -3755,8 +3755,8 @@ void set_present_fg_engine(uint32_t engine) {
     }
 }
 
-void set_present_fg_fsr_ui(bool hudless, bool shader_guard) {
-    mtlfx::fsrfg::set_ui_options(hudless, shader_guard);
+void set_present_fg_fsr_ui(bool hudless, bool hud_mask) {
+    mtlfx::fsrfg::set_ui_options(hudless, hud_mask);
 }
 
 void set_fsr3_options(uint32_t sharpness_pct, bool device_filter, bool half_flow) {

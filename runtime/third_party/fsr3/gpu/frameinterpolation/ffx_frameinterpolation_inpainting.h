@@ -142,7 +142,15 @@ void computeInpainting(FfxInt32x2 iPxPos)
     FfxBoolean bWriteColor = false;
     FfxFloat32x4 fInterpolatedColor    = RWLoadFrameinterpolationOutput(iPxPos);
 
-    const FfxFloat32 fInPaintingWeight = fInterpolatedColor.w;
+    FfxFloat32 fInPaintingWeight = fInterpolatedColor.w;
+#ifdef FFX_FRAMEINTERPOLATION_BIND_SRV_MLR_HUD_MASK
+    // Machlator: no hole but the interface itself (computeInterpolatedColor).
+    if ((GetDispatchFlags() & FFX_FRAMEINTERPOLATION_DISPATCH_MLR_HUD_MASK) != 0u && MlrIsHud(iPxPos))
+    {
+        fInPaintingWeight = 0.0f;
+        bWriteColor       = true;
+    }
+#endif
     if (fInPaintingWeight > FFX_FRAMEINTERPOLATION_EPSILON)
     {
         fInterpolatedColor.rgb = ffxLerp(fInterpolatedColor.rgb, ComputeInpainting(iPxPos) * FfxFloat32(DisplaySize().x > 0), fInPaintingWeight);

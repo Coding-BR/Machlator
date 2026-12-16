@@ -431,7 +431,8 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     }
     if (fsr_hudless_wanted() && rpd->color_attachments) {
         // Before the pass begins (outside any RecGuard / Vulkan render pass): the first Load pass without depth/stencil
-        // on top of the tone-mapped frame is the start of 2D UI; snapshot the clean scene before UI draws into it.
+        // on top of the tone-mapped frame is the start of 2D UI; snapshot the clean scene before UI draws into it. Only
+        // when this frame's scene is in the texture already (metal_runtime_scene_rule.hpp).
         const bool has_ds = (rpd->depth_attachment && rpd->depth_attachment->texture) ||
                             (rpd->stencil_attachment && rpd->stencil_attachment->texture);
         if (!has_ds) {
@@ -634,10 +635,12 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     }
     // Skinning statistics (skin_stats): G-buffer = depth + 3 or more colors, depth only = shadow maps / depth passes.
     enc->pass_kind = (dsv != VK_NULL_HANDLE && n_color >= 3) ? 1 : (dsv != VK_NULL_HANDLE && n_color == 0) ? 2 : 0;
-    if (dsv == VK_NULL_HANDLE && n_color == 1 && catts[0] && catts[0]->texture && catts[0]->level == 0) {
+    // Auto-HUDLess: what this pass leaves in its colour texture (fsr_note_pass_end). A drawable counts with a depth
+    // attachment too: the scene may be drawn straight into it.
+    if (catts[0] && catts[0]->texture && catts[0]->level == 0 &&
+        ((dsv == VK_NULL_HANDLE && n_color == 1) || catts[0]->texture->fg_drawable)) {
         enc->fg_color0 = catts[0]->texture;
         enc->fg_color0_load = (catts[0]->load_action == 1);
-        enc->fg_color0_clear = (catts[0]->load_action == 2);
     }
 
     enc->is_swapchain_pass = swap_tex != nullptr;

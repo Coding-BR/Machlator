@@ -1005,7 +1005,7 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
             lrz_stats::add_pass(enc);
             ui_audit::on_pass_end(enc);  // interface audit: the pass's line (returns at once outside its frames)
             if (enc->fg_color0) {
-                fsr_note_pass_end(enc->fg_color0, enc->fg_color0_load, enc->fg_color0_clear, enc->prof_draws);
+                fsr_note_pass_end(enc->fg_color0, enc->fg_color0_load, enc->prof_draws);
             }
         }
         // A frame-probe pass records into the probe's shared readback state (exclusive mode); any other pass only

@@ -235,7 +235,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 - Where: `runtime/third_party/fsr3/` holds GLSL shaders of the FidelityFX SDK 1.1.4 (FSR 3.1.4): `gpu/` (common
   headers, `fsr3upscaler/`, `frameinterpolation/`, `opticalflow/`, `spd/`, `fsr1/`) and `passes/` (the compute passes:
-  eight of the upscaler, ten of frame interpolation, seven of optical flow). `tools/build_fsr3_shaders.py` compiles
+  eight of the upscaler, ten of frame interpolation and one of this project's own, seven of optical flow). `tools/build_fsr3_shaders.py` compiles
   them to SPIR-V (`runtime/graphics/metal/shaders/fsr3_*.spv.inc`, `fsr3fi_*.spv.inc`, `fsr3of_*.spv.inc`), which is
   embedded in `libmachlator.so`. Shaders only: AMD's host library is not used, the code that records the passes is
   written for this project (`metal_runtime_mtlfx.inl`, `metal_runtime_mtlfx_fsrfg.inl`).
@@ -252,8 +252,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
   2D-array views with clamped coordinates, standard depth is flipped by a specialization constant, non-finite motion is
   cleaned, the sampler moved to binding 20, the output image has a fixed format (rgba8 or rgba16f, two permutations)
   and can hold its colour in BGRA byte order (the constant buffer's spare word says so);
-  `gpu/frameinterpolation/ffx_frameinterpolation.h`: an optional guard for a UI drawn into the frame, and bilinear reads
-  through the linear sampler;
+  `gpu/frameinterpolation/ffx_frameinterpolation.h`: a UI drawn into the frame, as marked by this project's own pass
+  `passes/mlr_frameinterpolation_hud_mask_pass.glsl`, is left in place and kept out of the scene's colours, and bilinear
+  reads through the linear sampler;
   `gpu/frameinterpolation/ffx_frameinterpolation_inpainting.h`: a translucent UI is put over the generated scene by the
   share of the scene seen through it;
   `gpu/opticalflow/ffx_opticalflow_callbacks_glsl.h` and `ffx_opticalflow_prepare_luma.h`: an input of half the frame's size;

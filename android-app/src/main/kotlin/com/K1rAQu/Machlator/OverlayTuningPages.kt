@@ -277,7 +277,7 @@ internal object PicturePage {
             val engine = if (choice() == FrameGenChoice.FSR) LiveSettings.FG_ENGINE_FSR else LiveSettings.FG_ENGINE_LSFG
             MachlatorJni.nativeSetFrameGenEngine(engine)
             MachlatorJni.nativeSetFrameGen(live.frameGen, live.fgFlow, live.fgPerformance)
-            MachlatorJni.nativeSetFsrUiFix(live.fsrUiHudless, live.fsrUiShader)
+            MachlatorJni.nativeSetFsrUiFix(live.fsrUiHudless, live.fsrHudMask)
             h.save()
             paint()
         }
@@ -334,11 +334,12 @@ internal object PicturePage {
             MachlatorJni.nativeSetFsr3Options(live.fsrSharpness, live.fsrDeviceFilter, live.fsrHalfFlow)
             h.save()
         }.first
-        fsrRows += h.switchRow(tr("Shader interface guard", "Шейдерная защита интерфейса", "Шейдерний захист інтерфейсу"),
-            tr("Pins static HUD pixels over a moving background.", "Фиксирует статичные пиксели HUD поверх движущегося фона.",
-                "Фіксує статичні пікселі HUD поверх рухомого тла."),
-            live.fsrUiShader) { on ->
-            live.fsrUiShader = on
+        fsrRows += h.switchRow(tr("Keep the HUD still", "Удерживать HUD на месте", "Утримувати HUD на місці"),
+            tr("For games without a separate picture of the scene: finds the HUD in the frames so it does not slide with the camera.",
+                "Для игр, где нет отдельной картинки без HUD: находит его в кадрах, чтобы он не ездил за камерой.",
+                "Для ігор, де немає окремої картинки без HUD: знаходить його в кадрах, щоб він не їздив за камерою."),
+            live.fsrHudMask) { on ->
+            live.fsrHudMask = on
             apply()
         }.first
         paint()

@@ -153,10 +153,11 @@ class LiveSettings {
     /**
      * FSR 3.1 present FG UI stabilization switches (the in-game overlay). Auto-HUDLess, the generated frame made from the
      * scene without the interface, is on by default since 0.4.17 (the owner, 2026-12-16), hence its new key: a "false" saved
-     * before was the old default more often than a choice.
+     * before was the old default more often than a choice. The interface mask, which keeps the interface still in games
+     * that show no such scene, took the place of the old shader guard (off by default) and is on: a new key as well.
      */
     var fsrUiHudless = true
-    var fsrUiShader = false
+    var fsrHudMask = true
     /**
      * FSR 3.1's options (MachlatorJni.nativeSetFsr3Options, the in-game overlay): the upscaler's sharpening in percent of
      * AMD's scale; its history through the GPU's own cubic filter; the frame generator's motion search at half the frame's
@@ -332,7 +333,7 @@ class LiveSettings {
         p.setProperty(K_FG_PERF, fgPerformance.toString())
         p.setProperty(K_FG_ENGINE, fgEngine.toString())
         p.setProperty(K_FSR_UI_HUDLESS, fsrUiHudless.toString())
-        p.setProperty(K_FSR_UI_SHADER, fsrUiShader.toString())
+        p.setProperty(K_FSR_HUD_MASK, fsrHudMask.toString())
         p.setProperty(K_FSR_SHARPNESS, fsrSharpness.toString())
         p.setProperty(K_FSR_DEVICE_FILTER, fsrDeviceFilter.toString())
         p.setProperty(K_FSR_HALF_FLOW, fsrHalfFlow.toString())
@@ -557,7 +558,7 @@ class LiveSettings {
         /** The fixed sharpness until 0.4.16 (0.8 stops of RCAS). */
         const val FSR_SHARPNESS_DEFAULT = 60
         private const val K_FSR_UI_HUDLESS = "fsr_fg_hudless"  // "fsr_ui_hudless" until 0.4.16, off by default
-        private const val K_FSR_UI_SHADER = "fsr_ui_shader"
+        private const val K_FSR_HUD_MASK = "fsr_fg_hud_mask"   // in place of "fsr_ui_shader", off by default
         private const val K_FSR_SHARPNESS = "fsr_sharpness"
         private const val K_FSR_DEVICE_FILTER = "fsr_device_filter"
         private const val K_FSR_HALF_FLOW = "fsr_half_flow"
@@ -742,7 +743,7 @@ class LiveSettings {
             s.lsfgMultiplier = int(K_LSFG_MULT, if (s.fgEngine == FG_ENGINE_LSFG && s.frameGen in LSFG_MULTIPLIERS) s.frameGen else 2)
                 .let { if (it in LSFG_MULTIPLIERS) it else 2 }
             s.fsrUiHudless = bool(K_FSR_UI_HUDLESS, true)
-            s.fsrUiShader = bool(K_FSR_UI_SHADER, false)
+            s.fsrHudMask = bool(K_FSR_HUD_MASK, true)
             s.fsrSharpness = (int(K_FSR_SHARPNESS, FSR_SHARPNESS_DEFAULT).coerceIn(0, 100) / 5) * 5
             s.fsrDeviceFilter = bool(K_FSR_DEVICE_FILTER, true)
             s.fsrHalfFlow = bool(K_FSR_HALF_FLOW, true)

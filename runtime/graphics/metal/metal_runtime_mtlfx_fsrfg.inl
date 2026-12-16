@@ -66,6 +66,9 @@ constexpr uint32_t kFiInterp16Spv[] = {
 constexpr uint32_t kFiInpaint16Spv[] = {
 #include "shaders/fsr3fi_inpainting_f16.spv.inc"
 };
+constexpr uint32_t kFiHudMaskSpv[] = {
+#include "shaders/fsr3fi_hud_mask.spv.inc"
+};
 constexpr uint32_t kOfLumaSpv[] = {
 #include "shaders/fsr3of_prepare_luma.spv.inc"
 };
@@ -92,7 +95,7 @@ constexpr uint32_t kOfScaleSpv[] = {
 // optical flow in the order of fsr3of_bindings.inc.
 enum Prog : uint32_t {
     kFiDilate, kFiSetup, kFiReconDepth, kFiGameField, kFiGamePyramid, kFiFlowField, kFiDisocclusion, kFiInterp,
-    kFiColorPyramid, kFiInpaint, kFiInterp16, kFiInpaint16,
+    kFiColorPyramid, kFiInpaint, kFiInterp16, kFiInpaint16, kFiHudMask,
     kOfLuma, kOfPyramid, kOfScdHist, kOfScdDiv, kOfSearch, kOfFilter, kOfScale,
     kProgs
 };
@@ -100,12 +103,14 @@ constexpr uint32_t kOfFirst = kOfLuma;
 constexpr const uint32_t* kSpv[kProgs] = {
     kFiDilateSpv, kFiSetupSpv,        kFiReconDepthSpv, kFiGameFieldSpv, kFiGamePyramidSpv, kFiFlowFieldSpv,
     kFiDisocclusionSpv, kFiInterpSpv, kFiColorPyramidSpv, kFiInpaintSpv, kFiInterp16Spv,   kFiInpaint16Spv,
+    kFiHudMaskSpv,
     kOfLumaSpv, kOfPyramidSpv,        kOfScdHistSpv,    kOfScdDivSpv,    kOfSearchSpv,      kOfFilterSpv,
     kOfScaleSpv};
 constexpr size_t kSpvBytes[kProgs] = {
     sizeof(kFiDilateSpv), sizeof(kFiSetupSpv),        sizeof(kFiReconDepthSpv), sizeof(kFiGameFieldSpv),
     sizeof(kFiGamePyramidSpv), sizeof(kFiFlowFieldSpv), sizeof(kFiDisocclusionSpv), sizeof(kFiInterpSpv),
     sizeof(kFiColorPyramidSpv), sizeof(kFiInpaintSpv), sizeof(kFiInterp16Spv),   sizeof(kFiInpaint16Spv),
+    sizeof(kFiHudMaskSpv),
     sizeof(kOfLumaSpv), sizeof(kOfPyramidSpv),        sizeof(kOfScdHistSpv),    sizeof(kOfScdDivSpv),
     sizeof(kOfSearchSpv), sizeof(kOfFilterSpv),       sizeof(kOfScaleSpv)};
 
@@ -132,7 +137,7 @@ enum Res : uint8_t {
     kInDepth, kInMotion,                 // the game's textures (prepare only)
     kDilDepth, kDilMv, kReconPrev,       // the prepared set of the frame
     kReconInterp, kGameX, kGameY, kFlowX, kFlowY, kDisocclusion, kPyramid, kPyrMip0, kDistortion = kPyrMip0 + kPyrMips,
-    kPrevSrc, kCurSrc, kPresentSrc, kUiMask, kOutput, kFlowVector, kScdOut, kScdHist, kScdPrev, kScdTemp, kCounters,
+    kPrevSrc, kCurSrc, kPresentSrc, kHudMask, kOutput, kFlowVector, kScdOut, kScdHist, kScdPrev, kScdTemp, kCounters,
     kOfIn0, kOfLevelIn = kOfIn0 + kLevels, kOfLevelPrevIn, kOfLevelWrite, kOfLevelPrev, kOfLevelRead, kOfLevelNext,
     kCbFi, kCbPyramid, kCbOf, kLinearSampler, kResCount
 };
@@ -164,7 +169,7 @@ constexpr Named kFiNames[] = {
     // Without Auto-HUDLess (HUDLessAttachedFactor 0) bound to kCurSrc; with Auto-HUDLess (HUDLessAttachedFactor 1)
     // bound directly to the final presented drawable (with UI) while kPrevSrc / kCurSrc hold the clean HUD-less scene.
     {"r_present_backbuffer", kPresentSrc},
-    {"rw_mlr_ui_mask", kUiMask},
+    {"r_mlr_hud_mask", kHudMask}, {"rw_mlr_hud_mask", kHudMask},
     {"r_output", kOutput}, {"rw_output", kOutput},
     {"r_optical_flow", kFlowVector}, {"r_optical_flow_scd", kScdOut},
     {"r_counters", kCounters}, {"rw_counters", kCounters},
@@ -239,10 +244,12 @@ struct Camera {
 
 // --- settings ---------------------------------------------------------------------------------------------------
 constexpr uint32_t kPresentLsfg = 0, kPresentFsr = 1;
-constexpr uint32_t kDispatchUiGuardBit = 1u << 16;  // FFX_FRAMEINTERPOLATION_DISPATCH_MLR_UI_GUARD
+constexpr uint32_t kDispatchHudMaskBit = 1u << 16;  // FFX_FRAMEINTERPOLATION_DISPATCH_MLR_HUD_MASK
 std::atomic<uint32_t> g_present_engine{kPresentLsfg};  // set_present_fg_engine
 std::atomic<bool> g_ui_hudless{true};                  // Auto-HUDLess capture before first UI Load pass (on since 0.4.17)
-std::atomic<bool> g_ui_shader{false};                  // Shader-side UI stabilization (off by default)
+// A frame without such a copy (its only pass into the drawable draws the finished picture, interface and all): the
+// interface is found in the frames themselves and left where it is (the pass kFiHudMask).
+std::atomic<bool> g_ui_mask{true};
 std::atomic<bool> g_ui_reset_pending{false};           // UI switch flipped from JNI: restart history on present thread
 // The optical flow works on a picture of half the frame's width and height (set_fsr3_options): a quarter of the block
 // search, vectors in steps of two frame pixels instead of one. It is AMD's pass set with a smaller input: prepare luma
@@ -297,7 +304,10 @@ VkDescriptorType vk_type(Kind k) {
 
 std::atomic<const char*> g_why{nullptr};  // why the last frame was not made (the status lines)
 std::atomic<uint64_t> g_stat_made{0}, g_stat_fed{0};  // frames interpolated / frames the passes saw
-std::atomic<uint64_t> g_stat_hudless_used{0}, g_stat_ui_frames{0};  // frames interpolated with HUDLess / since toggle
+// Frames interpolated without their interface / with it and its mask / all, since a switch was moved.
+std::atomic<uint64_t> g_stat_hudless_used{0}, g_stat_mask_used{0}, g_stat_ui_frames{0};
+// Passes that load the drawable: the scene was copied out before it / there was none of this frame in it yet.
+std::atomic<uint64_t> g_stat_hudless_caught{0}, g_stat_hudless_refused{0};
 
 // Formats AMD's images use (their storage format qualifiers need shaderStorageImageExtendedFormats).
 bool device_supports() {
@@ -313,6 +323,7 @@ bool device_supports() {
     };
     const Need fmts[] = {
         {VK_FORMAT_R8_UINT, false, false},   {VK_FORMAT_R16G16_SINT, false, false}, {VK_FORMAT_R32_UINT, false, true},
+        {VK_FORMAT_R8_UNORM, true, false},
         {VK_FORMAT_R32_SFLOAT, false, false}, {VK_FORMAT_R8G8_UNORM, true, false},   {VK_FORMAT_R16G16_SFLOAT, false, false},
         {VK_FORMAT_R8G8B8A8_UNORM, true, false}, {VK_FORMAT_R16G16B16A16_SFLOAT, true, false},
     };
@@ -330,7 +341,7 @@ bool device_supports() {
 }
 
 // Pipelines, set layouts (from the bindings tables), the descriptor rings, the uniform and counter buffers. May take a
-// second the first time (19 compute pipelines): callers run it outside the recording lock.
+// second the first time (20 compute pipelines): callers run it outside the recording lock.
 bool ensure() {
     std::lock_guard lock(g_pmtx);
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return false;
@@ -776,24 +787,30 @@ void forget_drawable_backing(MlrMTLTexture* tex) {
     }
 }
 
-// A write into `tex` (a render pass attachment or a blit destination) that is not a drawable's own texture object:
-// tags the drawable whose image it is.
-void note_image_write(MlrMTLTexture* tex) {
-    if (!tex || tex->fg_drawable || tex->vk_img.image == VK_NULL_HANDLE || !present_on()) return;
+// The drawable's own texture when `tex` is another texture object over its image, else null.
+MlrMTLTexture* drawable_behind(const MlrMTLTexture* tex) {
+    if (!tex || tex->fg_drawable || tex->vk_img.image == VK_NULL_HANDLE || !present_on()) return nullptr;
     const VkImage img = tex->vk_img.image;
     for (uint32_t i = 0; i < kDrawableSlots; ++i) {
         if (g_drawable_img[i].load(std::memory_order_acquire) != img) continue;
         MlrMTLTexture* d = g_drawable_tex[i].load(std::memory_order_acquire);
-        if (!d || d == tex || !d->fg_drawable || d->vk_img.image != img) return;
-        if (!g_view_write_logged.exchange(true, std::memory_order_relaxed)) {
-            MLR_LOGI(kTag, "FSR frame generation: the game writes its drawable through another texture object over the "
-                     "same image (id=0x%llx, MTLPixelFormat %llu; the drawable's is 0x%llx): its writes tag the drawable",
-                     static_cast<unsigned long long>(tex->gpu_id), static_cast<unsigned long long>(tex->mtl_pixel_format),
-                     static_cast<unsigned long long>(d->gpu_id));
-        }
-        note_drawable_write(d);
-        return;
+        return d && d != tex && d->fg_drawable && d->vk_img.image == img ? d : nullptr;
     }
+    return nullptr;
+}
+
+// A write into `tex` (a render pass attachment or a blit destination) that is not a drawable's own texture object:
+// tags the drawable whose image it is.
+void note_image_write(MlrMTLTexture* tex) {
+    MlrMTLTexture* d = drawable_behind(tex);
+    if (!d) return;
+    if (!g_view_write_logged.exchange(true, std::memory_order_relaxed)) {
+        MLR_LOGI(kTag, "FSR frame generation: the game writes its drawable through another texture object over the "
+                 "same image (id=0x%llx, MTLPixelFormat %llu; the drawable's is 0x%llx): its writes tag the drawable",
+                 static_cast<unsigned long long>(tex->gpu_id), static_cast<unsigned long long>(tex->mtl_pixel_format),
+                 static_cast<unsigned long long>(d->gpu_id));
+    }
+    note_drawable_write(d);
 }
 
 bool is_screen_rt(const MlrMTLTexture* tex) {
@@ -810,34 +827,32 @@ bool is_screen_rt(const MlrMTLTexture* tex) {
     return tw == sw && th == sh && static_cast<int32_t>(srgb_to_unorm(tex->vk_img.format)) == sfmt;
 }
 
-// End of a single-colour-attachment render pass without depth/stencil: records non-empty scene overwrites so the next
-// Load pass without depth/stencil knows a complete tone-mapped scene is already in `tex` (empty 0-draw clears are ignored).
-void note_pass_end(MlrMTLTexture* tex, bool was_load, bool was_clear, uint32_t draws) {
+// End of a single-colour-attachment render pass without depth/stencil: which frame `tex` holds a picture of now
+// (metal_runtime_scene_rule.hpp), so that the next Load pass knows whether the scene is in it.
+void note_pass_end(MlrMTLTexture* tex, bool was_load, uint32_t draws) {
     if (!tex) return;
-    if (tex->fg_drawable) {
-        if (draws == 0 && was_clear && !was_load) {
-            tex->fg_empty_clear = true;
-            return;
-        }
-        if (draws > 0) tex->fg_empty_clear = false;
+    const uint64_t newest = g_newest_prep_seq.load(std::memory_order_acquire);
+    if (MlrMTLTexture* d = tex->fg_drawable ? tex : drawable_behind(tex)) {
+        const uint64_t held = __atomic_load_n(&d->fg_base_seq, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&d->fg_base_seq, scene_rule::after_pass(held, was_load, draws, newest), __ATOMIC_RELEASE);
+        return;
     }
     if (draws == 0 || was_load) return;
-    if (!tex->fg_drawable && (g_drawable_load_seen.load(std::memory_order_relaxed) || !is_screen_rt(tex))) return;
-    const uint64_t seq = g_newest_prep_seq.load(std::memory_order_acquire);
-    if (seq != 0) __atomic_store_n(&tex->fg_base_seq, seq, __ATOMIC_RELEASE);
+    if (g_drawable_load_seen.load(std::memory_order_relaxed) || !is_screen_rt(tex)) return;
+    if (newest != 0) __atomic_store_n(&tex->fg_base_seq, newest, __ATOMIC_RELEASE);
 }
 
 // Blit copy or MSAA resolve wrote into `dst`: marks it as holding a non-empty base image of the current frame.
 void note_copy_write(MlrMTLTexture* dst) {
     if (!dst) return;
-    if (dst->fg_drawable) {
-        dst->fg_empty_clear = false;
-        note_drawable_write(dst);
-    } else if (g_drawable_load_seen.load(std::memory_order_relaxed) || !is_screen_rt(dst)) {
+    const uint64_t newest = g_newest_prep_seq.load(std::memory_order_acquire);
+    if (MlrMTLTexture* d = dst->fg_drawable ? dst : drawable_behind(dst)) {
+        note_drawable_write(d);
+        __atomic_store_n(&d->fg_base_seq, scene_rule::after_copy(newest), __ATOMIC_RELEASE);
         return;
     }
-    const uint64_t seq = g_newest_prep_seq.load(std::memory_order_acquire);
-    if (seq != 0) __atomic_store_n(&dst->fg_base_seq, seq, __ATOMIC_RELEASE);
+    if (g_drawable_load_seen.load(std::memory_order_relaxed) || !is_screen_rt(dst)) return;
+    if (newest != 0) __atomic_store_n(&dst->fg_base_seq, newest, __ATOMIC_RELEASE);
 }
 
 // Called right before a Render Pass with loadAction == Load and no depth/stencil begins (outside any RecGuard): copies
@@ -852,10 +867,12 @@ void maybe_capture_hudless(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex) {
     uint64_t seq = 0;
     if (tex->fg_drawable) {
         g_drawable_load_seen.store(true, std::memory_order_relaxed);
-        if (tex->fg_empty_clear) return;
-        const uint64_t base = __atomic_load_n(&tex->fg_base_seq, __ATOMIC_ACQUIRE);
-        const uint64_t tagged = __atomic_load_n(&tex->fg_prep_seq, __ATOMIC_ACQUIRE);
-        seq = base ? base : (tagged ? tagged : newest);
+        if (__atomic_load_n(&tex->fg_hudless_seq, __ATOMIC_RELAXED) != 0) return;  // this frame's copy is made
+        seq = scene_rule::scene_in(__atomic_load_n(&tex->fg_base_seq, __ATOMIC_ACQUIRE), newest);
+        if (seq == 0) {  // this pass draws the scene itself: what it loads is not this frame's
+            g_stat_hudless_refused.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     } else {
         if (g_drawable_load_seen.load(std::memory_order_relaxed) || !is_screen_rt(tex)) return;
         seq = __atomic_load_n(&tex->fg_base_seq, __ATOMIC_ACQUIRE);
@@ -913,6 +930,7 @@ void maybe_capture_hudless(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex) {
                              tex->vk_img.array_layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, home);
     }
     pr.hudless_seq = seq;
+    g_stat_hudless_caught.fetch_add(1, std::memory_order_relaxed);
     __atomic_store_n(&tex->fg_hudless_seq, seq, __ATOMIC_RELEASE);
     if (tex->fg_drawable) {
         __atomic_store_n(&tex->fg_prep_seq, seq, __ATOMIC_RELEASE);
@@ -1003,7 +1021,7 @@ struct State {
     vk::VkAllocatedImage out{};     // the generated frame when the caller has no target of its own (made when needed)
     bool out16 = false;
     vk::VkAllocatedImage recon_interp{}, game_x{}, game_y{}, flow_x{}, flow_y{}, disocclusion{}, pyramid{}, distortion{},
-        ui_mask{};
+        hud_mask{};
     VkImageView pyr_mip[kPyrMips]{};
     uint32_t pyr_levels = 1;
     vk::VkAllocatedImage of_in[2][kLevels]{}, of_flow[2][kLevels]{}, of_vector{}, scd_hist{}, scd_prev{}, scd_temp{},
@@ -1049,7 +1067,7 @@ void for_each_image(State& st, F&& f) {
     for (vk::VkAllocatedImage& m : st.src) f(m);
     f(st.out);
     for (vk::VkAllocatedImage* m : {&st.recon_interp, &st.game_x, &st.game_y, &st.flow_x, &st.flow_y, &st.disocclusion,
-                                    &st.pyramid, &st.distortion, &st.ui_mask, &st.of_vector, &st.scd_hist, &st.scd_prev,
+                                    &st.pyramid, &st.distortion, &st.hud_mask, &st.of_vector, &st.scd_hist, &st.scd_prev,
                                     &st.scd_temp, &st.scd_out}) {
         f(*m);
     }
@@ -1135,7 +1153,7 @@ State* ensure_state(uint32_t dw, uint32_t dh, uint32_t rw, uint32_t rh, VkFormat
               make(st->disocclusion, rw, rh, VK_FORMAT_R8G8_UNORM, "disocclusion mask") &&
               make(st->pyramid, pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT, "inpainting pyramid", st->pyr_levels) &&
               make(st->distortion, 1, 1, VK_FORMAT_R8G8_UNORM, "default distortion field") &&
-              make(st->ui_mask, dw, dh, VK_FORMAT_R8_UINT, "UI static mask") &&
+              make(st->hud_mask, dw, dh, VK_FORMAT_R8_UNORM, "interface mask") &&
               make(st->of_vector, st->of_w[0], st->of_h[0], VK_FORMAT_R16G16_SINT, "optical flow") &&
               make(st->scd_hist, 256 * 9, 1, VK_FORMAT_R32_UINT, "scene change histogram") &&
               make(st->scd_prev, 256 * 9, 1, VK_FORMAT_R32_SFLOAT, "previous scene change histogram") &&
@@ -1242,7 +1260,7 @@ struct Input {
     bool reset = false;
     bool hudless = false;                     // st->src holds HUD-less colour; present_view holds the final frame with UI
     VkImageView present_view = VK_NULL_HANDLE;
-    bool ui_shader_guard = false;             // FFX_FRAMEINTERPOLATION_DISPATCH_MLR_UI_GUARD
+    bool hud_mask = false;                    // st->src may hold the interface: find it and keep it still (not with hudless)
     // The generated frame: a 2D storage view (GENERAL) of an RGBA8 or RGBA16F image. Null: no frame is made, only the
     // optical flow runs (its history and the colour copies stay in step for the next frame).
     VkImageView target = VK_NULL_HANDLE;
@@ -1262,6 +1280,8 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
     const uint32_t odd = st->frame & 1u;  // AMD: odd frames use the second halves as current
     const uint32_t cw = in.prep.cw, ch = in.prep.ch, dw = st->dw, dh = st->dh;
     const bool interpolate = in.target != VK_NULL_HANDLE;
+    // After a reset there is no previous frame to compare with; the mask is cleared then and the frame is a copy.
+    const bool hud_mask = in.hud_mask && !use_hudless && interpolate && !reset;
     st->of_frame_index = reset ? 0 : st->of_frame_index + 1;
 
     // --- constants ---
@@ -1303,7 +1323,7 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
     c.flow_scale[0] = (1.0f - 3e-7f) / static_cast<float>(st->lw);
     c.flow_scale[1] = (1.0f - 3e-7f) / static_cast<float>(st->lh);
     c.flow_block = 8;
-    c.dispatch_flags = in.ui_shader_guard ? kDispatchUiGuardBit : 0u;
+    c.dispatch_flags = hud_mask ? kDispatchHudMaskBit : 0u;
     c.max_render[0] = static_cast<int32_t>(st->rw);
     c.max_render[1] = static_cast<int32_t>(st->rh);
     c.rect_size[0] = static_cast<int32_t>(dw);  // the whole frame is interpolated (no letterbox known)
@@ -1363,7 +1383,7 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
             case kPrevSrc: return st->src[odd ^ 1u].view;
             case kCurSrc: return st->src[odd].view;
             case kPresentSrc: return use_hudless ? in.present_view : st->src[odd].view;
-            case kUiMask: return st->ui_mask.view;
+            case kHudMask: return st->hud_mask.view;
             case kOutput: return in.target;
             case kFlowVector: return st->of_vector.view;
             case kScdOut: return st->scd_out.view;
@@ -1393,6 +1413,7 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
     for (uint32_t p = kFiSetup; p < kProgs; ++p) {
         const bool fi = p < kOfFirst;
         if (fi && !interpolate) continue;
+        if (p == kFiHudMask && !hud_mask) continue;
         // One permutation of the two passes that store the frame, by the target's format.
         if ((p == kFiInterp || p == kFiInpaint) && in.target16) continue;
         if ((p == kFiInterp16 || p == kFiInpaint16) && !in.target16) continue;
@@ -1424,7 +1445,7 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
         clear_image(cmd, st->scd_out);
         clear_image(cmd, st->scd_hist);
         clear_image(cmd, st->scd_prev);
-        clear_image(cmd, st->ui_mask);
+        clear_image(cmd, st->hud_mask);
         for (uint32_t l = 0; l < kLevels; ++l) {
             clear_image(cmd, cur_in[l]);
             clear_image(cmd, prev_in[l]);
@@ -1481,6 +1502,7 @@ void record(VkCommandBuffer cmd, State* st, const Input& in) {
             run(kFiFlowField, 0, (st->of_w[0] + 7) / 8, (st->of_h[0] + 7) / 8);
             run(kFiDisocclusion, 0, rgx, rgy);
         }
+        if (hud_mask) run(kFiHudMask, 0, dgx, dgy);
         run(in.target16 ? kFiInterp16 : kFiInterp, 0, dgx, dgy);
         run(kFiColorPyramid, 0, color_groups[0], color_groups[1]);
         run(in.target16 ? kFiInpaint16 : kFiInpaint, 0, dgx, dgy);
@@ -1711,8 +1733,8 @@ bool hudless_steady(bool caught) {
     }
     if (s_on != was && (++s_changes <= 8 || (s_changes & (s_changes - 1)) == 0)) {
         MLR_LOGI(kTag, "FSR frame generation: Auto-HUDLess: the frames are made %s (change %llu%s)",
-                 s_on ? "from the picture without the interface" : "from the whole picture: this frame's interface pass was not "
-                                                                   "caught",
+                 s_on ? "from the picture without the interface"
+                      : "from the whole picture: this frame's interface pass was not caught",
                  static_cast<unsigned long long>(s_changes), s_on ? "" : "; the history restarts");
     }
     return s_on;
@@ -1803,14 +1825,17 @@ void present_plan(MlrMTLTexture* src, bool& feed, bool& generate, bool& target16
     if (mono - s_pair.since_ns >= 10'000'000'000LL) {
         MLR_LOGI(kTag, "FSR frame generation 10s pairing: by tag %llu, newest set %llu | refused: no set %llu, shown "
                  "before %llu, overwritten %llu | history restarted for a frame the game did not show %llu | last tag "
-                 "%llu, used last %llu, newest %llu%s",
+                 "%llu, used last %llu, newest %llu%s | scene without the interface: copied out of the drawable %llu, "
+                 "refused %llu (nothing of the frame was in it yet)",
                  static_cast<unsigned long long>(s_pair.tagged), static_cast<unsigned long long>(s_pair.newest),
                  static_cast<unsigned long long>(s_pair.no_set), static_cast<unsigned long long>(s_pair.repeat),
                  static_cast<unsigned long long>(s_pair.overwritten),
                  static_cast<unsigned long long>(g_stat_gaps.exchange(0, std::memory_order_relaxed)),
                  static_cast<unsigned long long>(tag),
                  static_cast<unsigned long long>(consumed), static_cast<unsigned long long>(newest),
-                 g_untagged_mode ? " (untagged mode)" : "");
+                 g_untagged_mode ? " (untagged mode)" : "",
+                 static_cast<unsigned long long>(g_stat_hudless_caught.exchange(0, std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_hudless_refused.exchange(0, std::memory_order_relaxed)));
         s_pair = PairStats{};
         s_pair.since_ns = mono;
     }
@@ -1840,7 +1865,7 @@ void present_plan(MlrMTLTexture* src, bool& feed, bool& generate, bool& target16
                  hudless_steady(in.prep.has_hudless && in.prep.hudless_img != VK_NULL_HANDLE &&
                                 in.prep.hw == src->vk_img.width && in.prep.hh == src->vk_img.height &&
                                 in.prep.hudless_fmt == src_fmt);
-    in.ui_shader_guard = g_ui_shader.load(std::memory_order_relaxed);
+    in.hud_mask = g_ui_mask.load(std::memory_order_relaxed);
     g_pending.st = st;
     g_pending.in = in;
     g_why.store(nullptr, std::memory_order_relaxed);
@@ -1886,6 +1911,7 @@ bool present_record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView tar
     if (target != VK_NULL_HANDLE) {
         g_stat_ui_frames.fetch_add(1, std::memory_order_relaxed);
         if (use_hudless) g_stat_hudless_used.fetch_add(1, std::memory_order_relaxed);
+        else if (in.hud_mask) g_stat_mask_used.fetch_add(1, std::memory_order_relaxed);
     }
     cb->compute_desc_bound = false;
     cb->pc_known = 0;
@@ -1900,24 +1926,26 @@ bool present_record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView tar
     const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed);
     if (n < 4 || (n & 1023) == 0) {
         MLR_LOGI(kTag, "FSR frame generation #%llu (present): frame %ux%u VkFormat %d, vectors %ux%u in %ux%u, assumed "
-                 "camera (near %.1f m, 80 deg), dt %.1f ms, transfer %u, hudless=%d, ui_guard=%d, reset=%d, target %s",
+                 "camera (near %.1f m, 80 deg), dt %.1f ms, transfer %u, hudless=%d, hud_mask=%d, reset=%d, target %s",
                  static_cast<unsigned long long>(n), st->dw, st->dh, static_cast<int>(st->src_fmt), in.prep.cw, in.prep.ch,
-                 in.prep.w, in.prep.h, kNear, in.dt * 1e3f, in.transfer, use_hudless ? 1 : 0, in.ui_shader_guard ? 1 : 0,
+                 in.prep.w, in.prep.h, kNear, in.dt * 1e3f, in.transfer, use_hudless ? 1 : 0,
+                 in.hud_mask && !use_hudless ? 1 : 0,
                  was_reset ? 1 : 0,
                  target == VK_NULL_HANDLE ? "none (optical flow only)" : (in.target16 ? "RGBA16F" : "RGBA8"));
     }
     return true;
 }
 
-void set_ui_options(bool hudless, bool shader_guard) {
+void set_ui_options(bool hudless, bool hud_mask) {
     const bool prev_h = g_ui_hudless.exchange(hudless, std::memory_order_relaxed);
-    const bool prev_s = g_ui_shader.exchange(shader_guard, std::memory_order_relaxed);
-    if (prev_h != hudless || prev_s != shader_guard) {
+    const bool prev_m = g_ui_mask.exchange(hud_mask, std::memory_order_relaxed);
+    if (prev_h != hudless || prev_m != hud_mask) {
         g_stat_hudless_used.store(0, std::memory_order_relaxed);
+        g_stat_mask_used.store(0, std::memory_order_relaxed);
         g_stat_ui_frames.store(0, std::memory_order_relaxed);
         g_ui_reset_pending.store(true, std::memory_order_relaxed);
-        MLR_LOGI(kTag, "FSR frame generation UI switches: Auto-HUDLess %s -> %s, shader UI guard %s -> %s",
-                 prev_h ? "on" : "off", hudless ? "on" : "off", prev_s ? "on" : "off", shader_guard ? "on" : "off");
+        MLR_LOGI(kTag, "FSR frame generation UI switches: Auto-HUDLess %s -> %s, interface mask %s -> %s",
+                 prev_h ? "on" : "off", hudless ? "on" : "off", prev_m ? "on" : "off", hud_mask ? "on" : "off");
     }
 }
 
@@ -2026,22 +2054,12 @@ std::string status_text() {
     int len = std::snprintf(buf, sizeof(buf), "FSR 3.1 x2 running: %llu frames inserted over %llu game frames, %llu left out",
                             static_cast<unsigned long long>(made), static_cast<unsigned long long>(fed),
                             static_cast<unsigned long long>(left));
-    const bool want_h = g_ui_hudless.load(std::memory_order_relaxed);
-    const bool want_s = g_ui_shader.load(std::memory_order_relaxed);
-    if ((want_h || want_s) && len > 0 && static_cast<size_t>(len) < sizeof(buf)) {
-        const uint64_t h_used = g_stat_hudless_used.load(std::memory_order_relaxed);
-        const uint64_t ui_tot = g_stat_ui_frames.load(std::memory_order_relaxed);
-        if (want_h && want_s) {
-            std::snprintf(buf + len, sizeof(buf) - static_cast<size_t>(len),
-                          " | UI: HUDLess %llu/%llu + shader", static_cast<unsigned long long>(h_used),
-                          static_cast<unsigned long long>(ui_tot));
-        } else if (want_h) {
-            std::snprintf(buf + len, sizeof(buf) - static_cast<size_t>(len),
-                          " | UI: HUDLess %llu/%llu", static_cast<unsigned long long>(h_used),
-                          static_cast<unsigned long long>(ui_tot));
-        } else {
-            std::snprintf(buf + len, sizeof(buf) - static_cast<size_t>(len), " | UI: shader guard");
-        }
+    if (len > 0 && static_cast<size_t>(len) < sizeof(buf)) {
+        std::snprintf(buf + len, sizeof(buf) - static_cast<size_t>(len),
+                      " | UI: without it %llu, held by the mask %llu of %llu",
+                      static_cast<unsigned long long>(g_stat_hudless_used.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_stat_mask_used.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_stat_ui_frames.load(std::memory_order_relaxed)));
     }
     return buf;
 }

@@ -820,7 +820,7 @@ void fsr_forget_drawable_backing(MlrMTLTexture* tex);  // composite_backing_text
 void fsr_note_image_write(MlrMTLTexture* tex);
 bool fsr_hudless_wanted();
 void fsr_maybe_capture_hudless(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex);
-void fsr_note_pass_end(MlrMTLTexture* tex, bool was_load, bool was_clear, uint32_t draws);
+void fsr_note_pass_end(MlrMTLTexture* tex, bool was_load, uint32_t draws);
 void fsr_note_copy_write(MlrMTLTexture* dst);
 
 namespace fg_present {

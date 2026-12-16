@@ -40,7 +40,7 @@
 #define FFX_FRAMEINTERPOLATION_BIND_UAV_OUTPUT                                  9
 
 #define FFX_FRAMEINTERPOLATION_BIND_CB_FRAMEINTERPOLATION                       10
-#define FFX_FRAMEINTERPOLATION_BIND_UAV_MLR_UI_MASK                             11
+#define FFX_FRAMEINTERPOLATION_BIND_SRV_MLR_HUD_MASK                            11
 
 #include "frameinterpolation/ffx_frameinterpolation_callbacks_glsl.h"
 #include "frameinterpolation/ffx_frameinterpolation_common.h"

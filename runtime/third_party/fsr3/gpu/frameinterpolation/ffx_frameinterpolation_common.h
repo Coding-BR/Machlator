@@ -26,8 +26,8 @@
 #define FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_TEAR_LINES       (1 << 0)
 #define FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_RESET_INDICATORS (1 << 1)
 #define FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_VIEW             (1 << 2)
-// Machlator: optional shader-side UI stabilization switch (off by default; toggled from the in-game overlay).
-#define FFX_FRAMEINTERPOLATION_DISPATCH_MLR_UI_GUARD                (1 << 16)
+// Machlator: the frame has its interface in it and the mask of where it is has been made (r_mlr_hud_mask).
+#define FFX_FRAMEINTERPOLATION_DISPATCH_MLR_HUD_MASK                (1 << 16)
 
 FFX_STATIC const FfxFloat32 FFX_FRAMEINTERPOLATION_EPSILON = 1e-03f;
 FFX_STATIC const FfxFloat32 FFX_FRAMEINTERPOLATION_FLT_MAX = 3.402823466e+38f;

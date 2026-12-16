@@ -306,7 +306,6 @@ MlrCAMetalDrawable* next_drawable(MlrCAMetalLayer* l, MlrMTLTexture* own, const 
         g_vk->hdr_output_active() || g_layer_pq.load(std::memory_order_acquire)) {
         if (MlrMTLTexture* backing = own ? own : composite_backing_texture(l, lw, lh, sc_ext, img_idx)) {
             backing->fg_drawable = true;
-            backing->fg_empty_clear = false;
             __atomic_store_n(&backing->fg_base_seq, uint64_t{0}, __ATOMIC_RELAXED);
             __atomic_store_n(&backing->fg_hudless_seq, uint64_t{0}, __ATOMIC_RELAXED);
             fsr_note_drawable_backing(backing);
