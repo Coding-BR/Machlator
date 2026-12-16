@@ -45,7 +45,7 @@ and changes between versions.
 | Death Must Die | Unity | **Supported** |
 | Path of Exile | Grinding Gear Games' own (Vulkan) | **Supported, CPU + GPU native** |
 | Fallout: New Vegas (fan-made native Mac port) | Gamebryo | **Supported** |
-| Resident Evil Village | RE Engine | Experimental |
+| Resident Evil Village | RE Engine | **Supported** |
 | Stray | Unreal Engine 4 | Experimental |
 | Palworld | Unreal Engine 5 | Experimental |
 | Frostpunk 2 | Unreal Engine 5 | Experimental |

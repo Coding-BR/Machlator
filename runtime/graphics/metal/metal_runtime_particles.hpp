@@ -1,5 +1,5 @@
 // The kernels of Unreal Engine's particles (Niagara GPU emitters), built before the game dispatches them: simulation,
-// sorting, and putting mesh particles into the scene.
+// sorting, and putting mesh particles into the scene. And those of RE Engine's: its section below.
 //
 // Why: the engine creates such a kernel at the moment an effect first plays, or dispatches it only then, in the same
 // frame. Each is large (25 000 - 40 000 words of SPIR-V, 0.5 s in the driver): the frame waits for it. Nothing the game
@@ -8,6 +8,12 @@
 //   * the thread group size is not in the AIR (Metal gets it with the dispatch). All but the simulations have it as a
 //     constant of the engine. A simulation adds up a running index over the group in threadgroup arrays, and the largest
 //     of those has one element per thread.
+//
+// RE Engine makes one kernel that emits and one that moves the particles for each effect, 816 in Resident Evil Village,
+// all of them when it starts: 120 000 - 200 000 words of SPIR-V each, 0.5 - 1 s in the driver. It dispatches a few of them
+// minutes later, in the frame the effect first plays, and the frame stood still for up to 1.5 s (0.4.16, log 115400).
+// Its shaders lie inside its .pak archives, which nothing here reads; but the PSO library keeps every function a game has
+// made. So these are built from there, from the second start on.
 //
 // This file: these tests and the file the built pipelines are kept in. No Vulkan here, so tests/test_metal_logic runs
 // it on a PC; metal_runtime_particles.inl uses it.
@@ -65,7 +71,16 @@ enum class KernelKind : uint8_t {
     SortKeys,   // what that sorts by
     IntoScene,  // effects made of meshes: their instances go into the scene's buffers
     Particles,  // the simulation of one effect
+    EffectStart,  // RE Engine: makes the particles of an emitter ready; a few, shared by all effects
+    EffectStep,   // RE Engine: emits or moves the particles of one effect
 };
+// A change of what kernel_kind() answers: the function index (FunctionRecord::kind) is started anew.
+constexpr int kKernelKindVersion = 2;
+// RE Engine's kernels by their function's name.
+inline KernelKind effect_kernel_named(const std::string& name) {
+    if (name == "InitializeParticleItemCS") return KernelKind::EffectStart;
+    return name == "EmitCS" || name == "UpdateCS" ? KernelKind::EffectStep : KernelKind::None;
+}
 inline KernelKind kernel_kind(const uint8_t* bitcode, size_t size) {
     const auto has = [bitcode, size](const char* name) { return bytes_contain(bitcode, size, name); };
     if (has("RWInstanceCounts")) {
@@ -73,7 +88,13 @@ inline KernelKind kernel_kind(const uint8_t* bitcode, size_t size) {
     }
     if (has("RadixSortUB")) return KernelKind::Sort;
     if (has("OutParticleIndices")) return has("OutKeys") ? KernelKind::SortKeys : KernelKind::None;
-    return has("GPUSceneInstancePayloadDataRW") ? KernelKind::IntoScene : KernelKind::None;
+    if (has("GPUSceneInstancePayloadDataRW")) return KernelKind::IntoScene;
+    // Others have the constants of an emitter as well (PostUpdateRibbonLengthCS), and group sizes that are not known.
+    if (has("type_Emitter") && has("cbSpawnNum")) {
+        if (has("InitializeParticleItemCS")) return KernelKind::EffectStart;
+        if (has("EmitCS") || has("UpdateCS")) return KernelKind::EffectStep;
+    }
+    return KernelKind::None;
 }
 inline const char* kernel_kind_name(KernelKind k) {
     switch (k) {
@@ -81,6 +102,8 @@ inline const char* kernel_kind_name(KernelKind k) {
         case KernelKind::SortKeys: return "particle sort keys";
         case KernelKind::IntoScene: return "mesh particles into the scene";
         case KernelKind::Particles: return "a particle simulation";
+        case KernelKind::EffectStart: return "the start of particle effects";
+        case KernelKind::EffectStep: return "a step of a particle effect";
         case KernelKind::None: break;
     }
     return "no particle kernel";
@@ -88,6 +111,7 @@ inline const char* kernel_kind_name(KernelKind k) {
 // The engine's constant for the kind; 0 = the kernel itself tells it (threadgroup_array_length).
 inline uint32_t kernel_kind_threads(KernelKind k) {
     if (k == KernelKind::Sort) return 128;
+    if (k == KernelKind::EffectStart || k == KernelKind::EffectStep) return 32;
     return k == KernelKind::SortKeys || k == KernelKind::IntoScene ? 64 : 0;
 }
 // For the log, what the AIR says of a kernel's arguments: their names and types as they lie there, with nothing between.
@@ -191,7 +215,7 @@ public:
     size_t pipelines() const {
         std::lock_guard lock(mtx_);
         size_t n = 0;
-        for (const auto& [k, e] : entries_) n += e.bytes != 0;
+        for (const auto& [k, e] : entries_) n += e.bytes != 0 || e.kept;
         return n;
     }
 
@@ -205,7 +229,14 @@ public:
     bool settled(uint64_t fn) const {
         std::lock_guard lock(mtx_);
         const auto it = entries_.find(fn);
-        return it != entries_.end() && (it->second.bytes != 0 || it->second.unusable || it->second.begun >= 2);
+        return it != entries_.end() &&
+               (it->second.bytes != 0 || it->second.kept || it->second.unusable || it->second.begun >= 2);
+    }
+    // Built, and the driver has it in files of its own.
+    bool kept(uint64_t fn, Size s) const {
+        std::lock_guard lock(mtx_);
+        const auto it = entries_.find(fn);
+        return it != entries_.end() && it->second.kept && it->second.size == s;
     }
 
     // The pipeline's cache data; empty when there is none or the file does not give back what was written.
@@ -231,6 +262,7 @@ public:
     bool add(uint64_t fn, Size s, const std::vector<uint8_t>& data) {
         return !data.empty() && append(kPipeline, fn, s, data.data(), data.size());
     }
+    bool keep(uint64_t fn, Size s) { return append(kKept, fn, s, nullptr, 0); }
 
     // A shader file whose kernels are all settled, except `unknown` of them, whose group size nothing told. `states`: how
     // many compute pipelines the game was known to use then; with more of them another reading may tell that size.
@@ -255,7 +287,7 @@ public:
 private:
     static constexpr uint64_t kFileMagic = 0x3130'4B43'4150'4C4DULL;  // "MLPACK01"
     static constexpr uint32_t kRecordMagic = 0x4345524B;              // "KREC"
-    enum Kind : uint32_t { kPipeline = 1, kBegun = 2, kUnusable = 3, kFileDone = 4 };
+    enum Kind : uint32_t { kPipeline = 1, kBegun = 2, kUnusable = 3, kFileDone = 4, kKept = 5 };
     struct Record {
         uint32_t magic = kRecordMagic;
         uint32_t kind = 0;
@@ -271,6 +303,7 @@ private:
         uint32_t bytes = 0;
         uint32_t begun = 0;
         bool unusable = false;
+        bool kept = false;
         Size size;
     };
 
@@ -292,6 +325,10 @@ private:
         Entry& e = entries_[r.key];
         if (r.kind == kBegun) ++e.begun;
         if (r.kind == kUnusable) e.unusable = true;
+        if (r.kind == kKept) {
+            e.kept = true;
+            e.size = r.size;
+        }
         if (r.kind == kPipeline) {
             e.at = data_at;
             e.sum = r.sum;

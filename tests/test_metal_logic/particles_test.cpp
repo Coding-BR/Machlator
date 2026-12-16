@@ -1,4 +1,5 @@
-// metal_runtime_particles.hpp: telling Unreal Engine's particle kernels, their group size, the file of built pipelines.
+// metal_runtime_particles.hpp: telling Unreal Engine's and RE Engine's particle kernels, their group size, the file of built
+// pipelines.
 
 #include <cstdio>
 #include <string>
@@ -35,6 +36,17 @@ void test_names() {
     check(kind("InstanceIdsBufferOutInViewsHZBTexture") == KernelKind::None, "so is the culling of instances");
     check(kernel_kind_threads(KernelKind::Sort) == 128 && kernel_kind_threads(KernelKind::SortKeys) == 64 &&
           kernel_kind_threads(KernelKind::IntoScene) == 64 && kernel_kind_threads(KernelKind::Particles) == 0, "their group sizes");
+    // RE Engine, as in the AIR of Resident Evil Village.
+    const std::string emitter = "air.arg_nametype_EmitterEmitterfloat4x4cbWMatrixcbTransformuint2cbRangeDivideintcbSpawnNumcbFlags";
+    check(kind(emitter + "..EmitCS..") == KernelKind::EffectStep && kind("UpdateCS" + emitter) == KernelKind::EffectStep,
+          "what emits and what moves an effect's particles");
+    check(kind("InitializeParticleItemCS" + emitter) == KernelKind::EffectStart, "what makes them ready");
+    check(kind("PostUpdateRibbonLengthCS" + emitter) == KernelKind::None, "another kernel with an emitter's constants is none");
+    check(kind("UpdateCS cbuffer PerFrame") == KernelKind::None, "nor another engine's UpdateCS");
+    check(effect_kernel_named("EmitCS") == KernelKind::EffectStep && effect_kernel_named("UpdateCS") == KernelKind::EffectStep &&
+          effect_kernel_named("InitializeParticleItemCS") == KernelKind::EffectStart &&
+          effect_kernel_named("PostUpdateCS") == KernelKind::None && effect_kernel_named("") == KernelKind::None, "by name alone");
+    check(kernel_kind_threads(KernelKind::EffectStep) == 32 && kernel_kind_threads(KernelKind::EffectStart) == 32, "32 threads");
     const std::string air = "air.arg_type_nameuintair.arg_nameInKeysair.textureOutKeys" + std::string(1, '\0') + "BC";
     const auto text = [&air](size_t n, size_t most) { return argument_text(reinterpret_cast<const uint8_t*>(air.data()), n, most); };
     check(text(air.size(), 240) == "InKeysair.textureOutKeys", "the arguments for the log end with the text");
@@ -154,6 +166,19 @@ void test_pack(const std::string& path) {
         PipelinePack p;
         check(p.open(path) && p.pipelines() == 0 && p.add(1, s64, a), "a foreign file is started anew");
     }
+    // A driver that keeps its pipelines itself: only that they are there.
+    {
+        PipelinePack p;
+        p.open(path);
+        p.begin(50);
+        check(p.keep(50, s64) && p.settled(50) && p.kept(50, s64) && !p.kept(50, s128), "one the driver keeps is settled");
+        check(!p.has(50, s64) && p.read(50, s64).empty() && !p.kept(1, s64), "but has no data here");
+    }
+    {
+        PipelinePack p;
+        p.open(path);
+        check(p.kept(50, s64) && p.settled(50) && p.pipelines() == 2 && p.has(1, s64), "the next run knows it");
+    }
     check(!PipelinePack().open("/nonexistent/dir/x.pack"), "a path that cannot be made");
     // Several builders and a reader.
     {
@@ -175,7 +200,7 @@ void test_pack(const std::string& path) {
         for (auto& x : t) x.join();
         bool all = true;
         for (uint64_t k = 1000; k < 1400; ++k) all = all && p.read(k, s64) == bytes(200 + (k % 100), static_cast<uint8_t>(k));
-        check(all && p.pipelines() == 401, "four threads add at once");
+        check(all && p.pipelines() == 402, "four threads add at once");
     }
     ::unlink(path.c_str());
 }

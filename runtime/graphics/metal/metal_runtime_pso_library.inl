@@ -1390,7 +1390,7 @@ const ComputeLimits& compute_limits() {
     return lim;
 }
 
-// Unreal Engine's particle kernels, built before the game dispatches them: metal_runtime_particles.inl
+// Unreal Engine's and RE Engine's particle kernels, built before the game dispatches them: metal_runtime_particles.inl
 #include "metal_runtime_particles.inl"
 
 // `into`: a pipeline built ahead for metal_runtime_particles.inl, into that cache and not the run's own.
@@ -1458,6 +1458,7 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
         hud_cached = r == VK_SUCCESS;
         cpci.flags = flags;
         if (r != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+        if (hud_cached && !ahead && !t_bg_worker && !t_psolib_warmup) particles::note_kept(fn, {x, y, z});
     }
     if (r != VK_SUCCESS && !ahead && !stage_in) {
         pipe = particles::from_pack(cpci, fn->pack_key, {x, y, z});

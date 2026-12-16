@@ -734,7 +734,7 @@ PipelineWarmupResult build_before_start(const std::vector<std::string>& shader_f
                  kHow[static_cast<size_t>(how)]);
     }
     if (g_vk && g_vk->game_vulkan()) return vk_direct::build_before_start(how, game_follows);
-    if (!shader_files.empty()) particles::open();
+    particles::open();
     return warm_up_pipelines_impl(shader_files, how, game_follows);
 }
 bool skip_startup_compiling() {

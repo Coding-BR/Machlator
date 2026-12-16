@@ -311,7 +311,8 @@ void open_function_index() {
         std::snprintf(algorithm + 2 * i, 3, "%02x", static_cast<unsigned>(ids.shaderModuleIdentifierAlgorithmUUID[i]));
     }
     const std::string path = (std::filesystem::path(g_debug_opts.pipeline_cache_path).parent_path() /
-                              (std::string("functions.") + algorithm + shader_variant_suffix() + ".idx")).string();
+                              (std::string("functions.") + algorithm + shader_variant_suffix() + ".k" +
+                               std::to_string(kKernelKindVersion) + ".idx")).string();
     const int64_t t0 = steady_now_ns();
     if (!g_fn_index.open(path)) {
         MLR_LOGW(kTag, "Function index: %s cannot be opened (%s): every shader is read again when the game asks for it",

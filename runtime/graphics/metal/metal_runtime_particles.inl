@@ -1,9 +1,11 @@
-// Unreal Engine's particle kernels, built before the game dispatches them: which and why, metal_runtime_particles.hpp.
+// Unreal Engine's and RE Engine's particle kernels, built before the game dispatches them: which and why,
+// metal_runtime_particles.hpp.
 // Included by metal_runtime_pso_library.inl before create_compute_pipeline, which looks into the file of built pipelines.
 //
-// Before the game starts, the kernels of the .metallib files in its bundle that are not built yet are built on all the
-// compile threads, with a count on the start screen. After kMaxWaitNs the game starts all the same: one thread then goes
-// on at the lowest priority, and only while nothing the game waits for is being built.
+// Before the game starts, the kernels of the .metallib files in its bundle (Unreal Engine) and of the PSO library (RE
+// Engine) that are not built yet are built on all the compile threads, with a count on the start screen. After kMaxWaitNs
+// the game starts all the same: one thread then goes on at the lowest priority, and only while nothing the game waits for
+// is being built.
 
 VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t z,
                                    const uint32_t* stage_in = nullptr, VkPipelineCache into = VK_NULL_HANDLE);
@@ -53,6 +55,11 @@ const char* where_it_was(const MlrMTLFunction* fn) {
     return !fn->pack_key ? "" : g_pack.settled(fn->pack_key) ? " (built ahead, but not this way)" : " (not built ahead)";
 }
 
+// A dispatch had its pipeline from the driver's own files: counted, when it was built here.
+void note_kept(const MlrMTLFunction* fn, PipelinePack::Size size) {
+    if (fn->pack_key && g_pack.kept(fn->pack_key, size)) g_used.fetch_add(1, std::memory_order_relaxed);
+}
+
 // --- The file, for create_compute_pipeline ---
 VkPipelineCache make_cache(const std::vector<uint8_t>& data) {
     VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
@@ -90,11 +97,13 @@ VkPipeline from_pack(const VkComputePipelineCreateInfo& made, uint64_t fn, Pipel
 struct Kernel {
     uint64_t key = 0;
     KernelKind kind = KernelKind::None;
-    MetallibFunction meta;
+    MetallibFunction meta;  // without AIR: it is read from the PSO library when its turn comes
+    uint32_t bytes = 0;     // of that AIR there
 };
 // First the few that many effects share, then the simulations, thousands in a large game: those the game has already made
 // a function of before the others.
 int build_rank(const Kernel& k, bool made_before) {
+    if (k.kind == KernelKind::EffectStep) return 1;
     return k.kind != KernelKind::Particles ? 0 : made_before ? 1 : 2;
 }
 
@@ -105,6 +114,8 @@ struct Work {
     std::vector<uint64_t> files;  // whose kernels these are
     size_t next = 0;
     uint32_t done = 0, threads = 0;
+    uint32_t building = 0;        // of the threads, those inside the driver: the others rest or wait for a slot
+    bool ended = false;           // the summary is in the log
     bool in_game = false;         // the game starts: one thread goes on
     bool stop = false;            // nobody does
     bool all_listed = true;       // kMaxKernels left none out
@@ -181,6 +192,57 @@ Known known_kernels() {
     return out;
 }
 
+// RE Engine's kernels among the functions the game has made in earlier runs; the longest to build first, for a frame would
+// stand still for them the longest.
+void find_in_library(Work& work) {
+    const std::string& dir = g_debug_opts.pso_library_dir;
+    std::vector<uint64_t> keys;
+    std::unordered_set<uint64_t> dispatched;  // in the driver's cache, or the warm-up has put them there
+    {
+        std::lock_guard lock(g_psolib_mtx);
+        keys.assign(g_psolib_fns.begin(), g_psolib_fns.end());
+        for (const auto& [key, sizes] : g_psolib_cs_sizes) dispatched.insert(key);
+    }
+    // Read once for each number of functions: none ever leaves the library. The first number: which kinds are looked for.
+    const std::string what = "functions 1 " + std::to_string(keys.size());
+    const uint64_t id = PipelinePack::hash(what.data(), what.size());
+    uint32_t unknown = 0, states = 0;
+    if (keys.empty() || g_pack.file_is_done(id, &unknown, &states)) return;
+    const int64_t t0 = steady_now_ns();
+    uint32_t found = 0, used = 0, settled = 0;
+    std::vector<Kernel> kernels;
+    for (const uint64_t key : keys) {
+        PsoLibFnHeader h{};
+        std::string name;
+        if (FILE* f = std::fopen(psolib_fn_path(dir, key).c_str(), "rb")) {
+            if (std::fread(&h, sizeof(h), 1, f) == 1 && h.magic == kPsoLibFnMagic && h.version == kPsoLibFnVersion &&
+                h.stage == static_cast<uint32_t>(ShaderStage::Compute) && h.name_len < 64) {
+                name.resize(h.name_len);
+                if (std::fread(name.data(), 1, name.size(), f) != name.size()) name.clear();
+            }
+            std::fclose(f);
+        }
+        const KernelKind kind = effect_kernel_named(name);
+        if (kind == KernelKind::None) continue;
+        ++found;
+        if (dispatched.count(key)) {
+            ++used;
+        } else if (g_pack.settled(key)) {
+            ++settled;
+        } else {
+            kernels.push_back({key, kind, {}, h.bitcode_len});
+        }
+    }
+    work.files.push_back(id);
+    std::stable_sort(kernels.begin(), kernels.end(), [](const Kernel& a, const Kernel& b) { return a.bytes > b.bytes; });
+    if (found) {
+        MLR_LOGI(kTag, "Particle kernels: %u of RE Engine's among %zu functions of earlier runs (%.0f ms): %u used by the game "
+                 "before, %u settled, %zu to build", found, keys.size(), static_cast<double>(steady_now_ns() - t0) * 1e-6, used,
+                 settled, kernels.size());
+    }
+    std::move(kernels.begin(), kernels.end(), std::back_inserter(work.kernels));
+}
+
 // The kernels still to build, in the order of build_rank().
 std::shared_ptr<Work> find_kernels(const std::vector<std::string>& files) {
     auto work = std::make_shared<Work>();
@@ -237,14 +299,17 @@ std::shared_ptr<Work> find_kernels(const std::vector<std::string>& files) {
     for (const auto& [size, n] : sizes_used) {
         if (n > most) most = n, work->assumed = size;
     }
-    std::stable_sort(work->kernels.begin(), work->kernels.end(), [&known](const Kernel& a, const Kernel& b) {
-        return build_rank(a, known->made.count(a.key) != 0) < build_rank(b, known->made.count(b.key) != 0);
+    find_in_library(*work);
+    const auto made_before = [&known](const Kernel& k) { return known && known->made.count(k.key) != 0; };
+    std::stable_sort(work->kernels.begin(), work->kernels.end(), [&made_before](const Kernel& a, const Kernel& b) {
+        return build_rank(a, made_before(a)) < build_rank(b, made_before(b));
     });
     const size_t left = work->kernels.size();
     if (left > kMaxKernels) {
         work->kernels.resize(kMaxKernels);
         work->all_listed = false;
     }
+    if (files.empty() && left == 0) return work;
     MLR_LOGI(kTag, "Particle kernels: %zu shader file(s) in the bundle, %u settled in an earlier run; %u kernels in the others "
              "(%u shared by many effects): %u used by the game before, %u settled, %zu to build, %zu of them in this run "
              "(found in %.0f ms; the file of built ones has %zu, %.1f MiB)",
@@ -279,10 +344,16 @@ bool build(Work& w, Kernel&& k) {
     fn->meta = std::move(k.meta);
     std::string err;
     ShaderTranslateInfo info;
-    bool ok = false;
+    // From the library: what its name promised, and made without constant values, for the game's function is looked for by
+    // key_of().
+    const bool from_library = fn->meta.bitcode.empty();
+    bool ok = !from_library || (psolib_load_fn(g_debug_opts.pso_library_dir, k.key, fn->meta) &&
+                                kernel_kind(fn->meta.bitcode.data(), fn->meta.bitcode.size()) == k.kind && key_of(fn->meta) == k.key);
+    if (!ok) err = "not the kernel its name says";
     try {
-        ok = translate_air_to_spirv(fn->meta, fn->spirv, err, &info) && !info.fallback;
+        ok = ok && translate_air_to_spirv(fn->meta, fn->spirv, err, &info) && !info.fallback;
     } catch (const std::exception& ex) {
+        ok = false;
         err = ex.what();
     }
     auto give_up = [&w, &k](const char* why) {
@@ -317,9 +388,11 @@ bool build(Work& w, Kernel&& k) {
     const int64_t t0 = steady_now_ns();
     const VkPipeline pipe = create_compute_pipeline(fn.get(), size.x, size.y, size.z, nullptr, cache);
     const int64_t ns = steady_now_ns() - t0;
+    // A driver with files of its own (Turnip with Mesa's disk cache) has put it there: only that it did is noted.
+    const bool driver_has_it = g_vk->driver_keeps_pipelines();
     std::vector<uint8_t> data;
     size_t n = 0;
-    if (pipe != VK_NULL_HANDLE && vkGetPipelineCacheData(g_vk->device(), cache, &n, nullptr) == VK_SUCCESS && n) {
+    if (pipe != VK_NULL_HANDLE && !driver_has_it && vkGetPipelineCacheData(g_vk->device(), cache, &n, nullptr) == VK_SUCCESS && n) {
         data.resize(n);
         if (vkGetPipelineCacheData(g_vk->device(), cache, &n, data.data()) != VK_SUCCESS) n = 0;
         data.resize(n);
@@ -327,19 +400,19 @@ bool build(Work& w, Kernel&& k) {
     vkDestroyPipelineCache(g_vk->device(), cache, nullptr);
     if (pipe == VK_NULL_HANDLE) return give_up("the driver does not build it");
     vkDestroyPipeline(g_vk->device(), pipe, nullptr);
-    if (data.size() < kMinCacheData) {
+    if (!driver_has_it && data.size() < kMinCacheData) {
         if (!w.no_use.exchange(true)) {
             MLR_LOGW(kTag, "Particle kernels: the driver's cache data of a pipeline is %zu bytes: nothing is built ahead", data.size());
         }
         return false;
     }
-    if (!g_pack.add(k.key, size, data)) {
+    if (!(driver_has_it ? g_pack.keep(k.key, size) : g_pack.add(k.key, size, data))) {
         MLR_LOGW(kTag, "Particle kernels: the file of built pipelines cannot be written (%s)", std::strerror(errno));
         return false;
     }
     w.built.fetch_add(1);
     w.build_ns.fetch_add(static_cast<uint64_t>(ns));
-    if (w.checked.exchange(true) || driver_knows_it_again(fn.get(), size, ns)) return true;
+    if (driver_has_it || w.checked.exchange(true) || driver_knows_it_again(fn.get(), size, ns)) return true;
     w.no_use = true;
     return false;
 }
@@ -383,22 +456,32 @@ void worker(std::shared_ptr<Work> work, uint32_t index) {
         }
         Kernel k = std::move(w.kernels[w.next++]);
         lock.unlock();
-        const int64_t t0 = steady_now_ns();
-        bool go_on = false;
-        {
-            compile_gov::Slot slot;
-            go_on = build(w, std::move(k));
-        }
-        const int64_t ns = steady_now_ns() - t0;
-        go_on = go_on && g_pack.bytes() < kMaxPackBytes;
+        std::optional<compile_gov::Slot> slot;
+        slot.emplace(/*beside_game=*/in_game);
         lock.lock();
+        if (w.stop) {
+            lock.unlock();
+            slot.reset();
+            lock.lock();
+            break;
+        }
+        ++w.building;
+        lock.unlock();
+        const int64_t t0 = steady_now_ns();
+        const bool go_on = build(w, std::move(k)) && g_pack.bytes() < kMaxPackBytes;
+        const int64_t ns = steady_now_ns() - t0;
+        lock.lock();
+        --w.building;
         ++w.done;
         if (!go_on) w.stop = true;
         w.cv.notify_all();
+        lock.unlock();
+        slot.reset();  // rests here, on a hot phone for many seconds: stop() does not wait for that
+        lock.lock();
         // At most half of one core's time while the game runs.
         if (in_game) w.cv.wait_for(lock, std::chrono::nanoseconds(ns), [&w] { return w.stop; });
     }
-    if (--w.threads == 0) finished(w);
+    if (--w.threads == 0 && !std::exchange(w.ended, true)) finished(w);
     w.cv.notify_all();
 }
 
@@ -409,14 +492,21 @@ void open() {
         g_vk->device() == VK_NULL_HANDLE || !ensure_bindless_infra()) {
         return;
     }
-    const std::string path = std::filesystem::path(cache_path).replace_extension(".particles.pack").string();
+    // Of a driver that keeps its pipelines itself only a list, and in a file of its own: should it stop doing so, all of
+    // them have to be built again.
+    const std::string with_data = std::filesystem::path(cache_path).replace_extension(".particles.pack").string();
+    std::string path = with_data;
+    if (g_vk->driver_keeps_pipelines()) {
+        path = std::filesystem::path(cache_path).replace_extension(".particles.ondisk.pack").string();
+        std::remove(with_data.c_str());  // up to 400 MB that nothing reads any more
+    }
     if (!g_pack.open(path)) {
         MLR_LOGW(kTag, "Particle kernels: %s cannot be opened (%s): none are built ahead", path.c_str(), std::strerror(errno));
     }
 }
 
 void prepare(const std::vector<std::string>& files, bool game_follows) {
-    if (files.empty() || !g_pack.is_open()) return;
+    if (!g_pack.is_open()) return;
     std::error_code ec;
     const auto space = std::filesystem::space(std::filesystem::path(g_debug_opts.pipeline_cache_path).parent_path(), ec);
     if (ec || space.available < kMinFreeBytes || g_pack.bytes() >= kMaxPackBytes) {
@@ -426,7 +516,7 @@ void prepare(const std::vector<std::string>& files, bool game_follows) {
     }
     const std::shared_ptr<Work> work = find_kernels(files);
     if (work->kernels.empty()) {
-        set_startup_stage(StartupStage::LoadingGame);
+        if (!files.empty()) set_startup_stage(StartupStage::LoadingGame);
         for (const uint64_t f : work->files) g_pack.file_done(f, 0, work->states);
         return;
     }
@@ -461,7 +551,9 @@ void prepare(const std::vector<std::string>& files, bool game_follows) {
     set_startup_stage(StartupStage::LoadingGame);
 }
 
-// shutdown_flush: no thread may be inside the driver once the device goes.
+// shutdown_flush: no thread may be inside the driver once the device goes. Those that rest are left to it: they do not come
+// near the driver again. 0.4.20 waited for them too, and Android ended the process in that time, before the pipeline cache
+// of a driver without one of its own was saved (log 153752).
 void stop() {
     std::shared_ptr<Work> work;
     {
@@ -472,7 +564,8 @@ void stop() {
         std::unique_lock lock(work->mtx);
         work->stop = true;
         work->cv.notify_all();
-        work->cv.wait_for(lock, std::chrono::seconds(5), [&work] { return work->threads == 0; });
+        work->cv.wait_for(lock, std::chrono::seconds(5), [&work] { return work->building == 0; });
+        if (!std::exchange(work->ended, true)) finished(*work);
     }
 }
 

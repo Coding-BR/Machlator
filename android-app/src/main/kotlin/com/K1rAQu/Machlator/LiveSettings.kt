@@ -579,7 +579,7 @@ class LiveSettings {
         const val COMPILE_QUIET = 2
         private const val K_STARTUP_BUILD = "startup_build"
         const val START_LEAST = 0         // what it would stand still for; the rest when the game asks for it
-        const val START_EFFECTS = 1       // that and Unreal Engine's particle effects
+        const val START_EFFECTS = 1       // that and the particle effects of Unreal Engine and RE Engine
         const val START_REST_IN_GAME = 2  // those two, then the rest while the game runs, on the slowest cores
         const val START_ALL = 3           // everything before the game
         val START_LABELS get() = listOf(tr("Minimum", "Минимум", "Мінімум"), tr("Effects", "Эффекты", "Ефекти"),
@@ -591,11 +591,11 @@ class LiveSettings {
                     "запуск, но часть объектов появляется чуть позже, а новый эффект может остановить игру.",
                 "До гри — лише те, заради чого вона б зупинилася. Решта збирається, коли знадобиться: найшвидший запуск, " +
                     "але частина об'єктів з'являється трохи пізніше, а новий ефект може зупинити гру.")
-            START_EFFECTS -> tr("The same and fire, smoke and sparks of Unreal Engine games: they do not stop the game when they first " +
+            START_EFFECTS -> tr("The same and fire, smoke and sparks of Unreal Engine and RE Engine games: they do not stop the game when they first " +
                 "appear. The rest is compiled when the game needs it.",
-                "То же и огонь, дым, искры игр на Unreal Engine: они не остановят игру при первом появлении. Остальное " +
+                "То же и огонь, дым, искры игр на Unreal Engine и RE Engine: они не остановят игру при первом появлении. Остальное " +
                     "собирается, когда понадобится.",
-                "Те саме й вогонь, дим, іскри ігор на Unreal Engine: вони не зупинять гру під час першої появи. Решта " +
+                "Те саме й вогонь, дим, іскри ігор на Unreal Engine та RE Engine: вони не зупинять гру під час першої появи. Решта " +
                     "збирається, коли знадобиться.")
             START_REST_IN_GAME -> tr("Recommended. The same as Effects; everything else the game has shown before is compiled while you " +
                 "play, on the slow cores, after what the game asks for itself.",
