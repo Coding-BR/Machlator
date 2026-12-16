@@ -31,6 +31,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/loader/macho_unwind.cpp"
     "${RUNTIME_DIR}/loader/dyld_compat.cpp"
     "${RUNTIME_DIR}/darwin/darwin_errno_fs.cpp"
+    "${RUNTIME_DIR}/darwin/sd_reads.cpp"
     "${RUNTIME_DIR}/darwin/darwin_memory.cpp"
     "${RUNTIME_DIR}/darwin/darwin_threads.cpp"
     "${RUNTIME_DIR}/darwin/darwin_sync.cpp"
