@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -447,7 +448,14 @@ extern "C" int darwin_pthread_attr_destroy(DarwinPthreadAttr* attr) {
     return linux_errno_to_darwin(rc);
 }
 
+constexpr size_t kDarwinStackMin = 16384;  // PTHREAD_STACK_MIN on macOS arm64
+
 extern "C" int darwin_pthread_attr_setstacksize(DarwinPthreadAttr* attr, size_t sz) {
+    if (sz < kDarwinStackMin) return kDarwinEINVAL;
+#ifndef __ANDROID__
+    // glibc on aarch64 refuses stacks under 128 KiB; macOS takes 16 KiB (FMOD asks for 32-112 KiB).
+    sz = std::max(sz, static_cast<size_t>(PTHREAD_STACK_MIN));
+#endif
     return linux_errno_to_darwin(pthread_attr_setstacksize(native_attr(attr), sz));
 }
 
