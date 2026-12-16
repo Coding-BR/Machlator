@@ -2295,6 +2295,7 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
     gi.markers = &m;
     gi.ray_tracing = vk_ctx.supports_ray_query();
     if (profile) profile->patch_image(gi);
+    strengthen_acquire_loads(main_img);
     objc::register_macho_objc_metadata(*main_img);
     if (profile) profile->image_ready(gi);
     return main_img;
@@ -2512,6 +2513,7 @@ int run_game(const RunnerConfig& cfg) {
         gfx::mvk::patch_image(img);
         run_image_hooks(img, cfg);
         profile_image(cfg, img);
+        strengthen_acquire_loads(&img);
         objc::register_macho_objc_metadata(img);
         MLR_LOGI(kTag, "ObjC metadata of %s registered", img.parsed.path.c_str());
     });
