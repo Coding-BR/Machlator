@@ -108,7 +108,7 @@ struct Decision {
 // `driver_version`: VkPhysicalDeviceProperties::driverVersion (Mesa packs its version like VK_MAKE_API_VERSION).
 // `nowait`: the marker asks for chunks without the barrier between them.
 constexpr Decision decide(Marker marker, bool nowait, bool turnip, uint32_t model, uint32_t driver_version,
-                          uint32_t fixed_version = kTurnipFixedVersion) {
+                          uint32_t fixed_version = kTurnipFixedVersion, bool msm = false) {
     const Mode on = nowait ? Mode::Split : Mode::SplitWait;
     if (marker == Marker::Off) return {Mode::Off, "turned off by the launcher's Debug switch"};
     if (marker == Marker::On) return {on, "forced on by the launcher's Debug switch"};
@@ -123,6 +123,8 @@ constexpr Decision decide(Marker marker, bool nowait, bool turnip, uint32_t mode
         return {Mode::Off, "not Turnip (the hang is a Turnip bug)"};
     }
     if (model != 0x830) return {Mode::Off, "not Adreno 830 (only the 830 hangs)"};
+    // msm's kernel driver and GPU firmware avoid the fault; Mesa limits its own workaround (QCTDD11454083) to KGSL.
+    if (msm) return {Mode::Off, "Turnip on the msm kernel driver (its kernel and GPU firmware avoid the fault)"};
     if (driver_version >= fixed_version) return {Mode::Off, "this Turnip version has the fix"};
     return {on, "Turnip on Adreno 830 without the fix of Mesa issue 17166"};
 }
