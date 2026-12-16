@@ -356,34 +356,6 @@ CFDataObj* file_handle_read(FileHandleObj* fh, size_t limit, bool once) {
 }
 
 // --- NSURL resource values ---------------------------------------------------------------------------------------------
-// Whether the file system holding `path` tells names apart by case: the path (or its nearest existing parent with a
-// letter in its last component) is looked up again with that component's case flipped. The same file under the other
-// spelling = case-insensitive (Android's shared storage, /sdcard, is).
-bool path_case_sensitive(std::string path) {
-    while (path.size() > 1 && path.back() == '/') path.pop_back();
-    for (int depth = 0; depth < 64 && path.size() > 1; ++depth) {
-        struct stat a {};
-        const size_t slash = path.rfind('/');
-        const std::string leaf = path.substr(slash + 1);
-        bool has_letter = false;
-        std::string flipped = leaf;
-        for (char& c : flipped) {
-            if (std::isalpha(static_cast<unsigned char>(c))) {
-                has_letter = true;
-                c = std::isupper(static_cast<unsigned char>(c)) ? char(std::tolower(c)) : char(std::toupper(c));
-            }
-        }
-        if (has_letter && ::stat(path.c_str(), &a) == 0) {
-            struct stat b {};
-            const std::string other = path.substr(0, slash + 1) + flipped;
-            return !(::stat(other.c_str(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino);
-        }
-        if (slash == std::string::npos || slash == 0) break;
-        path.resize(slash);
-    }
-    return true;  // nothing to test against: what most Linux file systems are
-}
-
 bool is_bundle_dir(const std::string& path) {
     struct stat st {};
     if (::stat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
@@ -403,7 +375,9 @@ bool url_resource_value(const std::string& raw_path, const std::string& key, voi
     struct stat st {};
     const bool exists = ::stat(path.c_str(), &st) == 0;
     if (key == "NSURLVolumeSupportsCaseSensitiveNamesKey") {
-        *value = path_case_sensitive(path) ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr;
+        // NO whatever the storage: the game's paths are resolved case-insensitively (resolve_ci_path), as on a default
+        // macOS volume. Unreal Engine quits on YES ("does not support running from case-sensitive file systems").
+        *value = g_cf_boolean_false_ptr;
         return true;
     }
     if (key == "NSURLIsUbiquitousItemKey") {

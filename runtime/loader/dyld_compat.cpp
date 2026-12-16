@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <strings.h>
 
 #include "../core/logger.hpp"
 
@@ -80,10 +81,9 @@ void DyldRuntime::add_host_provided_dylib(const std::string& basename) {
 bool DyldRuntime::is_host_provided_dylib(const std::string& path_or_name) const {
     std::lock_guard lock(mtx_);
     const std::string base = dylib_basename(path_or_name);
-    for (const auto& h : host_provided_) {
-        if (h == base) return true;
-    }
-    return false;
+    // In any letter case, as dlopen finds files: libSteam_api.dylib must give the shim, not the game's own copy.
+    return std::any_of(host_provided_.begin(), host_provided_.end(),
+                       [&](const std::string& h) { return strcasecmp(h.c_str(), base.c_str()) == 0; });
 }
 
 void DyldRuntime::set_before_initializers_hook(std::function<void()> hook) {

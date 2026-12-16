@@ -784,7 +784,10 @@ extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
         return reinterpret_cast<void*>(1);
     }
     std::string err;
-    auto* loaded = g_dyld->load_image(path, err);
+    // Found in any letter case, as on a default macOS volume: Stray asks for libAPEXFramework.dylib and ships
+    // libApexFramework.dylib.
+    const std::string file = path[0] == '@' ? std::string(path) : remap_darwin_path(path);
+    auto* loaded = g_dyld->load_image(file, err);
     MLR_LOGI(kTag, "dlopen(%s) -> %p (%s)", path, static_cast<void*>(loaded), loaded ? "ok" : err.c_str());
     if (!loaded) t_dl_error = std::string("dlopen(") + path + "): " + err;
     return loaded;
