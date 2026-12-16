@@ -1135,6 +1135,23 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         }
                         break;
                     }
+                    case 38: /* ATOMICRMW_OLD: [ptr(vt), val(v), op, volatile, ordering, ssid] */ {
+                        if (ops.size() >= 3) {
+                            inst.args.push_back(vt());  // ptr
+                            inst.args.push_back(v());   // val
+                            inst.op_kind = lit();
+                            uint32_t vt_id = type_of(inst.args[1]);
+                            if (vt_id == 0) {
+                                uint32_t pt = type_of(inst.args[0]);
+                                if (pt < mod.types.size() && mod.types[pt].kind == AirType::Pointer &&
+                                    !mod.types[pt].elems.empty()) {
+                                    vt_id = mod.types[pt].elems[0];
+                                }
+                            }
+                            inst.explicit_type = vt_id;
+                        }
+                        break;
+                    }
                     case 59: /* ATOMICRMW: [ptr(vt), val(vt), op, volatile, ordering, ssid, align] */ {
                         if (ops.size() >= 3) {
                             inst.args.push_back(vt());  // ptr

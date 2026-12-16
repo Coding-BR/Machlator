@@ -480,21 +480,27 @@ void AirLowering::lower_select(const AirInst& inst) {
             fail_reason = "Select of local pointers: " + (why.empty() ? std::string("non-scalar condition") : why);
             return;
         }
-        if (m.roots.size() > 1) {
+        if (m.cands.empty()) {
+            if (m.roots.size() > 1) {
+                m.sel = spv.alloc_id();
+                spv.emit_op(169 /* OpSelect */,
+                            {t_u32, m.sel, cond, spv.const_u32(cand[0]), spv.const_u32(cand[1])});
+            }
+            const auto& pa = local_paths[inst.args[0]].idxs;
+            const auto& pb = local_paths[inst.args[1]].idxs;
+            for (size_t j = 0; j < m.idx_types.size(); ++j) {
+                if (pa[j] == pb[j]) {
+                    m.idxs.push_back(pa[j]);
+                    continue;
+                }
+                const uint32_t s = spv.alloc_id();
+                spv.emit_op(169 /* OpSelect */, {m.idx_types[j], s, cond, pa[j], pb[j]});
+                m.idxs.push_back(s);
+            }
+        } else {
             m.sel = spv.alloc_id();
             spv.emit_op(169 /* OpSelect */,
                         {t_u32, m.sel, cond, spv.const_u32(cand[0]), spv.const_u32(cand[1])});
-        }
-        const auto& pa = local_paths[inst.args[0]].idxs;
-        const auto& pb = local_paths[inst.args[1]].idxs;
-        for (size_t j = 0; j < m.idx_types.size(); ++j) {
-            if (pa[j] == pb[j]) {
-                m.idxs.push_back(pa[j]);
-                continue;
-            }
-            const uint32_t s = spv.alloc_id();
-            spv.emit_op(169 /* OpSelect */, {m.idx_types[j], s, cond, pa[j], pb[j]});
-            m.idxs.push_back(s);
         }
         mod.values[inst.val_idx].spv_id = m.sel ? m.sel : spv.const_u32(0);
         mod.values[inst.val_idx].spv_type = t_u32;

@@ -109,8 +109,8 @@ inline uint32_t varying_location(const std::string& name) {
     // the vertex outputs read the wrong ones (Slate UV from the position varying: a uniformly grey screen).
     // locn20..30: the MSL source compiler's names for Unity semantics beyond the first twenty (msl_to_air.cpp
     // varying_link_name); no metallib of the games has a locn above 12.
-    static const Prefix kPrefixes[] = {{"texcoord", 0, 20},    {"locn", 0, 31},        {"sys_texcoord", 20, 2},
-                                       {"sys_texoord", 22, 2}, {"sv_clipdistance", 24, 2}};
+    static const Prefix kPrefixes[] = {{"texcoord", 0, 20},    {"locn", 0, 31},        {"stage_io", 0, 31},
+                                       {"sys_texcoord", 20, 2}, {"sys_texoord", 22, 2}, {"sv_clipdistance", 24, 2}};
     // Control (Metal shader converter: [[user(<D3D semantic><index>)]]): the Direct3D semantics besides TEXCOORDn.
     // Up to 0.1.95 they were unknown and each stage numbered them from kVaryingFallbackBase in its own order, so a
     // fragment shader whose input list differs from its vertex shader's output list read the wrong varyings (its
@@ -332,6 +332,18 @@ private:
         uint32_t last_field = 0;
     };
 
+    struct MultiLocalCand {
+        uint32_t root = 0;
+        uint32_t storage = kSpvStorageFunction;
+        std::vector<uint32_t> idxs;
+        std::vector<uint32_t> idx_types;
+        uint32_t elem_spv_type = 0;
+        uint32_t elem_air_type = UINT32_MAX;
+        uint32_t last_count = 0;
+        uint32_t last_struct = UINT32_MAX;
+        uint32_t last_field = 0;
+    };
+
     struct MultiLocalPtr {
         uint32_t sel = 0;  // u32 candidate index; 0 when every candidate has the same root
         std::vector<uint32_t> roots;
@@ -342,6 +354,21 @@ private:
         uint32_t elem_spv_type = 0;
         uint32_t elem_air_type = UINT32_MAX;
         uint32_t last_count = 0;  // as LocalPtrPath::last_count
+        std::vector<MultiLocalCand> cands;  // non-empty when operands have different root_type / paths
+        size_t cand_count() const { return cands.empty() ? roots.size() : cands.size(); }
+    };
+
+    struct StructLocalCandSpec {
+        uint32_t root = 0;
+        uint32_t storage = kSpvStorageFunction;
+        uint32_t elem_spv_type = 0;
+        uint32_t elem_air_type = UINT32_MAX;
+        uint32_t last_count = 0;
+        uint32_t last_struct = UINT32_MAX;
+        uint32_t last_field = 0;
+        std::vector<uint32_t> idx_vars;
+        std::vector<uint32_t> idx_types;
+        std::vector<uint32_t> const_idx;
     };
 
     // Structured CFG: a phi is a Function variable written on each incoming edge (Op::StorePhis), which
@@ -357,6 +384,8 @@ private:
         uint32_t sel_var = 0;
         std::vector<uint32_t> idx_vars;   // 0 at a struct position (const_idx)
         std::vector<uint32_t> const_idx;  // per index: the struct member constant (OpAccessChain needs one), else 0
+        bool per_cand = false;
+        std::vector<StructLocalCandSpec> cand_specs;
     };
 
     // ---- Structured lowering: plan item execution ---------------------------------------------------
@@ -476,6 +505,10 @@ private:
     // Materialize global constant arrays (like @air_pos_xy.0.hca) as Private SPIR-V variables!
     std::unordered_map<uint32_t, uint32_t> global_priv_vars{};  // Private (or Workgroup, see below)
     std::unordered_set<uint32_t> global_wg_vars{};  // globals placed in Workgroup storage
+    // Workgroup [N x i8] arrays (TGSM) touched by 32-bit atomics are backed by [N/4 x uint] in SPIR-V so
+    // OpAtomic* receives a Workgroup uint* instead of an invalid Workgroup uchar* (Death Stranding CS).
+    std::unordered_map<uint32_t, uint32_t> wg_u32_words{};  // global val_idx -> u32 word count (N / 4)
+    std::unordered_set<uint32_t> wg_u32_spv_arr_types{};    // SPIR-V [N/4 x u32] array types
 
     // --- State set up by declare_images() (or used from there on).
     // Bindless storage images (set 0, binding 2), aliased as float, uint and sint element types.
@@ -812,6 +845,8 @@ private:
     bool is_constant_ptr(uint32_t vid);
     uint32_t index_u32(uint32_t id, uint32_t t);
     uint32_t clamped_index(uint32_t arg_vi, uint32_t cnt);
+    uint32_t scaled_wg_u32_index(uint32_t arg_vi, uint32_t word_cnt);
+    uint32_t scaled_wg_u32_fold(uint32_t arg_vi);
     void emit_local_gep(const AirInst& gi);
     void refresh_local_ptr(uint32_t vid, int depth);
     uint32_t ensure_u64(uint32_t spv_id, uint32_t air_tid);
@@ -880,6 +915,7 @@ private:
     bool call_gather_compare_depth(const AirInst& inst, const std::string& cname);
     bool call_llvm_memcpy(const AirInst& inst, const std::string& cname);
     bool call_sample_texture_2d(const AirInst& inst, const std::string& cname);
+    bool call_calculate_lod(const AirInst& inst, const std::string& cname);
     bool call_read_texture_2d(const AirInst& inst, const std::string& cname);
     bool call_write_texture(const AirInst& inst, const std::string& cname);
     bool call_gather_texture_2d(const AirInst& inst, const std::string& cname);
@@ -965,6 +1001,7 @@ private:
     bool call_llvm_bitreverse(const AirInst& inst, const std::string& cname);
     bool call_clz(const AirInst& inst, const std::string& cname);
     bool call_extract_bits(const AirInst& inst, const std::string& cname);
+    bool call_insert_bits(const AirInst& inst, const std::string& cname);
     bool call_pack_unpack(const AirInst& inst, const std::string& cname);
     bool call_simd_prefix_exclusive_sum(const AirInst& inst, const std::string& cname);
     bool call_spv_find_msb(const AirInst& inst, const std::string& cname);

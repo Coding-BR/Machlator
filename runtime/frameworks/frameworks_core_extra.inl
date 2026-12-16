@@ -3456,6 +3456,37 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 darwin_Block_release(b);
             });
         });
+        M(s_gk, "registerListener:", +[](void*, SEL, void*) {});
+        M(s_gk, "unregisterListener:", +[](void*, SEL, void*) {});
+        M(s_gk, "unregisterAllListeners", +[](void*, SEL) {});
+        M(s_gk, "fetchSavedGamesWithCompletionHandler:", +[](void*, SEL, void* blk) {
+            if (!blk) return;
+            MLR_LOGW(kTag, "GKLocalPlayer: fetchSavedGamesWithCompletionHandler: no Game Center here, answering not authenticated");
+            void* copy = darwin_Block_copy(blk);
+            darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
+                using Fn = void (*)(void*, void*, void*);
+                reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke)(b, nullptr, gk_error());
+                darwin_Block_release(b);
+            });
+        });
+        M(s_gk, "saveGameData:withName:completionHandler:", +[](void*, SEL, void*, void*, void* blk) {
+            if (!blk) return;
+            void* copy = darwin_Block_copy(blk);
+            darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
+                using Fn = void (*)(void*, void*, void*);
+                reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke)(b, nullptr, gk_error());
+                darwin_Block_release(b);
+            });
+        });
+        M(s_gk, "deleteSavedGamesWithName:completionHandler:", +[](void*, SEL, void*, void* blk) {
+            if (!blk) return;
+            void* copy = darwin_Block_copy(blk);
+            darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
+                using Fn = void (*)(void*, void*);
+                reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke)(b, gk_error());
+                darwin_Block_release(b);
+            });
+        });
     }
 
     // GKAchievement: Game Center's achievement progress, kept on this device in <data dir>/game_center_achievements.txt

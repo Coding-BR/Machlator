@@ -178,6 +178,11 @@ void mtl_buffer_dtor(objc::ObjcObject* obj) {
     heap_use::gone(b);
     no_copy_gone(b);
     stage0::resource_gone(b);
+    if (b->heap) {
+        void* h = b->heap;
+        b->heap = nullptr;
+        objc::release_object(static_cast<objc::ObjcObject*>(h));
+    }
     if (b->vk_buf.buffer == VK_NULL_HANDLE) return;
     {
         // The range stays registered until the memory goes (reap_released_resources), but its pointer to this object's
@@ -616,7 +621,9 @@ void vk_format_block_info(VkFormat fmt, uint32_t& out_block_bytes, uint32_t& out
 void* mtl_create_system_default_device() {
     if (!g_default_device && g_cls_device) {
         g_default_device = static_cast<MlrMTLDevice*>(objc::alloc_object(g_cls_device, sizeof(MlrMTLDevice)));
+        if (g_default_device) objc::retain_object(g_default_device);  // keep singleton alive across guest releases
     }
+    if (g_default_device) objc::retain_object(g_default_device);  // MTLCreateSystemDefaultDevice returns +1 retained
     return g_default_device;
 }
 
@@ -773,6 +780,7 @@ void* mtl_copy_all_devices() {
     void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("array"));
     if (arr && dev) {
         objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), dev);
+        objc::release_object(static_cast<objc::ObjcObject*>(dev));
     }
     return arr;
 }
@@ -2285,6 +2293,7 @@ void* tex_new_view_swizzle(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t t
     }
     t_view_swizzle = identity ? nullptr : &m;
     void* v = tex_new_view(t, nullptr, fmt, type, levels, slices);
+    if (v) static_cast<MlrMTLTexture*>(v)->swizzle = swizzle;
     t_view_swizzle = nullptr;
     return v;
 }

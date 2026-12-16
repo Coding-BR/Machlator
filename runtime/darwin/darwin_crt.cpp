@@ -42,6 +42,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <unwind.h>
@@ -158,6 +159,8 @@ ssize_t darwin_read(int, void*, size_t);
 ssize_t darwin_write(int, const void*, size_t);
 ssize_t darwin_pread(int, void*, size_t, off_t);
 ssize_t darwin_pwrite(int, const void*, size_t, off_t);
+ssize_t darwin_preadv(int, const struct iovec*, int, off_t);
+ssize_t darwin_pwritev(int, const struct iovec*, int, off_t);
 off_t darwin_lseek(int, off_t, int);
 int darwin_stat(const char*, DarwinStat*);
 int darwin_lstat(const char*, DarwinStat*);
@@ -209,7 +212,10 @@ int darwin_pthread_cond_timedwait(DarwinPthreadCond*, DarwinPthreadMutex*, const
 int darwin_pthread_cond_timedwait_relative_np(DarwinPthreadCond*, DarwinPthreadMutex*, const DarwinTimespec*);
 int darwin_pthread_cond_signal(DarwinPthreadCond*);
 int darwin_pthread_cond_broadcast(DarwinPthreadCond*);
-int darwin_pthread_rwlock_init(DarwinPthreadRwlock*, const void*);
+int darwin_pthread_rwlockattr_init(DarwinPthreadRwlockAttr*);
+int darwin_pthread_rwlockattr_destroy(DarwinPthreadRwlockAttr*);
+int darwin_pthread_rwlockattr_setpshared(DarwinPthreadRwlockAttr*, int);
+int darwin_pthread_rwlock_init(DarwinPthreadRwlock*, const DarwinPthreadRwlockAttr*);
 int darwin_pthread_rwlock_destroy(DarwinPthreadRwlock*);
 int darwin_pthread_rwlock_rdlock(DarwinPthreadRwlock*);
 int darwin_pthread_rwlock_wrlock(DarwinPthreadRwlock*);
@@ -355,6 +361,27 @@ void* darwin_malloc(size_t size) {
     g_large_malloc_count.fetch_add(1, std::memory_order_relaxed);
     g_large_malloc_bytes.fetch_add(size, std::memory_order_relaxed);
     return std::calloc(1, size);
+}
+
+void* darwin_aligned_alloc(size_t alignment, size_t size) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+        *darwin___error() = 22;  // Darwin EINVAL
+        return nullptr;
+    }
+    void* p = nullptr;
+    const size_t align = std::max<size_t>(alignment, sizeof(void*));
+    const size_t n = size ? size : 1;
+    const int r = posix_memalign(&p, align, n);
+    if (r != 0) {
+        *darwin___error() = linux_errno_to_darwin(r);
+        return nullptr;
+    }
+    if (n >= kDarwinLargeMallocBytes) {
+        g_large_malloc_count.fetch_add(1, std::memory_order_relaxed);
+        g_large_malloc_bytes.fetch_add(n, std::memory_order_relaxed);
+        std::memset(p, 0, n);
+    }
+    return p;
 }
 
 // Darwin RuneLocale (__runetype[256] at offset 60 / 0x3c on LP64, no padding after invalid_rune)
@@ -1600,6 +1627,7 @@ void register_darwin_symbols(
     reg("_realloc", &std::realloc);
     reg("_free", &std::free);
     reg("_posix_memalign", &posix_memalign);
+    reg("_aligned_alloc", &darwin_aligned_alloc);
     reg("_memset_pattern16", &darwin_memset_pattern16);
     reg("_bzero", &darwin_bzero);
     reg("_memchr", static_cast<void* (*)(void*, int, size_t)>(&std::memchr));
@@ -1624,6 +1652,8 @@ void register_darwin_symbols(
     reg("_write", &darwin_write);
     reg("_pread", &darwin_pread);
     reg("_pwrite", &darwin_pwrite);
+    reg("_preadv", &darwin_preadv);
+    reg("_pwritev", &darwin_pwritev);
     reg("_lseek", &darwin_lseek);
     reg("_stat", &darwin_stat);
     reg("_lstat", &darwin_lstat);
@@ -2190,6 +2220,9 @@ void register_darwin_symbols(
     reg("_pthread_cond_timedwait_relative_np", &darwin_pthread_cond_timedwait_relative_np);
     reg("_pthread_cond_signal", &darwin_pthread_cond_signal);
     reg("_pthread_cond_broadcast", &darwin_pthread_cond_broadcast);
+    reg("_pthread_rwlockattr_init", &darwin_pthread_rwlockattr_init);
+    reg("_pthread_rwlockattr_destroy", &darwin_pthread_rwlockattr_destroy);
+    reg("_pthread_rwlockattr_setpshared", &darwin_pthread_rwlockattr_setpshared);
     reg("_pthread_rwlock_init", &darwin_pthread_rwlock_init);
     reg("_pthread_rwlock_destroy", &darwin_pthread_rwlock_destroy);
     reg("_pthread_rwlock_rdlock", &darwin_pthread_rwlock_rdlock);

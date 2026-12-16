@@ -806,6 +806,139 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
     return true;
 }
 
+// air.calculate_clamped_lod_texture_*, air.calculate_unclamped_lod_texture_*: OpImageQueryLod (Fragment only).
+bool AirLowering::call_calculate_lod(const AirInst& inst, const std::string& cname) {
+    const bool unclamped = cname.rfind("air.calculate_unclamped_lod_", 0) == 0;
+    const bool clamped = cname.rfind("air.calculate_clamped_lod_", 0) == 0;
+    if (!((clamped || unclamped) && inst.val_idx != ~0u && inst.args.size() >= 3)) return false;
+
+    auto set_lod_result = [&](uint32_t lod_f32) {
+        if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
+            const auto& st = mod.types[inst.explicit_type];
+            const uint32_t ret_st = map_type(inst.explicit_type);
+            std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+            for (size_t mi = 0; mi < st.elems.size(); ++mi) {
+                const uint32_t m_spv = map_type(st.elems[mi]);
+                uint32_t m_val = spv.const_null(m_spv);
+                if (mi == 0) {
+                    if (m_spv == t_f32) {
+                        m_val = lod_f32;
+                    } else if (st.elems[0] < mod.types.size() && mod.types[st.elems[0]].kind == AirType::Half) {
+                        m_val = spv.alloc_id();
+                        spv.emit_op(115 /* OpFConvert */, {m_spv, m_val, lod_f32});
+                    }
+                }
+                fields.push_back(m_val);
+            }
+            spv.emit_op(80 /* OpCompositeConstruct */, fields);
+            mod.values[inst.val_idx].spv_id = fields[1];
+            mod.values[inst.val_idx].spv_type = ret_st;
+            return;
+        }
+        const uint32_t rt = map_type(inst.explicit_type);
+        if (rt != t_f32 && inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Half) {
+            const uint32_t h = spv.alloc_id();
+            spv.emit_op(115 /* OpFConvert */, {rt, h, lod_f32});
+            mod.values[inst.val_idx].spv_id = h;
+            mod.values[inst.val_idx].spv_type = rt;
+            return;
+        }
+        mod.values[inst.val_idx].spv_id = lod_f32;
+        mod.values[inst.val_idx].spv_type = t_f32;
+    };
+
+    if (fn.stage != ShaderStage::Fragment) {
+        set_lod_result(spv.const_f32(0.0f));
+        return true;
+    }
+
+    const bool is_3d = cname.find("_texture_3d") != std::string::npos;
+    const bool is_cube = cname.find("_texture_cube") != std::string::npos;
+    const bool is_1d = cname.find("_texture_1d") != std::string::npos;
+    const uint32_t img_t = is_3d ? t_img3d : (is_cube ? t_imgcube : t_img2d_arr);
+    const uint32_t img_var = is_3d ? var_tex3d : (is_cube ? var_texcube : var_textures);
+    const uint32_t si_t = is_3d ? t_sampled_img3d : (is_cube ? t_sampled_imgcube : t_sampled_img);
+    if (img_var == 0 || img_t == 0 || si_t == 0) return false;
+
+    auto kind_of = [&](size_t a) -> int {
+        const uint32_t vt = a < inst.args.size() ? mod.values[inst.args[a]].type_id : ~0u;
+        return vt < mod.types.size() ? static_cast<int>(mod.types[vt].kind) : -1;
+    };
+    size_t ci = 2;
+    while (ci < inst.args.size() &&
+           (is_1d ? (kind_of(ci) != static_cast<int>(AirType::Float) && kind_of(ci) != static_cast<int>(AirType::Half))
+                  : kind_of(ci) != static_cast<int>(AirType::Vector))) {
+        ++ci;
+    }
+    if (ci >= inst.args.size()) return false;
+
+    spv.add_capability(50 /* ImageQuery */);
+    const uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
+    spv.add_decorate(tid32, kSpvDecNonUniform);
+    const uint32_t sid32 = emit_slot32(get_val(inst.args[1]), kSmpGpuIdBase);
+    spv.add_decorate(sid32, kSpvDecNonUniform);
+
+    const uint32_t tex_ptr = spv.alloc_id();
+    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, img_t), tex_ptr, img_var, tid32});
+    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    const uint32_t tex_obj = spv.alloc_id();
+    spv.emit_op(61, {img_t, tex_obj, tex_ptr});
+    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    const uint32_t smp_ptr = spv.alloc_id();
+    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_sampler), smp_ptr, var_samplers, sid32});
+    spv.add_decorate(smp_ptr, kSpvDecNonUniform);
+    const uint32_t smp_obj = spv.alloc_id();
+    spv.emit_op(61, {t_sampler, smp_obj, smp_ptr});
+    spv.add_decorate(smp_obj, kSpvDecNonUniform);
+    const uint32_t si = spv.alloc_id();
+    spv.emit_op(86 /* OpSampledImage */, {si_t, si, tex_obj, smp_obj});
+    spv.add_decorate(si, kSpvDecNonUniform);
+
+    uint32_t coord = 0;
+    if (is_1d) {
+        coord = spv.alloc_id();
+        spv.emit_op(80 /* OpCompositeConstruct */, {spv.type_vector(t_f32, 2), coord, as_f32(inst.args[ci]), spv.const_f32(0.5f)});
+    } else {
+        const uint32_t cv = get_val(inst.args[ci]);
+        const uint32_t ct_id = mod.values[inst.args[ci]].type_id;
+        const bool is_half = ct_id < mod.types.size() && !mod.types[ct_id].elems.empty() &&
+                             mod.types[ct_id].elems[0] < mod.types.size() &&
+                             mod.types[mod.types[ct_id].elems[0]].kind == AirType::Half;
+        const uint32_t need = (is_3d || is_cube) ? 3u : 2u;
+        const uint32_t vec_t = spv.type_vector(t_f32, need);
+        const uint32_t src_elems = ct_id < mod.types.size() ? mod.types[ct_id].count : 0u;
+        const uint32_t cv_t = mod.values[inst.args[ci]].spv_type ? mod.values[inst.args[ci]].spv_type : map_type(ct_id);
+        if (!is_half && src_elems == need && cv_t == vec_t) {
+            coord = cv;
+        } else {
+            const uint32_t elem_t = is_half ? map_type(mod.types[ct_id].elems[0]) : t_f32;
+            std::vector<uint32_t> ops{vec_t, spv.alloc_id()};
+            for (uint32_t k = 0; k < need; ++k) {
+                uint32_t c = spv.const_f32(0.0f);
+                if (k < src_elems) {
+                    c = spv.alloc_id();
+                    spv.emit_op(81 /* OpCompositeExtract */, {elem_t, c, cv, k});
+                    if (is_half) {
+                        const uint32_t f = spv.alloc_id();
+                        spv.emit_op(115 /* OpFConvert */, {t_f32, f, c});
+                        c = f;
+                    }
+                }
+                ops.push_back(c);
+            }
+            spv.emit_op(80 /* OpCompositeConstruct */, ops);
+            coord = ops[1];
+        }
+    }
+
+    const uint32_t lod2 = spv.alloc_id();
+    spv.emit_op(105 /* OpImageQueryLod */, {spv.type_vector(t_f32, 2), lod2, si, coord});
+    const uint32_t res = spv.alloc_id();
+    spv.emit_op(81 /* OpCompositeExtract */, {t_f32, res, lod2, unclamped ? 1u : 0u});
+    set_lod_result(res);
+    return true;
+}
+
 // air.read_texture_2d_array, air.read_texture_2d
 // A texture call whose AIR result is a plain vector, not the { texel, residency } struct of the Metal shader
 // converter (natively compiled MSL, Lies of P): the lowering carries the texel as a vec4 of floats (integer texels
@@ -2397,11 +2530,15 @@ void AirLowering::declare_images() {
             const std::string& n = mod.values[ins.callee_val_idx].name;
             if (n.rfind("air.sample_texture_3d", 0) == 0 ||
                 (n.rfind("air.read_texture_3d", 0) == 0 && !is_rw_tex_read_3d(ins, n)) ||
+                n.rfind("air.calculate_clamped_lod_texture_3d", 0) == 0 ||
+                n.rfind("air.calculate_unclamped_lod_texture_3d", 0) == 0 ||
                 n.rfind("air.get_num_mip_levels_texture_3d", 0) == 0 || n.rfind("air.get_width_texture_3d", 0) == 0 ||
                 n.rfind("air.get_height_texture_3d", 0) == 0 || n.rfind("air.get_depth_texture_3d", 0) == 0) {
                 want_3d = true;
             }
             if (n.rfind("air.sample_texture_cube", 0) == 0 || n.rfind("air.sample_depth_cube", 0) == 0 ||
+                n.rfind("air.calculate_clamped_lod_texture_cube", 0) == 0 ||
+                n.rfind("air.calculate_unclamped_lod_texture_cube", 0) == 0 ||
                 n.rfind("air.get_width_texture_cube", 0) == 0 || n.rfind("air.get_height_texture_cube", 0) == 0 ||
                 n.rfind("air.get_array_size_texture_cube_array", 0) == 0 ||
                 n.rfind("air.get_num_mip_levels_texture_cube", 0) == 0) {

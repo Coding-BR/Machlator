@@ -34,6 +34,7 @@ struct MlrMTLDevice : objc::ObjcObject {};
 
 struct MlrMTLBuffer : objc::ObjcObject {
     MlrMTLDevice* device = nullptr;
+    void* heap = nullptr;  // retained MlrMTLHeap* when allocated from an MTLHeap
     vk::VkAllocatedBuffer vk_buf{};
     uint64_t options = 0;
     // Read-only view slot (rbuf_views(), rbuf_slot_of): 0 = not made yet, kRbufNone = the buffer has none.
@@ -60,6 +61,7 @@ struct MlrMTLTexture : objc::ObjcObject {
     uint64_t sample_count = 1;
     uint64_t resource_options = 0;
     uint64_t usage = 0;
+    uint32_t swizzle = 0x05040302u;  // MTLTextureSwizzleChannelsMake(Red=2, Green=3, Blue=4, Alpha=5)
     uint64_t gpu_id = 0x10000001ULL;
     bool is_swapchain_image = false;
     // A drawable's offscreen texture while frame generation reads the game's frame (layer_next_drawable), and the

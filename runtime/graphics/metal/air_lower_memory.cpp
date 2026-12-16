@@ -497,10 +497,11 @@ std::pair<uint32_t, uint32_t> AirLowering::first_leaf_ptr(const LocalPtrRef& lp,
     uint32_t ptr = lp.spv_ptr, ty = lp.elem_spv_type, at = lp.elem_air_type;
     for (int depth = 0; depth < 8 && at < mod.types.size(); ++depth) {
         const auto& t = mod.types[at];
+        const bool wg_u32_arr = t.kind == AirType::Array && wg_u32_spv_arr_types.count(ty);
         const bool into_vec = t.kind == AirType::Vector && want_bits != 0 && spv.numeric_type_bits(ty) != want_bits;
         if ((t.kind != AirType::Array && t.kind != AirType::Struct && !into_vec) || t.elems.empty()) break;
         at = t.elems[0];
-        ty = map_type(at);
+        ty = wg_u32_arr ? t_u32 : map_type(at);
         uint32_t ac = spv.alloc_id();
         spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(lp.storage, ty), ac, ptr, spv.const_u32(0)});
         ptr = ac;
@@ -512,11 +513,27 @@ std::pair<uint32_t, uint32_t> AirLowering::first_leaf_ptr(const LocalPtrRef& lp,
 // MultiLocalPtr helpers. Pointee type of the access, one access chain per root (emitted at the use),
 // and "candidate c is selected".
 uint32_t AirLowering::multi_elem(const MultiLocalPtr& m) {
-    return m.idxs.empty() ? m.root_type : m.elem_spv_type;
+    return (m.cands.empty() && m.idxs.empty()) ? m.root_type : m.elem_spv_type;
 }
 
 std::vector<uint32_t> AirLowering::multi_chains(const MultiLocalPtr& m) {
     std::vector<uint32_t> out;
+    if (!m.cands.empty()) {
+        for (const auto& c : m.cands) {
+            const uint32_t cet = c.elem_spv_type ? c.elem_spv_type : multi_elem(m);
+            const uint32_t pt = spv.type_pointer(c.storage, cet);
+            if (c.idxs.empty()) {
+                out.push_back(c.root);
+                continue;
+            }
+            const uint32_t ac = spv.alloc_id();
+            std::vector<uint32_t> ops{pt, ac, c.root};
+            ops.insert(ops.end(), c.idxs.begin(), c.idxs.end());
+            spv.emit_op(65 /* OpAccessChain */, ops);
+            out.push_back(ac);
+        }
+        return out;
+    }
     const uint32_t pt = spv.type_pointer(m.storage, m.elem_spv_type);
     for (uint32_t root : m.roots) {
         if (m.idxs.empty()) {
@@ -539,8 +556,10 @@ uint32_t AirLowering::multi_is(const MultiLocalPtr& m, size_t c) {
 }
 
 // Shape shared by the local pointers `vals` (phi/select operands): same storage, pointee and index
-// types. Fills m (without sel/idxs) and each operand's root index; returns a failure reason or "".
+// types when uniform; falls back to per-candidate paths in m.cands when roots/paths differ in outer type
+// or index depth while pointing at compatible elements.
 std::string AirLowering::multi_shape(const std::vector<uint32_t>& vals, MultiLocalPtr& m, std::vector<uint32_t>& cand_of) {
+    bool uniform = true;
     for (size_t i = 0; i < vals.size(); ++i) {
         auto pit = local_paths.find(vals[i]);
         if (pit == local_paths.end() || !local_ptrs.count(vals[i])) {
@@ -549,6 +568,9 @@ std::string AirLowering::multi_shape(const std::vector<uint32_t>& vals, MultiLoc
         }
         const LocalPtrPath& p = pit->second;
         const LocalPtrRef& lp = local_ptrs[vals[i]];
+        for (uint32_t t : p.idx_types) {
+            if (t == 0) return "index of unknown type";
+        }
         if (i == 0) {
             m.storage = lp.storage;
             m.elem_spv_type = lp.elem_spv_type;
@@ -558,19 +580,46 @@ std::string AirLowering::multi_shape(const std::vector<uint32_t>& vals, MultiLoc
             m.last_count = p.last_count;
         } else if (lp.storage != m.storage || lp.elem_spv_type != m.elem_spv_type ||
                    p.root_type != m.root_type || p.idx_types != m.idx_types) {
-            return "operands point into differently typed locals";
+            const bool both_wg = (lp.storage == kSpvStorageWorkgroup) && (m.storage == kSpvStorageWorkgroup);
+            const bool both_priv = (lp.storage != kSpvStorageWorkgroup) && (m.storage != kSpvStorageWorkgroup);
+            const uint32_t b0 = spv.numeric_type_bits(m.elem_spv_type);
+            const uint32_t bi = spv.numeric_type_bits(lp.elem_spv_type);
+            const bool compat_elem = lp.elem_spv_type == m.elem_spv_type || (b0 != 0 && b0 == bi);
+            if (!((both_wg || both_priv) && compat_elem)) {
+                return "operands point into differently typed locals";
+            }
+            uniform = false;
         } else if (p.last_count != m.last_count) {
             m.last_count = 0;  // no pointer arithmetic on the result (emit_local_gep fails it loudly)
         }
-        auto it = std::find(m.roots.begin(), m.roots.end(), p.root);
-        if (it == m.roots.end()) {
-            m.roots.push_back(p.root);
-            it = m.roots.end() - 1;
-        }
-        cand_of.push_back(static_cast<uint32_t>(it - m.roots.begin()));
     }
-    for (uint32_t t : m.idx_types) {
-        if (t == 0) return "index of unknown type";
+    if (uniform) {
+        for (size_t i = 0; i < vals.size(); ++i) {
+            const uint32_t root = local_paths[vals[i]].root;
+            auto it = std::find(m.roots.begin(), m.roots.end(), root);
+            if (it == m.roots.end()) {
+                m.roots.push_back(root);
+                it = m.roots.end() - 1;
+            }
+            cand_of.push_back(static_cast<uint32_t>(it - m.roots.begin()));
+        }
+        return "";
+    }
+    for (size_t i = 0; i < vals.size(); ++i) {
+        const LocalPtrPath& p = local_paths[vals[i]];
+        const LocalPtrRef& lp = local_ptrs[vals[i]];
+        MultiLocalCand c;
+        c.root = p.root;
+        c.storage = lp.storage;
+        c.idxs = p.idxs;
+        c.idx_types = p.idx_types;
+        c.elem_spv_type = lp.elem_spv_type;
+        c.elem_air_type = lp.elem_air_type;
+        c.last_count = p.last_count;
+        c.last_struct = p.last_struct;
+        c.last_field = p.last_field;
+        m.cands.push_back(std::move(c));
+        cand_of.push_back(static_cast<uint32_t>(i));
     }
     return "";
 }
@@ -770,6 +819,32 @@ uint32_t AirLowering::clamped_index(uint32_t arg_vi, uint32_t cnt) {
     return clamped;
 }
 
+uint32_t AirLowering::scaled_wg_u32_index(uint32_t arg_vi, uint32_t word_cnt) {
+    const auto& idx_av = mod.values[arg_vi];
+    if (idx_av.kind == AirValue::Const && idx_av.ce_rec_code == 0) {
+        return spv.const_u32(static_cast<uint32_t>(std::min<uint64_t>(idx_av.u_val / 4, word_cnt - 1)));
+    }
+    const uint32_t idx_spv_t = idx_av.spv_type ? idx_av.spv_type : map_type(idx_av.type_id);
+    const uint32_t idx_u32 = index_u32(get_val(arg_vi), idx_spv_t);
+    const uint32_t word = spv.alloc_id();
+    spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, word, idx_u32, spv.const_u32(2)});
+    const uint32_t clamped = spv.alloc_id();
+    spv.emit_op(12 /* OpExtInst */, {t_u32, clamped, glsl_ext, 38 /* UMin */, word, spv.const_u32(word_cnt - 1)});
+    return clamped;
+}
+
+uint32_t AirLowering::scaled_wg_u32_fold(uint32_t arg_vi) {
+    const auto& idx_av = mod.values[arg_vi];
+    if (idx_av.kind == AirValue::Const && idx_av.ce_rec_code == 0) {
+        return spv.const_u32(static_cast<uint32_t>(idx_av.u_val / 4));
+    }
+    const uint32_t idx_spv_t = idx_av.spv_type ? idx_av.spv_type : map_type(idx_av.type_id);
+    const uint32_t idx_u32 = index_u32(get_val(arg_vi), idx_spv_t);
+    const uint32_t word = spv.alloc_id();
+    spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, word, idx_u32, spv.const_u32(2)});
+    return word;
+}
+
 void AirLowering::emit_local_gep(const AirInst& gi) {
     uint32_t base_vi = gi.args[0];
     std::vector<uint32_t> idxs;
@@ -779,6 +854,11 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
     auto mit = multi_ptrs.find(base_vi);
     // What the base points at in SPIR-V (a bitcast of a local pointer keeps the chain and its pointee).
     const uint32_t base_air = mit != multi_ptrs.end() ? mit->second.elem_air_type : local_ptrs[base_vi].elem_air_type;
+    const uint32_t base_spv_t = mit != multi_ptrs.end() ? multi_elem(mit->second) : local_ptrs[base_vi].elem_spv_type;
+    const bool base_wg_u32_arr = wg_u32_spv_arr_types.count(base_spv_t) != 0;
+    const bool base_wg_u32_elem = base_spv_t == t_u32 && base_air < mod.types.size() &&
+                                   mod.types[base_air].kind == AirType::Int && mod.types[base_air].bits == 8;
+    bool wg_u32_stepped = false;
     // The first index steps over whole objects of the GEP's source type. The base is either
     //   * an object of that type (same type): index 0 is a no-op; another index is pointer arithmetic, which
     //     a logical pointer can only do inside the array the base is an element of, so it is added to the
@@ -813,9 +893,16 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
             const bool zero = idx_av.kind == AirValue::Const && idx_av.ce_rec_code == 0 && idx_av.u_val == 0;
             if (array_view && (!zero || gi.args.size() > 2)) {
                 const uint32_t cnt = mod.types[base_air].count;
-                idxs.push_back(clamped_index(gi.args[k], cnt));
+                if (base_wg_u32_arr && cnt >= 4 && (cnt % 4) == 0) {
+                    const uint32_t wc = cnt / 4;
+                    idxs.push_back(scaled_wg_u32_index(gi.args[k], wc));
+                    last_count = wc;
+                    wg_u32_stepped = true;
+                } else {
+                    idxs.push_back(clamped_index(gi.args[k], cnt));
+                    last_count = cnt;
+                }
                 idx_types.push_back(t_u32);
-                last_count = cnt;
                 gep_last_struct = UINT32_MAX;
                 continue;
             }
@@ -824,9 +911,15 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
                 fail_reason = "Pointer arithmetic on a local pointer whose pointee type differs from the GEP's";
                 return;
             }
-            fold = index_u32(iv, iv_t);
-            fold_const = idx_av.kind == AirValue::Const && idx_av.ce_rec_code == 0;
-            fold_n = idx_av.u_val;
+            if (base_wg_u32_elem) {
+                fold = scaled_wg_u32_fold(gi.args[k]);
+                fold_const = idx_av.kind == AirValue::Const && idx_av.ce_rec_code == 0;
+                fold_n = idx_av.u_val / 4;
+            } else {
+                fold = index_u32(iv, iv_t);
+                fold_const = idx_av.kind == AirValue::Const && idx_av.ce_rec_code == 0;
+                fold_n = idx_av.u_val;
+            }
             continue;
         }
         if (cur_air_t < mod.types.size()) {
@@ -841,11 +934,19 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
             } else if (mod.types[cur_air_t].kind == AirType::Array ||
                        mod.types[cur_air_t].kind == AirType::Vector) {
                 const uint32_t cnt = mod.types[cur_air_t].count;
-                if (cnt > 0 && gi.args[k] < mod.values.size()) {
+                if (cnt >= 4 && (cnt % 4) == 0 && base_wg_u32_arr && cur_air_t == base_air && idxs.empty()) {
+                    const uint32_t wc = cnt / 4;
                     iv_t = t_u32;
-                    iv = clamped_index(gi.args[k], cnt);
+                    iv = scaled_wg_u32_index(gi.args[k], wc);
+                    last_count = wc;
+                    wg_u32_stepped = true;
+                } else {
+                    if (cnt > 0 && gi.args[k] < mod.values.size()) {
+                        iv_t = t_u32;
+                        iv = clamped_index(gi.args[k], cnt);
+                    }
+                    last_count = cnt;
                 }
-                last_count = cnt;
                 gep_last_struct = UINT32_MAX;
                 cur_air_t = mod.types[cur_air_t].elems.empty() ? 0 : mod.types[cur_air_t].elems[0];
             }
@@ -884,10 +985,45 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
         path.last_field = static_cast<uint32_t>(to);
         return true;
     };
-    uint32_t elem_spv_t = map_type(cur_air_t);
+    uint32_t elem_spv_t = (wg_u32_stepped || base_wg_u32_elem) ? t_u32 : map_type(cur_air_t);
     if (mit != multi_ptrs.end()) {
-        // GEP of a pointer that selects between locals: same selector, longer shared index list.
+        // GEP of a pointer that selects between locals: same selector, longer index list(s).
         MultiLocalPtr m = mit->second;
+        if (!m.cands.empty()) {
+            for (auto& c : m.cands) {
+                if (fold != 0) {
+                    LocalPtrPath tmp{c.root, c.elem_spv_type, c.idxs, c.idx_types, c.last_count, c.last_struct,
+                                     c.last_field};
+                    if (!fold_last(c.idxs, c.idx_types, c.last_count)) {
+                        if (!step_field(tmp)) {
+                            fail_reason = "Pointer arithmetic on a phi/select of local pointers that are not array elements";
+                            return;
+                        }
+                        c.idxs = std::move(tmp.idxs);
+                        c.idx_types = std::move(tmp.idx_types);
+                        c.last_field = tmp.last_field;
+                    }
+                }
+                c.idxs.insert(c.idxs.end(), idxs.begin(), idxs.end());
+                c.idx_types.insert(c.idx_types.end(), idx_types.begin(), idx_types.end());
+                if (!idxs.empty()) {
+                    c.elem_spv_type = elem_spv_t;
+                    c.elem_air_type = cur_air_t;
+                    c.last_count = last_count;
+                    c.last_struct = gep_last_struct;
+                    c.last_field = gep_last_field;
+                }
+            }
+            if (!idxs.empty()) {
+                m.elem_spv_type = elem_spv_t;
+                m.elem_air_type = cur_air_t;
+                m.last_count = last_count;
+            }
+            mod.values[gi.val_idx].spv_id = m.sel ? m.sel : spv.const_u32(0);
+            mod.values[gi.val_idx].spv_type = t_u32;
+            multi_ptrs[gi.val_idx] = std::move(m);
+            return;
+        }
         if (fold != 0 && !fold_last(m.idxs, m.idx_types, m.last_count)) {
             fail_reason = "Pointer arithmetic on a phi/select of local pointers that are not array elements";
             return;
@@ -1496,16 +1632,34 @@ void AirLowering::lower_load(const AirInst& inst) {
         const uint32_t et = multi_elem(m);
         const uint32_t eb = spv.numeric_type_bits(et);
         if ((et != res_t && (eb == 0 || eb != spv.numeric_type_bits(res_t))) ||
-            (m.roots.size() > 1 && eb == 0)) {
+            (m.cand_count() > 1 && eb == 0)) {
             fail_reason = "Load type through a phi/select of local pointers";
             return;
         }
         const std::vector<uint32_t> chains = multi_chains(m);
+        auto cand_elem_t = [&](size_t c) -> uint32_t {
+            if (!m.cands.empty() && m.cands[c].elem_spv_type != 0) return m.cands[c].elem_spv_type;
+            return et;
+        };
         uint32_t v = spv.alloc_id();
-        spv.emit_op(61 /* OpLoad */, {et, v, chains[0]});
+        {
+            const uint32_t c0_et = cand_elem_t(0);
+            spv.emit_op(61 /* OpLoad */, {c0_et, v, chains[0]});
+            if (c0_et != et) {
+                const uint32_t bc = spv.alloc_id();
+                spv.emit_op(124 /* OpBitcast */, {et, bc, v});
+                v = bc;
+            }
+        }
         for (size_t c = 1; c < chains.size(); ++c) {
-            const uint32_t lc = spv.alloc_id();
-            spv.emit_op(61 /* OpLoad */, {et, lc, chains[c]});
+            const uint32_t c_et = cand_elem_t(c);
+            uint32_t lc = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {c_et, lc, chains[c]});
+            if (c_et != et) {
+                const uint32_t bc = spv.alloc_id();
+                spv.emit_op(124 /* OpBitcast */, {et, bc, lc});
+                lc = bc;
+            }
             const uint32_t eq = multi_is(m, c);
             const uint32_t nv = spv.alloc_id();
             spv.emit_op(169 /* OpSelect */, {et, nv, eq, lc, v});
@@ -1522,10 +1676,15 @@ void AirLowering::lower_load(const AirInst& inst) {
     }
     if (local_ptrs.count(pvi)) {
         uint32_t et = local_ptrs[pvi].elem_spv_type;
+        uint32_t leaf_ptr = local_ptrs[pvi].spv_ptr;
+        uint32_t leaf_t = et;
+        uint32_t leaf_depth = 0;
         if (et != 0 && et != res_t && spv.numeric_type_bits(res_t) != 0 &&
             spv.numeric_type_bits(et) != spv.numeric_type_bits(res_t)) {
             // Scalar load from an aggregate / wider-vector base address = its first element.
-            auto [leaf_ptr, leaf_t] = first_leaf_ptr(local_ptrs[pvi], spv.numeric_type_bits(res_t));
+            auto lp_leaf = first_leaf_ptr(local_ptrs[pvi], spv.numeric_type_bits(res_t), &leaf_depth);
+            leaf_ptr = lp_leaf.first;
+            leaf_t = lp_leaf.second;
             if (leaf_t == res_t || spv.numeric_type_bits(leaf_t) == spv.numeric_type_bits(res_t)) {
                 uint32_t raw = spv.alloc_id();
                 spv.emit_op(61 /* OpLoad */, {leaf_t, raw, leaf_ptr});
@@ -1664,6 +1823,95 @@ void AirLowering::lower_load(const AirInst& inst) {
                 mod.values[inst.val_idx].spv_type = res_t;
                 return;
             }
+            auto byte_path_step = [&](LocalPtrPath& bp, uint32_t leaf_depth) {
+                uint32_t cur_air = local_ptrs[pvi].elem_air_type;
+                for (uint32_t d = 0; d < leaf_depth && cur_air < mod.types.size(); ++d) {
+                    const auto& t = mod.types[cur_air];
+                    if (t.elems.empty()) break;
+                    bp.idxs.push_back(spv.const_u32(0));
+                    bp.idx_types.push_back(t_u32);
+                    bp.last_count = (t.kind == AirType::Array || t.kind == AirType::Vector) ? t.count : 0;
+                    bp.last_struct = t.kind == AirType::Struct ? cur_air : UINT32_MAX;
+                    bp.last_field = 0;
+                    cur_air = t.elems[0];
+                }
+            };
+            if (!same_width(et, res_t) && et != 0 && spv.numeric_type_bits(leaf_t) == 8 &&
+                (spv.numeric_type_bits(res_t) == 16 || spv.numeric_type_bits(res_t) == 32 ||
+                 spv.numeric_type_bits(res_t) == 64 || spv.numeric_type_bits(res_t) == 128)) {
+                const uint32_t lb = spv.numeric_type_bits(res_t);
+                const uint32_t byte_cnt = lb / 8;
+                auto load_byte = [&](uint32_t ptr_id) -> uint32_t {
+                    const uint32_t b = spv.alloc_id();
+                    spv.emit_op(61 /* OpLoad */, {leaf_t, b, ptr_id});
+                    const uint32_t b32 = spv.alloc_id();
+                    spv.emit_op(113 /* OpUConvert */, {t_u32, b32, b});
+                    return b32;
+                };
+                std::vector<uint32_t> bytes32(byte_cnt, 0);
+                if (auto pit = local_paths.find(pvi); pit != local_paths.end()) {
+                    LocalPtrPath bp = pit->second;
+                    byte_path_step(bp, leaf_depth);
+                    if (bp.last_count > 1 && !bp.idxs.empty()) {
+                        const uint32_t base_i = index_u32(bp.idxs.back(), bp.idx_types.back());
+                        const uint32_t pt = spv.type_pointer(local_ptrs[pvi].storage, leaf_t);
+                        for (uint32_t k = 0; k < byte_cnt; ++k) {
+                            uint32_t ptr_k = leaf_ptr;
+                            if (k > 0) {
+                                const uint32_t sum = spv.alloc_id();
+                                spv.emit_op(128 /* OpIAdd */, {t_u32, sum, base_i, spv.const_u32(k)});
+                                const uint32_t idx_k = spv.alloc_id();
+                                spv.emit_op(12 /* OpExtInst */,
+                                            {t_u32, idx_k, glsl_ext, 38 /* UMin */, sum,
+                                             spv.const_u32(bp.last_count - 1)});
+                                ptr_k = spv.alloc_id();
+                                std::vector<uint32_t> ops{pt, ptr_k, bp.root};
+                                ops.insert(ops.end(), bp.idxs.begin(), bp.idxs.end());
+                                ops.back() = idx_k;
+                                spv.emit_op(65 /* OpAccessChain */, ops);
+                            }
+                            bytes32[k] = load_byte(ptr_k);
+                        }
+                    } else {
+                        bytes32[0] = load_byte(leaf_ptr);
+                    }
+                } else {
+                    bytes32[0] = load_byte(leaf_ptr);
+                }
+                for (uint32_t k = 1; k < byte_cnt; ++k) {
+                    if (bytes32[k] == 0) bytes32[k] = spv.const_u32(0);
+                }
+                const uint32_t nwords = (byte_cnt + 3) / 4;
+                std::vector<uint32_t> words(nwords, spv.const_u32(0));
+                for (uint32_t k = 0; k < byte_cnt; ++k) {
+                    const uint32_t nw = spv.alloc_id();
+                    spv.emit_op(201 /* OpBitFieldInsert */,
+                                {t_u32, nw, words[k / 4], bytes32[k], spv.const_u32((k % 4) * 8), spv.const_u32(8)});
+                    words[k / 4] = nw;
+                }
+                if (lb == 16) {
+                    const uint32_t i16v = spv.alloc_id();
+                    spv.emit_op(113 /* OpUConvert */, {t_i16, i16v, words[0]});
+                    if (res_t == t_i16) out_id = i16v;
+                    else spv.emit_op(124 /* OpBitcast */, {res_t, out_id, i16v});
+                } else if (lb == 32) {
+                    if (res_t == t_u32) out_id = words[0];
+                    else spv.emit_op(124 /* OpBitcast */, {res_t, out_id, words[0]});
+                } else if (lb == 64) {
+                    const uint32_t v2u = spv.alloc_id();
+                    spv.emit_op(80 /* OpCompositeConstruct */, {t_v2u32, v2u, words[0], words[1]});
+                    spv.emit_op(124 /* OpBitcast */, {res_t, out_id, v2u});
+                } else {
+                    const uint32_t v4u = spv.alloc_id();
+                    spv.emit_op(80 /* OpCompositeConstruct */,
+                                {t_v4u32, v4u, words[0], words[1], words[2], words[3]});
+                    if (res_t == t_v4u32) out_id = v4u;
+                    else spv.emit_op(124 /* OpBitcast */, {res_t, out_id, v4u});
+                }
+                mod.values[inst.val_idx].spv_id = out_id;
+                mod.values[inst.val_idx].spv_type = res_t;
+                return;
+            }
             if (!same_width(et, res_t)) {
                 fail_reason = "Mismatched local load type (local " + std::to_string(spv.numeric_type_bits(et)) +
                               " bits, load " + std::to_string(spv.numeric_type_bits(res_t)) + " bits, local AIR kind " +
@@ -1744,7 +1992,7 @@ void AirLowering::lower_store(const AirInst& inst) {
                                                              : map_type(mod.values[vvi].type_id);
         const uint32_t eb = spv.numeric_type_bits(et);
         if ((et != val_spv_t && (eb == 0 || eb != spv.numeric_type_bits(val_spv_t))) ||
-            (m.roots.size() > 1 && (eb == 0 || m.storage == kSpvStorageWorkgroup))) {
+            (m.cand_count() > 1 && (eb == 0 || m.storage == kSpvStorageWorkgroup))) {
             fail_reason = "Store type/storage through a phi/select of local pointers";
             return;
         }
@@ -1754,16 +2002,28 @@ void AirLowering::lower_store(const AirInst& inst) {
             val_id = bc;
         }
         const std::vector<uint32_t> chains = multi_chains(m);
+        auto cand_elem_t = [&](size_t c) -> uint32_t {
+            if (!m.cands.empty() && m.cands[c].elem_spv_type != 0) return m.cands[c].elem_spv_type;
+            return et;
+        };
+        auto val_for_cand = [&](size_t c) -> uint32_t {
+            const uint32_t c_et = cand_elem_t(c);
+            if (c_et == et) return val_id;
+            const uint32_t bc = spv.alloc_id();
+            spv.emit_op(124 /* OpBitcast */, {c_et, bc, val_id});
+            return bc;
+        };
         if (chains.size() == 1) {
-            spv.emit_op(62 /* OpStore */, {chains[0], val_id});
+            spv.emit_op(62 /* OpStore */, {chains[0], val_for_cand(0)});
             return;
         }
         for (size_t c = 0; c < chains.size(); ++c) {
+            const uint32_t c_et = cand_elem_t(c);
             const uint32_t old = spv.alloc_id();
-            spv.emit_op(61 /* OpLoad */, {et, old, chains[c]});
+            spv.emit_op(61 /* OpLoad */, {c_et, old, chains[c]});
             const uint32_t eq = multi_is(m, c);
             const uint32_t nv = spv.alloc_id();
-            spv.emit_op(169 /* OpSelect */, {et, nv, eq, val_id, old});
+            spv.emit_op(169 /* OpSelect */, {c_et, nv, eq, val_for_cand(c), old});
             spv.emit_op(62 /* OpStore */, {chains[c], nv});
         }
         return;
@@ -1879,6 +2139,101 @@ void AirLowering::lower_store(const AirInst& inst) {
                     }
                     spv.emit_op(62 /* OpStore */, {sp, lane});
                 }
+            } else if (db == 8 && (vb == 16 || vb == 32 || vb == 64 || vb == 128)) {
+                const uint32_t byte_cnt = vb / 8;
+                std::vector<uint32_t> words32;
+                if (vb == 16) {
+                    uint32_t i16v = val_id;
+                    if (val_spv_t != t_i16) {
+                        i16v = spv.alloc_id();
+                        spv.emit_op(124 /* OpBitcast */, {t_i16, i16v, val_id});
+                    }
+                    const uint32_t u32v = spv.alloc_id();
+                    spv.emit_op(113 /* OpUConvert */, {t_u32, u32v, i16v});
+                    words32.push_back(u32v);
+                } else if (vb == 32) {
+                    uint32_t u32v = val_id;
+                    if (val_spv_t != t_u32) {
+                        u32v = spv.alloc_id();
+                        spv.emit_op(124 /* OpBitcast */, {t_u32, u32v, val_id});
+                    }
+                    words32.push_back(u32v);
+                } else if (vb == 64) {
+                    uint32_t u64v = val_id;
+                    if (val_spv_t != t_u64) {
+                        u64v = spv.alloc_id();
+                        spv.emit_op(124 /* OpBitcast */, {t_u64, u64v, val_id});
+                    }
+                    uint32_t lo = 0, hi = 0;
+                    split_u64(u64v, lo, hi);
+                    words32.push_back(lo);
+                    words32.push_back(hi);
+                } else {
+                    uint32_t v4u = val_id;
+                    if (val_spv_t != t_v4u32) {
+                        v4u = spv.alloc_id();
+                        spv.emit_op(124 /* OpBitcast */, {t_v4u32, v4u, val_id});
+                    }
+                    for (uint32_t wi = 0; wi < 4; ++wi) {
+                        const uint32_t w = spv.alloc_id();
+                        spv.emit_op(81 /* OpCompositeExtract */, {t_u32, w, v4u, wi});
+                        words32.push_back(w);
+                    }
+                }
+                std::vector<uint32_t> bytes(byte_cnt);
+                for (uint32_t k = 0; k < byte_cnt; ++k) {
+                    const uint32_t ex = spv.alloc_id();
+                    spv.emit_op(203 /* OpBitFieldUExtract */,
+                                {t_u32, ex, words32[k / 4], spv.const_u32((k % 4) * 8), spv.const_u32(8)});
+                    const uint32_t b8 = spv.alloc_id();
+                    spv.emit_op(113 /* OpUConvert */, {dst_et, b8, ex});
+                    bytes[k] = b8;
+                }
+                bool wrote_multi = false;
+                if (auto pit = local_paths.find(pvi); pit != local_paths.end()) {
+                    LocalPtrPath bp = pit->second;
+                    uint32_t cur_air = local_ptrs[pvi].elem_air_type;
+                    for (uint32_t d = 0; d < leaf_depth && cur_air < mod.types.size(); ++d) {
+                        const auto& t = mod.types[cur_air];
+                        if (t.elems.empty()) break;
+                        bp.idxs.push_back(spv.const_u32(0));
+                        bp.idx_types.push_back(t_u32);
+                        bp.last_count = (t.kind == AirType::Array || t.kind == AirType::Vector) ? t.count : 0;
+                        bp.last_struct = t.kind == AirType::Struct ? cur_air : UINT32_MAX;
+                        bp.last_field = 0;
+                        cur_air = t.elems[0];
+                    }
+                    if (bp.last_count > 1 && !bp.idxs.empty()) {
+                        wrote_multi = true;
+                        const uint32_t base_i = index_u32(bp.idxs.back(), bp.idx_types.back());
+                        const uint32_t pt = spv.type_pointer(local_ptrs[pvi].storage, dst_et);
+                        for (uint32_t k = 0; k < byte_cnt; ++k) {
+                            if (k == 0) {
+                                if (!guarded_wg_store(pvi, std::vector<uint32_t>(leaf_depth, 0u), dst_et, bytes[0])) {
+                                    spv.emit_op(62 /* OpStore */, {dst_ptr, bytes[0]});
+                                }
+                                continue;
+                            }
+                            const uint32_t sum = spv.alloc_id();
+                            spv.emit_op(128 /* OpIAdd */, {t_u32, sum, base_i, spv.const_u32(k)});
+                            const uint32_t idx_k = spv.alloc_id();
+                            spv.emit_op(12 /* OpExtInst */,
+                                        {t_u32, idx_k, glsl_ext, 38 /* UMin */, sum,
+                                         spv.const_u32(bp.last_count - 1)});
+                            std::vector<uint32_t> path_k = bp.idxs;
+                            path_k.back() = idx_k;
+                            const uint32_t sp_k = spv.alloc_id();
+                            std::vector<uint32_t> ops{pt, sp_k, bp.root};
+                            ops.insert(ops.end(), path_k.begin(), path_k.end());
+                            spv.emit_op(65 /* OpAccessChain */, ops);
+                            spv.emit_op(62 /* OpStore */, {sp_k, bytes[k]});
+                        }
+                    }
+                }
+                if (!wrote_multi &&
+                    !guarded_wg_store(pvi, std::vector<uint32_t>(leaf_depth, 0u), dst_et, bytes[0])) {
+                    spv.emit_op(62 /* OpStore */, {dst_ptr, bytes[0]});
+                }
             } else {
                 fail_reason = "Mismatched local alloca OpStore type (dst " + std::to_string(db) + " bits, value " +
                               std::to_string(vb) + " bits)";
@@ -1965,7 +2320,16 @@ void AirLowering::lower_atomicrmw(const AirInst& inst) {
             return;
         }
         if (wg_ptr) {
-            spv.emit_op(op, {rt, res, local_ptrs[pvi].spv_ptr, spv.const_u32(2 /* Workgroup */),
+            uint32_t ptr = local_ptrs[pvi].spv_ptr;
+            if (local_ptrs[pvi].elem_spv_type != rt) {
+                auto [lp_ptr, lp_ty] = first_leaf_ptr(local_ptrs[pvi], spv.numeric_type_bits(rt));
+                if (lp_ty != rt) {
+                    fail_reason = "Mismatched workgroup atomic pointer element type";
+                    return;
+                }
+                ptr = lp_ptr;
+            }
+            spv.emit_op(op, {rt, res, ptr, spv.const_u32(2 /* Workgroup */),
                              spv.const_u32(0 /* Relaxed */), wg_atomic_operand(op, rt, val)});
         } else {
             uint32_t ptr_ty = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, rt);
@@ -2014,6 +2378,9 @@ void AirLowering::setup_memory_guard() {
 void AirLowering::setup_local_pointers() {
     for (auto [gidx, pvar] : global_priv_vars) {
         uint32_t et = map_type(mod.values[gidx].type_id);
+        if (auto it = wg_u32_words.find(gidx); it != wg_u32_words.end()) {
+            et = spv.type_array(t_u32, spv.const_u32(it->second));
+        }
         local_ptrs[gidx] = {pvar, et, global_wg_vars.count(gidx) ? kSpvStorageWorkgroup : kSpvStoragePrivate,
                             mod.values[gidx].type_id};
         local_paths[gidx] = {pvar, et, {}, {}, 0};

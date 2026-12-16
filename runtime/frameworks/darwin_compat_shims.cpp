@@ -3974,6 +3974,48 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         UE4_ONCE("CGImageCreate", "images cannot be made from bytes here: NULL");
         return nullptr;
     });
+    reg("CoreGraphics", "_CGImageCreateWithImageInRect", +[](void*, double, double, double, double) -> void* {
+        UE4_ONCE("CGImageCreateWithImageInRect", "sub-images are not available here: NULL");
+        return nullptr;
+    });
+    reg("CoreGraphics", "_CGPathApply", +[](void* path, void*, void (*)(void*, const void*)) {
+        if (path) UE4_ONCE("CGPathApply", "paths are not available here: nothing applied");
+    });
+    reg("ImageIO", "_CGImageSourceCreateWithData", +[](void*, void*) -> void* {
+        UE4_ONCE("CGImageSourceCreateWithData", "ImageIO decoding is not available here: NULL");
+        return nullptr;
+    });
+    reg("ImageIO", "_CGImageSourceCreateImageAtIndex", +[](void*, size_t, void*) -> void* {
+        UE4_ONCE("CGImageSourceCreateImageAtIndex", "ImageIO decoding is not available here: NULL");
+        return nullptr;
+    });
+    reg("CoreText", "_CTFontCreateWithName", +[](void*, double, const void*) -> void* {
+        UE4_ONCE("CTFontCreateWithName", "CoreText fonts are not available here: NULL");
+        return nullptr;
+    });
+    reg("CoreText", "_CTFontGetGlyphsForCharacters", +[](void*, const uint16_t*, uint16_t* glyphs, long count) -> uint8_t {
+        UE4_ONCE("CTFontGetGlyphsForCharacters", "CoreText glyphs are not available here: false");
+        if (glyphs && count > 0) std::memset(glyphs, 0, static_cast<size_t>(count) * sizeof(uint16_t));
+        return 0;
+    });
+    reg("CoreText", "_CTFontGetAdvancesForGlyphs", +[](void*, uint32_t, const uint16_t*, void* advances, long count) -> double {
+        UE4_ONCE("CTFontGetAdvancesForGlyphs", "CoreText glyph advances are not available here: 0");
+        if (advances && count > 0) std::memset(advances, 0, static_cast<size_t>(count) * 16);
+        return 0.0;
+    });
+    {
+        struct CGRectD { double x, y, w, h; };
+        reg("CoreText", "_CTFontGetBoundingRectsForGlyphs",
+            +[](void*, uint32_t, const uint16_t*, void* rects, long count) -> CGRectD {
+                UE4_ONCE("CTFontGetBoundingRectsForGlyphs", "CoreText glyph bounds are not available here: CGRectZero");
+                if (rects && count > 0) std::memset(rects, 0, static_cast<size_t>(count) * sizeof(CGRectD));
+                return CGRectD{0.0, 0.0, 0.0, 0.0};
+            });
+    }
+    reg("CoreText", "_CTFontCreatePathForGlyph", +[](void*, uint16_t, const void*) -> void* {
+        UE4_ONCE("CTFontCreatePathForGlyph", "CoreText glyph paths are not available here: NULL");
+        return nullptr;
+    });
     for (const char* s : {"_kCIContextUseSoftwareRenderer", "_kCIInputAspectRatioKey", "_kCIInputImageKey", "_kCIInputScaleKey"}) {
         reg_str_named("CoreImage", s);
     }
@@ -4139,7 +4181,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
                           "_NSUbiquitousKeyValueStoreChangedKeysKey", "_NSUbiquitousKeyValueStoreChangeReasonKey",
                           "_NSURLAuthenticationMethodClientCertificate",
                           "_NSMetadataQueryDidUpdateNotification", "_NSMetadataQueryDidFinishGatheringNotification",
-                          "_NSMetadataQueryUbiquitousDocumentsScope", "_NSMetadataItemPathKey", "_NSMetadataItemURLKey",
+                          "_NSMetadataQueryUbiquitousDataScope", "_NSMetadataQueryUbiquitousDocumentsScope",
+                          "_NSMetadataItemFSNameKey", "_NSMetadataItemPathKey", "_NSMetadataItemURLKey",
                           "_NSMetadataUbiquitousItemDownloadingErrorKey", "_NSMetadataUbiquitousItemDownloadingStatusDownloaded",
                           "_NSMetadataUbiquitousItemDownloadingStatusCurrent", "_NSMetadataUbiquitousItemDownloadingStatusKey",
                           "_NSMetadataUbiquitousItemIsDownloadingKey", "_NSMetadataUbiquitousItemPercentDownloadedKey",
@@ -4150,6 +4193,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     for (const char* s : {"_CHHapticDynamicParameterIDHapticIntensityControl", "_CHHapticEventParameterIDHapticIntensity",
                           "_CHHapticEventTypeHapticContinuous"}) {
         reg_str_named("CoreHaptics", s);
+    }
+    for (const char* s : {"_GKPlayerAuthenticationDidChangeNotificationName", "_GKPlayerDidChangeNotificationName"}) {
+        reg_str_named("GameKit", s);
     }
     // CoreAudio's clock is the host clock, in nanoseconds here (mach_absolute_time with a 1/1 timebase).
     reg("CoreAudio", "_AudioGetCurrentHostTime", +[]() -> uint64_t { return darwin_mach_absolute_time(); });

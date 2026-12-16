@@ -359,9 +359,61 @@ void AirLowering::declare_types() {
 
 // Module-level variables: Private globals and threadgroup (Workgroup) memory.
 void AirLowering::declare_globals() {
+    if (fn.stage == ShaderStage::Compute) {
+        std::vector<int32_t> def(mod.values.size(), -1);
+        std::vector<uint32_t> atomic_ptrs;
+        for (size_t ii = 0; ii < mod.insts.size(); ++ii) {
+            const AirInst& ins = mod.insts[ii];
+            if (ins.val_idx != ~0u && ins.val_idx < def.size()) def[ins.val_idx] = static_cast<int32_t>(ii);
+            if ((ins.rec_code == 38 /* ATOMICRMW_OLD */ || ins.rec_code == 59 /* ATOMICRMW */) && !ins.args.empty()) {
+                atomic_ptrs.push_back(ins.args[0]);
+            }
+        }
+        if (!atomic_ptrs.empty()) {
+            std::vector<uint8_t> seen(mod.values.size(), 0);
+            std::vector<uint32_t> q = std::move(atomic_ptrs);
+            for (size_t qi = 0; qi < q.size(); ++qi) {
+                const uint32_t vid = q[qi];
+                if (vid >= mod.values.size() || seen[vid]) continue;
+                seen[vid] = 1;
+                const AirValue& av = mod.values[vid];
+                if (av.kind == AirValue::Global) {
+                    if (av.addrspace == 3 && av.type_id < mod.types.size()) {
+                        const AirType& gt = mod.types[av.type_id];
+                        if (gt.kind == AirType::Array && gt.count >= 4 && (gt.count % 4) == 0 && !gt.elems.empty()) {
+                            const uint32_t et = gt.elems[0];
+                            if (et < mod.types.size() && mod.types[et].kind == AirType::Int && mod.types[et].bits == 8) {
+                                wg_u32_words[vid] = gt.count / 4;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if ((av.ce_rec_code == 12 || av.ce_rec_code == 20 || (av.ce_rec_code == 11 && av.ce_opcode == 11)) &&
+                    !av.elems.empty()) {
+                    q.push_back(av.elems[0]);
+                }
+                if (def[vid] >= 0) {
+                    const AirInst& di = mod.insts[static_cast<size_t>(def[vid])];
+                    if ((di.rec_code == 43 /* GEP */ || (di.rec_code == 3 /* CAST */ && di.op_kind == 11)) &&
+                        !di.args.empty()) {
+                        q.push_back(di.args[0]);
+                    } else if (di.rec_code == 16 /* PHI */) {
+                        for (const auto& inc : di.phi_incoming) {
+                            if (inc.first >= 0) q.push_back(static_cast<uint32_t>(inc.first));
+                        }
+                    } else if ((di.rec_code == 29 || di.rec_code == 5 /* SELECT */) && di.args.size() >= 3) {
+                        q.push_back(di.args[1]);
+                        q.push_back(di.args[2]);
+                    }
+                }
+            }
+        }
+    }
     for (uint32_t gidx = 0; gidx < mod.values.size(); ++gidx) {
         const auto& gv = mod.values[gidx];
         if (gv.kind != AirValue::Global) continue;
+        if (gv.name == "llvm.used" || gv.name == "llvm.compiler.used") continue;
         if (gv.type_id >= mod.types.size() || mod.types[gv.type_id].kind == AirType::Function) continue;
         if (gv.init_id == 0 || gv.init_id - 1 >= mod.values.size()) continue;
         if (gv.addrspace == 2 && gv.name.rfind("__air_sampler_state", 0) == 0) {
@@ -429,6 +481,10 @@ void AirLowering::declare_globals() {
             }
         }
         if (gv.addrspace == 3 /* threadgroup */ && fn.stage == ShaderStage::Compute) {
+            if (auto it = wg_u32_words.find(gidx); it != wg_u32_words.end()) {
+                spv_elem_ty = spv.type_array(t_u32, spv.const_u32(it->second));
+                wg_u32_spv_arr_types.insert(spv_elem_ty);
+            }
             // Threadgroup memory is shared by the workgroup: Workgroup storage, no initializer.
             uint32_t wvar = spv.add_variable(spv.type_pointer(kSpvStorageWorkgroup, spv_elem_ty), kSpvStorageWorkgroup);
             global_priv_vars[gidx] = wvar;
@@ -619,6 +675,7 @@ void AirLowering::emit_instructions() {
                 lower_freeze(inst);
                 break;
 
+            case 38: /* ATOMICRMW_OLD */
             case 59: /* ATOMICRMW */
                 lower_atomicrmw(inst);
                 break;

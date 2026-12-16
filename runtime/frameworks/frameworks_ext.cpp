@@ -790,6 +790,8 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         reg_fd(s, new void*(make_cf_const(s + 1)));
     }
     reg_fd("_NSZeroRect", g_ns_rect_zero);
+    reg_fd("_NSZeroSize", g_ns_rect_zero);
+    reg_fd("_NSZeroPoint", g_ns_rect_zero);
     reg_fd("_NSEqualSizes", +[](double w1, double h1, double w2, double h2) -> bool { return w1 == w2 && h1 == h2; });
     reg_fd("_NSIsEmptyRect", +[](double, double, double w, double h) -> bool { return w <= 0 || h <= 0; });
     reg_fd("_NSPointInRect", +[](double px, double py, double rx, double ry, double rw, double rh) -> bool {
@@ -815,7 +817,8 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
              "_NSWindowDidResizeNotification", "_NSWindowWillCloseNotification", "_NSWindowWillExitFullScreenNotification",
              // Until 0.1.65 these were registered by the UE4 module as new strings unrelated to the notifications the
              // runtime posts: UE5 never saw its window enter fullscreen or resize (Palworld rendered its scene 8x8).
-             "_NSApplicationDidBecomeActiveNotification", "_NSApplicationWillResignActiveNotification",
+             "_NSApplicationDidBecomeActiveNotification", "_NSApplicationWillBecomeActiveNotification",
+             "_NSApplicationWillResignActiveNotification",
              "_NSViewBoundsDidChangeNotification", "_NSViewFrameDidChangeNotification",
              "_NSWindowDidEndLiveResizeNotification", "_NSWindowDidEnterFullScreenNotification",
              "_NSWindowDidExitFullScreenNotification", "_NSWindowDidMoveNotification", "_NSWindowWillMoveNotification",

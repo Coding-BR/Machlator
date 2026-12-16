@@ -753,7 +753,8 @@ extern "C" void mlr_objc_log_unimplemented(void* self, SEL op, void* caller) {
     static std::unordered_set<std::pair<const void*, const void*>, PairHash> s_warned;
     const bool valid = is_valid_heap_objc_ptr(self);
     const ObjcObject* obj = static_cast<const ObjcObject*>(self);
-    const ObjcClass* cls = (valid && obj->isa) ? normalize_class(obj->isa) : nullptr;
+    const ObjcClass* cls = (valid && is_valid_heap_objc_ptr(obj->isa)) ? normalize_class(obj->isa) : nullptr;
+    if (!is_valid_heap_objc_ptr(cls)) cls = nullptr;
     // Invalid receivers share one key per selector (their "class" would be whatever the pointer points at).
     const void* key_cls = valid ? static_cast<const void*>(cls) : reinterpret_cast<const void*>(1);
     // The pairs this thread already took to the table below: a game may send an unimplemented selector on a hot path
@@ -1669,13 +1670,23 @@ extern "C" IMP mlr_objc_lookup_imp(ObjcObject* self, SEL op) {
     }
     // The cache is keyed by the receiver's isa, so a result is cacheable only when it follows from the isa alone. A
     // raw guest class receiver qualifies when its raw metaclass maps to the same host metaclass.
-    const ObjcClass* isa_cls = self->isa ? normalize_class(self->isa) : nullptr;
-    const bool cacheable = self->isa != nullptr && (!cls || cls == isa_cls);
+    const ObjcClass* isa_cls = is_valid_heap_objc_ptr(self->isa) ? normalize_class(self->isa) : nullptr;
+    if (!is_valid_heap_objc_ptr(isa_cls)) isa_cls = nullptr;
+    bool cacheable = isa_cls != nullptr && (!cls || cls == isa_cls);
     if (!cls) cls = const_cast<ObjcClass*>(isa_cls);
+    if (!is_valid_heap_objc_ptr(cls)) {
+        static std::atomic<uint32_t> s_bad_cls{0};
+        if (s_bad_cls.fetch_add(1, std::memory_order_relaxed) < 16) {
+            MLR_LOGW(kTag, "ObjC lookup: invalid class %p (self=%p, isa=%p) for selector '%s'",
+                     static_cast<const void*>(cls), static_cast<const void*>(self), self->isa, op);
+        }
+        return unimplemented_imp();
+    }
     if (g_any_initialize.load(std::memory_order_acquire)) {
-        if (cls && cls->is_metaclass) {  // a class method: the class is the receiver itself
-            run_initialize(normalize_class(self));
-        } else if (cls) {
+        if (cls->is_metaclass) {  // a class method: the class is the receiver itself
+            ObjcClass* raw_self_cls = normalize_class(self);
+            if (is_valid_heap_objc_ptr(raw_self_cls)) run_initialize(raw_self_cls);
+        } else {
             run_initialize(cls);
         }
     }
@@ -1683,11 +1694,22 @@ extern "C" IMP mlr_objc_lookup_imp(ObjcObject* self, SEL op) {
     {
         std::lock_guard lock(g_objc_mtx);
         int depth = 0;
-        for (ObjcClass* cur = cls; cur != nullptr && depth < 64; cur = normalize_class(cur->superclass), ++depth) {
+        for (ObjcClass* cur = cls; cur != nullptr && depth < 64; ++depth) {
+            if (!is_valid_heap_objc_ptr(cur)) {
+                static std::atomic<uint32_t> s_bad_super{0};
+                if (s_bad_super.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    MLR_LOGW(kTag, "ObjC lookup: invalid superclass %p at depth %d (self=%p, isa=%p, cls=%p) for '%s'",
+                             static_cast<const void*>(cur), depth, static_cast<const void*>(self), self->isa,
+                             static_cast<const void*>(cls), op);
+                }
+                cacheable = false;
+                break;
+            }
             if (auto it = cur->methods.find(std::string_view(op)); it != cur->methods.end()) {
                 found = it->second;
                 break;
             }
+            cur = normalize_class(cur->superclass);
         }
     }
     if (cacheable) {

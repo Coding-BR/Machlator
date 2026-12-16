@@ -46,6 +46,8 @@ static_assert(sizeof(pthread_cond_t*) <= sizeof(DarwinPthreadCond::opaque),
               "Pointer must fit in DarwinPthreadCond::opaque");
 static_assert(sizeof(pthread_rwlock_t) <= sizeof(DarwinPthreadRwlock::opaque),
               "Bionic pthread_rwlock_t must fit inside DarwinPthreadRwlock::opaque");
+static_assert(sizeof(pthread_rwlockattr_t) <= sizeof(DarwinPthreadRwlockAttr::opaque),
+              "Bionic pthread_rwlockattr_t must fit inside DarwinPthreadRwlockAttr::opaque");
 #ifdef __ANDROID__
 static_assert(sizeof(pthread_attr_t) <= sizeof(DarwinPthreadAttr::opaque),
               "Bionic pthread_attr_t must fit inside DarwinPthreadAttr::opaque");
@@ -329,9 +331,37 @@ extern "C" int darwin_pthread_cond_broadcast(DarwinPthreadCond* c) {
 }
 
 // --- pthread rwlock ---
-extern "C" int darwin_pthread_rwlock_init(DarwinPthreadRwlock* rw, const void* /*attr*/) {
+extern "C" int darwin_pthread_rwlockattr_init(DarwinPthreadRwlockAttr* attr) {
+    if (!attr) return kDarwinEINVAL;
+    std::memset(attr, 0, sizeof(*attr));
+    int r = pthread_rwlockattr_init(reinterpret_cast<pthread_rwlockattr_t*>(attr->opaque));
+    if (r == 0) attr->sig = kReadySig;
+    return linux_errno_to_darwin(r);
+}
+
+extern "C" int darwin_pthread_rwlockattr_destroy(DarwinPthreadRwlockAttr* attr) {
+    if (!attr || attr->sig != kReadySig) return kDarwinEINVAL;
+    int r = pthread_rwlockattr_destroy(reinterpret_cast<pthread_rwlockattr_t*>(attr->opaque));
+    attr->sig = 0;
+    return linux_errno_to_darwin(r);
+}
+
+extern "C" int darwin_pthread_rwlockattr_setpshared(DarwinPthreadRwlockAttr* attr, int dpshared) {
+    if (!attr || attr->sig != kReadySig) return kDarwinEINVAL;
+    // Darwin <pthread/pthread_impl.h>: PTHREAD_PROCESS_SHARED = 1, PTHREAD_PROCESS_PRIVATE = 2.
+    int lpshared;
+    if (dpshared == 1) lpshared = PTHREAD_PROCESS_SHARED;
+    else if (dpshared == 2) lpshared = PTHREAD_PROCESS_PRIVATE;
+    else return kDarwinEINVAL;
+    return linux_errno_to_darwin(
+        pthread_rwlockattr_setpshared(reinterpret_cast<pthread_rwlockattr_t*>(attr->opaque), lpshared));
+}
+
+extern "C" int darwin_pthread_rwlock_init(DarwinPthreadRwlock* rw, const DarwinPthreadRwlockAttr* attr) {
     std::memset(rw, 0, sizeof(*rw));
-    int r = pthread_rwlock_init(reinterpret_cast<pthread_rwlock_t*>(rw->opaque), nullptr);
+    const pthread_rwlockattr_t* nattr =
+        (attr && attr->sig == kReadySig) ? reinterpret_cast<const pthread_rwlockattr_t*>(attr->opaque) : nullptr;
+    int r = pthread_rwlock_init(reinterpret_cast<pthread_rwlock_t*>(rw->opaque), nattr);
     if (r == 0) rw->sig = kReadySig;
     return linux_errno_to_darwin(r);
 }

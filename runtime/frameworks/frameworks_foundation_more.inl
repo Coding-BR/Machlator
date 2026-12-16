@@ -600,6 +600,7 @@ struct UrlSessionObj : objc::ObjcObject {
 struct UrlTaskObj : objc::ObjcObject {
     void* session = nullptr;   // retained
     void* request = nullptr;   // retained
+    void* delegate = nullptr;  // retained (NSURLSessionTask.delegate, macOS 12+)
     void* handler = nullptr;   // a copy
     void* response = nullptr;  // retained, once there
     void* error = nullptr;     // retained, once there
@@ -608,7 +609,7 @@ struct UrlTaskObj : objc::ObjcObject {
     std::atomic<int64_t> received{0}, expected{-1};
     uint64_t id = 0;
     ~UrlTaskObj() {
-        for (void* o : {session, request, response, error}) release_any(o);
+        for (void* o : {session, request, delegate, response, error}) release_any(o);
         if (handler) darwin_Block_release(handler);
     }
 };
@@ -633,7 +634,7 @@ void run_url_task(UrlTaskObj* t) {
     t->received.store(static_cast<int64_t>(resp.body.size()));
     t->expected.store(static_cast<int64_t>(resp.body.size()));
     auto* session = static_cast<UrlSessionObj*>(t->session);
-    void* delegate = session ? session->delegate : nullptr;
+    void* delegate = t->delegate ? t->delegate : (session ? session->delegate : nullptr);
     if (t->handler) {
         objc::AutoreleasePoolScope pool;
         if (t->download) {
@@ -653,7 +654,58 @@ void run_url_task(UrlTaskObj* t) {
         }
     } else if (delegate) {
         objc::AutoreleasePoolScope pool;
-        if (!error && fw_responds(delegate, "URLSession:dataTask:didReceiveData:") && !resp.body.empty()) {
+        bool allowed = true;
+        if (!error && !t->download && fw_responds(delegate, "URLSession:dataTask:didReceiveResponse:completionHandler:")) {
+            struct RespState {
+                std::mutex m;
+                std::condition_variable cv;
+                bool done = false;
+                int64_t disposition = 1;  // NSURLSessionResponseAllow
+            };
+            struct RespBlock {
+                void* isa;
+                int32_t flags;
+                int32_t reserved;
+                void (*invoke)(RespBlock*, int64_t);
+                void* descriptor;
+                std::shared_ptr<RespState> state;
+                std::atomic<int> refs{2};
+            };
+            struct RespDesc {
+                unsigned long reserved;
+                unsigned long size;
+            };
+            static RespDesc s_desc{0, sizeof(RespBlock)};
+            auto st = std::make_shared<RespState>();
+            auto* rb = new RespBlock{
+                objc::lookup_class("__NSGlobalBlock__"),
+                1 << 28,  // BLOCK_IS_GLOBAL: Block_copy returns self
+                0,
+                +[](RespBlock* b, int64_t disp) {
+                    if (!b) return;
+                    if (auto state = b->state) {
+                        std::lock_guard lk(state->m);
+                        if (!state->done) {
+                            state->disposition = disp;
+                            state->done = true;
+                            state->cv.notify_all();
+                        }
+                    }
+                    if (b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete b;
+                },
+                &s_desc,
+                st,
+            };
+            fw_msg<void>(delegate, "URLSession:dataTask:didReceiveResponse:completionHandler:", session,
+                         static_cast<void*>(t), response, static_cast<void*>(rb));
+            {
+                std::unique_lock lk(st->m);
+                st->cv.wait_for(lk, std::chrono::seconds(10), [&] { return st->done; });
+                allowed = (st->disposition != 0);
+            }
+            if (rb->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete rb;
+        }
+        if (allowed && !error && fw_responds(delegate, "URLSession:dataTask:didReceiveData:") && !resp.body.empty()) {
             fw_msg<void>(delegate, "URLSession:dataTask:didReceiveData:", session, static_cast<void*>(t),
                          objc::autorelease_object(new_data(resp.body.data(), resp.body.size())));
         }
@@ -2357,8 +2409,14 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         for (const char* sel : {"originalRequest", "currentRequest"}) {
             M(task, sel, +[](UrlTaskObj* t, SEL) -> void* { return t ? t->request : nullptr; });
         }
-        M(task, "response", +[](UrlTaskObj* t, SEL) -> void* { return t && t->state.load() == 3 ? t->response : nullptr; });
-        M(task, "error", +[](UrlTaskObj* t, SEL) -> void* { return t && t->state.load() == 3 ? t->error : nullptr; });
+        M(task, "response", +[](UrlTaskObj* t, SEL) -> void* { return t ? t->response : nullptr; });
+        M(task, "error", +[](UrlTaskObj* t, SEL) -> void* { return t ? t->error : nullptr; });
+        M(task, "delegate", +[](UrlTaskObj* t, SEL) -> void* { return t ? t->delegate : nullptr; });
+        M(task, "setDelegate:", +[](UrlTaskObj* t, SEL, void* d) {
+            if (!t || t->delegate == d) return;
+            release_any(t->delegate);
+            t->delegate = retain_any(d);
+        });
         M(task, "taskIdentifier", +[](UrlTaskObj* t, SEL) -> uint64_t { return t ? t->id : 0; });
         M(task, "countOfBytesReceived", +[](UrlTaskObj* t, SEL) -> int64_t { return t ? t->received.load() : 0; });
         M(task, "countOfBytesExpectedToReceive", +[](UrlTaskObj* t, SEL) -> int64_t { return t ? t->expected.load() : -1; });

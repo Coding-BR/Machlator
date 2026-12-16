@@ -3151,6 +3151,37 @@ void register_virtual_game_controller() {
         MLR_LOGI(kTag, "GameController: virtual keyboard %p (keyboardInput %p) registered", kb, in);
     }
 
+    // GCColor (light color on controllers; properties red/green/blue)
+    struct GCColorObj : objc::ObjcObject {
+        float red;
+        float green;
+        float blue;
+    };
+    if (objc::ObjcClass* cls_color = objc::register_class("GCColor", nsobj, sizeof(GCColorObj))) {
+        objc::register_method(cls_color, "initWithRed:green:blue:", reinterpret_cast<IMP>(
+            +[](GCColorObj* self, objc::SEL, float r, float g, float b) -> void* {
+                if (self) {
+                    self->red = r;
+                    self->green = g;
+                    self->blue = b;
+                }
+                return self;
+            }));
+        objc::register_method(cls_color, "red", reinterpret_cast<IMP>(+[](GCColorObj* self, objc::SEL) -> float { return self ? self->red : 0.0f; }));
+        objc::register_method(cls_color, "green", reinterpret_cast<IMP>(+[](GCColorObj* self, objc::SEL) -> float { return self ? self->green : 0.0f; }));
+        objc::register_method(cls_color, "blue", reinterpret_cast<IMP>(+[](GCColorObj* self, objc::SEL) -> float { return self ? self->blue : 0.0f; }));
+        objc::register_method(cls_color, "copyWithZone:", reinterpret_cast<IMP>(+[](GCColorObj* self, objc::SEL, void*) -> void* {
+            if (!self) return nullptr;
+            auto* copy = static_cast<GCColorObj*>(objc::alloc_object(self->isa, sizeof(GCColorObj)));
+            if (copy) {
+                copy->red = self->red;
+                copy->green = self->green;
+                copy->blue = self->blue;
+            }
+            return copy;
+        }));
+    }
+
     // GCController
     objc::register_class_method(cls_ctrl, "controllers", reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* {
         // The one pad, in one array for good: a game may ask several times a frame, and each answer used to stay (Control,
@@ -4169,6 +4200,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsscreen, "minimumRefreshInterval",
         reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.0 / g_display.refresh_hz; }));
     objc::register_method(g_cls_nsscreen, "maximumRefreshInterval",
+        reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.0 / g_display.refresh_hz; }));
+    objc::register_method(g_cls_nsscreen, "displayUpdateGranularity",
         reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.0 / g_display.refresh_hz; }));
     objc::register_method(g_cls_nsscreen, "deviceDescription",
         reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
@@ -6370,6 +6403,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }
     if (auto* cls_img = objc::lookup_class("NSImage")) {
         objc::register_method(cls_img, "initWithSize:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, NSPoint) -> void* { return self; }));
+        objc::register_method(cls_img, "initWithCGImage:size:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void*, NSPoint) -> void* { return self; }));
         objc::register_method(cls_img, "lockFocus", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) {}));
         objc::register_method(cls_img, "unlockFocus", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) {}));
         objc::register_method(cls_img, "drawInRect:fromRect:operation:fraction:respectFlipped:hints:",
@@ -6602,7 +6636,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
              // register_virtual_game_controller's classes (Control imports GCXboxGamepad and GCMouse)
              "GCControllerElement", "GCControllerButtonInput", "GCControllerAxisInput", "GCControllerDirectionPad",
              "GCPhysicalInputProfile", "GCExtendedGamepad", "GCXboxGamepad", "GCMouse", "GCMouseInput",
-             "GCDeviceCursor", "GCKeyboard", "GCKeyboardInput"}) {
+             "GCDeviceCursor", "GCKeyboard", "GCKeyboardInput", "GCColor"}) {
         reg_cls(cname);
     }
     for (const char* cname : extra_classes) {
@@ -6736,11 +6770,64 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // 174258: it observed _GCControllerDidBecomeCurrentNotification while that import was a stub address, read 8 bytes
     // of code as the name and crashed in a static initializer).
     for (const char* sym : {"_GCControllerDidBecomeCurrentNotification", "_GCControllerDidStopBeingCurrentNotification",
+                            "_GCMouseDidBecomeCurrentNotification", "_GCMouseDidStopBeingCurrentNotification",
                             "_GCHapticsLocalityLeftHandle", "_GCHapticsLocalityRightHandle",
                             "_GCHapticsLocalityDefault", "_GCHapticsLocalityAll", "_GCHapticsLocalityHandles",
                             "_GCHapticsLocalityLeftTrigger", "_GCHapticsLocalityRightTrigger",
                             "_GCHapticsLocalityTriggers"}) {
         resolver.register_host_library_symbol("GameController", sym, new void*(framework_string_constant(sym + 1)));
+    }
+    {
+        static float s_gc_haptic_duration_infinite = __FLT_MAX__;
+        resolver.register_host_library_symbol("GameController", "_GCHapticDurationInfinite", &s_gc_haptic_duration_infinite);
+
+        struct KeyCode {
+            const char* sym;
+            int64_t code;
+        };
+        static constexpr KeyCode kGcKeyCodes[] = {
+            {"_GCKeyCodeKeyA", 0x04}, {"_GCKeyCodeKeyB", 0x05}, {"_GCKeyCodeKeyC", 0x06}, {"_GCKeyCodeKeyD", 0x07},
+            {"_GCKeyCodeKeyE", 0x08}, {"_GCKeyCodeKeyF", 0x09}, {"_GCKeyCodeKeyG", 0x0A}, {"_GCKeyCodeKeyH", 0x0B},
+            {"_GCKeyCodeKeyI", 0x0C}, {"_GCKeyCodeKeyJ", 0x0D}, {"_GCKeyCodeKeyK", 0x0E}, {"_GCKeyCodeKeyL", 0x0F},
+            {"_GCKeyCodeKeyM", 0x10}, {"_GCKeyCodeKeyN", 0x11}, {"_GCKeyCodeKeyO", 0x12}, {"_GCKeyCodeKeyP", 0x13},
+            {"_GCKeyCodeKeyQ", 0x14}, {"_GCKeyCodeKeyR", 0x15}, {"_GCKeyCodeKeyS", 0x16}, {"_GCKeyCodeKeyT", 0x17},
+            {"_GCKeyCodeKeyU", 0x18}, {"_GCKeyCodeKeyV", 0x19}, {"_GCKeyCodeKeyW", 0x1A}, {"_GCKeyCodeKeyX", 0x1B},
+            {"_GCKeyCodeKeyY", 0x1C}, {"_GCKeyCodeKeyZ", 0x1D},
+            {"_GCKeyCodeOne", 0x1E}, {"_GCKeyCodeTwo", 0x1F}, {"_GCKeyCodeThree", 0x20}, {"_GCKeyCodeFour", 0x21},
+            {"_GCKeyCodeFive", 0x22}, {"_GCKeyCodeSix", 0x23}, {"_GCKeyCodeSeven", 0x24}, {"_GCKeyCodeEight", 0x25},
+            {"_GCKeyCodeNine", 0x26}, {"_GCKeyCodeZero", 0x27},
+            {"_GCKeyCodeReturnOrEnter", 0x28}, {"_GCKeyCodeEscape", 0x29}, {"_GCKeyCodeDeleteOrBackspace", 0x2A},
+            {"_GCKeyCodeTab", 0x2B}, {"_GCKeyCodeSpacebar", 0x2C}, {"_GCKeyCodeHyphen", 0x2D},
+            {"_GCKeyCodeEqualSign", 0x2E}, {"_GCKeyCodeOpenBracket", 0x2F}, {"_GCKeyCodeCloseBracket", 0x30},
+            {"_GCKeyCodeBackslash", 0x31}, {"_GCKeyCodeNonUSPound", 0x32}, {"_GCKeyCodeSemicolon", 0x33},
+            {"_GCKeyCodeQuote", 0x34}, {"_GCKeyCodeGraveAccentAndTilde", 0x35}, {"_GCKeyCodeComma", 0x36},
+            {"_GCKeyCodePeriod", 0x37}, {"_GCKeyCodeSlash", 0x38}, {"_GCKeyCodeCapsLock", 0x39},
+            {"_GCKeyCodeF1", 0x3A}, {"_GCKeyCodeF2", 0x3B}, {"_GCKeyCodeF3", 0x3C}, {"_GCKeyCodeF4", 0x3D},
+            {"_GCKeyCodeF5", 0x3E}, {"_GCKeyCodeF6", 0x3F}, {"_GCKeyCodeF7", 0x40}, {"_GCKeyCodeF8", 0x41},
+            {"_GCKeyCodeF9", 0x42}, {"_GCKeyCodeF10", 0x43}, {"_GCKeyCodeF11", 0x44}, {"_GCKeyCodeF12", 0x45},
+            {"_GCKeyCodePrintScreen", 0x46}, {"_GCKeyCodeScrollLock", 0x47}, {"_GCKeyCodePause", 0x48},
+            {"_GCKeyCodeInsert", 0x49}, {"_GCKeyCodeHome", 0x4A}, {"_GCKeyCodePageUp", 0x4B},
+            {"_GCKeyCodeDeleteForward", 0x4C}, {"_GCKeyCodeEnd", 0x4D}, {"_GCKeyCodePageDown", 0x4E},
+            {"_GCKeyCodeRightArrow", 0x4F}, {"_GCKeyCodeLeftArrow", 0x50}, {"_GCKeyCodeDownArrow", 0x51},
+            {"_GCKeyCodeUpArrow", 0x52},
+            {"_GCKeyCodeKeypadNumLock", 0x53}, {"_GCKeyCodeKeypadSlash", 0x54}, {"_GCKeyCodeKeypadAsterisk", 0x55},
+            {"_GCKeyCodeKeypadHyphen", 0x56}, {"_GCKeyCodeKeypadPlus", 0x57}, {"_GCKeyCodeKeypadEnter", 0x58},
+            {"_GCKeyCodeKeypad1", 0x59}, {"_GCKeyCodeKeypad2", 0x5A}, {"_GCKeyCodeKeypad3", 0x5B},
+            {"_GCKeyCodeKeypad4", 0x5C}, {"_GCKeyCodeKeypad5", 0x5D}, {"_GCKeyCodeKeypad6", 0x5E},
+            {"_GCKeyCodeKeypad7", 0x5F}, {"_GCKeyCodeKeypad8", 0x60}, {"_GCKeyCodeKeypad9", 0x61},
+            {"_GCKeyCodeKeypad0", 0x62}, {"_GCKeyCodeKeypadPeriod", 0x63}, {"_GCKeyCodeNonUSBackslash", 0x64},
+            {"_GCKeyCodeApplication", 0x65}, {"_GCKeyCodePower", 0x66}, {"_GCKeyCodeKeypadEqualSign", 0x67},
+            {"_GCKeyCodeF13", 0x68}, {"_GCKeyCodeF14", 0x69}, {"_GCKeyCodeF15", 0x6A}, {"_GCKeyCodeF16", 0x6B},
+            {"_GCKeyCodeF17", 0x6C}, {"_GCKeyCodeF18", 0x6D}, {"_GCKeyCodeF19", 0x6E}, {"_GCKeyCodeF20", 0x6F},
+            {"_GCKeyCodeLeftControl", 0xE0}, {"_GCKeyCodeLeftShift", 0xE1}, {"_GCKeyCodeLeftAlt", 0xE2},
+            {"_GCKeyCodeLeftGUI", 0xE3}, {"_GCKeyCodeRightControl", 0xE4}, {"_GCKeyCodeRightShift", 0xE5},
+            {"_GCKeyCodeRightAlt", 0xE6}, {"_GCKeyCodeRightGUI", 0xE7},
+        };
+        static int64_t s_gc_key_vals[sizeof(kGcKeyCodes) / sizeof(kGcKeyCodes[0])];
+        for (size_t i = 0; i < sizeof(kGcKeyCodes) / sizeof(kGcKeyCodes[0]); ++i) {
+            s_gc_key_vals[i] = kGcKeyCodes[i].code;
+            resolver.register_host_library_symbol("GameController", kGcKeyCodes[i].sym, &s_gc_key_vals[i]);
+        }
     }
     for (const char* sym : {"_CHHapticEventParameterIDHapticIntensity", "_CHHapticEventParameterIDHapticSharpness",
                             "_CHHapticEventParameterIDAttackTime", "_CHHapticEventParameterIDDecayTime",

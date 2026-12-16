@@ -229,6 +229,11 @@ struct DarwinPthreadRwlock {
     char opaque[192];
 };
 
+struct DarwinPthreadRwlockAttr {
+    int64_t sig;
+    char opaque[16];
+};
+
 struct DarwinPthreadAttr {
     int64_t sig;
     char opaque[56];

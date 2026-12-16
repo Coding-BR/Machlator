@@ -56,6 +56,7 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
     {"air.sample_depth_cube", &AirLowering::call_sample_depth_cube},
     {"air.gather_compare_depth_2d", &AirLowering::call_gather_compare_depth},
     {"air.sample_texture_2d_array, air.sample_texture_2d, air.sample_texture_1d_array, air.sample_texture_1d", &AirLowering::call_sample_texture_2d},
+    {"air.calculate_clamped_lod_, air.calculate_unclamped_lod_", &AirLowering::call_calculate_lod},
     {"air.read_texture_2d_array, air.read_texture_2d, air.read_texture_2d_ms, air.read_texture_1d", &AirLowering::call_read_texture_2d},
     {"air.is_function_constant_defined, air.get_num_samples_texture_2d_ms", &AirLowering::call_const_query},
     {"air.write_texture_2d, air.write_texture_3d, air.write_texture_1d", &AirLowering::call_write_texture},
@@ -85,6 +86,7 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
     {"llvm.bitreverse.", &AirLowering::call_llvm_bitreverse},
     {"air.clz.", &AirLowering::call_clz},
     {"air.extract_bits.", &AirLowering::call_extract_bits},
+    {"air.insert_bits.", &AirLowering::call_insert_bits},
     {"air.unpack., air.pack.", &AirLowering::call_pack_unpack},
     {"air.simd_prefix_exclusive_sum.",&AirLowering::call_simd_prefix_exclusive_sum},
     {"<fn>spvFindUMSB, <fn>spvFindSMSB", &AirLowering::call_spv_find_msb},
@@ -2549,6 +2551,48 @@ bool AirLowering::call_extract_bits(const AirInst& inst, const std::string& cnam
                 {t_u32, res, get_val(inst.args[0]), get_val(inst.args[1]), get_val(inst.args[2])});
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = t_u32;
+    return true;
+}
+
+// air.insert_bits.u.i32 / air.insert_bits.s.i32 (base, insert, offset, bits): OpBitFieldInsert.
+bool AirLowering::call_insert_bits(const AirInst& inst, const std::string& cname) {
+    if (!(cname.rfind("air.insert_bits.", 0) == 0 && inst.args.size() >= 4 && inst.val_idx != ~0u)) {
+        return false;
+    }
+    if (inst.explicit_type >= mod.types.size()) return false;
+    const AirType& at = mod.types[inst.explicit_type];
+    const bool ok_type = (at.kind == AirType::Int && at.bits == 32) ||
+                         (at.kind == AirType::Vector && !at.elems.empty() && at.elems[0] < mod.types.size() &&
+                          mod.types[at.elems[0]].kind == AirType::Int && mod.types[at.elems[0]].bits == 32);
+    if (!ok_type) return false;
+    const uint32_t rt = map_type(inst.explicit_type);
+    auto spv_type_of = [&](uint32_t av) -> uint32_t {
+        if (av < mod.values.size()) {
+            if (mod.values[av].spv_type != 0) return mod.values[av].spv_type;
+            if (mod.values[av].type_id < mod.types.size()) return map_type(mod.values[av].type_id);
+        }
+        return 0u;
+    };
+    auto as_rt = [&](uint32_t av) -> uint32_t {
+        const uint32_t id = get_val(av);
+        if (spv_type_of(av) == rt) return id;
+        const uint32_t bc = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {rt, bc, id});
+        return bc;
+    };
+    auto as_int32 = [&](uint32_t av) -> uint32_t {
+        const uint32_t id = get_val(av);
+        const uint32_t st = spv_type_of(av);
+        if (st == t_u32 || st == t_i32 || spv.numeric_type_bits(st) == 32) return id;
+        const uint32_t cv = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {t_u32, cv, id});
+        return cv;
+    };
+    const uint32_t res = spv.alloc_id();
+    spv.emit_op(201 /* OpBitFieldInsert */,
+                {rt, res, as_rt(inst.args[0]), as_rt(inst.args[1]), as_int32(inst.args[2]), as_int32(inst.args[3])});
+    mod.values[inst.val_idx].spv_id = res;
+    mod.values[inst.val_idx].spv_type = rt;
     return true;
 }
 

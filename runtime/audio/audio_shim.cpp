@@ -942,13 +942,38 @@ int32_t aq_allocate_buffer(void* aq, uint32_t size, AQBuffer** out) {
     return 0;
 }
 
-int32_t aq_enqueue_buffer(void* aq, AQBuffer* b, uint32_t, const void*) {
+int32_t aq_allocate_buffer_with_packets(void* aq, uint32_t size, uint32_t num_packet_descs, AQBuffer** out) {
+    int32_t r = aq_allocate_buffer(aq, size, out);
+    if (r != 0 || !out || !*out) return r;
+    if (num_packet_descs > 0) {
+        // AudioStreamPacketDescription (LP64): mStartOffset (8), mVariableFramesInPacket (4), mDataByteSize (4) = 16 bytes.
+        (*out)->mPacketDescriptions = std::calloc(num_packet_descs, 16);
+        (*out)->mPacketDescriptionCapacity = (*out)->mPacketDescriptions ? num_packet_descs : 0;
+    }
+    return 0;
+}
+
+int32_t aq_enqueue_buffer(void* aq, AQBuffer* b, uint32_t num_packet_descs, const void* packet_descs) {
     auto* q = static_cast<AudioQueueObj*>(aq);
     if (!q || !b) return -50;
+    if (num_packet_descs > 0 && packet_descs && b->mPacketDescriptions && b->mPacketDescriptionCapacity > 0) {
+        const uint32_t n = std::min(num_packet_descs, b->mPacketDescriptionCapacity);
+        std::memcpy(b->mPacketDescriptions, packet_descs, static_cast<size_t>(n) * 16);
+        b->mPacketDescriptionCount = n;
+    } else if (num_packet_descs == 0) {
+        b->mPacketDescriptionCount = 0;
+    }
     std::lock_guard lock(q->mtx);
     q->queued.push_back(b);
     ++q->enqueued;
     return 0;
+}
+
+int32_t aq_enqueue_buffer_with_params(void* aq, AQBuffer* b, uint32_t num_packet_descs, const void* packet_descs,
+                                      uint32_t /*trim_start*/, uint32_t /*trim_end*/, uint32_t /*num_params*/,
+                                      const void* /*params*/, const void* /*start_time*/, void* out_actual_start_time) {
+    if (out_actual_start_time) std::memset(out_actual_start_time, 0, 64);  // sizeof(AudioTimeStamp)
+    return aq_enqueue_buffer(aq, b, num_packet_descs, packet_descs);
 }
 
 int32_t aq_start(void* aq, const void*) {
@@ -1001,6 +1026,81 @@ int32_t aq_reset(void* aq) {
     return 0;
 }
 
+int32_t aq_stop(void* aq, uint8_t /*immediate*/) {
+    auto* q = static_cast<AudioQueueObj*>(aq);
+    if (!q) return -50;
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
+    {
+        std::lock_guard slock(g_aq_streams_mtx);
+        if (q->stream) AAudioStream_requestStop(q->stream);
+    }
+#endif
+    size_t n;
+    {
+        std::lock_guard lock(q->mtx);
+        q->started = false;
+        n = q->queued.size();
+        while (!q->queued.empty()) {
+            q->done.push_back(q->queued.front());
+            q->queued.pop_front();
+        }
+        q->front_off = 0;
+    }
+    q->cv.notify_one();
+    MLR_LOGI(kTag, "AudioQueueStop #%u: %zu queued buffers returned", q->id, n);
+    return 0;
+}
+
+int32_t aq_flush(void* aq) {
+    return aq ? 0 : -50;
+}
+
+int32_t aq_set_property(void* aq, uint32_t prop_id, const void*, uint32_t size) {
+    if (!aq) return -50;
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGI(kTag, "AudioQueueSetProperty: prop='%c%c%c%c' (0x%08x) size=%u -> ok",
+                 (prop_id >> 24) & 0xFF, (prop_id >> 16) & 0xFF, (prop_id >> 8) & 0xFF, prop_id & 0xFF, prop_id, size);
+    }
+    return 0;
+}
+
+int32_t aq_set_offline_render_format(void* aq, const AQStreamDesc*, const void*) {
+    if (!aq) return -50;
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+        MLR_LOGW(kTag, "AudioQueueSetOfflineRenderFormat: offline rendering is not implemented (-66687)");
+    }
+    return -66687;  // kAudioQueueErr_InvalidOfflineMode
+}
+
+int32_t aq_offline_render(void* aq, const void*, AQBuffer*, uint32_t) {
+    if (!aq) return -50;
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+        MLR_LOGW(kTag, "AudioQueueOfflineRender: offline rendering is not implemented (-66687)");
+    }
+    return -66687;  // kAudioQueueErr_InvalidOfflineMode
+}
+
+int32_t af_open_with_callbacks(void*, void*, void*, void*, void*, uint32_t file_type_hint, void** out_af) {
+    if (out_af) *out_af = nullptr;
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+        MLR_LOGW(kTag, "AudioFileOpenWithCallbacks(hint=0x%08x): AudioFile decoder is not implemented (unsupported)",
+                 file_type_hint);
+    }
+    return 0x6F703F3F;  // kAudioFileOperationNotSupportedError ('op??')
+}
+
+int32_t af_unsupported() {
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+        MLR_LOGW(kTag, "AudioFile*: AudioFile decoder is not implemented (unsupported)");
+    }
+    return 0x6F703F3F;  // kAudioFileOperationNotSupportedError
+}
+
 int32_t aq_dispose(void* aq, bool /*immediate*/) {
     auto* q = static_cast<AudioQueueObj*>(aq);
     if (!q) return -50;
@@ -1033,6 +1133,7 @@ int32_t aq_dispose(void* aq, bool /*immediate*/) {
     if (q->worker.joinable()) q->worker.join();
     for (AQBuffer* b : q->owned) {
         std::free(b->mAudioData);
+        std::free(b->mPacketDescriptions);
         std::free(b);
     }
     delete q;
@@ -1964,10 +2065,24 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     reg_at("_AudioComponentInstanceDispose", &dispose_au_graph);
     reg_at("_AudioQueueNewOutput", &aq_new_output);
     reg_at("_AudioQueueAllocateBuffer", &aq_allocate_buffer);
+    reg_at("_AudioQueueAllocateBufferWithPacketDescriptions", &aq_allocate_buffer_with_packets);
     reg_at("_AudioQueueEnqueueBuffer", &aq_enqueue_buffer);
+    reg_at("_AudioQueueEnqueueBufferWithParameters", &aq_enqueue_buffer_with_params);
     reg_at("_AudioQueueStart", &aq_start);
+    reg_at("_AudioQueueStop", &aq_stop);
+    reg_at("_AudioQueueFlush", &aq_flush);
     reg_at("_AudioQueueReset", &aq_reset);
     reg_at("_AudioQueueDispose", &aq_dispose);
+    reg_at("_AudioQueueSetProperty", &aq_set_property);
+    reg_at("_AudioQueueSetOfflineRenderFormat", &aq_set_offline_render_format);
+    reg_at("_AudioQueueOfflineRender", &aq_offline_render);
+    reg_at("_AudioFileOpenWithCallbacks", &af_open_with_callbacks);
+    reg_at("_AudioFileClose", +[](void*) -> int32_t { return 0; });
+    reg_at("_AudioFileGetPropertyInfo", +[](void*, uint32_t, uint32_t*, uint32_t*) -> int32_t { return af_unsupported(); });
+    reg_at("_AudioFileGetProperty", +[](void*, uint32_t, uint32_t*, void*) -> int32_t { return af_unsupported(); });
+    reg_at("_AudioFileReadPacketData", +[](void*, uint8_t, uint32_t*, void*, int64_t, uint32_t*, void*) -> int32_t {
+        return af_unsupported();
+    });
 
     auto reg_ca = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("CoreAudio", name, reinterpret_cast<void*>(ptr));

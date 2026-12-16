@@ -170,6 +170,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             uint64_t size = 0;
             uint64_t used_size = 0;
             uint64_t storage_mode = 0;
+            uint64_t resource_options = 0;
             std::string label;
             // Bytes the heap still gives out zeroed: kZeroedTurns times its size from the start. On a Mac only memory no
             // resource has had yet is zero (the kernel's pages); once a heap has given out its whole size every resource
@@ -315,6 +316,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 h->type = hd->type;
                 h->size = hd->size;
                 h->storage_mode = (hd->resource_options >> 4) & 0xFULL;
+                h->resource_options = hd->resource_options;
                 h->fresh = h->size * Heap::kZeroedTurns;
             }
             MLR_LOGI(kTag, "newHeapWithDescriptor(size=%llu, type=%llu) -> %p",
@@ -339,10 +341,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             if (b) heap_use::add(h, &h->used_size, b, len);
             stage0::heap_resource(h, b, len);
             if (b) {
+                auto* buf = static_cast<MlrMTLBuffer*>(b);
+                buf->heap = h;
+                objc::retain_object(h);
                 heapmem::Desc d;
                 d.kind = 'B';
                 d.usage = opts;
-                heapmem::note_desc(heapmem::handle_of(static_cast<MlrMTLBuffer*>(b)->vk_buf.buffer), d);
+                heapmem::note_desc(heapmem::handle_of(buf->vk_buf.buffer), d);
             }
             return b;
         }
@@ -804,6 +809,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     }));
     objc::register_method(ExtraMetalTypes::cls_heap(), "type", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::Heap* h, objc::SEL) -> uint64_t { return h ? h->type : 0; }));
     objc::register_method(ExtraMetalTypes::cls_heap(), "storageMode", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::Heap* h, objc::SEL) -> uint64_t { return h ? h->storage_mode : 0; }));
+    objc::register_method(ExtraMetalTypes::cls_heap(), "cpuCacheMode", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::Heap* h, objc::SEL) -> uint64_t { return h ? (h->resource_options & 0xFULL) : 0; }));
+    objc::register_method(ExtraMetalTypes::cls_heap(), "hazardTrackingMode", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::Heap* h, objc::SEL) -> uint64_t { return h ? ((h->resource_options >> 8) & 0x3ULL) : 0; }));
+    objc::register_method(ExtraMetalTypes::cls_heap(), "resourceOptions", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::Heap* h, objc::SEL) -> uint64_t { return h ? h->resource_options : 0; }));
     objc::register_method(ExtraMetalTypes::cls_heap(), "setPurgeableState:", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::Heap* h, objc::SEL, uint64_t s) -> uint64_t { return note_set_purgeable(2, h, s); }));
     objc::register_method(ExtraMetalTypes::cls_heap(), "newBufferWithLength:options:", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::heap_new_buf));
     objc::register_method(ExtraMetalTypes::cls_heap(), "newBufferWithLength:options:offset:", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::heap_new_buf_off));
@@ -1031,6 +1039,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_buffer, "cpuCacheMode", reinterpret_cast<objc::IMP>(+[](MlrMTLBuffer* b, objc::SEL) -> uint64_t { return b ? (b->options & 0xFULL) : 0; }));
     objc::register_method(g_cls_buffer, "hazardTrackingMode", reinterpret_cast<objc::IMP>(+[](MlrMTLBuffer* b, objc::SEL) -> uint64_t { return b ? ((b->options >> 8) & 0x3ULL) : 0; }));
     objc::register_method(g_cls_buffer, "resourceOptions", reinterpret_cast<objc::IMP>(+[](MlrMTLBuffer* b, objc::SEL) -> uint64_t { return b ? b->options : 0; }));
+    objc::register_method(g_cls_buffer, "heap", reinterpret_cast<objc::IMP>(+[](MlrMTLBuffer* b, objc::SEL) -> void* { return b ? b->heap : nullptr; }));
+    objc::register_method(g_cls_buffer, "heapOffset", reinterpret_cast<objc::IMP>(+[](MlrMTLBuffer*, objc::SEL) -> uint64_t { return 0; }));
     // The label only feeds the GPU-fault report (which buffer holds a faulting address / bad pointer).
     objc::register_method(g_cls_buffer, "setLabel:", reinterpret_cast<objc::IMP>(+[](MlrMTLBuffer* b, objc::SEL, void* ns) {
         objc::vouch_unkept(ns);  // only its text is copied below
@@ -1141,6 +1151,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_texture, "resourceOptions", reinterpret_cast<objc::IMP>(+[](MlrMTLTexture* t, objc::SEL) -> uint64_t { return t ? t->resource_options : 0; }));
     objc::register_method(g_cls_texture, "pixelFormat", reinterpret_cast<objc::IMP>(&tex_pixel_format));
     objc::register_method(g_cls_texture, "gpuResourceID", reinterpret_cast<objc::IMP>(+[](MlrMTLTexture* t, objc::SEL) -> uint64_t { return t ? t->gpu_id : 0; }));
+    objc::register_method(g_cls_texture, "swizzle", reinterpret_cast<objc::IMP>(+[](MlrMTLTexture* t, objc::SEL) -> uint32_t { return t ? t->swizzle : 0x05040302u; }));
     objc::register_method(g_cls_texture, "newTextureViewWithPixelFormat:", reinterpret_cast<objc::IMP>(&tex_new_view_fmt));
     objc::register_method(g_cls_texture, "newTextureViewWithPixelFormat:textureType:levels:slices:", reinterpret_cast<objc::IMP>(&tex_new_view));
     objc::register_method(g_cls_texture, "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:",
@@ -3814,8 +3825,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         resolver.register_host_library_symbol("Metal", name, reinterpret_cast<void*>(ptr));
     };
     reg_mtl("_MTLCreateSystemDefaultDevice", +[]() -> void* {
-        MLR_LOGI(kTag, "MTLCreateSystemDefaultDevice() called");
-        return mtl_create_system_default_device();
+        void* dev = mtl_create_system_default_device();
+        MLR_LOGI(kTag, "MTLCreateSystemDefaultDevice() -> %p", dev);
+        return dev;
     });
     reg_mtl("_MTLCopyAllDevices", &mtl_copy_all_devices);
     // MTLSharedEventListener (until 0.3.8 no such class: a game's listener was nil).
@@ -3844,7 +3856,6 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     resolver.register_host_library_symbol("CoreGraphics", "_CGDirectDisplayCopyCurrentMetalDevice",
         reinterpret_cast<void*>(+[](uint32_t display) -> void* {
             void* dev = mtl_create_system_default_device();
-            if (dev) objc::retain_object(static_cast<objc::ObjcObject*>(dev));
             MLR_LOGI(kTag, "CGDirectDisplayCopyCurrentMetalDevice(display %u) -> %p", display, dev);
             return dev;
         }));

@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <strings.h>
 #include <sys/statvfs.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1279,6 +1280,40 @@ extern "C" ssize_t darwin_pwrite(int fd, const void* buf, size_t n, off_t off) {
         darwin_note_fd_written(fd, buf, static_cast<size_t>(r));  // a log of the game's written at its end
     }
     return r;
+}
+
+extern "C" ssize_t darwin_preadv(int fd, const iovec* iov, int count, off_t off) {
+    if (count < 0 || count > 1024 || (count > 0 && !iov) || off < 0) {
+        *darwin_errno_ptr() = 22;  // Darwin EINVAL
+        return -1;
+    }
+    if (count == 0) return darwin_pread(fd, nullptr, 0, off);
+    ssize_t total = 0;
+    for (int i = 0; i < count; ++i) {
+        if (iov[i].iov_len == 0) continue;
+        const ssize_t r = darwin_pread(fd, iov[i].iov_base, iov[i].iov_len, off + total);
+        if (r < 0) return total > 0 ? total : -1;
+        total += r;
+        if (static_cast<size_t>(r) < iov[i].iov_len) break;
+    }
+    return total;
+}
+
+extern "C" ssize_t darwin_pwritev(int fd, const iovec* iov, int count, off_t off) {
+    if (count < 0 || count > 1024 || (count > 0 && !iov) || off < 0) {
+        *darwin_errno_ptr() = 22;  // Darwin EINVAL
+        return -1;
+    }
+    if (count == 0) return darwin_pwrite(fd, nullptr, 0, off);
+    ssize_t total = 0;
+    for (int i = 0; i < count; ++i) {
+        if (iov[i].iov_len == 0) continue;
+        const ssize_t r = darwin_pwrite(fd, iov[i].iov_base, iov[i].iov_len, off + total);
+        if (r < 0) return total > 0 ? total : -1;
+        total += r;
+        if (static_cast<size_t>(r) < iov[i].iov_len) break;
+    }
+    return total;
 }
 
 extern "C" off_t darwin_lseek(int fd, off_t off, int whence) {
