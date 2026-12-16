@@ -268,7 +268,7 @@ struct MlrMTLRenderPassDescriptor : objc::ObjcObject {
     MlrMTLRenderPassColorAttachment* stencil_attachment = nullptr;
     uint64_t tile_width = 0;
     uint64_t tile_height = 0;
-    uint64_t rt_width = 0;   // renderTargetWidth/Height: render area of attachment-less passes
+    uint64_t rt_width = 0;   // renderTargetWidth/Height: the render area (0 = the whole attachments)
     uint64_t rt_height = 0;
     void* visibility_buffer = nullptr;  // visibilityResultBuffer (occlusion queries: enc_set_visibility_result_mode)
     // renderTargetArrayLength: layered rendering ([[render_target_array_index]] picks the layer / 3D slice per
