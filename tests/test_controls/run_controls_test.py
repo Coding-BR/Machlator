@@ -27,7 +27,7 @@ import toolchain  # noqa: E402
 WORK = ROOT / "work" / "test_controls"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
 SOURCES = [KT / "ControlModel.kt", KT / "ControlsEngine.kt", KT / "KeyMouseLogic.kt", KT / "PadMouseLogic.kt",
-           Path(__file__).resolve().parent / "ControlsTest.kt"]
+           KT / "GameProfiles.kt", Path(__file__).resolve().parent / "ControlsTest.kt"]
 
 
 def compile_app(tc: toolchain.Toolchain) -> None:

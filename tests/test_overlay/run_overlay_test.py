@@ -21,7 +21,8 @@ import toolchain  # noqa: E402
 
 WORK = ROOT / "work" / "test_overlay"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
-SOURCES = [KT / "OverlayModel.kt", KT / "MtlfxUpscaler.kt", KT / "MetalFxProbe.kt", Path(__file__).resolve().parent / "OverlayTest.kt"]
+SOURCES = [KT / "OverlayModel.kt", KT / "MtlfxUpscaler.kt", KT / "MetalFxProbe.kt", KT / "GameProfiles.kt",
+           Path(__file__).resolve().parent / "OverlayTest.kt"]
 
 
 def main() -> int:

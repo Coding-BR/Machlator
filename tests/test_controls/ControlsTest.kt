@@ -220,7 +220,7 @@ private fun testBroken() {
 
 private fun testTemplates() {
     for (type in ControlProfile.Type.values()) {
-        val ids = ControlTemplates.choices(type, ControlTemplates.PROFILE_CP2077).map { it.first } + ControlTemplates.EMPTY
+        val ids = ControlTemplates.choices(type, GameProfiles.CP2077).map { it.first } + ControlTemplates.EMPTY
         for (t in ids) {
             val p = ControlProfile("p", t, type, t, ControlTemplates.build(t, type).toMutableList())
             val names = p.elements.map { it.id }

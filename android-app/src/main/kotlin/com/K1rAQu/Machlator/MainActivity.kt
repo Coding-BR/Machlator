@@ -1043,7 +1043,7 @@ class MainActivity : Activity() {
             }
             gfx.addView(naniteRow)
             liveSync += { if (naniteSw.isChecked != live.naniteOff) naniteSw.isChecked = live.naniteOff }
-            // r.PSOPrecaching=0 (owner, 2026-12-16): fewer pipelines in a level load (RoboCop's memory).
+            // r.PSOPrecaching=0 + r.ShaderPipelineCache.Enabled=0 (owner, 2026-12-16): no pipelines built ahead of time.
             val (psoRow, psoSw) = ui.toggle(LiveSettings.PSO_PRECACHE_OFF_TITLE, LiveSettings.PSO_PRECACHE_OFF_TEXT,
                 live.psoPrecacheOff) {
                 live.psoPrecacheOff = it

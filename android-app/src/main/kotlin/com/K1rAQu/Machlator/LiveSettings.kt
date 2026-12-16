@@ -95,9 +95,10 @@ class LiveSettings {
      */
     var naniteOff = false
     /**
-     * Unreal Engine 5 games: no pipeline precaching (r.PSOPrecaching=0, owner 2026-12-16): the game stops building every
-     * pipeline its loaded objects might need ahead of time (~12 000 in RoboCop, the driver's memory and the cache grow
-     * with them); pipelines are made when first drawn. Taken at the game's start ([ueCvars]); off by default.
+     * Unreal Engine 5 games: no pipeline precaching (r.PSOPrecaching=0 and r.ShaderPipelineCache.Enabled=0, owner
+     * 2026-12-16): the game stops building ahead of time every pipeline its loaded objects might need and every one of
+     * its saved pipeline list (~11 700 in RoboCop, 10 600 never drawn with); pipelines are made when first drawn. Taken
+     * at the game's start ([ueCvars]); off by default.
      */
     var psoPrecacheOff = false
     /**
@@ -389,18 +390,21 @@ class LiveSettings {
                 "і тоді, коли картинка лишається чорною. Діє з наступного запуску гри.")
         val PSO_PRECACHE_OFF_TITLE get() = tr("Without pipeline precaching", "Без предкомпиляции конвейеров",
             "Без передкомпіляції конвеєрів")
-        val PSO_PRECACHE_OFF_TEXT get() = tr("While it loads a level, Unreal Engine 5 builds ahead of time every graphics " +
-            "pipeline its objects might need: thousands of them, many never drawn. They take the GPU driver's memory and " +
-            "make level loads heavier (memory, heat). On: a pipeline is built the first time it is drawn: less memory and " +
-            "shorter loads, but something new on screen may appear a moment late. Takes effect at the next start of the game.",
-            "При загрузке уровня Unreal Engine 5 заранее строит все графические конвейеры, которые могут понадобиться его " +
-                "объектам: тысячи штук, многие так и не рисуются. Они занимают память драйвера и утяжеляют загрузки " +
-                "(память, нагрев). Включено: конвейер строится при первой отрисовке — меньше памяти и короче загрузки, но " +
-                "новое на экране может появиться с небольшой задержкой. Действует со следующего запуска игры.",
-            "Під час завантаження рівня Unreal Engine 5 заздалегідь будує всі графічні конвеєри, які можуть знадобитися " +
-                "його об'єктам: тисячі, багато з них так і не малюються. Вони займають пам'ять драйвера й обтяжують " +
-                "завантаження (пам'ять, нагрів). Увімкнено: конвеєр будується під час першого малювання — менше пам'яті й " +
-                "коротші завантаження, але нове на екрані може з'явитися з невеликою затримкою. Діє з наступного запуску гри.")
+        val PSO_PRECACHE_OFF_TEXT get() = tr("At its start and while it loads a level, Unreal Engine 5 builds ahead of " +
+            "time every graphics pipeline of its saved list and every one its objects might need: thousands of them, many " +
+            "never drawn. They take the GPU driver's memory and make starts and level loads long and heavy (memory, heat). " +
+            "On: a pipeline is built the first time it is drawn: less memory and much shorter loads, but something new on " +
+            "screen may appear a moment late. Takes effect at the next start of the game.",
+            "При запуске и загрузке уровня Unreal Engine 5 заранее строит все графические конвейеры из своего " +
+                "сохранённого списка и все, которые могут понадобиться его объектам: тысячи штук, многие так и не " +
+                "рисуются. Они занимают память драйвера и делают запуск и загрузки долгими и тяжёлыми (память, нагрев). " +
+                "Включено: конвейер строится при первой отрисовке — меньше памяти и намного короче загрузки, но новое на " +
+                "экране может появиться с небольшой задержкой. Действует со следующего запуска игры.",
+            "Під час запуску й завантаження рівня Unreal Engine 5 заздалегідь будує всі графічні конвеєри зі свого " +
+                "збереженого списку й усі, які можуть знадобитися його об'єктам: тисячі, багато з них так і не " +
+                "малюються. Вони займають пам'ять драйвера й роблять запуск і завантаження довгими й важкими (пам'ять, " +
+                "нагрів). Увімкнено: конвеєр будується під час першого малювання — менше пам'яті й значно коротші " +
+                "завантаження, але нове на екрані може з'явитися з невеликою затримкою. Діє з наступного запуску гри.")
         /**
          * The texture streaming pool (r.Streaming.PoolSize, MiB) an Unreal game gets with "Memory for the game": 0 = the
          * game's own. In proportion to the 1000 MiB of a desktop's "Epic" textures, as Cyberpunk's BLAS cache: 700 / 500 / 350.
@@ -416,6 +420,9 @@ class LiveSettings {
         fun ueCvars(s: LiveSettings): String = listOfNotNull(
             if (s.naniteOff) "r.Nanite=0" else null,
             if (s.psoPrecacheOff) "r.PSOPrecaching=0" else null,
+            // The game's saved pipeline list (<project>_SF_METAL*.upipelinecache), built in full at every start: RoboCop
+            // 10 600 pipelines never drawn with; off = the world in ~1 min instead of ~5, ~0.2 GiB less (owner, 2026-12-16).
+            if (s.psoPrecacheOff) "r.ShaderPipelineCache.Enabled=0" else null,
             uePoolMb(s.gameRamMb).takeIf { it > 0 }?.let { "r.Streaming.PoolSize=$it" },
         ).joinToString("\n")
         const val LOOK_SENS_MIN = 20

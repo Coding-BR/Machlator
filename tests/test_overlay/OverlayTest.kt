@@ -37,7 +37,7 @@ private fun testCatalogue() {
     // The engine's presets belong to the game they were measured in.
     check(OverlaySection.GAME_GRAPHICS !in OverlayModel.sections(OTHER), "another game has no engine presets")
     // Path of Exile's profile is about its controller support: the page has that switch alone and its own name.
-    val poe = OverlayFacts(profileId = OverlayModel.PROFILE_POE)
+    val poe = OverlayFacts(profileId = GameProfiles.POE)
     eq(OverlayModel.items(OverlaySection.GAME_GRAPHICS, poe).map { it.id }, listOf("own_gamepad"), "Path of Exile's profile page")
     eq(OverlayModel.ITEMS.first { it.id == "own_gamepad" }.apply(poe), OverlayApply.LIVE, "its switch works while the game runs")
     check(OverlayModel.items(OverlaySection.GAME_GRAPHICS, CP2077).none { it.id == "own_gamepad" }, "another profile does not have it")
