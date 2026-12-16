@@ -4,220 +4,8 @@
 // so everything above in metal_runtime.cpp and its earlier parts is visible here (docs/runtime-audit.md,
 // phase 5: split without changing the compiled code).
 
-// Whether a fragment module can affect anything but its color outputs (MlrMTLFunction::frag_no_effects). Conservative:
-// any discard / demote / terminate, any BuiltIn Output variable (FragDepth, SampleMask, FragStencilRefEXT), an image
-// write, an atomic, interlock, or a store / memory copy whose pointer is not known to be Function, Private or Output
-// memory makes it false. Pointer storage classes are followed through variables, access chains, loads, copies,
-// bitcasts, phis, selects, parameters and calls; a pointer of unknown origin counts as memory.
-bool spirv_fs_no_effects(const std::vector<uint32_t>& spv) {
-    if (spv.size() < 5) return false;
-    std::unordered_map<uint32_t, uint32_t> ptr_sc;   // pointer type id -> storage class
-    std::unordered_map<uint32_t, uint32_t> id_type;  // value id -> its type id (pointer-producing instructions)
-    std::unordered_set<uint32_t> builtin, out_vars;
-    std::vector<uint32_t> store_ptrs;
-    for (size_t i = 5; i < spv.size();) {
-        const uint32_t op = spv[i] & 0xFFFF, wc = spv[i] >> 16;
-        if (wc == 0 || i + wc > spv.size()) return false;
-        const uint32_t* a = &spv[i + 1];
-        switch (op) {
-            case 71:  // OpDecorate BuiltIn
-                if (wc >= 3 && a[1] == 11) builtin.insert(a[0]);
-                break;
-            case 32:  // OpTypePointer
-                if (wc >= 4) ptr_sc[a[0]] = a[1];
-                break;
-            case 39:  // OpTypeForwardPointer
-                if (wc >= 3) ptr_sc[a[0]] = a[1];
-                break;
-            case 59:  // OpVariable
-                if (wc >= 4) {
-                    id_type[a[1]] = a[0];
-                    if (a[2] == 3) out_vars.insert(a[1]);
-                }
-                break;
-            case 55: case 57: case 61: case 65: case 66: case 67: case 70: case 83: case 120: case 124: case 169:
-            case 245:  // FunctionParameter, FunctionCall, Load, access chains, CopyObject, ConvertUToPtr, Bitcast,
-                       // Select, Phi: result type, result id
-                if (wc >= 3) id_type[a[1]] = a[0];
-                break;
-            case 62: case 63: case 64:  // OpStore / OpCopyMemory / OpCopyMemorySized: target pointer first
-                if (wc >= 2) store_ptrs.push_back(a[0]);
-                break;
-            case 99:                                   // OpImageWrite
-            case 252: case 4416: case 5380:            // OpKill, OpTerminateInvocation, OpDemoteToHelperInvocation
-            case 318: case 319:                        // OpAtomicFlagTestAndSet / Clear
-            case 5364: case 5365: case 5366: case 5367:  // fragment shader interlock
-            case 5614: case 5615: case 6035:           // OpAtomicFMin / FMax / FAdd (EXT)
-                return false;
-            default:
-                if (op >= 227 && op <= 242) return false;  // OpAtomicLoad .. OpAtomicXor
-                break;
-        }
-        i += wc;
-    }
-    for (uint32_t v : out_vars) {
-        if (builtin.count(v)) return false;
-    }
-    for (uint32_t p : store_ptrs) {
-        const auto t = id_type.find(p);
-        if (t == id_type.end()) return false;
-        const auto sc = ptr_sc.find(t->second);
-        if (sc == ptr_sc.end()) return false;
-        if (sc->second != 7 /*Function*/ && sc->second != 6 /*Private*/ && sc->second != 3 /*Output*/) return false;
-    }
-    return true;
-}
-
 // --- Vertex input: MTLVertexDescriptor -> VkPipelineVertexInputStateCreateInfo ---------------------------
-// Input Locations a translated vertex shader reads (non-BuiltIn Input variables) and their numeric class; for a
-// fragment shader, its varying inputs and their interpolation (frag_input_*).
-void scan_spirv_vertex_inputs(const std::vector<uint32_t>& spv, MlrMTLFunction* fn) {
-    fn->vertex_input_mask = fn->vertex_input_int_mask = fn->vertex_input_sint_mask = 0;
-    fn->frag_input_mask = fn->frag_input_int_mask = fn->frag_input_flat_mask = 0;
-    fn->frag_input_noperspective_mask = fn->frag_input_centroid_mask = fn->frag_input_sample_mask = 0;
-    fn->vert_output_mask = 0;
-    fn->varyings_scanned = false;
-    // EXP kExpQcomUboCbuffers: which push-descriptor UBO bindings the module reads (bound at every draw / dispatch).
-    fn->ubo_mask = ubo_cbuffers() ? spirv_ubo_binding_mask(spv) : 0u;
-    fn->tess_domain = fn->tess_cps = 0;
-    const bool fragment = fn->meta.stage == ShaderStage::Fragment;
-    // Framebuffer fetch: colour attachments the fragment shader reads as input attachments (set kFetchSet).
-    fn->fb_fetch_mask = fragment ? spirv_fetch_attachment_mask(spv) : 0u;
-    fn->frag_no_effects = fragment && !fn->is_fallback && !fn->is_passthrough && spirv_fs_no_effects(spv);
-    if (spv.size() < 5 || (fn->meta.stage != ShaderStage::Vertex && !fragment)) return;
-    // A post-tessellation vertex function is translated to a TessellationEvaluation module (exec model 2): its
-    // control-point inputs are arrays (of tess_cps vec4) and stand for the vertex inputs of the pass-through
-    // vertex stage (metal_tess.cpp), which the vertex descriptor feeds.
-    std::unordered_map<uint32_t, uint32_t> arr_elem, arr_len, u32_const;
-    bool tes = false;
-    std::unordered_map<uint32_t, uint32_t> loc, ptr_pointee, vec_comp, int_sign;
-    std::unordered_map<uint32_t, uint32_t> interp;  // bit 0 Flat, 1 NoPerspective, 2 Centroid, 3 Sample
-    std::unordered_set<uint32_t> builtin;
-    std::vector<std::pair<uint32_t, uint32_t>> vars;  // (variable id, pointer type id)
-    std::vector<uint32_t> out_vars;
-    for (size_t i = 5; i < spv.size();) {
-        const uint32_t op = spv[i] & 0xFFFF, wc = spv[i] >> 16;
-        if (wc == 0 || i + wc > spv.size() || op == 54 /*OpFunction: globals end*/) break;
-        const uint32_t* a = &spv[i + 1];
-        switch (op) {
-            case 71:  // OpDecorate
-                if (wc >= 4 && a[1] == 30) loc[a[0]] = a[2];
-                else if (wc >= 3 && a[1] == 11) builtin.insert(a[0]);
-                else if (wc >= 3 && a[1] == 14) interp[a[0]] |= 1u;
-                else if (wc >= 3 && a[1] == 13) interp[a[0]] |= 2u;
-                else if (wc >= 3 && a[1] == 16) interp[a[0]] |= 4u;
-                else if (wc >= 3 && a[1] == 17) interp[a[0]] |= 8u;
-                break;
-            case 15: tes = tes || (wc >= 3 && a[0] == 2); break;                    // OpEntryPoint TessEval
-            case 16:                                                                // OpExecutionMode
-                if (wc >= 3 && (a[1] == 22 || a[1] == 24)) fn->tess_domain = a[1] == 22 ? 1 : 2;
-                break;
-            case 43: if (wc >= 4) u32_const[a[1]] = a[2]; break;                   // OpConstant
-            case 28: if (wc >= 4) { arr_elem[a[0]] = a[1]; arr_len[a[0]] = a[2]; } break;  // OpTypeArray
-            case 21: if (wc >= 4) int_sign[a[0]] = a[2]; break;                    // OpTypeInt
-            case 23: if (wc >= 4) vec_comp[a[0]] = a[1]; break;                    // OpTypeVector
-            case 32: if (wc >= 4 && a[1] == 1) ptr_pointee[a[0]] = a[2]; break;    // OpTypePointer Input
-            case 59:                                                                // OpVariable
-                if (wc >= 4 && a[2] == 1) vars.emplace_back(a[1], a[0]);            // Input
-                else if (wc >= 4 && a[2] == 3) out_vars.push_back(a[1]);            // Output
-                break;
-            default: break;
-        }
-        i += wc;
-    }
-    for (const auto& [var, ptr] : vars) {
-        auto li = loc.find(var);
-        if (builtin.count(var) || li == loc.end() || li->second >= 32) continue;
-        const uint32_t bit = 1u << li->second;
-        auto pi = ptr_pointee.find(ptr);
-        uint32_t comp = pi != ptr_pointee.end() ? pi->second : 0u;
-        if (auto ai = arr_elem.find(comp); tes && ai != arr_elem.end()) {
-            if (fn->tess_cps == 0) {
-                auto ci = u32_const.find(arr_len[comp]);
-                fn->tess_cps = ci != u32_const.end() ? static_cast<uint8_t>(std::min<uint32_t>(ci->second, 32)) : 0;
-            }
-            comp = ai->second;
-        }
-        if (auto vi = vec_comp.find(comp); vi != vec_comp.end()) comp = vi->second;
-        auto ii = int_sign.find(comp);
-        if (fragment) {
-            fn->frag_input_mask |= bit;
-            if (ii != int_sign.end()) fn->frag_input_int_mask |= bit;
-            const auto it = interp.find(var);
-            const uint32_t f = it != interp.end() ? it->second : 0u;
-            if (f & 1u) fn->frag_input_flat_mask |= bit;
-            if (f & 2u) fn->frag_input_noperspective_mask |= bit;
-            if (f & 4u) fn->frag_input_centroid_mask |= bit;
-            if (f & 8u) fn->frag_input_sample_mask |= bit;
-            continue;
-        }
-        fn->vertex_input_mask |= bit;
-        if (pi == ptr_pointee.end()) continue;
-        if (ii != int_sign.end()) {
-            fn->vertex_input_int_mask |= bit;
-            if (ii->second) fn->vertex_input_sint_mask |= bit;
-        }
-    }
-    if (!fragment && !tes) {
-        for (uint32_t var : out_vars) {
-            const auto li = loc.find(var);
-            if (!builtin.count(var) && li != loc.end() && li->second < 32) fn->vert_output_mask |= 1u << li->second;
-        }
-    }
-    fn->varyings_scanned = !tes;
-    if (!tes) {
-        fn->tess_domain = fn->tess_cps = 0;
-    } else {
-        if (fn->tess_domain == 0) fn->tess_domain = 1;
-        if (fn->tess_cps == 0) fn->tess_cps = fn->tess_domain == 2 ? 4 : 3;  // no control-point inputs at all
-    }
-}
-
-// The game's skinned vertex shaders (vs_462a017f7dc9 in AIR: four bone indices from a uint4 attribute, three float4 rows
-// of each bone matrix read from a device buffer, weights divided by dot(weights, 1)). Signature in our SPIR-V: an Input
-// uvec4 variable that is loaded, and an OpDot with the constant vec4(1). Over the shader cache (14672 vertex functions,
-// 4272 distinct) it marks 2212 as skinned, among them every vertex shader named as skinning in earlier analyses.
-bool spirv_vs_skinned(const std::vector<uint32_t>& spv) {
-    if (spv.size() < 5) return false;
-    std::unordered_set<uint32_t> u32, f32, v4u, v4f, ptr_in_v4u, bone_vars, ones;
-    std::unordered_map<uint32_t, uint32_t> fconst;  // id -> bits
-    bool load_bone = false, dot_ones = false;
-    for (size_t i = 5; i < spv.size();) {
-        const uint32_t op = spv[i] & 0xFFFF, wc = spv[i] >> 16;
-        if (wc == 0 || i + wc > spv.size()) break;
-        const uint32_t* a = &spv[i + 1];
-        switch (op) {
-            case 21: if (wc >= 4 && a[1] == 32 && a[2] == 0) u32.insert(a[0]); break;  // OpTypeInt
-            case 22: if (wc >= 3 && a[1] == 32) f32.insert(a[0]); break;               // OpTypeFloat
-            case 23:                                                                    // OpTypeVector
-                if (wc >= 4 && a[2] == 4) {
-                    if (u32.count(a[1])) v4u.insert(a[0]);
-                    else if (f32.count(a[1])) v4f.insert(a[0]);
-                }
-                break;
-            case 32: if (wc >= 4 && a[1] == 1 && v4u.count(a[2])) ptr_in_v4u.insert(a[0]); break;  // OpTypePointer Input
-            case 43: if (wc >= 4 && f32.count(a[0])) fconst[a[1]] = a[2]; break;                  // OpConstant
-            case 44:                                                                               // OpConstantComposite
-                if (wc == 7 && v4f.count(a[0])) {
-                    bool all_one = true;
-                    for (int k = 2; k < 6; ++k) {
-                        auto it = fconst.find(a[k]);
-                        all_one = all_one && it != fconst.end() && it->second == 0x3F800000u;
-                    }
-                    if (all_one) ones.insert(a[1]);
-                }
-                break;
-            case 59: if (wc >= 4 && a[2] == 1 && ptr_in_v4u.count(a[0])) bone_vars.insert(a[1]); break;  // OpVariable
-            case 61: if (wc >= 4 && bone_vars.count(a[2])) load_bone = true; break;                     // OpLoad
-            case 148: if (wc >= 5 && (ones.count(a[2]) || ones.count(a[3]))) dot_ones = true; break;    // OpDot
-            default: break;
-        }
-        if (load_bone && dot_ones) return true;
-        i += wc;
-    }
-    return false;
-}
-
+// (What a translated shader reads and writes: shader_facts.hpp.)
 struct MtlVertexFormatInfo {
     VkFormat vk = VK_FORMAT_UNDEFINED;
     uint8_t num = 0;  // 0 float / normalized, 1 uint, 2 sint
@@ -488,25 +276,6 @@ const VertexInputState* build_vertex_input(const MlrMTLVertexDescriptor* vd, con
     return intern_vertex_input(std::move(vi));
 }
 
-// OpDecorate <id> BuiltIn Layer: the stage picks the layer / 3D slice of a layered pass (checked there).
-bool spirv_writes_layer(const std::vector<uint32_t>& spirv) {
-    for (size_t i = 5; i + 3 < spirv.size();) {
-        const uint32_t w = spirv[i];
-        const uint32_t len = w >> 16;
-        if ((w & 0xffff) == 71 /* OpDecorate */ && len >= 4 && spirv[i + 2] == 11 /* BuiltIn */ &&
-            spirv[i + 3] == 9 /* Layer */) {
-            return true;
-        }
-        if ((w & 0xffff) == 72 /* OpMemberDecorate */ && len >= 5 && i + 4 < spirv.size() && spirv[i + 3] == 11 &&
-            spirv[i + 4] == 9) {
-            return true;
-        }
-        if (len == 0) break;
-        i += len;
-    }
-    return false;
-}
-
 // A Metal Shader Converter vertex function that reads its attributes through a linked stage-in function: it calls a
 // declaration named "<name>.MTL_VISIBLE_FN_REF" (the name is in the module's string table).
 bool bitcode_links_stage_in(const std::vector<uint8_t>& bc) {
@@ -514,11 +283,124 @@ bool bitcode_links_stage_in(const std::vector<uint8_t>& bc) {
     return std::search(bc.begin(), bc.end(), kRef, kRef + sizeof(kRef) - 1) != bc.end();
 }
 
-// MTLFunction object for `f`: AIR -> SPIR-V (disk cache first) + VkShaderModule. nullptr when translation fails.
+// --- The function index (function_index.hpp) ---
+FunctionIndex g_fn_index;
+std::atomic<uint64_t> g_stat_fn_known{0};  // functions made from it: no SPIR-V read, no shader module made
+bool psolib_has_fn(uint64_t key);          // metal_runtime_pso_library.inl
+
+uint64_t air_hash_of(const MetallibFunction& f) {
+    uint64_t h = 0;
+    std::memcpy(&h, f.hash.data(), sizeof(h));
+    return h;
+}
+
+// At the start, once the driver and the translation variant are known. Needs the names the driver gives to shader modules:
+// without them every pipeline would have to read the words after all.
+void open_function_index() {
+    if (!g_vk || !g_vk->supports_module_identifiers() || !g_debug_opts.shader_modules_on_disk ||
+        g_debug_opts.pipeline_cache_path.empty() || g_debug_opts.pso_library_dir.empty()) {
+        return;
+    }
+    VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT ids{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    props.pNext = &ids;
+    vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &props);
+    char algorithm[2 * VK_UUID_SIZE + 1] = {};
+    for (uint32_t i = 0; i < VK_UUID_SIZE; ++i) {
+        std::snprintf(algorithm + 2 * i, 3, "%02x", static_cast<unsigned>(ids.shaderModuleIdentifierAlgorithmUUID[i]));
+    }
+    const std::string path = (std::filesystem::path(g_debug_opts.pipeline_cache_path).parent_path() /
+                              (std::string("functions.") + algorithm + shader_variant_suffix() + ".idx")).string();
+    const int64_t t0 = steady_now_ns();
+    if (!g_fn_index.open(path)) {
+        MLR_LOGW(kTag, "Function index: %s cannot be opened (%s): every shader is read again when the game asks for it",
+                 path.c_str(), std::strerror(errno));
+        return;
+    }
+    g_fn_index.each([](const FunctionRecord& r) {
+        note_cached_words(static_cast<ShaderStage>(r.stage), r.words_key, r.spirv_hash, r.spirv_words);
+    });
+    MLR_LOGI(kTag, "Function index: %zu functions known from earlier runs (%s, %.1f ms)", g_fn_index.size(), path.c_str(),
+             static_cast<double>(steady_now_ns() - t0) * 1e-6);
+}
+
+// The function object from the index alone; null = it has to be made the long way. Its AIR must be in the PSO library, where
+// what needs it later looks (a linked stage-in function, an argument encoder, a damaged cache entry).
+MlrMTLFunction* known_function(const MetallibFunction& f, uint64_t key) {
+    FunctionRecord r;
+    if (!g_fn_index.find(key, air_hash_of(f), f.bitcode.size(), r) || r.id_size == 0 ||
+        r.id_size > VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT || gpu_fault_denied(f) || relaxed_precision_applies(f) ||
+        !psolib_has_fn(key)) {
+        return nullptr;
+    }
+    auto* fn = objc::make_object<MlrMTLFunction>(g_cls_function);
+    static_cast<ShaderFacts&>(*fn) = r.facts;
+    fn->meta.name = f.name;
+    fn->meta.stage = f.stage;
+    fn->meta.hash = f.hash;
+    fn->meta.stage_in_attrs = f.stage_in_attrs;
+    fn->meta.bitcode_offset = f.bitcode_offset;
+    fn->meta.bitcode_size = f.bitcode_size;
+    fn->lib_key = key;
+    fn->spv_cache_path = shader_cache_entry(f.stage, r.words_key);
+    fn->spv_cache_exact = true;
+    fn->module_on_disk = true;
+    fn->module_id_size = r.id_size;
+    std::memcpy(fn->module_id, r.id, r.id_size);
+    fn->spv_hash = r.spirv_hash;
+    fn->spirv_words = r.spirv_words;
+    fn->air_bytes = r.air_bytes;
+    fn->kind = static_cast<KernelKind>(r.kind);
+    fn->pack_key = r.pack_key;
+    set_fn_trace_tag(fn);
+    realize_constexpr_samplers();  // those of the shaders of earlier runs, once
+    note_known_function(f.stage);
+    g_stat_fn_known.fetch_add(1, std::memory_order_relaxed);
+    return fn;
+}
+
+// Puts a function made the long way into the index, when all that known_function leaves out is in the files.
+void remember_function(const MlrMTLFunction* fn, const ShaderTranslateInfo& info) {
+    if (!fn->module_on_disk || fn->module_id_size == 0 || !fn->spv_cache_exact || !fn->meta.bitcode.empty() ||
+        fn->lib_key == 0 || info.words_key == 0 || fn->is_fallback || fn->is_passthrough || fn->links_stage_in) {
+        return;
+    }
+    static_assert(sizeof(FunctionRecord::id) >= VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT);
+    FunctionRecord r;
+    r.key = fn->lib_key;
+    r.air_hash = air_hash_of(fn->meta);
+    r.air_bytes = fn->air_bytes;
+    r.spirv_words = fn->spirv_words;
+    r.spirv_hash = info.spirv_hash;
+    r.words_key = info.words_key;
+    r.pack_key = fn->pack_key;
+    r.facts = *fn;
+    r.stage = static_cast<uint8_t>(fn->meta.stage);
+    r.kind = static_cast<uint8_t>(fn->kind);
+    r.id_size = fn->module_id_size;
+    std::memcpy(r.id, fn->module_id, fn->module_id_size);
+    if (!g_fn_index.add(r)) {
+        static std::atomic<bool> s_said{false};
+        if (!s_said.exchange(true)) MLR_LOGW(kTag, "Function index: cannot be written (%s)", std::strerror(errno));
+    }
+}
+
+// MTLFunction object for `f`: from the index, else AIR -> SPIR-V (disk cache first) + VkShaderModule. nullptr when
+// translation fails.
 MlrMTLFunction* make_function_object(const MetallibFunction& f) {
+    const bool a_stage = f.stage == ShaderStage::Vertex || f.stage == ShaderStage::Fragment || f.stage == ShaderStage::Compute;
+    const uint64_t key = a_stage && g_fn_index.is_open() ? shader_function_key(f) : 0;
+    if (key != 0) {
+        const int64_t t0 = steady_now_ns();
+        MlrMTLFunction* const known = known_function(f, key);
+        g_shader_translate_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
+        if (known) return known;
+    }
     auto* fn_obj = objc::make_object<MlrMTLFunction>(g_cls_function);
+    fn_obj->lib_key = key;
     fn_obj->meta = f;
-    if (f.stage != ShaderStage::Vertex && f.stage != ShaderStage::Fragment && f.stage != ShaderStage::Compute) {
+    if (!a_stage) {
         // A visible or intersection function of a ray tracing pipeline: there is nothing to translate on its own.
         fn_obj->rt_callable = true;
         fn_obj->air_bytes = static_cast<uint32_t>(fn_obj->meta.bitcode.size());
@@ -546,11 +428,11 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
     fn_obj->spv_cache_exact = !tinfo.cache_path.empty() && !tinfo.post_processed;
     fn_obj->spirv_words = static_cast<uint32_t>(fn_obj->spirv.size());
     fn_obj->air_bytes = static_cast<uint32_t>(fn_obj->meta.bitcode.size());
+    if (!tinfo.post_processed) fn_obj->spv_hash = tinfo.spirv_hash;
     set_fn_trace_tag(fn_obj);
-    scan_spirv_vertex_inputs(fn_obj->spirv, fn_obj);
-    fn_obj->skinned = f.stage == ShaderStage::Vertex && spirv_vs_skinned(fn_obj->spirv);
+    static_cast<ShaderFacts&>(*fn_obj) =
+        read_shader_facts(fn_obj->spirv, f.stage, /*of_the_game=*/!fn_obj->is_fallback && !fn_obj->is_passthrough);
     particles::recognise(fn_obj, f);
-    fn_obj->writes_layer = fn_obj->writes_layer || spirv_writes_layer(fn_obj->spirv);
     if (g_vk && g_vk->device() != VK_NULL_HANDLE) {
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smci.codeSize = fn_obj->spirv.size() * sizeof(uint32_t);
@@ -559,7 +441,10 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
             MLR_LOGE(kTag, "vkCreateShaderModule failed for '%s'", f.name.c_str());
         }
     }
-    if (!fn_obj->rt_kernel) drop_fn_sources(fn_obj);
+    if (!fn_obj->rt_kernel) {
+        drop_fn_sources(fn_obj);
+        remember_function(fn_obj, tinfo);
+    }
     return fn_obj;
 }
 

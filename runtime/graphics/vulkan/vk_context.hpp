@@ -313,6 +313,11 @@ public:
     bool load_pipeline_cache(const std::string& path);
     // Writes the current pipeline cache to `path` (via a temp file + rename). Thread-safe.
     bool save_pipeline_cache(const std::string& path);
+    // The driver keeps what it compiles in files of its own (Mesa's disk cache, driver_keeps_pipelines_itself in
+    // metal_runtime_setup_support.inl): pipeline_cache() then starts empty and is never written, the driver finds in its
+    // files whatever that one lacks. Set before any pipeline is made.
+    void set_driver_keeps_pipelines(bool on) { driver_keeps_pipelines_ = on; }
+    bool driver_keeps_pipelines() const { return driver_keeps_pipelines_; }
     VkInstance instance() const { return instance_; }
     VkPhysicalDevice physical_device() const { return physical_device_; }
     VkDevice device() const { return device_; }
@@ -516,6 +521,7 @@ private:
     uint32_t graphics_qf_ = 0;
     VkCommandPool command_pool_ = VK_NULL_HANDLE;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+    bool driver_keeps_pipelines_ = false;
 
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;

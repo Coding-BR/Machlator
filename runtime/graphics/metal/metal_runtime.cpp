@@ -1,5 +1,7 @@
 #include "metal_api.hpp"
 #include "metal_shaders.hpp"
+#include "function_index.hpp"
+#include "spirv_relaxed.hpp"
 #include "metal_tess.hpp"
 #include "constexpr_sampler.hpp"
 #include "indexed_draw_split.hpp"

@@ -20,6 +20,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <link.h>
@@ -1779,7 +1780,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
 }
 
 // The Vulkan driver and what it reads when it loads: GPU turbo, Mesa's log capture, TU_DEBUG (sysmem on Turnip),
-// GPU traces, TU_AUTOTUNE_ALGO, IR3_SHADER_DEBUG. Before the driver library is loaded.
+// GPU traces, TU_AUTOTUNE_ALGO, IR3_SHADER_DEBUG, Mesa's shader cache. Before the driver library is loaded.
 gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSettings& m) {
     // KEEP AWAKE of a killed earlier run is still in force unless this run wants it again.
     if (cfg.gpu_turbo != gfx::vk::kGpuTurboKeepAwake) gfx::vk::reset_stale_gpu_power();
@@ -1811,11 +1812,12 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
     // Turnip, e.g. to retest a newer driver. The driver is recognised by its folder / library name like the launcher
     // does (DriverStore.isMesa); TU_DEBUG is ignored by other drivers anyway.
     std::string tu_debug = cfg.tu_debug;
+    bool turnip = false;
     {
         std::string drv = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
         for (char& c : drv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        const bool turnip = !cfg.vk_driver_lib.empty() &&
-                            (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
+        turnip = !cfg.vk_driver_lib.empty() &&
+                 (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
         if (turnip && !tu_mode) {
             if (m.turnip_gmem) {
                 MLR_LOGW(kTag, "%s/machlator_turnip_gmem exists: Turnip picks GMEM or sysmem per render pass itself "
@@ -1825,6 +1827,33 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
                 MLR_LOGI(kTag, "Turnip: render passes in sysmem (TU_DEBUG +sysmem): its GMEM path leaves single-frame "
                          "dark objects on v27 A8xx; Debug -> Turnip flag gmem or TU_AUTOTUNE gives the choice back");
             }
+        }
+    }
+    // Mesa's own cache of compiled shaders, one entry per shader in a few files: off by default on Android. With it the
+    // driver reads only the shaders a run uses and writes each one as it is compiled, so nothing is lost when the process
+    // is killed. Our one VkPipelineCache file is read into memory whole and written whole (RoboCop, 0.4.14: 300 MiB, three
+    // times in eight minutes). Used only after the driver has shown that it works (driver_keeps_pipelines_itself); other
+    // drivers read none of these. The entries are found by driver, SPIR-V and state, so one folder serves every Turnip
+    // build and outlives a change of the translator. Of its own folder: IR3_SHADER_DEBUG is not part of Mesa's key.
+    if (turnip) {
+        std::string dir = cfg.data_dir + "/shader_cache/driver_cache";
+        if (!cfg.ir3_shader_debug.empty()) {
+            dir += "_ir3-";
+            for (char c : cfg.ir3_shader_debug) dir.push_back(std::isalnum(static_cast<unsigned char>(c)) ? c : '-');
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (ec) {
+            MLR_LOGW(kTag, "Turnip: no folder for the driver's own shader cache, %s (%s)", dir.c_str(), ec.message().c_str());
+        } else {
+            ::setenv("MESA_SHADER_CACHE_DISABLE", "false", 1);
+            ::setenv("MESA_SHADER_CACHE_DIR", dir.c_str(), 1);
+            ::setenv("MESA_SHADER_CACHE_MAX_SIZE", "1G", 1);  // the entries not used for longest go first
+            ::setenv("MESA_DISK_CACHE_DATABASE", "1", 1);     // a few large files, not one per shader
+            // Of 50 files (Mesa's default) each one is locked and looked at before "not there" is known: ~0.95 ms a
+            // miss on a phone, 9000 of them in the first two minutes of Resident Evil Village (0.4.15, log 112234).
+            // Not one file: dropping its older half, when full, would hold up every lookup for as long as that takes.
+            ::setenv("MESA_DISK_CACHE_DATABASE_NUM_PARTS", "4", 1);
         }
     }
     if (tu_perf) {

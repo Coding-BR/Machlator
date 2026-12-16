@@ -106,10 +106,25 @@ struct ShaderTranslateInfo {
     // read / stored (maybe_relax_precision). Such a module cannot be rebuilt from the entry alone.
     bool post_processed = false;
     bool cache_hit = false;  // translate_linked_vertex_to_spirv: read from the disk cache, not translated
+    uint64_t spirv_hash = 0; // FNV-1a of the words in the cache entry; 0 = there is none
+    uint64_t words_key = 0;  // whose entry that is (cache_path): this function's key, or that of one with the same words
 };
 
+// FNV-1a of stage, name and bytes: the function's name in the disk cache and in the PSO library. Never 0.
+uint64_t shader_function_key(const MetallibFunction& fn);
+// The disk cache entry of the function `key` in this run's folder and translation variant; "" = there is no cache.
+std::string shader_cache_entry(ShaderStage stage, uint64_t key);
+// The entry of the function `key` holds these words (known from an earlier run, function_index.hpp): a function that
+// translates to the same ones gets an entry that names that one, and they are not written again.
+void note_cached_words(ShaderStage stage, uint64_t key, uint64_t spirv_hash, uint32_t words);
+// A function taken from the function index: counted as the disk cache hit it was before there was one.
+void note_known_function(ShaderStage stage);
+// Is the function a stub in this run, because GPU faults were blamed on it (gpu_faults.txt)?
+bool gpu_fault_denied(const MetallibFunction& fn);
+
 // Reads the SPIR-V words of a disk cache entry (ShaderTranslateInfo::cache_path) back, e.g. for a shader dump of a
-// function that no longer keeps them in memory. Checks the entry's magic, version and SPIR-V hash.
+// function that no longer keeps them in memory. Checks the entry's magic, version and SPIR-V hash. cache_path is always the
+// entry with the words in it.
 bool read_cached_spirv(const std::string& path, std::vector<uint32_t>& out_spirv);
 
 // Whether the Vulkan device has clustered subgroup operations (VK_SUBGROUP_FEATURE_CLUSTERED_BIT). Mesa Turnip
@@ -540,6 +555,8 @@ constexpr uint32_t kGpuFaultStrikes = 2;
 // stay in the file and do not apply.
 std::string init_shader_disk_cache(const std::string& root_dir, const std::string& driver_tag = "system");
 void get_shader_disk_cache_stats(uint64_t& hits, uint64_t& stores);
+// Of the stores: functions that translated to the words of another one (note_cached_words).
+uint64_t shader_stores_of_known_words();
 
 // Ahead-of-time translation (0.1.292): every vertex, fragment and compute function of the metallibs embedded in
 // `files` (the game's shader cache files, read only) is translated into the SPIR-V disk cache unless its entry is

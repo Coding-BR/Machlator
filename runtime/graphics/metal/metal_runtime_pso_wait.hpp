@@ -378,6 +378,17 @@ struct PsoCreateWait {
     }
 };
 
+// How much a pipeline is drawn with now, of those that wait for their full compile. Told by a counter that only grows:
+// what was added since the last look counts whole, what came before half as much with every look. So the pipelines of the
+// place the player is in go ahead of those of the place before, however long they were drawn with there.
+struct UseHeat {
+    uint64_t seen = 0, heat = 0;
+    void look(uint64_t uses) {
+        heat = heat / 2 + (uses > seen ? uses - seen : 0);
+        seen = uses;
+    }
+};
+
 // Does a pass of this size draw the player's view? Its sides are in the proportion of the picture the game presents, at
 // any render scale down to a quarter. Shadow maps, captures and atlases are square or 2:1.
 inline bool view_shaped(uint32_t w, uint32_t h, uint32_t screen_w, uint32_t screen_h) {

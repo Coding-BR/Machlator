@@ -145,7 +145,7 @@ void forget_fn_trace_tag(MlrMTLFunction* fn);  // metal_runtime_diag_gpu.inl: dr
 
 // Created with objc::make_object (game functions) or std::make_unique (PSO warm-up): the destructor runs in both
 // cases. Until 0.1.95 a released function was freed without it, leaking its bitcode, SPIR-V and shader module.
-struct MlrMTLFunction : objc::ObjcObject {
+struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
     MetallibFunction meta;  // meta.bitcode is dropped once the PSO library holds it (drop_fn_sources)
     std::vector<uint32_t> spirv;  // dropped once the module exists and the SPIR-V disk cache holds it
     VkShaderModule module = VK_NULL_HANDLE;
@@ -160,8 +160,6 @@ struct MlrMTLFunction : objc::ObjcObject {
     // compiles first name the stage by it with FAIL_ON_PIPELINE_COMPILE_REQUIRED, so a pipeline-cache hit reads no
     // SPIR-V (fn_stage_for_compile). module_id_size 0 = none. Set before publication, never changed.
     uint8_t module_id_size = 0;
-    // EXP kExpQcomUboCbuffers: kUboSet bindings the module declares (scan_spirv_vertex_inputs); 0 = none.
-    uint32_t ubo_mask = 0;
     uint8_t module_id[VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT] = {};
     // What the two vectors held before they were dropped (logs), and where to read them back for a dump:
     // spv_cache_path = entry of the SPIR-V disk cache ("" = only in `spirv`), AIR = PSO library fn_<lib_key>.bin.
@@ -194,7 +192,6 @@ struct MlrMTLFunction : objc::ObjcObject {
         }
     }
     bool is_fallback = false;     // AIR lowering failed, `spirv` is a constant-output stub
-    bool writes_layer = false;    // the SPIR-V decorates an output BuiltIn Layer ([[render_target_array_index]])
     bool is_passthrough = false;  // synthesized/raw SPIR-V (e.g. newLibraryWithSource known stubs)
     // Ray tracing (metal_runtime_raytracing.inl). rt_callable: a visible or intersection function - not a stage of
     // its own, it has no module and keeps its AIR to be built into the kernels that link it. rt_kernel: a compute
@@ -206,47 +203,19 @@ struct MlrMTLFunction : objc::ObjcObject {
     // Metal Shader Converter (metal_runtime_pso_library.inl, stage_in_variant). links_stage_in: a vertex function that
     // reads its attributes through a function its pipeline links (it calls "<name>.MTL_VISIBLE_FN_REF"); on its own it
     // is a stub, and each pipeline that links a stage-in function gets a translation of the two together.
-    // stage_in_linked: such a translation (shared by the pipelines of that pair; not in the PSO library).
+    // stage_in_linked: such a translation (shared by the pipelines of that pair). The PSO library names what it was made of:
+    // the key of the vertex function, then those of the linked ones.
     bool links_stage_in = false;
     bool stage_in_linked = false;
-    // particles::recognise: one of the kernels built before the start, and its key in their file. Else, of a large
-    // kernel, the names of its arguments for the log.
+    std::vector<uint64_t> linked_keys;
+    // particles::recognise: one of the kernels built before the start, and its key in their file.
     KernelKind kind = KernelKind::None;
     uint64_t pack_key = 0;
-    std::string arg_text;
     bool dumped = false;          // already written to the shader dump dir (guarded by g_dump_mtx)
     uint64_t lib_key = 0;         // PSO library key (FNV-1a of stage/name/bitcode), 0 = not computed yet
-    // Vertex shaders: the game's skinning (spirv_vs_skinned: a uvec4 bone-index attribute and weights normalised by
-    // their sum). Statistics only (skin_stats).
-    bool skinned = false;
-    // Post-tessellation vertex function (its SPIR-V is a TessellationEvaluation module, scan_spirv_vertex_inputs):
-    // domain 1 = triangle, 2 = quad (0 = a plain vertex function), and the patch size. vertex_input_* then
-    // describe its control-point fields, which the pass-through vertex stage reads (metal_tess.cpp).
-    uint8_t tess_domain = 0;
-    uint8_t tess_cps = 0;
-    uint32_t vertex_input_mask = 0;  // vertex shaders: Input Locations ([[attribute(n)]]) the SPIR-V reads
-    uint32_t vertex_input_int_mask = 0;   // ... of those, integer-typed inputs
-    uint32_t vertex_input_sint_mask = 0;  // ... of those, signed integer inputs
-    // Fragment shaders: Input Locations of the [[stage_in]] varyings (vec4 / flat uvec4, air_lower_interface.cpp) and
-    // their interpolation decorations. Used by the G-buffer null-FS experiment (build_null_fs_spirv).
-    uint32_t frag_input_mask = 0;
-    // Vertex shaders: Output Locations of the varyings (not BuiltIn). varyings_scanned: the masks above and this one
-    // were read from the SPIR-V (scan_spirv_vertex_inputs); a pipeline compares the two stages (note_varying_gap).
-    uint32_t vert_output_mask = 0;
-    bool varyings_scanned = false;
-    // Framebuffer fetch ([[color(n)]] parameters): color attachments the SPIR-V reads as input attachments (bit n =
-    // InputAttachmentIndex n, set kFetchSet). Pipelines of such a stage use g_fetch_pipeline_layout.
-    uint32_t fb_fetch_mask = 0;
-    uint32_t frag_input_int_mask = 0;
-    uint32_t frag_input_flat_mask = 0;
-    uint32_t frag_input_noperspective_mask = 0;
-    uint32_t frag_input_centroid_mask = 0;
-    uint32_t frag_input_sample_mask = 0;
-    // Fragment shaders: nothing but color outputs can come out of it (scan_spirv_vertex_inputs, spirv_fs_no_effects):
-    // no discard / demote, no BuiltIn output (depth, stencil ref, sample mask), no store outside Function / Private /
-    // Output memory, no image write, no atomic. In a pass without color attachments such a stage changes nothing and
-    // is left out (MetalDebugOptions::depth_only_no_fs).
-    bool frag_no_effects = false;
+    // FNV-1a of the SPIR-V words, 0 = not known. Half the functions of a large game are another one's shader under another
+    // name (Palworld: 10000 functions of a file, 4759 shaders): what is built from the words alone is kept under this.
+    uint64_t spv_hash = 0;
     char trace_tag[32];  // "<stage>:<hash12>[(stub)]", set once at creation (set_fn_trace_tag); "" = not set yet
 };
 
@@ -453,6 +422,9 @@ struct MlrMTLRenderPipelineState : objc::ObjcObject {
     std::shared_ptr<FullCompileTicket>* full_compile = nullptr;  // that compile's way back here; null = none asked for
     // The full compile of a linked `main`, kept until the first draw with it asks for it (gpl_want_full_compile).
     std::atomic<GfxBuild*> full_wanted{nullptr};
+    // How often an encoder took the linked pipeline since then: the full compiles wanted most are made first. 0 = `main` is
+    // not a linked one, or nothing has drawn with it. Counted without a lock and without care for a lost one.
+    std::atomic<uint32_t> linked_uses{0};
     // The pipelines for other pass formats, static depth clamp, points and lines, made at their first draw: a list that
     // only grows until the dtor (read without a lock, added to under g_pso_variant_mtx).
     std::atomic<PsoVariant*> variants{nullptr};

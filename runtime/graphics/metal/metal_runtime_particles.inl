@@ -34,11 +34,18 @@ uint64_t key_of(const MetallibFunction& f) {
 void recognise(MlrMTLFunction* fn, const MetallibFunction& f) {
     if (f.stage != ShaderStage::Compute) return;
     fn->kind = kernel_kind(f.bitcode.data(), f.bitcode.size());
-    if (fn->kind != KernelKind::None) {
-        fn->pack_key = key_of(f);
-    } else if (fn->spirv_words >= 3000) {
-        fn->arg_text = argument_text(f.bitcode.data(), f.bitcode.size(), 240);
+    if (fn->kind != KernelKind::None) fn->pack_key = key_of(f);
+}
+
+// For the log of a dispatch that waited: "; arguments: ..." of a large kernel of no known kind, read from its AIR.
+std::string arguments_of(const MlrMTLFunction* fn) {
+    MetallibFunction air;
+    if (fn->kind != KernelKind::None || fn->spirv_words < 3000 || !fn->lib_key ||
+        !psolib_load_fn(g_debug_opts.pso_library_dir, fn->lib_key, air)) {
+        return {};
     }
+    const std::string text = argument_text(air.bitcode.data(), air.bitcode.size(), 240);
+    return text.empty() ? text : "; arguments: " + text;
 }
 
 // For the log, after the kind of a kernel a dispatch had to wait for.

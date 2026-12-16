@@ -9,6 +9,9 @@ from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = {
+    "compile_governor": ["tests/test_metal_logic/compile_governor_test.cpp",
+                         "runtime/graphics/metal/compile_governor.cpp"],
+    "function_index": ["tests/test_metal_logic/function_index_test.cpp"],
     "open_cmdbufs": ["tests/test_metal_logic/open_cmdbufs_test.cpp"],
     "particles": ["tests/test_metal_logic/particles_test.cpp"],
     "pso_wait": ["tests/test_metal_logic/pso_wait_test.cpp"],

@@ -444,6 +444,24 @@ int main() {
               "what they write sets classes apart");
     }
     {
+        // Which full compile is wanted most: what was drawn with since the last look counts, and less with every look.
+        UseHeat menu, level, never;
+        for (uint64_t n = 1; n <= 20; ++n) menu.look(n * 500);
+        level.look(0);
+        check(menu.heat > 900 && menu.heat < 1000 && level.heat == 0, "a pipeline drawn with for long is warm, and no more than that");
+        menu.look(10'000);  // the player has left the menu
+        level.look(600);
+        check(level.heat > menu.heat, "one look later the new place goes first");
+        for (int i = 0; i < 12; ++i) menu.look(10'000), level.look(600 + static_cast<uint64_t>(i) * 600);
+        check(menu.heat == 0 && level.heat > 1000, "what is no longer drawn with gets cold");
+        never.look(0);
+        never.look(0);
+        check(never.heat == 0, "what never was stays cold");
+        never.look(40);
+        never.look(7);  // a lost count may make it smaller
+        check(never.heat == 20, "a count that went back adds nothing");
+    }
+    {
         // What is drawn most goes first, and only so many threads work for what nothing has drawn with yet.
         static std::vector<std::thread> threads;
         static int count = 1;

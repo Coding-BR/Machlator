@@ -37,16 +37,18 @@ uint32_t pool_threads();
 
 // One background compile job. The constructor waits for a slot (re-checking the temperature at most every 250 ms);
 // the destructor rests as long as the current heat level asks (once 10 ms of work have come together, so not after
-// every job that a cache answered at once) and then frees the slot.
+// every job that a cache answered at once) and then frees the slot. `beside_game`: the game is running and waits for
+// none of it, so on a hot phone the rest also grows with the work done (kRestPerWork); that part is without the slot.
 class Slot {
 public:
-    Slot();
+    explicit Slot(bool beside_game = false);
     ~Slot();
     Slot(const Slot&) = delete;
     Slot& operator=(const Slot&) = delete;
 
 private:
     int64_t t0_ = 0;
+    const bool beside_game_;
 };
 
 // "level 2 (CPU 84 C, headroom 0.71): 2 of 7 slots, rest 40 ms, waited 12.3 s in all" for the log.

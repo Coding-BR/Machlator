@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #include "../../core/logger.hpp"
 #include "../../darwin/thread_policy.hpp"
@@ -38,6 +39,11 @@ constexpr Table kTables[3] = {
     {"balanced", {70.f, 78.f, 86.f, 93.f}, {0.60f, 0.75f, 0.85f, 0.95f}, 0, {0, 5, 30, 250, 2000}},
     {"quiet", {60.f, 68.f, 76.f, 84.f}, {0.50f, 0.60f, 0.75f, 0.85f}, 2, {10, 30, 100, 500, 2000}},
 };
+
+// Beside the running game, the rest at levels 0..4 as a multiple of the work before it: at most a fifth of one core at
+// level 3 and a twentieth at level 4. The fixed rests above were chosen for jobs of ~50 ms; the pipelines a game draws
+// with most are its largest, 220 ms each and up to 750 (0.4.15, log 112234: 13 % of a core at level 4).
+constexpr int64_t kRestPerWork[kLevels] = {0, 0, 0, 4, 19};
 
 std::atomic<int> g_mode{kBalanced};
 std::atomic<float> g_temp{NAN};
@@ -153,7 +159,7 @@ int look() {
 
 uint32_t pool_threads() { return cap_threads(); }
 
-Slot::Slot() {
+Slot::Slot(bool beside_game) : beside_game_(beside_game) {
     const int64_t t = now_ns();
     std::unique_lock lk(g_mtx);
     for (;;) {
@@ -168,28 +174,37 @@ Slot::Slot() {
 }
 
 Slot::~Slot() {
-    int rest = 0;
-    {
-        std::lock_guard lk(g_mtx);
-        const int64_t now = now_ns();
-        evaluate_locked(now);
-        g_unrested_ns += now - t0_;
-        if (g_unrested_ns >= kRestAfterNs) {
-            g_unrested_ns = 0;
-            rest = table().rest_ms[g_level];
+    // The slot is held while resting as the level asks: that is the pause between batches. What a job beside the game
+    // rests longer than that, it rests without the slot, which others may be waiting for. Looked at again on the way: a
+    // phone that has cooled down needs no more of it.
+    constexpr int64_t kStepNs = 500'000'000;
+    int64_t work = 0, rested = 0;
+    bool held = true;
+    for (;;) {
+        int64_t rest = 0;
+        {
+            std::lock_guard lk(g_mtx);
+            const int64_t now = now_ns();
+            evaluate_locked(now);
+            if (rested == 0) {
+                g_unrested_ns += now - t0_;
+                if (g_unrested_ns >= kRestAfterNs) work = std::exchange(g_unrested_ns, 0);
+            }
+            if (work > 0) rest = int64_t{table().rest_ms[g_level]} * 1'000'000;
+            if (held && rested >= rest) {
+                held = false;
+                --g_active;
+                g_cv.notify_one();
+            }
+            if (beside_game_) rest = std::max(rest, work * kRestPerWork[g_level]);
+            if (!held && rested >= rest) break;
         }
+        const int64_t step = std::min(rest - rested, kStepNs);
+        std::this_thread::sleep_for(std::chrono::nanoseconds(step));
+        rested += step;
     }
-    if (rest > 0) {
-        // The slot is held while resting: that is the pause between batches.
-        std::this_thread::sleep_for(std::chrono::milliseconds(rest));
-        g_rest_ns.fetch_add(static_cast<uint64_t>(rest) * 1'000'000ull, std::memory_order_relaxed);
-    }
-    {
-        std::lock_guard lk(g_mtx);
-        --g_active;
-    }
+    g_rest_ns.fetch_add(static_cast<uint64_t>(rested), std::memory_order_relaxed);
     g_jobs.fetch_add(1, std::memory_order_relaxed);
-    g_cv.notify_one();
 }
 
 void log_summary(const char* what) {

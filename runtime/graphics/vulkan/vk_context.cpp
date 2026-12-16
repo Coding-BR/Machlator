@@ -2046,6 +2046,7 @@ bool VkContext::load_pipeline_cache(const std::string& path) {
 
 bool VkContext::save_pipeline_cache(const std::string& path) {
     if (device_ == VK_NULL_HANDLE || pipeline_cache_ == VK_NULL_HANDLE || path.empty()) return false;
+    if (driver_keeps_pipelines_) return true;  // each one was written when it was compiled
     size_t sz = 0;
     if (vkGetPipelineCacheData(device_, pipeline_cache_, &sz, nullptr) != VK_SUCCESS || sz == 0) return false;
     if (sz == last_saved_cache_size_.load(std::memory_order_relaxed)) {

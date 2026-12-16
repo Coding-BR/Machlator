@@ -334,6 +334,7 @@ std::vector<uint32_t> build_null_vs_spirv() {
 
 // --- Shader diagnostics: fallback tagging and SPIR-V / AIR dumps ---
 bool psolib_load_fn(const std::string& dir, uint64_t key, MetallibFunction& out);  // PSO library, below
+extern std::atomic<uint64_t> g_stat_fn_known;  // metal_runtime_shader_pipeline_desc.inl
 void drop_fn_sources(MlrMTLFunction* fn);
 namespace particles { void recognise(MlrMTLFunction* fn, const MetallibFunction& f); }
 // Whether pipelines can be compiled from the function: it has a VkShaderModule, or one can be made from the SPIR-V
@@ -513,8 +514,11 @@ void log_shader_translation_stats() {
              static_cast<unsigned long long>(g_swap_debug_vs_overrides.load(std::memory_order_relaxed)));
     uint64_t cache_hits = 0, cache_stores = 0;
     get_shader_disk_cache_stats(cache_hits, cache_stores);
-    MLR_LOGI(kTag, "Shader disk cache v%u: hits=%llu stores=%llu", kShaderCacheVersion,
-             static_cast<unsigned long long>(cache_hits), static_cast<unsigned long long>(cache_stores));
+    MLR_LOGI(kTag, "Shader disk cache v%u: hits=%llu stores=%llu, of the hits %llu from the function index (no SPIR-V read), of "
+             "the stores %llu the shader of another function", kShaderCacheVersion,
+             static_cast<unsigned long long>(cache_hits), static_cast<unsigned long long>(cache_stores),
+             static_cast<unsigned long long>(g_stat_fn_known.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(shader_stores_of_known_words()));
     for (size_t i = 0; i < s.top_reasons.size(); ++i) {
         MLR_LOGI(kTag, "  fallback reason #%zu x%llu: %s", i + 1,
                  static_cast<unsigned long long>(s.top_reasons[i].second), s.top_reasons[i].first.c_str());

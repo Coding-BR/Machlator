@@ -440,6 +440,85 @@ void storage_write_selftest() {
     vkDestroyShaderModule(dev, sm, nullptr);
 }
 
+// Does the driver keep compiled pipelines in files of its own? configure_driver (game_runner.cpp) asks Mesa for it, which
+// a build may have been made without, and the folder may not take files. So it is tried: a compute pipeline of nothing is
+// asked for through a VkPipelineCache with nothing in it, with compiling forbidden. The driver can only have it from its
+// files then. `before`: it had them from an earlier run already.
+bool driver_keeps_pipelines_itself(bool* before) {
+    *before = false;
+    const char* const dir = std::getenv("MESA_SHADER_CACHE_DIR");
+    if (!dir || !*dir || !g_vk || g_vk->device() == VK_NULL_HANDLE || !g_vk->is_mesa_turnip() || !g_vk->supports_cache_control()) {
+        return false;
+    }
+    VkDevice dev = g_vk->device();
+    const std::vector<uint32_t> words = build_stub_spirv(ShaderStage::Compute);
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smci.codeSize = words.size() * sizeof(uint32_t);
+    smci.pCode = words.data();
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    const auto ask = [&](bool may_compile) {
+        VkPipelineCacheCreateInfo cci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        VkPipelineCache empty = VK_NULL_HANDLE;
+        if (vkCreatePipelineCache(dev, &cci, nullptr, &empty) != VK_SUCCESS) return false;
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        if (!may_compile) ci.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = module;
+        ci.stage.pName = "main";
+        ci.layout = layout;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        const bool ok = vkCreateComputePipelines(dev, empty, 1, &ci, nullptr, &pipe) == VK_SUCCESS;
+        if (pipe != VK_NULL_HANDLE) vkDestroyPipeline(dev, pipe, nullptr);
+        vkDestroyPipelineCache(dev, empty, nullptr);
+        return ok;
+    };
+    const int64_t t0 = steady_now_ns();
+    bool works = false;
+    if (vkCreateShaderModule(dev, &smci, nullptr, &module) == VK_SUCCESS &&
+        vkCreatePipelineLayout(dev, &plci, nullptr, &layout) == VK_SUCCESS) {
+        works = *before = ask(false);
+        if (!works && ask(true)) {
+            // A thread of the driver writes it: a few milliseconds.
+            for (int i = 0; i < 60 && !works; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                works = ask(false);
+            }
+        }
+    }
+    if (layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, layout, nullptr);
+    if (module != VK_NULL_HANDLE) vkDestroyShaderModule(dev, module, nullptr);
+    MLR_LOGI(kTag, "Driver's own shader cache in %s: %s (%.1f ms)", dir,
+             !works   ? "the driver does not give a pipeline back from it, so our VkPipelineCache file is used"
+             : *before ? "in use, it has pipelines of earlier runs"
+                       : "works, and is empty: what earlier versions kept in one file is compiled once more",
+             static_cast<double>(steady_now_ns() - t0) * 1e-6);
+    return works;
+}
+
+// What this driver's compiled pipelines come from: its own files where it has them, else our VkPipelineCache file. The
+// old file of a driver that has its own is no longer read and goes: it is hundreds of megabytes in a large game.
+void open_pipeline_cache() {
+    const std::string& path = g_debug_opts.pipeline_cache_path;
+    if (!g_vk || path.empty()) return;
+    bool before = false;
+    if (!driver_keeps_pipelines_itself(&before)) {
+        g_pipeline_cache_loaded.store(g_vk->load_pipeline_cache(path));
+        return;
+    }
+    g_vk->set_driver_keeps_pipelines(true);
+    g_pipeline_cache_loaded.store(before);
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (!ec && std::filesystem::remove(path, ec)) {
+        std::filesystem::remove(std::filesystem::path(path).replace_extension(".warmed.v2.txt"), ec);
+        MLR_LOGI(kTag, "Pipeline cache file of earlier versions removed: %s (%llu MiB)", path.c_str(),
+                 static_cast<unsigned long long>(size >> 20));
+    }
+}
+
 // One VkPipelineCache file per driver build: <dir>/vk_pipeline_cache[_ir3-x].<pipelineCacheUUID>.bin. A single file
 // shared by the stock driver and the Turnip builds was rejected (header mismatch) and then overwritten every time the
 // driver changed, so each switch cost a cold 37 s warm-up (logs 182639, 185457). Caches of other drivers are kept,
@@ -488,10 +567,16 @@ void key_pipeline_cache_by_driver() {
     std::vector<std::pair<fs::file_time_type, fs::path>> others;
     std::error_code ec;
     for (const auto& ent : fs::directory_iterator(dir, ec)) {
-        const std::string n = ent.path().filename().string();
-        if (ent.path().extension() != ".bin" || n.rfind("vk_pipeline_cache", 0) != 0 || ent.path() == fs::path(p)) continue;
+        // A driver that keeps its pipelines itself has no .bin, only its list (psolib_list_path) and the particle kernels.
+        constexpr std::string_view kList = ".ondisk.txt";
+        std::string n = ent.path().filename().string();
+        if (n.size() > kList.size() && n.compare(n.size() - kList.size(), kList.size(), kList) == 0) {
+            n.replace(n.size() - kList.size(), kList.size(), ".bin");
+        }
+        const fs::path bin = ent.path().parent_path() / n;
+        if (bin.extension() != ".bin" || n.rfind("vk_pipeline_cache", 0) != 0 || bin == fs::path(p)) continue;
         std::error_code tec;
-        others.emplace_back(fs::last_write_time(ent.path(), tec), ent.path());
+        others.emplace_back(fs::last_write_time(ent.path(), tec), bin);
     }
     std::sort(others.begin(), others.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
     for (size_t i = kKeepOtherDrivers; i < others.size(); ++i) {
@@ -500,7 +585,7 @@ void key_pipeline_cache_by_driver() {
         fs::remove(others[i].second, rec);
         // Its PSO warm-up lists (the variant is part of the stem; .warmed.txt = 0.1.60 and earlier) and the particle
         // kernels built ahead.
-        for (const char* ext : {".warmed.v2.txt", ".warmed.txt", ".particles.pack"}) {
+        for (const char* ext : {".warmed.v2.txt", ".ondisk.txt", ".warmed.txt", ".particles.pack"}) {
             fs::path with_it = others[i].second;
             fs::remove(with_it.replace_extension(ext), rec);
         }

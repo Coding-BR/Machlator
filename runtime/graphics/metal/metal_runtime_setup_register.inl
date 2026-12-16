@@ -65,7 +65,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     storage_write_selftest();
     key_pipeline_cache_by_driver();
     if (g_vk && !g_debug_opts.pipeline_cache_path.empty()) {
-        g_pipeline_cache_loaded.store(g_vk->load_pipeline_cache(g_debug_opts.pipeline_cache_path));
+        open_pipeline_cache();
+        open_function_index();
         if (g_perf_diag && g_vk->supports_executable_stats()) load_hot_pipelines();
     }
     objc::ObjcClass* nsobj = objc::lookup_class("NSObject");

@@ -479,16 +479,26 @@ void set_relaxed_precision(bool on, const char* filter) {
              tags.c_str());
 }
 
-void maybe_relax_precision(const MetallibFunction& fn, std::vector<uint32_t>& spirv) {
-    if (!g_relax_on.load(std::memory_order_acquire)) return;
-    if (fn.stage != ShaderStage::Fragment && fn.stage != ShaderStage::Compute) return;
-    const std::string tag = std::string(shader_stage_tag(fn.stage)) + ":" + shader_hash_hex(fn, 6);
+// `listed`: by its own tag, not with its whole stage.
+static bool relax_wanted(const MetallibFunction& fn, std::string& tag, bool& listed) {
+    if (!g_relax_on.load(std::memory_order_acquire)) return false;
+    if (fn.stage != ShaderStage::Fragment && fn.stage != ShaderStage::Compute) return false;
+    tag = std::string(shader_stage_tag(fn.stage)) + ":" + shader_hash_hex(fn, 6);
+    std::lock_guard lk(g_relax_mtx);
+    for (const std::string& t : g_relax_tags) listed = listed || tag.compare(0, t.size(), t) == 0;
+    return listed || (fn.stage == ShaderStage::Fragment ? g_relax_fs : g_relax_cs);
+}
+
+bool relaxed_precision_applies(const MetallibFunction& fn) {
+    std::string tag;
     bool listed = false;
-    {
-        std::lock_guard lk(g_relax_mtx);
-        for (const std::string& t : g_relax_tags) listed = listed || tag.compare(0, t.size(), t) == 0;
-        if (!listed && !(fn.stage == ShaderStage::Fragment ? g_relax_fs : g_relax_cs)) return;
-    }
+    return relax_wanted(fn, tag, listed);
+}
+
+void maybe_relax_precision(const MetallibFunction& fn, std::vector<uint32_t>& spirv) {
+    std::string tag;
+    bool listed = false;
+    if (!relax_wanted(fn, tag, listed)) return;
     RelaxStats st;
     if (!relax_precision_spirv(spirv, &st)) {
         MLR_LOGW(kTag, "RelaxedPrecision %s (%s): the SPIR-V did not parse, left as it is", tag.c_str(),

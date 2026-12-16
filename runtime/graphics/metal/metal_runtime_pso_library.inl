@@ -12,6 +12,9 @@
 // VkPipelineCache instead of compiling on the render thread (the stalls seen as freezes).
 constexpr uint32_t kPsoLibFnMagic = 0x464C5350;  // "PSLF"
 constexpr uint32_t kPsoLibFnVersion = 1;
+// A vertex function translated together with its stage-in function (stage_in_variant): the name, then not AIR but the keys
+// of the functions it was made of, 8 bytes each, the vertex function first. Those have files of their own.
+constexpr uint32_t kPsoLibLinkedVersion = 2;
 struct PsoLibFnHeader {
     uint32_t magic;
     uint32_t version;
@@ -39,21 +42,8 @@ void psolib_index_compute_line(const std::string& s) {
     if (std::find(v.begin(), v.end(), tg) == v.end()) v.push_back(tg);
 }
 
-uint64_t psolib_fn_key_of(const MetallibFunction& f) {
-    uint64_t h = 0xcbf29ce484222325ULL;
-    auto mix = [&h](const void* d, size_t n) {
-        const auto* p = static_cast<const uint8_t*>(d);
-        for (size_t i = 0; i < n; ++i) {
-            h ^= p[i];
-            h *= 0x100000001b3ULL;
-        }
-    };
-    const uint8_t st = static_cast<uint8_t>(f.stage);
-    mix(&st, 1);
-    mix(f.name.data(), f.name.size());
-    mix(f.bitcode.data(), f.bitcode.size());
-    return h ? h : 1;
-}
+// The same number as the function's name in the disk cache.
+uint64_t psolib_fn_key_of(const MetallibFunction& f) { return shader_function_key(f); }
 
 std::string psolib_fn_path(const std::string& dir, uint64_t key) {
     char name[40];
@@ -68,10 +58,11 @@ std::string psolib_fn_path(const std::string& dir, uint64_t key) {
 // asks for after a job. g_psolib_listed: in the file, or in g_psolib_built and waiting for the next save of the cache.
 std::unordered_set<std::string> g_psolib_listed;  // guarded by g_psolib_mtx
 std::vector<std::string> g_psolib_built;         // guarded by g_psolib_mtx
+// Of a driver that keeps its pipelines itself (open_pipeline_cache): what it has there, in a list of its own.
 std::string psolib_list_path() {
     const std::string& cache_path = g_debug_opts.pipeline_cache_path;
-    return cache_path.empty() ? std::string()
-                              : std::filesystem::path(cache_path).replace_extension(".warmed.v2.txt").string();
+    const char* const ext = g_vk && g_vk->driver_keeps_pipelines() ? ".ondisk.txt" : ".warmed.v2.txt";
+    return cache_path.empty() ? std::string() : std::filesystem::path(cache_path).replace_extension(ext).string();
 }
 
 // Loads the existing library index once. Returns false when the library is disabled or unusable.
@@ -117,12 +108,20 @@ bool psolib_load_locked() {
     return true;
 }
 
+// Is the function's file there? (known_function)
+bool psolib_has_fn(uint64_t key) {
+    std::lock_guard lock(g_psolib_mtx);
+    return psolib_load_locked() && g_psolib_fns.count(key) != 0;
+}
+
 // Key of `fn` in the library (0 = stub stage), writing fn_<key>.bin on first use.
 uint64_t psolib_store_fn_locked(MlrMTLFunction* fn) {
     if (!fn || fn->isa != g_cls_function) return 0;
-    // A vertex function translated with its stage-in function has no AIR of its own to rebuild it from: its pipelines
-    // are not kept for the warm-up (the SPIR-V disk cache and the driver's pipeline cache still have them).
-    if (fn->stage_in_linked) return 0;
+    // Up to 0.4.14 a vertex function translated with its stage-in function had no key here, and its pipelines were left out
+    // of states.txt: a game whose shaders come from Apple's converter (RoboCop: 937 pipelines drawn with in a run, 14
+    // recorded) had none of them built before its next start.
+    const bool linked = fn->stage_in_linked;
+    if (linked && (fn->lib_key == 0 || fn->linked_keys.empty())) return 0;
     if (!fn->lib_key) fn->lib_key = psolib_fn_key_of(fn->meta);
     const uint64_t key = fn->lib_key;
     if (g_psolib_fns.count(key)) return key;
@@ -130,16 +129,17 @@ uint64_t psolib_store_fn_locked(MlrMTLFunction* fn) {
     const std::string tmp = path + ".tmp";
     PsoLibFnHeader h{};
     h.magic = kPsoLibFnMagic;
-    h.version = kPsoLibFnVersion;
+    h.version = linked ? kPsoLibLinkedVersion : kPsoLibFnVersion;
+    const void* const bytes = linked ? static_cast<const void*>(fn->linked_keys.data()) : fn->meta.bitcode.data();
     h.stage = static_cast<uint32_t>(fn->meta.stage);
     h.name_len = static_cast<uint32_t>(fn->meta.name.size());
-    h.bitcode_len = static_cast<uint32_t>(fn->meta.bitcode.size());
+    h.bitcode_len = static_cast<uint32_t>(linked ? fn->linked_keys.size() * sizeof(uint64_t) : fn->meta.bitcode.size());
     std::memcpy(h.hash, fn->meta.hash.data(), sizeof(h.hash));
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return 0;
     bool ok = std::fwrite(&h, sizeof(h), 1, f) == 1 &&
               std::fwrite(fn->meta.name.data(), 1, h.name_len, f) == h.name_len &&
-              std::fwrite(fn->meta.bitcode.data(), 1, h.bitcode_len, f) == h.bitcode_len;
+              std::fwrite(bytes, 1, h.bitcode_len, f) == h.bitcode_len;
     ok = (std::fclose(f) == 0) && ok;
     if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
         std::remove(tmp.c_str());
@@ -150,11 +150,12 @@ uint64_t psolib_store_fn_locked(MlrMTLFunction* fn) {
     return key;
 }
 
-bool psolib_load_fn(const std::string& dir, uint64_t key, MetallibFunction& out) {
+// `version`: of the file; its bytes (AIR, or the keys of a linked one) go to out.bitcode.
+bool psolib_read_file(const std::string& dir, uint64_t key, uint32_t version, MetallibFunction& out) {
     FILE* f = std::fopen(psolib_fn_path(dir, key).c_str(), "rb");
     if (!f) return false;
     PsoLibFnHeader h{};
-    bool ok = std::fread(&h, sizeof(h), 1, f) == 1 && h.magic == kPsoLibFnMagic && h.version == kPsoLibFnVersion &&
+    bool ok = std::fread(&h, sizeof(h), 1, f) == 1 && h.magic == kPsoLibFnMagic && h.version == version &&
               h.name_len < 4096 && h.bitcode_len < (256u << 20);
     if (ok) {
         out.name.resize(h.name_len);
@@ -165,7 +166,44 @@ bool psolib_load_fn(const std::string& dir, uint64_t key, MetallibFunction& out)
         std::memcpy(out.hash.data(), h.hash, sizeof(h.hash));
     }
     std::fclose(f);
-    return ok && psolib_fn_key_of(out) == key;
+    return ok;
+}
+bool psolib_load_fn(const std::string& dir, uint64_t key, MetallibFunction& out) {
+    return psolib_read_file(dir, key, kPsoLibFnVersion, out) && psolib_fn_key_of(out) == key;
+}
+
+// The key of a vertex function with what is linked into it: `parts` = its own key, then those of the linked functions.
+uint64_t psolib_linked_key(const std::vector<uint64_t>& parts) {
+    uint64_t key = parts[0];
+    for (size_t p = 1; p < parts.size(); ++p) {
+        for (int i = 0; i < 8; ++i) {
+            key ^= (parts[p] >> (8 * i)) & 0xff;
+            key *= 0x100000001b3ULL;
+        }
+    }
+    return key ? key : 1;
+}
+
+// The SPIR-V of a function of the library, translated again or from the disk cache. `meta`: of it, without the AIR of a
+// linked one. `parts`: what that was made of, else empty.
+bool psolib_translate(const std::string& dir, uint64_t key, MetallibFunction& meta, std::vector<uint64_t>& parts,
+                      std::vector<uint32_t>& spirv, std::string& err, ShaderTranslateInfo& info) {
+    parts.clear();
+    if (psolib_load_fn(dir, key, meta)) return translate_air_to_spirv(meta, spirv, err, &info);
+    if (!psolib_read_file(dir, key, kPsoLibLinkedVersion, meta) || meta.bitcode.size() < 2 * sizeof(uint64_t) ||
+        meta.bitcode.size() % sizeof(uint64_t) != 0) {
+        return false;
+    }
+    parts.resize(meta.bitcode.size() / sizeof(uint64_t));
+    std::memcpy(parts.data(), meta.bitcode.data(), meta.bitcode.size());
+    meta.bitcode.clear();
+    std::vector<MetallibFunction> air(parts.size());
+    std::vector<const MetallibFunction*> linked;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (!psolib_load_fn(dir, parts[i], air[i])) return false;
+        if (i != 0) linked.push_back(&air[i]);
+    }
+    return psolib_linked_key(parts) == key && translate_linked_vertex_to_spirv(air[0], linked, spirv, err, &info);
 }
 
 // A game function keeps its AIR bitcode (~13 KiB average) and translated SPIR-V (~35 KiB) only while nothing else
@@ -237,11 +275,12 @@ VkShaderModule fn_module_for_compile(MlrMTLFunction* fn, std::vector<VkShaderMod
     std::vector<uint32_t> words;
     bool ok = read_cached_spirv(fn->spv_cache_path, words);
     if (!ok && fn->lib_key && !g_debug_opts.pso_library_dir.empty()) {
-        MetallibFunction air;
+        MetallibFunction meta;
+        std::vector<uint64_t> parts;
         std::string err;
         ShaderTranslateInfo info;
-        ok = psolib_load_fn(g_debug_opts.pso_library_dir, fn->lib_key, air) &&
-             translate_air_to_spirv(air, words, err, &info) && info.fallback == fn->is_fallback;
+        ok = psolib_translate(g_debug_opts.pso_library_dir, fn->lib_key, meta, parts, words, err, info) &&
+             info.fallback == fn->is_fallback;
         if (ok) g_stat_fn_module_retranslated.fetch_add(1, std::memory_order_relaxed);
     }
     VkShaderModule m = VK_NULL_HANDLE;
@@ -1065,6 +1104,25 @@ MlrMTLFunction* stage_in_variant(MlrMTLFunction* vs, objc::ObjcObject* linked) {
         }
         return nullptr;
     }
+    // What the pair is kept under. The linked functions' files are written with the first pipeline that links them. Up to
+    // 0.4.14 the vertex function's AIR was read from its file before this was looked at, for every pipeline of the game.
+    std::vector<uint64_t> parts;
+    {
+        std::lock_guard lock(g_psolib_mtx);
+        const bool kept = psolib_load_locked();
+        if (!vs->lib_key && !vs->meta.bitcode.empty()) vs->lib_key = psolib_fn_key_of(vs->meta);
+        parts.push_back(vs->lib_key);
+        for (MlrMTLFunction* f : fns) {
+            if (!f->lib_key) f->lib_key = psolib_fn_key_of(f->meta);
+            if (kept) psolib_store_fn_locked(f);
+            parts.push_back(f->lib_key);
+        }
+    }
+    const uint64_t key = psolib_linked_key(parts);
+    if (parts[0] != 0) {
+        std::lock_guard lock(g_stage_in_mtx);
+        if (auto it = g_stage_in_variants.find(key); it != g_stage_in_variants.end()) return it->second;
+    }
     // The vertex function's AIR: in memory, or in the PSO library once it was dropped there (drop_fn_sources).
     MetallibFunction air_copy;
     const MetallibFunction* air = &vs->meta;
@@ -1079,18 +1137,6 @@ MlrMTLFunction* stage_in_variant(MlrMTLFunction* vs, objc::ObjcObject* linked) {
             return nullptr;
         }
         air = &air_copy;
-    }
-    uint64_t key = vs->lib_key ? vs->lib_key : psolib_fn_key_of(*air);
-    for (const MetallibFunction* m : metas) {
-        const uint64_t k2 = psolib_fn_key_of(*m);
-        for (int i = 0; i < 8; ++i) {
-            key ^= (k2 >> (8 * i)) & 0xff;
-            key *= 0x100000001b3ULL;
-        }
-    }
-    {
-        std::lock_guard lock(g_stage_in_mtx);
-        if (auto it = g_stage_in_variants.find(key); it != g_stage_in_variants.end()) return it->second;
     }
     // Shader debugging: the stage-in functions go to the dump folder (they exist only while the game runs).
     if (g_debug_opts.dump_all_fallback_air) {
@@ -1115,10 +1161,11 @@ MlrMTLFunction* stage_in_variant(MlrMTLFunction* vs, objc::ObjcObject* linked) {
         v->spv_cache_path = info.cache_path;
         v->spv_cache_exact = !info.cache_path.empty() && !info.post_processed;
         v->stage_in_linked = true;
+        v->lib_key = key;
+        v->linked_keys = parts;
+        if (!info.post_processed) v->spv_hash = info.spirv_hash;
         set_fn_trace_tag(v);
-        scan_spirv_vertex_inputs(v->spirv, v);
-        v->skinned = spirv_vs_skinned(v->spirv);
-        v->writes_layer = v->writes_layer || spirv_writes_layer(v->spirv);
+        static_cast<ShaderFacts&>(*v) = read_shader_facts(v->spirv, v->meta.stage, /*of_the_game=*/true);
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smci.codeSize = v->spirv.size() * sizeof(uint32_t);
         smci.pCode = v->spirv.data();
@@ -1621,9 +1668,9 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg) {
         static std::atomic<uint32_t> s_logged{0};
         if (ns >= 30'000'000 && s_logged.fetch_add(1, std::memory_order_relaxed) < 100) {
             MLR_LOGI(kTag, "A dispatch waited %.0f ms for its pipeline: %s (%zu words) %ux%ux%u, %s%s, its state was created "
-                     "%.0f ms before%s%s", static_cast<double>(ns) * 1e-6, fn_name_or(pso->fn, "cs"), fn_words(pso->fn), x, y, z,
+                     "%.0f ms before%s", static_cast<double>(ns) * 1e-6, fn_name_or(pso->fn, "cs"), fn_words(pso->fn), x, y, z,
                      kernel_kind_name(pso->fn->kind), particles::where_it_was(pso->fn), pso->created_ns ? static_cast<double>(t0 - pso->created_ns) * 1e-6 : 0.0,
-                     pso->fn->arg_text.empty() ? "" : "; arguments: ", pso->fn->arg_text.c_str());
+                     particles::arguments_of(pso->fn).c_str());
         }
     }
     std::unique_lock lock(g_cs_variant_mtx);
@@ -1861,6 +1908,17 @@ bool holds_the_game(const WarmState& s) {
 
 struct WarmCounts {
     std::atomic<uint32_t> built{0}, failed{0}, skipped{0}, gone_through{0};
+    // States that differ only in which of several functions with the same SPIR-V they name are one pipeline to the driver.
+    // The first of them is built; the driver, asked for the others at the same moment, would compile each.
+    std::atomic<uint32_t> same{0};
+    bool first_of_its_kind(std::string shaders_and_state) {
+        std::lock_guard lock(mtx);
+        return seen.insert(std::move(shaders_and_state)).second;
+    }
+
+private:
+    std::mutex mtx;
+    std::unordered_set<std::string> seen;
 };
 
 // A function of the PSO library with its shader module; null = it cannot be had. Its SPIR-V stays until the pipelines are
@@ -1871,7 +1929,7 @@ std::unique_ptr<MlrMTLFunction> load_warm_function(uint64_t key) {
     fn->isa = g_cls_function;
     std::string err;
     ShaderTranslateInfo info;
-    if (!psolib_load_fn(g_debug_opts.pso_library_dir, key, fn->meta) || !translate_air_to_spirv(fn->meta, fn->spirv, err, &info)) {
+    if (!psolib_translate(g_debug_opts.pso_library_dir, key, fn->meta, fn->linked_keys, fn->spirv, err, info)) {
         MLR_LOGW(kTag, "PSO warm-up: shader %016llx unavailable (%s)", static_cast<unsigned long long>(key),
                  err.empty() ? "missing or corrupt library file" : err.c_str());
         return nullptr;
@@ -1879,10 +1937,13 @@ std::unique_ptr<MlrMTLFunction> load_warm_function(uint64_t key) {
     realize_constexpr_samplers();
     fn->is_fallback = info.fallback;
     fn->is_passthrough = info.passthrough;
+    fn->stage_in_linked = !fn->linked_keys.empty();
+    if (!info.post_processed) fn->spv_hash = info.spirv_hash;
     set_fn_trace_tag(fn.get());
     fn->lib_key = key;
     particles::recognise(fn.get(), fn->meta);
-    scan_spirv_vertex_inputs(fn->spirv, fn.get());
+    static_cast<ShaderFacts&>(*fn) =
+        read_shader_facts(fn->spirv, fn->meta.stage, /*of_the_game=*/!fn->is_fallback && !fn->is_passthrough);
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smci.codeSize = fn->spirv.size() * sizeof(uint32_t);
     smci.pCode = fn->spirv.data();
@@ -1912,6 +1973,21 @@ bool build_warm_state(const WarmState& s, Function&& function, WarmCounts& count
     if (!s.compute && ((f1 && f1->fb_fetch_mask) || g_fb_fetch_on.load(std::memory_order_relaxed))) {
         count.skipped.fetch_add(1);
         return f1 && f1->fb_fetch_mask;
+    }
+    if ((!f0 || f0->spv_hash) && (!f1 || f1->spv_hash)) {
+        // "U <function> ..." and "R <vertex> <fragment> ...", 16 digits each, with the shaders in place of the functions.
+        std::string same = *s.line;
+        const auto put = [&same](size_t at, const MlrMTLFunction* f) {
+            char hex[17];
+            std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(f ? f->spv_hash : 0));
+            if (same.size() >= at + 16) same.replace(at, 16, hex);
+        };
+        put(2, f0);
+        if (!s.compute) put(19, f1);
+        if (!count.first_of_its_kind(std::move(same))) {
+            count.same.fetch_add(1);
+            return true;
+        }
     }
     VkPipeline pipe = VK_NULL_HANDLE;
     t_psolib_warmup = true;
@@ -1954,6 +2030,7 @@ struct RestOfTheStart {
         }
         WarmState s;
         if (!parse_warm_state(line, s)) return;
+        s.line = &line;
         if (functions.size() > 32) functions.clear();
         const bool done = build_warm_state(s, [this](uint64_t key) {
             auto [it, missing] = functions.try_emplace(key);
@@ -2147,8 +2224,8 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
     res.failed = count.failed.load();
     res.skipped = count.skipped.load();
     res.seconds = elapsed_s();
-    MLR_LOGI(kTag, "PSO warm-up done: %u built, %u failed, %u skipped (shader missing) of %u in %.1f s", res.built,
-             res.failed, res.skipped, res.pending, res.seconds);
+    MLR_LOGI(kTag, "PSO warm-up done: %u built, %u the same shaders and state as one of those, %u failed, %u skipped (shader "
+             "missing) of %u in %.1f s", res.built, count.same.load(), res.failed, res.skipped, res.pending, res.seconds);
     if (const uint32_t left = res.pending - count.gone_through.load()) {
         MLR_LOGI(kTag, "PSO warm-up: %u of %u left%s", left, res.pending, g_skip_compiling ? ", cut short by the player" : "");
     }

@@ -32,6 +32,9 @@ struct MetallibFunction;
 // tag prefixes ("fs:7249", "cs:9e8b1960c266"), several separated by spaces or lines.
 void set_relaxed_precision(bool on, const char* filter);
 
+// Is this function one of those it is on for? Then the module the driver gets is not the one in the disk cache.
+bool relaxed_precision_applies(const MetallibFunction& fn);
+
 // Called by translate_air_to_spirv on the SPIR-V it returns (cached or new; the disk cache keeps the unrelaxed form,
 // so switching the experiment on or off translates nothing again).
 void maybe_relax_precision(const MetallibFunction& fn, std::vector<uint32_t>& spirv);

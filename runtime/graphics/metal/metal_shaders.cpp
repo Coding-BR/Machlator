@@ -85,8 +85,21 @@ struct BitReader {
 
     bool at_end() const { return bit_pos >= byte_len * 8; }
 
+    // Nearly every field lies inside the 8 bytes from its first one on: one load (little-endian, like every target). Up to
+    // 0.4.14 each field was put together byte by byte, a quarter of a module's decoding.
     uint64_t read_bits(uint32_t n) {
+        const size_t byte_idx = bit_pos >> 3;
         if (n == 0) return 0;
+        if (n > 56 || byte_idx + 8 > byte_len) return read_bits_bytewise(n);
+        uint64_t v = 0;
+        std::memcpy(&v, data + byte_idx, 8);
+        v >>= bit_pos & 7u;
+        bit_pos += n;
+        return v & ((uint64_t{1} << n) - 1);
+    }
+
+    // Wide fields and the last bytes of the stream; past its end the missing bits read as 0.
+    uint64_t read_bits_bytewise(uint32_t n) {
         uint64_t out = 0;
         uint32_t shift = 0;
         while (n > 0) {
@@ -155,34 +168,38 @@ void decode_abbrev_record(
     uint32_t& out_code,
     std::vector<uint64_t>& out_ops,
     std::vector<uint8_t>& out_blob) {
+    // The first value of the record is its code, the others are its operands.
     out_ops.clear();
     out_blob.clear();
-    std::vector<uint64_t> all;
+    bool have_code = false;
+    auto put = [&](uint64_t v) {
+        if (have_code) {
+            out_ops.push_back(v);
+        } else {
+            out_code = static_cast<uint32_t>(v);
+            have_code = true;
+        }
+    };
     for (size_t i = 0; i < def.size(); ++i) {
         const auto& op = def[i];
         if (op.kind == AbbrevOp::Array && i + 1 < def.size()) {
             uint64_t len = r.read_vbr(6);
             const auto& elem_op = def[i + 1];
-            for (uint64_t j = 0; j < len; ++j) {
-                all.push_back(read_abbrev_scalar(r, elem_op));
-            }
+            // A damaged stream can give any length; past its end every element reads as 0.
+            for (uint64_t j = 0; j < len && !r.at_end(); ++j) put(read_abbrev_scalar(r, elem_op));
             break;
         } else if (op.kind == AbbrevOp::Blob) {
-            uint64_t len = r.read_vbr(6);
+            const uint64_t len = r.read_vbr(6);
             r.align32();
-            out_blob.resize(static_cast<size_t>(len));
-            for (uint64_t j = 0; j < len; ++j) {
-                out_blob[static_cast<size_t>(j)] = static_cast<uint8_t>(r.read_bits(8));
-            }
+            const size_t at = std::min(r.bit_pos >> 3, r.byte_len);
+            const size_t there = static_cast<size_t>(std::min<uint64_t>(len, r.byte_len - at));
+            out_blob.assign(r.data + at, r.data + at + there);
+            r.bit_pos += there * 8;
             r.align32();
             break;
         } else {
-            all.push_back(read_abbrev_scalar(r, op));
+            put(read_abbrev_scalar(r, op));
         }
-    }
-    if (!all.empty()) {
-        out_code = static_cast<uint32_t>(all[0]);
-        out_ops.assign(all.begin() + 1, all.end());
     }
 }
 
@@ -751,15 +768,6 @@ bool translate_air_to_spirv_uncached(
         return true;
     }
 
-    BitcodeSummary summary;
-    if (!inspect_llvm_bitcode(body.bitcode.data(), body.bitcode.size(), summary, out_error)) {
-        return false;
-    }
-
-    MLR_LOGI(kTag, "AIR bitcode '%s' decoded: triple=%s, blocks=%u, recs=%u, fns=%u",
-             fn.name.c_str(), summary.target_triple.c_str(),
-             summary.block_count, summary.record_count, summary.function_blocks);
-
     std::string lower_err;
     if (lower_air_bitcode_to_spirv(fn, out_spirv, lower_err) && !out_spirv.empty()) {
         ctr.translated[si].fetch_add(1, std::memory_order_relaxed);
@@ -767,6 +775,10 @@ bool translate_air_to_spirv_uncached(
         return true;
     }
     if (lower_err.empty()) lower_err = "lowering produced empty module";
+    // Bytes that are no bitcode at all fail the call; a module that only cannot be translated becomes a stub. Up to 0.4.14
+    // every module was walked for this before its translation, a sixth of the whole time.
+    BitcodeSummary summary;
+    if (!inspect_llvm_bitcode(body.bitcode.data(), body.bitcode.size(), summary, out_error)) return false;
     info.fallback = true;
     info.reason = lower_err;
     uint64_t fb_n = ctr.fallback[si].fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1131,7 +1143,11 @@ namespace {
 // --- Versioned on-disk SPIR-V cache ---------------------------------------------------------
 // File layout: DiskCacheHeader, reason bytes, SPIR-V words. File name = FNV-1a(stage,name,bitcode);
 // the header carries a second, differently seeded hash + bitcode size to reject collisions.
+// Half the functions of a large game translate to the words of another one (Palworld: 10000 functions of one file, 4759
+// shaders). Only the first of them has the words in its file. The others' ends after the reason, which is the name of that
+// file then (kWordsElsewhere).
 constexpr uint32_t kDiskCacheMagic = 0x4353324Du;  // "M2SC"
+constexpr uint32_t kFallbackStub = 1u, kWordsElsewhere = 2u;  // DiskCacheHeader::flags
 
 struct DiskCacheHeader {
     uint32_t magic;
@@ -1139,7 +1155,7 @@ struct DiskCacheHeader {
     uint64_t key_check;
     uint64_t spirv_hash;
     uint32_t bitcode_size;
-    uint32_t flags;  // bit0 = fallback
+    uint32_t flags;  // kFallbackStub, kWordsElsewhere
     uint32_t reason_len;
     uint32_t spirv_words;
 };
@@ -1149,6 +1165,15 @@ std::string g_disk_cache_dir;
 std::atomic<uint64_t> g_disk_cache_hits{0};
 std::atomic<uint64_t> g_disk_cache_stores{0};
 std::atomic<uint32_t> g_disk_cache_tmp_seq{0};
+std::atomic<uint64_t> g_disk_cache_same_words{0};  // of the stores: entries that only name another one
+// Whose entry holds the words with this hash: the functions of this run, and those of the function index.
+struct WordsAt {
+    uint64_t key;
+    uint32_t words;
+    ShaderStage stage;
+};
+std::mutex g_words_at_mtx;
+std::unordered_map<uint64_t, WordsAt> g_words_at;  // guarded by g_words_at_mtx
 
 // Shaders identified (GPU breadcrumbs) as the work that hit DEVICE_LOST. Kept in <dir>/gpu_faults.txt (carried across
 // cache versions), one "<stage>:<12 hex hash> e<epoch> d=<driver> <context>" line per fault; a shader with
@@ -1231,15 +1256,19 @@ std::string disk_cache_variant_suffix() {
     return suffix;
 }
 
-std::string disk_cache_file(const std::string& dir, const MetallibFunction& fn) {
-    char name[80];
-    std::snprintf(name, sizeof(name), "/%s_%016llx%s.spv", shader_stage_tag(fn.stage),
-                  static_cast<unsigned long long>(function_key(fn, 0xcbf29ce484222325ULL)),
+std::string disk_cache_name(ShaderStage stage, uint64_t key) {
+    char name[96];
+    std::snprintf(name, sizeof(name), "%s_%016llx%s.spv", shader_stage_tag(stage), static_cast<unsigned long long>(key),
                   disk_cache_variant_suffix().c_str());
-    return dir + name;
+    return name;
 }
 
-bool disk_cache_load(const std::string& path, const MetallibFunction& fn,
+std::string disk_cache_file(const std::string& dir, const MetallibFunction& fn) {
+    return dir + "/" + disk_cache_name(fn.stage, shader_function_key(fn));
+}
+
+// Loads the entry of `fn`, whose key is `key`, or the one it names. info.cache_path is the file the words are in.
+bool disk_cache_load(const std::string& path, const MetallibFunction& fn, uint64_t key,
                      std::vector<uint32_t>& out_spirv, ShaderTranslateInfo& info) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
@@ -1251,28 +1280,42 @@ bool disk_cache_load(const std::string& path, const MetallibFunction& fn,
               h.reason_len < 4096;
     std::string reason;
     std::vector<uint32_t> words;
+    const bool elsewhere = ok && (h.flags & kWordsElsewhere) != 0;
     if (ok) {
         reason.resize(h.reason_len);
-        words.resize(h.spirv_words);
+        if (!elsewhere) words.resize(h.spirv_words);
         ok = (h.reason_len == 0 || std::fread(reason.data(), 1, h.reason_len, f) == h.reason_len) &&
-             std::fread(words.data(), 4, h.spirv_words, f) == h.spirv_words &&
-             words[0] == kSpirvMagic &&
-             fnv1a(0xcbf29ce484222325ULL, words.data(), words.size() * 4) == h.spirv_hash;
+             (elsewhere || (std::fread(words.data(), 4, h.spirv_words, f) == h.spirv_words && words[0] == kSpirvMagic &&
+                            fnv1a(0xcbf29ce484222325ULL, words.data(), words.size() * 4) == h.spirv_hash));
     }
     std::fclose(f);
+    std::string with_words = path;
+    if (elsewhere && ok) {
+        with_words = path.substr(0, path.find_last_of('/') + 1) + reason;
+        ok = read_cached_spirv(with_words, words) && words.size() == h.spirv_words &&
+             fnv1a(0xcbf29ce484222325ULL, words.data(), words.size() * 4) == h.spirv_hash;
+        // "<stage>_<16 hex digits of the key>..."
+        key = ok ? std::strtoull(reason.c_str() + reason.find('_') + 1, nullptr, 16) : 0;
+        reason.clear();
+    }
     if (!ok) {
         MLR_LOGW(kTag, "Shader cache entry rejected (corrupt/mismatch): %s", path.c_str());
         std::remove(path.c_str());
         return false;
     }
     out_spirv = std::move(words);
-    info.fallback = (h.flags & 1u) != 0;
+    info.fallback = (h.flags & kFallbackStub) != 0;
     info.reason = std::move(reason);
+    info.cache_path = std::move(with_words);
+    info.spirv_hash = h.spirv_hash;
+    info.words_key = key;
     return true;
 }
 
-bool disk_cache_store(const std::string& path, const MetallibFunction& fn,
-                      const std::vector<uint32_t>& spirv, const ShaderTranslateInfo& info) {
+// Writes the entry of `fn`, or, when another function's entry holds the same words, one that names that. info.cache_path
+// is then the file the words are in.
+bool disk_cache_store(const std::string& path, const MetallibFunction& fn, uint64_t key,
+                      const std::vector<uint32_t>& spirv, ShaderTranslateInfo& info) {
     if (spirv.empty()) return false;
     DiskCacheHeader h{};
     h.magic = kDiskCacheMagic;
@@ -1280,15 +1323,36 @@ bool disk_cache_store(const std::string& path, const MetallibFunction& fn,
     h.key_check = function_key(fn, 0x84222325cbf29ce4ULL);
     h.spirv_hash = fnv1a(0xcbf29ce484222325ULL, spirv.data(), spirv.size() * 4);
     h.bitcode_size = static_cast<uint32_t>(fn.bitcode.size());
-    h.flags = info.fallback ? 1u : 0u;
-    h.reason_len = static_cast<uint32_t>(std::min<size_t>(info.reason.size(), 4095));
+    h.flags = info.fallback ? kFallbackStub : 0u;
     h.spirv_words = static_cast<uint32_t>(spirv.size());
+    std::string text = info.reason, with_words = path;
+    uint64_t words_key = key;
+    if (!info.fallback) {
+        WordsAt at{};
+        {
+            std::lock_guard lock(g_words_at_mtx);
+            if (const auto it = g_words_at.find(h.spirv_hash); it != g_words_at.end()) at = it->second;
+        }
+        if (at.key != 0 && at.key != key && at.words == h.spirv_words && at.stage == fn.stage) {
+            const std::string name = disk_cache_name(at.stage, at.key);
+            const std::string file = path.substr(0, path.find_last_of('/') + 1) + name;
+            std::error_code ec;
+            if (std::filesystem::file_size(file, ec) == sizeof(DiskCacheHeader) + spirv.size() * 4 && !ec) {
+                h.flags |= kWordsElsewhere;
+                text = name;
+                with_words = file;
+                words_key = at.key;
+            }
+        }
+    }
+    const bool elsewhere = (h.flags & kWordsElsewhere) != 0;
+    h.reason_len = static_cast<uint32_t>(std::min<size_t>(text.size(), 4095));
     std::string tmp = path + ".tmp" + std::to_string(g_disk_cache_tmp_seq.fetch_add(1));
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return false;
     bool ok = std::fwrite(&h, sizeof(h), 1, f) == 1 &&
-              (h.reason_len == 0 || std::fwrite(info.reason.data(), 1, h.reason_len, f) == h.reason_len) &&
-              std::fwrite(spirv.data(), 4, spirv.size(), f) == spirv.size();
+              (h.reason_len == 0 || std::fwrite(text.data(), 1, h.reason_len, f) == h.reason_len) &&
+              (elsewhere || std::fwrite(spirv.data(), 4, spirv.size(), f) == spirv.size());
     ok = (std::fclose(f) == 0) && ok;
     std::error_code ec;
     if (ok) std::filesystem::rename(tmp, path, ec);
@@ -1297,6 +1361,14 @@ bool disk_cache_store(const std::string& path, const MetallibFunction& fn,
         return false;
     }
     g_disk_cache_stores.fetch_add(1, std::memory_order_relaxed);
+    if (elsewhere) {
+        g_disk_cache_same_words.fetch_add(1, std::memory_order_relaxed);
+    } else if (!info.fallback) {
+        note_cached_words(fn.stage, key, h.spirv_hash, h.spirv_words);
+    }
+    info.cache_path = std::move(with_words);
+    info.spirv_hash = h.spirv_hash;
+    info.words_key = words_key;
     return true;
 }
 
@@ -1304,13 +1376,41 @@ bool disk_cache_store(const std::string& path, const MetallibFunction& fn,
 
 std::string shader_variant_suffix() { return disk_cache_variant_suffix(); }
 
+uint64_t shader_function_key(const MetallibFunction& fn) {
+    const uint64_t h = function_key(fn, 0xcbf29ce484222325ULL);
+    return h ? h : 1;
+}
+
+std::string shader_cache_entry(ShaderStage stage, uint64_t key) {
+    const std::string dir = disk_cache_dir();
+    return dir.empty() ? dir : dir + "/" + disk_cache_name(stage, key);
+}
+
+void note_cached_words(ShaderStage stage, uint64_t key, uint64_t spirv_hash, uint32_t words) {
+    std::lock_guard lock(g_words_at_mtx);
+    g_words_at.emplace(spirv_hash, WordsAt{key, words, stage});
+}
+
+void note_known_function(ShaderStage stage) {
+    auto& ctr = counters();
+    g_disk_cache_hits.fetch_add(1, std::memory_order_relaxed);
+    ctr.total.fetch_add(1, std::memory_order_relaxed);
+    ctr.translated[stage_index(stage)].fetch_add(1, std::memory_order_relaxed);
+}
+
+bool gpu_fault_denied(const MetallibFunction& fn) {
+    const std::string tag = std::string(shader_stage_tag(fn.stage)) + ":" + shader_hash_hex(fn, 6);
+    std::lock_guard lock(g_disk_cache_mtx);
+    return g_gpu_fault_deny.count(tag) != 0;
+}
+
 bool read_cached_spirv(const std::string& path, std::vector<uint32_t>& out_spirv) {
     FILE* f = path.empty() ? nullptr : std::fopen(path.c_str(), "rb");
     if (!f) return false;
     DiskCacheHeader h{};
     bool ok = std::fread(&h, sizeof(h), 1, f) == 1 && h.magic == kDiskCacheMagic &&
               h.version == kShaderCacheVersion && h.spirv_words >= 5 && h.spirv_words < (64u << 20) &&
-              h.reason_len < 4096;
+              h.reason_len < 4096 && (h.flags & kWordsElsewhere) == 0;
     std::vector<uint32_t> words;
     if (ok) {
         words.resize(h.spirv_words);
@@ -1508,6 +1608,8 @@ void get_shader_disk_cache_stats(uint64_t& hits, uint64_t& stores) {
     hits = g_disk_cache_hits.load(std::memory_order_relaxed);
     stores = g_disk_cache_stores.load(std::memory_order_relaxed);
 }
+
+uint64_t shader_stores_of_known_words() { return g_disk_cache_same_words.load(std::memory_order_relaxed); }
 
 void set_subgroup_clustered_supported(bool supported) {
     g_subgroup_clustered.store(supported, std::memory_order_relaxed);
@@ -1714,13 +1816,8 @@ bool translate_air_to_spirv(
 
     const bool is_spirv = fn.bitcode.size() >= 20 && read_u32(fn.bitcode.data()) == kSpirvMagic;
     if (!is_spirv) {
-        const std::string tag = std::string(shader_stage_tag(fn.stage)) + ":" + shader_hash_hex(fn, 6);
-        bool denied = false;
-        {
-            std::lock_guard lock(g_disk_cache_mtx);
-            denied = g_gpu_fault_deny.count(tag) != 0;
-        }
-        if (denied) {
+        if (gpu_fault_denied(fn)) {
+            const std::string tag = std::string(shader_stage_tag(fn.stage)) + ":" + shader_hash_hex(fn, 6);
             auto& ctr = counters();
             const size_t si = stage_index(fn.stage);
             info.fallback = true;
@@ -1738,10 +1835,11 @@ bool translate_air_to_spirv(
     }
     const std::string dir = is_spirv ? std::string() : disk_cache_dir();
     std::string path;
+    uint64_t key = 0;
     if (!dir.empty()) {
-        path = disk_cache_file(dir, fn);
-        if (disk_cache_load(path, fn, out_spirv, info)) {
-            info.cache_path = path;
+        key = shader_function_key(fn);
+        path = dir + "/" + disk_cache_name(fn.stage, key);
+        if (disk_cache_load(path, fn, key, out_spirv, info)) {
             auto& ctr = counters();
             const size_t si = stage_index(fn.stage);
             g_disk_cache_hits.fetch_add(1, std::memory_order_relaxed);
@@ -1766,9 +1864,8 @@ bool translate_air_to_spirv(
         }
     }
     if (!translate_air_to_spirv_uncached(fn, out_spirv, out_error, info)) return false;
-    if (!path.empty() && !info.passthrough && constexpr_sampler_registry_saved() &&
-        disk_cache_store(path, fn, out_spirv, info)) {
-        info.cache_path = path;
+    if (!path.empty() && !info.passthrough && constexpr_sampler_registry_saved()) {
+        disk_cache_store(path, fn, key, out_spirv, info);
     }
     if (!info.fallback && !info.passthrough) {
         note_subgroup_use(fn, out_spirv);  // diagnostics only (subgroups narrower than 64 lanes)
@@ -1810,10 +1907,11 @@ bool translate_linked_vertex_to_spirv(
     }
     const std::string dir = disk_cache_dir();
     std::string path;
+    uint64_t key = 0;
     if (!dir.empty()) {
-        path = disk_cache_file(dir, key_fn);
-        if (disk_cache_load(path, key_fn, out_spirv, info) && !info.fallback) {
-            info.cache_path = path;
+        key = shader_function_key(key_fn);
+        path = dir + "/" + disk_cache_name(key_fn.stage, key);
+        if (disk_cache_load(path, key_fn, key, out_spirv, info) && !info.fallback) {
             info.cache_hit = true;
             g_disk_cache_hits.fetch_add(1, std::memory_order_relaxed);
             note_subgroup_use(fn, out_spirv);
@@ -1830,9 +1928,7 @@ bool translate_linked_vertex_to_spirv(
         out_spirv.clear();
         return false;
     }
-    if (!path.empty() && constexpr_sampler_registry_saved() && disk_cache_store(path, key_fn, out_spirv, info)) {
-        info.cache_path = path;
-    }
+    if (!path.empty() && constexpr_sampler_registry_saved()) disk_cache_store(path, key_fn, key, out_spirv, info);
     note_subgroup_use(fn, out_spirv);
     const size_t words_before = out_spirv.size();
     maybe_relax_precision(fn, out_spirv);
