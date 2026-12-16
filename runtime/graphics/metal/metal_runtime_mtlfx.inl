@@ -3749,6 +3749,7 @@ void set_present_fg_engine(uint32_t engine) {
     if (engine != mtlfx::fsrfg::kPresentFsr) engine = mtlfx::fsrfg::kPresentLsfg;
     const uint32_t prev = mtlfx::fsrfg::g_present_engine.exchange(engine, std::memory_order_relaxed);
     if (prev != engine) {
+        if (engine == mtlfx::fsrfg::kPresentFsr && g_vk) g_vk->need_extra_swapchain_images(framegen::kExtraSwapchainImages);
         MLR_LOGI(kTag, "Frame generation at present: engine %s -> %s", prev ? "FSR 3.1" : "LSFG",
                  engine ? "FSR 3.1 (built in; needs the game's MetalFX upscaler for its motion vectors)" : "LSFG");
     }

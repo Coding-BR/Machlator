@@ -9,6 +9,7 @@
 #include "compile_governor.hpp"
 #include "metal_runtime_particles.hpp"
 #include "metal_runtime_pso_wait.hpp"
+#include "metal_runtime_present_pacing.hpp"
 #include "open_cmdbufs.hpp"
 
 #include <algorithm>

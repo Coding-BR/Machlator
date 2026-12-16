@@ -189,7 +189,8 @@ void apply_surface_changes() {
     }
     if (g_vk->take_rotation_stale() && !g_surface_lost.load(std::memory_order_acquire) &&
         g_vk->swapchain() != VK_NULL_HANDLE) {
-        // The phone was turned over: a swapchain pre-rotated for the new orientation (VkContext::acquire_next_image).
+        // The phone was turned over: a swapchain pre-rotated for the new orientation (VkContext::acquire_next_image). Or
+        // frame generation was chosen in the game and needs more images (VkContext::need_extra_swapchain_images).
         bool ok = false;
         {
             ExclusiveRec lock(g_vk_cmd_mtx, kExSwapchain);
@@ -201,7 +202,7 @@ void apply_surface_changes() {
             ok = g_vk->recreate_swapchain(g_vk->swapchain_extent().width, g_vk->swapchain_extent().height);
             g_swapchain_gen.fetch_add(1, std::memory_order_relaxed);
         }
-        MLR_LOGI(kTag, "Display orientation changed: swapchain %s, pre-rotation %u deg", ok ? "recreated" : "FAILED",
+        MLR_LOGI(kTag, "Display orientation or image count changed: swapchain %s, pre-rotation %u deg", ok ? "recreated" : "FAILED",
                  g_vk->swapchain_rotation() * 90);
         return;
     }

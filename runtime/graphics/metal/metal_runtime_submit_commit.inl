@@ -62,6 +62,8 @@ struct PendingPresent {
     uint32_t gen_count = 0;
     uint32_t gen_image[fg_present::kMaxGen]{};
     VkSemaphore gen_sem[fg_present::kMaxGen]{};
+    bool own_fg = false;      // the runtime's own frame generation runs on this frame, and ...
+    uint32_t gen_planned = 0;  // ... wanted this many frames (gen_count of them got a swapchain image)
     // Event values the present must wait for (present gate, 0.1.242); its events are retained here and released by
     // present_after_commit or by the present thread after the hold.
     PresentGate gate;
@@ -554,6 +556,8 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         // A failed submit signals nothing: its generated frames are not presented (the device is lost anyway).
         if (sub_res == VK_SUCCESS) {
             pp.gen_count = fg_frame.count;
+            pp.own_fg = fg_frame.engine_fed || fg_frame.fsr.feed;
+            pp.gen_planned = fg_frame.planned;
             for (uint32_t g = 0; g < fg_frame.count; ++g) {
                 pp.gen_image[g] = fg_frame.image_index[g];
                 pp.gen_sem[g] = fg_frame.done_sem[g];
@@ -653,7 +657,7 @@ bool present_image_now(uint32_t image_index, uint64_t swap_gen, VkSemaphore wait
 // quarter of the frame period). A present does not wait when two more queued frames are finished on the GPU too:
 // then the pacer is behind (the measured period is too long), and waiting would only add latency. Since the frame is finished by then, the present
 // waits on no semaphore (present_image_now, gpu_done): with one, Turnip's present itself took 8-11 ms (0.1.155).
-// The runtime's own frame generation at present (FSR 3.1 / LSFG) is paced the same way since 2026-12-10 (own_step_ns):
+// The runtime's own frame generation at present (FSR 3.1 / LSFG) is paced the same way since 2026-12-10 (own_pace):
 // until then its generated frame went out at the commit and the real one half a period after the commit, whenever the
 // GPU finished them. With the GPU as the bottleneck both were ready late and reached the display together (Palworld
 // 0.2.69, log 235401, game frame 47 ms at 120 Hz: of 162 intervals 56 were one refresh, 67 four or more, 13 three).
@@ -677,26 +681,6 @@ double g_latency_sum_ms MLR_GUARDED_BY(g_mtx) = 0.0, g_latency_max_ms MLR_GUARDE
 int64_t g_step_ns MLR_GUARDED_BY(g_mtx) = 0;
 std::atomic<int64_t> g_own_period_ns{0};  // the game frame period of the last frame with our own generated frames
 
-// The time between the presents of a game frame of `period_ns` shown as `parts` frames: whole display refreshes, the
-// game frame counted in refreshes first, with hysteresis (why: game_fg::present_step_ns). The rest of the period falls
-// before the next game frame's first present, which goes out when it is ready. Presenting thread only.
-int64_t own_step_ns(double period_ns, uint32_t parts) {
-    static int s_refreshes = 0;
-    static int64_t s_vsync = 0;
-    if (period_ns <= 0.0) {
-        s_refreshes = 0;
-        return 0;  // not measured yet: the frames go out as they are ready
-    }
-    const int64_t vsync = framegen::display_period_ns();
-    if (vsync < 2'000'000 || vsync > 42'000'000) return static_cast<int64_t>(period_ns / static_cast<double>(parts));
-    const double x = period_ns / static_cast<double>(vsync);
-    if (s_refreshes <= 0 || s_vsync != vsync || std::fabs(x - static_cast<double>(s_refreshes)) > 0.75) {
-        s_refreshes = std::max(1, static_cast<int>(std::lround(x)));
-        s_vsync = vsync;
-    }
-    return static_cast<int64_t>(std::max(1, s_refreshes / static_cast<int>(parts))) * vsync;
-}
-
 // Blocks until submission `seq` completed on the GPU or `max_ns` passed. Returns false on the timeout.
 bool wait_gpu(uint64_t seq, int64_t max_ns) {
     if (g_completed_seq.load(std::memory_order_acquire) >= seq) return true;
@@ -715,7 +699,10 @@ uint64_t g_uneven MLR_GUARDED_BY(g_mtx) = 0;
 
 // When a present whose frame was ready at `ready` may go out: `step` after the previous one, or at once.
 // `shortened`: the step was cut to catch up (counted for the log).
-int64_t slot(int64_t ready, int64_t step, bool backlog, bool shortened, int64_t nominal) {
+// own: the runtime's own frame generation (metal_runtime_present_pacing.hpp); `first` / `held` / `keep` are pair_slot's. *wait: how
+// long the present would have waited for its slot as it was.
+int64_t slot(int64_t ready, int64_t step, bool backlog, bool shortened, int64_t nominal, bool own = false,
+             bool first = false, bool held = false, int64_t keep = 0, int64_t* wait = nullptr) {
     std::lock_guard lk(g_mtx);
     g_step_ns = nominal;  // the frame's step (not the shortened or 3/4 hold): what the interval statistics compare with
     if (backlog) ++g_backlog;
@@ -723,6 +710,8 @@ int64_t slot(int64_t ready, int64_t step, bool backlog, bool shortened, int64_t 
     if (backlog || step <= 0 || g_last_present_ns == 0 || ready - g_last_present_ns > game_fg::kActiveWindowNs) {
         return ready;
     }
+    if (wait) *wait = std::max<int64_t>(0, g_last_present_ns + step - ready);
+    if (own) return pair_slot(ready, g_last_present_ns, step, first, held, keep);
     return std::max(ready, g_last_present_ns + step);
 }
 
@@ -882,6 +871,117 @@ void note(int64_t commit, int64_t gpu_ns, bool gpu_timeout, int64_t at, int64_t 
 
 }  // namespace plain_present_stats
 
+// The runtime's own frame generation, between the presenting thread and the pacer: the step of a game frame's presents
+// (PairStep), and how the game is kept from running ahead of them. Until 0.4.19 only the swapchain's images stopped it: with
+// the pacer slower than the game they were all queued, generated frames were left out for lack of one, and every picture
+// came a frame late.
+namespace own_pace {
+
+std::mutex g_mtx;
+std::condition_variable g_cv;
+uint64_t g_out = 0;           // game frames whose first present went out (g_mtx)
+int64_t g_first_wait_ns = 0;  // how long the last of them waited for its slot (g_mtx)
+
+// Presenting thread (two of them at once are rare: g_step_mtx keeps the rest honest).
+std::mutex g_step_mtx;
+PairStep g_step;
+HeldStart g_start;
+uint64_t g_sent = 0, g_gpu_seen_ns = 0;
+int64_t g_last_ns = 0, g_gpu_wait_ns = 0, g_pacer_wait_ns = 0;
+uint64_t g_held_frames = 0;
+double g_wait_sum_ms = 0.0;
+
+int64_t vsync_ns() {
+    const int64_t mode = framegen::display_period_ns(), seen = g_vk->refresh_cycle_ns();
+    // What the swapchain reports (8.279 ms) rather than the mode's round number (120 Hz): a step longer than the panel's
+    // own beat falls behind it.
+    return seen > 0 && std::llabs(seen - mode) * 33 < mode ? seen : mode;
+}
+
+struct Beat {
+    int64_t step_ns = 0, keep_ns = 0;
+    bool held = false;
+};
+
+// Every game frame while the generator runs, also one that is shown without a generated frame.
+Beat game_frame(int64_t now, uint32_t parts) {
+    std::lock_guard lk(g_step_mtx);
+    const int64_t dt = g_last_ns ? now - g_last_ns : 0;
+    g_last_ns = now;
+    const int64_t images = fg_present::g_image_wait_ns.exchange(0, std::memory_order_relaxed);
+    const int64_t blocked = std::exchange(g_pacer_wait_ns, 0) + images;
+    const uint64_t gpu = g_stat_gpu_busy_ns.load(std::memory_order_relaxed);
+    const int64_t gpu_ns = static_cast<int64_t>(gpu - std::exchange(g_gpu_seen_ns, gpu));
+    const int64_t cpu_ns = dt - blocked - std::exchange(g_gpu_wait_ns, 0);
+    const int64_t need = std::max({g_paced_period_ns.load(std::memory_order_relaxed), gpu_ns, cpu_ns});
+    const int64_t vsync = vsync_ns();
+    Beat b;
+    b.step_ns = g_step.game_frame(now, parts, vsync, blocked, need);
+    b.keep_ns = vsync / 2;
+    b.held = g_step.held();
+    if (b.held) ++g_held_frames;
+    g_wait_sum_ms += static_cast<double>(blocked) / 1e6;
+    game_fg_pacing::g_own_period_ns.store(g_step.period_ns(), std::memory_order_relaxed);
+    return b;
+}
+
+void note_gpu_wait(int64_t ns) {
+    std::lock_guard lk(g_step_mtx);
+    g_gpu_wait_ns += ns;
+}
+
+// The pacer sent the first present of a game frame, `wait` ns after it was ready.
+void first_out(int64_t wait) {
+    {
+        std::lock_guard lk(g_mtx);
+        ++g_out;
+        g_first_wait_ns = wait;
+    }
+    g_cv.notify_all();
+}
+
+// After a game frame was handed to the pacer: the game goes on once the first present of the frame before it went out, and,
+// held to the display's beat, a little later still (HeldStart).
+void hold_game(const Beat& b) {
+    const int64_t t0 = mono_now_ns();
+    uint64_t sent = 0;
+    {
+        std::lock_guard lk(g_step_mtx);
+        sent = ++g_sent;
+    }
+    int64_t first_wait = 0;
+    {
+        std::unique_lock lk(g_mtx);
+        g_cv.wait_for(lk, std::chrono::milliseconds(100), [sent] { return g_out + 1 >= sent; });
+        if (g_out + 1 < sent) g_out = sent - 1;  // lost (a pacer that stands still): do not wait for it again
+        first_wait = g_first_wait_ns;
+    }
+    int64_t sleep_ns = 0;
+    {
+        std::lock_guard lk(g_step_mtx);
+        sleep_ns = g_start.delay(b.held, first_wait, b.step_ns, 2 * b.keep_ns);
+    }
+    if (sleep_ns > 0) std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
+    const int64_t t1 = mono_now_ns();
+    stage0::note_pace(stage0::kPaceInFlight, t0, t1);
+    std::lock_guard lk(g_step_mtx);
+    g_pacer_wait_ns += t1 - t0;
+}
+
+// For the "Frame generation:" line: what a game frame needs, frames held, the game's waits since the last call.
+std::string take_stats(uint64_t frames) {
+    std::lock_guard lk(g_step_mtx);
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "needs %.1f ms, held to the display's beat in %llu of %llu frames, waited %.1f ms a frame",
+                  static_cast<double>(g_step.need_ns()) / 1e6, static_cast<unsigned long long>(g_held_frames),
+                  static_cast<unsigned long long>(frames), g_wait_sum_ms / static_cast<double>(std::max<uint64_t>(1, frames)));
+    g_held_frames = 0;
+    g_wait_sum_ms = 0.0;
+    return buf;
+}
+
+}  // namespace own_pace
+
 // The present thread. Frame generation pacing: the generated frame lies between the previous game frame and this
 // one, so it is shown first and the real frame a fraction of the frame period later; presenting both at once would put
 // them on consecutive refreshes (8 ms apart on a 120 Hz panel) followed by a long hold, which looks worse than no
@@ -899,6 +999,9 @@ struct Item {
     bool plain = false;     // an ordinary present: as soon as the GPU finished it; else paced (game_fg_pacing)
     bool own = false;       // paced: the runtime's own frame generation (FSR 3.1 / LSFG at present), not the game's
     bool fg_gen = false;    // paced: a generated frame (it goes out before the real one)
+    bool first = false;     // own: the first present of its game frame
+    bool held = false;      // own: the game is held to the display's beat (PairStep::held)
+    int64_t keep_ns = 0;    // own: pair_slot's `keep`
     uint32_t parts = 2;     // paced: presents per game frame
     int64_t step_ns = 0;    // paced: the time between the presents of the game frame
     uint64_t frame = 0;     // the game's frame generation: the game frame (game_fg::current_frame) of the pair
@@ -960,13 +1063,16 @@ void present_paced(const Item& it) {
         backlog = g_items.size() >= 2 * parts && done_seq >= g_items[2 * parts - 1].submit_seq;
         behind = !backlog && g_items.size() >= parts && done_seq >= g_items[parts - 1].submit_seq;
     }
-    const int64_t step = behind ? it.step_ns * 3 / 5 : it.step_ns;
-    const int64_t target = game_fg_pacing::slot(ready, step, backlog, behind, it.step_ns);
+    const int64_t step = !behind ? it.step_ns : it.own ? it.step_ns * 3 / 4 : it.step_ns * 3 / 5;
+    int64_t first_wait = 0;
+    const int64_t target = game_fg_pacing::slot(ready, step, backlog, behind, it.step_ns, it.own, it.first, it.held,
+                                                it.keep_ns, &first_wait);
     if (target > ready) std::this_thread::sleep_for(std::chrono::nanoseconds(target - ready));
     const int64_t at = mono_now_ns();
     present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq, /*gpu_done=*/gpu_ok);
     const int64_t done = mono_now_ns();
     game_fg_pacing::note_present(it.commit_ns, ready - t0, !gpu_ok, at - ready, at, done - at, it.fg_gen, it.own);
+    if (it.own && it.first) own_pace::first_out(first_wait);
     if (it.frame) game_fg::note_shown(it.frame, it.fg_gen, at);
 }
 
@@ -1041,7 +1147,7 @@ void present_after_commit(const PendingPresent& pp) {
             MLR_LOGI(kTag, "Game frame generation: presents are paced from now on, half a game frame apart (game frame "
                      "%.1f ms so far)", static_cast<double>(game_fg::period_ns()) / 1e6);
         }
-    } else if (pp.gen_count == 0) {
+    } else if (pp.gen_count == 0 && pp.gen_planned == 0) {
         // Ordinary present (plain_present_stats): the pacer thread presents it, in order after anything still queued
         // there, as soon as the GPU finished it, without a semaphore; this thread waits for the frame before
         // (in_flight), so the game stays at most one frame ahead of the GPU.
@@ -1050,8 +1156,11 @@ void present_after_commit(const PendingPresent& pp) {
         it.gate = pp.gate;  // the pacer thread holds the present for it and releases the events
         fg_pacer::enqueue(it);
         ok = true;  // the result comes later, on the pacer thread
+        if (pp.own_fg) own_pace::game_frame(commit_ns, 2);  // no frame wanted this time: the period goes on
         const uint64_t prev = in_flight::push(pp.submit_seq, 1);
-        plain_present_stats::note_wait(in_flight::wait(prev));
+        const int64_t gpu_wait = in_flight::wait(prev);
+        plain_present_stats::note_wait(gpu_wait);
+        if (pp.own_fg) own_pace::note_gpu_wait(gpu_wait);
         // ... and starts its next frame no earlier than the GPU can begin it (low_latency).
         const int64_t delay = low_latency::frame_start_delay(prev);
         if (delay > 0) {
@@ -1061,51 +1170,38 @@ void present_after_commit(const PendingPresent& pp) {
         }
     } else {
         present_gate::release(pp.gate);  // our own frame generation (FSR 3.1 / LSFG) presents on its own schedule
-        // The game's frame period as measured (smoothed; a gap over 250 ms starts it again): the generated frames
-        // and the real one are spread evenly over it, from the moment the GPU finished them (game_fg_pacing).
-        static std::mutex s_period_mtx;
-        static int64_t s_last_ns = 0;
-        static double s_period_ns = 0.0;
-        int64_t step_ns = 0;
-        double period_ns = 0.0;
-        const int64_t now = mono_now_ns();
-        {
-            std::lock_guard plock(s_period_mtx);
-            if (s_last_ns != 0) {
-                const double dt = static_cast<double>(now - s_last_ns);
-                if (dt > 250e6) {
-                    s_period_ns = 0.0;
-                } else if (dt > 2e6) {
-                    s_period_ns = s_period_ns > 0.0 ? s_period_ns + (dt - s_period_ns) * 0.1 : dt;
-                }
-            }
-            s_last_ns = now;
-            period_ns = s_period_ns;
-            step_ns = game_fg_pacing::own_step_ns(period_ns, pp.gen_count + 1);
-        }
-        game_fg_pacing::g_own_period_ns.store(static_cast<int64_t>(period_ns), std::memory_order_relaxed);
+        // The generated frames and the real one are spread over the game's frame, from the moment the GPU finished them
+        // (own_pace, metal_runtime_present_pacing.hpp). A game frame whose generated frame found no swapchain image goes the same
+        // way, alone.
+        const uint32_t parts = std::max(pp.gen_planned, pp.gen_count) + 1;
+        const own_pace::Beat beat = own_pace::game_frame(commit_ns, parts);
         for (uint32_t g = 0; g <= pp.gen_count; ++g) {  // the generated frames in order, then the frame itself
             const bool gen = g < pp.gen_count;
             fg_pacer::Item it{gen ? pp.gen_image[g] : pp.image_index, pp.swap_gen, gen ? pp.gen_sem[g] : pp.wait_sem,
                               pp.submit_seq, commit_ns};
             it.own = true;
             it.fg_gen = gen;
+            it.first = g == 0;
+            it.held = beat.held;
+            it.keep_ns = beat.keep_ns;
             it.parts = pp.gen_count + 1;
-            it.step_ns = step_ns;
+            it.step_ns = beat.step_ns;
             fg_pacer::enqueue(it);
         }
         ok = true;  // the result comes later, on the pacer thread
         // One game frame in flight, as for ordinary presents: this thread waits until the GPU finished the game frame
         // before (one submission per game frame carries all its presents). Until 2026-12-10 nothing held the game back
         // here and it ran ahead of the GPU (log 235401: present call to screen 33 ms with FSR, 15 ms without).
-        in_flight::wait(in_flight::push(pp.submit_seq, 1));
+        own_pace::note_gpu_wait(in_flight::wait(in_flight::push(pp.submit_seq, 1)));
+        own_pace::hold_game(beat);  // ... and one game frame in the pacer
         static std::atomic<uint64_t> s_fg_frames{0};
         const uint64_t n = s_fg_frames.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n == 1 || n % 600 == 0) {
             const framegen::Stats fs = framegen::stats();
-            MLR_LOGI(kTag, "Frame generation: %u generated frame(s) per game frame, game frame %.1f ms, presents %.1f ms "
+            MLR_LOGI(kTag, "Frame generation: %u generated frame(s) per game frame, game frame %.1f ms (%s), presents %.1f ms "
                      "apart; totals: %llu generated on %llu game frames, %llu left out (no swapchain image in time)",
-                     pp.gen_count, period_ns / 1e6, static_cast<double>(step_ns) / 1e6,
+                     parts - 1, static_cast<double>(game_fg_pacing::g_own_period_ns.load(std::memory_order_relaxed)) / 1e6,
+                     own_pace::take_stats(n == 1 ? 1 : 600).c_str(), static_cast<double>(beat.step_ns) / 1e6,
                      static_cast<unsigned long long>(fs.generated), static_cast<unsigned long long>(fs.game_frames),
                      static_cast<unsigned long long>(fs.left_out));
         }

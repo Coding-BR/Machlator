@@ -117,7 +117,13 @@ public:
                             uint64_t timeout_ns = UINT64_MAX);
     // Images to ask for beyond the surface's minimum (frame generation: several presents per game frame). Set
     // before init(); it applies to every swapchain created afterwards.
-    void set_extra_swapchain_images(uint32_t n) { extra_swapchain_images_ = n; }
+    void set_extra_swapchain_images(uint32_t n) { extra_swapchain_images_.store(n, std::memory_order_relaxed); }
+    // The same while the game runs (any thread): a swapchain with fewer is made again before the next drawable.
+    void need_extra_swapchain_images(uint32_t n) {
+        if (extra_swapchain_images_.load(std::memory_order_relaxed) >= n) return;
+        extra_swapchain_images_.store(n, std::memory_order_relaxed);
+        rotation_stale_.store(true, std::memory_order_release);
+    }
     // Ray tracing (docs/raytracing.md): ask init() to create the device with VK_KHR_acceleration_structure and
     // VK_KHR_ray_query. Set before init(). What the driver offers is logged either way; supports_ray_query() says
     // whether the device really got them.
@@ -529,7 +535,7 @@ private:
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swapchain_format_ = VK_FORMAT_B8G8R8A8_UNORM;
     bool swapchain_readable_ = false;
-    uint32_t extra_swapchain_images_ = 0;
+    std::atomic<uint32_t> extra_swapchain_images_{0};
     VkExtent2D forced_extent_{0, 0};  // one-shot size for the next create_swapchain (recreate_swapchain(w, h))
     VkExtent2D swapchain_extent_{0, 0};
     VkExtent2D swapchain_image_extent_{0, 0};

@@ -826,6 +826,8 @@ void fsr_note_copy_write(MlrMTLTexture* dst);
 namespace fg_present {
 
 constexpr uint32_t kMaxGen = 2;  // x3: two generated frames per game frame
+// How long the game waited for swapchain images since its last frame (own_pace reads and clears it).
+std::atomic<int64_t> g_image_wait_ns{0};
 // One attempt at a swapchain image for a generated frame. The swapchain is FIFO: an image comes free when the
 // display takes a queued one, i.e. once per refresh, so the whole wait is one refresh interval plus a margin
 // (plan()). It is cut into short attempts because the lock that serialises acquire and present is held during each,
@@ -1104,6 +1106,7 @@ void plan(MlrMTLCommandBuffer* cb, Frame& out) {
 
     VkDevice dev = g_vk->device();
     const int64_t budget_ns = framegen::display_period_ns() + 1'000'000;
+    const int64_t images_t0 = mono_now_ns();
     for (uint32_t got = 0; got < planned; ++got) {
         const VkSemaphore sem = acquire_semaphore(dev);  // reused or new (R6)
         if (sem == VK_NULL_HANDLE) break;
@@ -1149,6 +1152,7 @@ void plan(MlrMTLCommandBuffer* cb, Frame& out) {
         out.acquire_sem[got] = sem;
         out.count = got + 1;
     }
+    if (planned > 0) g_image_wait_ns.fetch_add(mono_now_ns() - images_t0, std::memory_order_relaxed);
 }
 
 // Under the recording lock (cb_commit_locked): the engine's passes for drawable `d` (about to be composited by the

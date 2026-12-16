@@ -62,6 +62,10 @@ void generate(VkCommandBuffer cmd, uint32_t g, uint32_t target_index, VkImage ta
 bool chain_ready();
 // One refresh interval of the display, in nanoseconds: Config::display_hz until the activity reports another rate.
 int64_t display_period_ns();
+// Swapchain images beyond the surface's minimum while a generator (this one or FSR 3.1) can run. On screen, taken by the
+// display and queued: up to three; the pair on the GPU: two; the pair being made: two. With one less (until 0.4.19) a game
+// at the GPU's limit left out every seventh generated frame for lack of an image (Control, log 145528).
+constexpr uint32_t kExtraSwapchainImages = 3;
 float display_hz();
 // The display switched its refresh rate while the game runs (any thread; the activity watches Display.refreshRate,
 // Android changes it on its own). Logged when it differs; returns true then. Values outside 24..480 Hz are ignored.

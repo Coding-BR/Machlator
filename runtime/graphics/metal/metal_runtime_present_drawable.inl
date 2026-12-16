@@ -242,6 +242,7 @@ MlrCAMetalDrawable* next_drawable(MlrCAMetalLayer* l, MlrMTLTexture* own, const 
     bool acquired = acquire_drawable_image(img_idx, acq_sem, acq_res, from);
     const int64_t acq_t1 = mono_now_ns();
     game_fg::g_acquire_ns.fetch_add(acq_t1 - acq_t0, std::memory_order_relaxed);
+    fg_present::g_image_wait_ns.fetch_add(acq_t1 - acq_t0, std::memory_order_relaxed);
     stage0::note_pace(stage0::kPaceAcquire, acq_t0, acq_t1);
     if (!acquired && acq_res == VK_ERROR_OUT_OF_DATE_KHR && !g_surface_lost.load(std::memory_order_acquire)) {
         bool remade = false;

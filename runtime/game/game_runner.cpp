@@ -1979,9 +1979,9 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     }
     // Two or three presents per game frame, each image held until the display took it: LSFG with its library loaded,
     // or the built-in FSR 3.1 frame generation when it is the engine chosen at the start (it needs no library; chosen
-    // later in the game, it works with the swapchain as it is and may leave frames out).
+    // later in the game, the swapchain is made again: set_present_fg_engine).
     if (gfx::framegen::armed() || (!cfg.pso_warmup_only && gfx::metal::present_fg_fsr_chosen())) {
-        vk_ctx.set_extra_swapchain_images(2);
+        vk_ctx.set_extra_swapchain_images(gfx::framegen::kExtraSwapchainImages);
     }
     vk_ctx.set_ray_query_requested(ray_query_requested);
     vk_ctx.set_mali_ray_query(m.mali_rt);  // ARM Mali: ray query stays off without machlator_mali_rt (VkContext::init)
