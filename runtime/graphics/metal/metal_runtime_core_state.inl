@@ -1192,6 +1192,7 @@ void init_indexed_draw_split(const MetalDebugOptions& opts) {
     uint32_t driver_version = 0;
     char driver_info[VK_MAX_DRIVER_INFO_SIZE] = "?";
     bool turnip = false;
+    bool msm = false;
     if (g_vk) {
         VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
@@ -1200,13 +1201,21 @@ void init_indexed_draw_split(const MetalDebugOptions& opts) {
         driver_version = p2.properties.driverVersion;
         std::snprintf(driver_info, sizeof(driver_info), "%s", drv.driverInfo);
         turnip = g_vk->is_mesa_turnip();
+        // Turnip offers VK_EXT_physical_device_drm on msm (directly or through virtio), never on KGSL.
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(g_vk->physical_device(), nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(g_vk->physical_device(), nullptr, &n, exts.data());
+        for (const VkExtensionProperties& e : exts)
+            msm = msm || std::strcmp(e.extensionName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME) == 0;
     }
     const auto marker = opts.split_indexed_draws == 1   ? draw_split::Marker::Off
                         : opts.split_indexed_draws >= 2 ? draw_split::Marker::On
                                                         : draw_split::Marker::Absent;
     const uint32_t model = device::gpu_model_code();
     const draw_split::Decision d =
-        draw_split::decide(marker, opts.split_indexed_draws == 3, turnip, model, driver_version);
+        draw_split::decide(marker, opts.split_indexed_draws == 3, turnip, model, driver_version,
+                           draw_split::kTurnipFixedVersion, turnip && msm);
     uint32_t threshold = opts.split_indexed_threshold ? opts.split_indexed_threshold : draw_split::kDefaultThreshold;
     threshold = std::max(threshold, draw_split::kMinThreshold);
     g_split_threshold = d.mode == draw_split::Mode::Off ? 0 : threshold;

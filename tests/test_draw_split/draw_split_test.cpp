@@ -150,6 +150,9 @@ TEST(DrawSplit, Decision) {
     EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x825, v25).mode, Mode::Off);
     EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x840, v25).mode, Mode::Off);
     EXPECT_EQ(ds::decide(Marker::Absent, false, false, 0x830, v25).mode, Mode::Off);  // Qualcomm's driver
+    // Turnip on msm: off unless the switch forces it on.
+    EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x830, v25, UINT32_MAX, true).mode, Mode::Off);
+    EXPECT_EQ(ds::decide(Marker::On, false, true, 0x830, v25, UINT32_MAX, true).mode, Mode::SplitWait);
     // Version gate: below the fixed version on, from it off.
     EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x830, v25, v25 + 1).mode, Mode::SplitWait);
     EXPECT_EQ(ds::decide(Marker::Absent, false, true, 0x830, v25, v25).mode, Mode::Off);
