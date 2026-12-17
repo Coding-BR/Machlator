@@ -513,9 +513,15 @@ void guest_signal_thunk(int lsig, siginfo_t* info, void* uctx) { call_guest_hand
 // (Mono's NullReferenceException), not reported. A handler that hangs (No Man's Sky's does) leaves the report.
 void guest_fault_trace_thunk(int lsig, siginfo_t* info, void* uctx) {
     if (guest_fault_dispatch(lsig, info, uctx)) return;
-    machlator::game::report_fault(lsig, info, uctx,
-                                 "  (the guest's own crash handler runs after this report: if it does not return, "
-                                 "nothing else is written)\n");
+    // One report per signal number: a game's own probes (SIGILL for CPU features, HttpClient and PlayFab take
+    // one each) repeat, and each report costs a few hundred lines and a stack walk - after the first, the
+    // guest's handler gets its signals as it always did.
+    static std::atomic<bool> s_reported[65];
+    if (lsig > 0 && lsig < 65 && !s_reported[lsig].exchange(true, std::memory_order_acq_rel)) {
+        machlator::game::report_fault(lsig, info, uctx,
+                                     "  (the guest's own crash handler runs after this report: if it does not return, "
+                                     "nothing else is written)\n");
+    }
     call_guest_handler(lsig, info, uctx);
 }
 }  // namespace
