@@ -63,6 +63,7 @@ def main() -> int:
         ROOT / "runtime" / "darwin" / "darwin_sysctl_env.cpp",
         ROOT / "runtime" / "darwin" / "darwin_crt.cpp",
         ROOT / "runtime" / "darwin" / "darwin_tsd.cpp",
+        ROOT / "runtime" / "darwin" / "freed_memory.cpp",
         ROOT / "runtime" / "darwin" / "darwin_signals.cpp",
         ROOT / "runtime" / "darwin" / "darwin_sync.cpp",
         ROOT / "runtime" / "darwin" / "libcxx_bridge.cpp",

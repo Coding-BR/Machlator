@@ -42,6 +42,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/darwin/darwin_signals.cpp"
     "${RUNTIME_DIR}/darwin/darwin_crt.cpp"
     "${RUNTIME_DIR}/darwin/darwin_tsd.cpp"
+    "${RUNTIME_DIR}/darwin/freed_memory.cpp"
     "${RUNTIME_DIR}/darwin/darwin_mach_host.cpp"
     "${RUNTIME_DIR}/darwin/darwin_commoncrypto.cpp"
     "${RUNTIME_DIR}/darwin/darwin_libsystem_ext.cpp"
