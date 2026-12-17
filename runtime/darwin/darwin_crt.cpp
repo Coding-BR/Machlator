@@ -3,6 +3,7 @@
 #include "darwin_libsystem_ext.hpp"
 #include "darwin_tsd.hpp"
 #include "guest_pthread.hpp"
+#include "sd_reads.hpp"
 #include "thread_policy.hpp"
 
 #include <arpa/inet.h>
@@ -913,6 +914,8 @@ constexpr auto errno_synced = &ErrnoSync<Fn, M>::call;
 
 // fread / fwrite report an error by a short count (errno set) and the end of file by a short count without errno.
 size_t darwin_fread(void* ptr, size_t size, size_t n, FILE* f) {
+    size_t bytes = 0;
+    if (f && !__builtin_mul_overflow(size, n, &bytes)) sd_reads_before_fread(f, bytes);
     errno = 0;
     size_t r = std::fread(ptr, size, n, f);
     if (r < n && errno != 0) sync_darwin_errno_from_host();
@@ -933,7 +936,18 @@ int darwin_fputs(const char* s, FILE* f) {
     return r;
 }
 
+int darwin_fseek(FILE* f, long off, int whence) {
+    sd_reads_before_fseek(f, off, whence);
+    return errno_synced<&std::fseek, Fails::kMinusOne>(f, off, whence);
+}
+
+int darwin_fseeko(FILE* f, off_t off, int whence) {
+    sd_reads_before_fseek(f, off, whence);
+    return errno_synced<&fseeko, Fails::kMinusOne>(f, off, whence);
+}
+
 int darwin_fclose(FILE* f) {
+    sd_reads_closed(f);
     game_log_closed(f);
     return errno_synced<&std::fclose, Fails::kMinusOne>(f);
 }
@@ -1756,8 +1770,8 @@ void register_darwin_symbols(
     reg("_fclose", &darwin_fclose);
     reg("_fread", &darwin_fread);
     reg("_fwrite", &darwin_fwrite);
-    reg("_fseek", errno_synced<&std::fseek, Fails::kMinusOne>);
-    reg("_fseeko", errno_synced<&fseeko, Fails::kMinusOne>);
+    reg("_fseek", &darwin_fseek);
+    reg("_fseeko", &darwin_fseeko);
     reg("_ftell", errno_synced<&std::ftell, Fails::kMinusOne>);
     reg("_ftello", errno_synced<&ftello, Fails::kMinusOne>);
     reg("_fflush", errno_synced<&std::fflush, Fails::kMinusOne>);
