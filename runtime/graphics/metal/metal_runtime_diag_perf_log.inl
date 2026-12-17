@@ -1034,6 +1034,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
              static_cast<unsigned long long>(cur.sig - prev.sig));
     log_device_thermal_state();
     log_cpu_threads_window(secs, df);
+    log_swap_depth_state(secs);
     stage0::log_window(secs, df);
     heapmem::log_stats(secs);
     texmem::log_stats(secs);

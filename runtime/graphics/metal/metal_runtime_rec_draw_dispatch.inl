@@ -343,6 +343,8 @@ void enc_draw_primitives_impl(
     lrz_stats::count_draw(enc);
     if (enc->is_swapchain_pass) {
         g_swap_draw_count.fetch_add(1, std::memory_order_relaxed);
+        g_swap_depth_state[((enc->raster.ds.depth_cmp & 7) << 1) | (enc->raster.ds.depth_write ? 1 : 0)].fetch_add(
+            1, std::memory_order_relaxed);
         uint64_t sdc = g_swap_draw_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (sdc <= 5) {
             auto* vsf = enc->active_pso ? enc->active_pso->vertex_fn : nullptr;
@@ -352,6 +354,26 @@ void enc_draw_primitives_impl(
                      static_cast<unsigned long long>(inst_count),
                      fn_name_or(vsf, "stub"), fn_words(vsf), fn_tag(vsf),
                      fn_name_or(fsf, "stub"), fn_words(fsf), fn_tag(fsf));
+            const DepthStencilValues& ds = enc->raster.ds;
+            MLR_LOGI(kTag, "SWAP Draw state: depth cmp=%u write=%u cull=%u winding=%u viewport=%.0fx%.0f+%.0f+%.0f "
+                     "scissor=%ux%u+%d+%d", ds.depth_cmp, ds.depth_write ? 1 : 0,
+                     static_cast<unsigned>(enc->raster.cull), static_cast<unsigned>(enc->raster.winding),
+                     static_cast<double>(enc->cur_vp.width), static_cast<double>(enc->cur_vp.height),
+                     static_cast<double>(enc->cur_vp.x), static_cast<double>(enc->cur_vp.y),
+                     enc->cur_sc.extent.width, enc->cur_sc.extent.height, enc->cur_sc.offset.x, enc->cur_sc.offset.y);
+            char vb[256];
+            int vn = 0, bound = 0;
+            vb[0] = 0;
+            for (int i = 0; i < 32; ++i) {
+                if (!enc->vs_buf_base[i]) continue;
+                ++bound;
+                if (vn < 5) {
+                    vn += std::snprintf(vb + vn, sizeof(vb) - static_cast<size_t>(vn), " [%d]=0x%llx", i,
+                                        static_cast<unsigned long long>(enc->vs_buf_base[i]));
+                }
+            }
+            MLR_LOGI(kTag, "SWAP Draw vertex buffers: %d bound, args_bda=0x%llx%s", bound,
+                     static_cast<unsigned long long>(enc->vs_args_bda), vb);
         }
     }
     // Only the first five draws of the run are logged: after that the counter is only read (a write per draw from
@@ -608,6 +630,8 @@ void enc_draw_indexed_impl(
     lrz_stats::count_draw(enc);
     if (enc->is_swapchain_pass) {
         g_swap_draw_count.fetch_add(1, std::memory_order_relaxed);
+        g_swap_depth_state[((enc->raster.ds.depth_cmp & 7) << 1) | (enc->raster.ds.depth_write ? 1 : 0)].fetch_add(
+            1, std::memory_order_relaxed);
         uint64_t sdc = g_swap_draw_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (sdc <= 5) {
             auto* vsf = enc->active_pso ? enc->active_pso->vertex_fn : nullptr;
@@ -616,6 +640,26 @@ void enc_draw_indexed_impl(
                      static_cast<unsigned long long>(sdc), static_cast<unsigned long long>(idx_count),
                      fn_name_or(vsf, "stub"), fn_words(vsf), fn_tag(vsf),
                      fn_name_or(fsf, "stub"), fn_words(fsf), fn_tag(fsf));
+            const DepthStencilValues& ds = enc->raster.ds;
+            MLR_LOGI(kTag, "SWAP Draw state: depth cmp=%u write=%u cull=%u winding=%u viewport=%.0fx%.0f+%.0f+%.0f "
+                     "scissor=%ux%u+%d+%d", ds.depth_cmp, ds.depth_write ? 1 : 0,
+                     static_cast<unsigned>(enc->raster.cull), static_cast<unsigned>(enc->raster.winding),
+                     static_cast<double>(enc->cur_vp.width), static_cast<double>(enc->cur_vp.height),
+                     static_cast<double>(enc->cur_vp.x), static_cast<double>(enc->cur_vp.y),
+                     enc->cur_sc.extent.width, enc->cur_sc.extent.height, enc->cur_sc.offset.x, enc->cur_sc.offset.y);
+            char vb[256];
+            int vn = 0, bound = 0;
+            vb[0] = 0;
+            for (int i = 0; i < 32; ++i) {
+                if (!enc->vs_buf_base[i]) continue;
+                ++bound;
+                if (vn < 5) {
+                    vn += std::snprintf(vb + vn, sizeof(vb) - static_cast<size_t>(vn), " [%d]=0x%llx", i,
+                                        static_cast<unsigned long long>(enc->vs_buf_base[i]));
+                }
+            }
+            MLR_LOGI(kTag, "SWAP Draw vertex buffers: %d bound, args_bda=0x%llx%s", bound,
+                     static_cast<unsigned long long>(enc->vs_args_bda), vb);
         }
     }
     // Only the first five draws of the run are logged: after that the counter is only read (a write per draw from
