@@ -2353,8 +2353,8 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
             args.push_back(std::move(a));
         }
     }
-    // What an engine adds (its own log next to this one: Unity's -logFile, Unreal's -ABSLOG): the engine modules'
-    // launch hooks (engine_module.hpp), which recognise their engine by the bundle.
+    // What an engine adds (its own log next to this one: Unity's -logFile, Unreal's -ABSLOG) or a game needs: the
+    // launch hooks (engine_module.hpp), which recognise their engine or game by the bundle.
     {
         const size_t macos = exe_path.rfind("/MacOS/");
         LaunchArgs la;

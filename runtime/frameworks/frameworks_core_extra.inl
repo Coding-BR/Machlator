@@ -17,6 +17,7 @@ extern "C" void* compat_fw_arr_with_objects(void*, const char*, void*, ...);
 extern "C" void* compat_fw_predicate_with_format(void*, const char*, void*, ...);
 extern "C" void compat_fw_exc_raise_format(void*, const char*, void*, void*, ...);
 extern "C" void compat_fw_nslog(void*, ...);
+extern "C" char*** darwin_NSGetArgv();
 #define UE4_FW_VA_STUB(name, reg)                    \
     ".globl " #name "\n"                             \
     ".type " #name ", %function\n"                   \
@@ -953,7 +954,26 @@ void defaults_changed_locked() {
     }
     g_defaults_cv.notify_one();
 }
+// The argument domain: "-Key value" pairs among the program's arguments set Key for this run, over every other
+// domain, and are not stored (Baldur's Gate 3: -NoLauncher YES). A value is kept as text, which the typed getters read
+// as NSString's -boolValue / -integerValue / -doubleValue do. A Mac parses the value as a property list; a plain word
+// or number is a string there too, and only that case is handled.
+void* argument_default(const std::string& key) {
+    // The game's argv is set before any of its code runs. Each "-Key" takes the argument after it, so a flag without a
+    // value does not hide the pair that follows it. A key given twice takes its last value.
+    static const std::unordered_map<std::string, std::string> domain = [] {
+        std::unordered_map<std::string, std::string> d;
+        char** argv = *darwin_NSGetArgv();
+        for (int i = 1; argv && argv[0] && argv[i] && argv[i + 1]; ++i) {
+            if (argv[i][0] == '-' && argv[i][1]) d[argv[i] + 1] = argv[i + 1];
+        }
+        return d;
+    }();
+    auto it = domain.find(key);
+    return it == domain.end() ? nullptr : objc::autorelease_object(make_nsstring(it->second));
+}
 void* defaults_get(const std::string& key) {
+    if (void* a = argument_default(key)) return a;
     void* v = nullptr;
     {
         std::lock_guard lock(g_defaults_mtx);
@@ -2749,13 +2769,18 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     // Key-value coding on the defaults is objectForKey: (Unity's player reads a default with -valueForKey:).
     M(ud, "valueForKey:", +[](void*, SEL, void* k) -> void* { return k ? ud_get(k) : nullptr; });
     M(ud, "stringForKey:", +[](void*, SEL, void* k) -> void* { void* v = ud_get(k); return cf_is_string(v) ? v : nullptr; });
+    // A string default is read as NSString reads itself (-boolValue: YES, true, a non-zero number).
     M(ud, "boolForKey:", +[](void*, SEL, void* k) -> bool {
+        void* o = ud_get(k);
+        if (cf_is_string(o)) return fw_msg<bool>(o, "boolValue");
         CfNumberValue v;
-        return cf_number_value(ud_get(k), &v) && (v.is_float ? v.f != 0 : v.i != 0);
+        return cf_number_value(o, &v) && (v.is_float ? v.f != 0 : v.i != 0);
     });
     M(ud, "integerForKey:", +[](void*, SEL, void* k) -> int64_t {
+        void* o = ud_get(k);
+        if (cf_is_string(o)) return fw_msg<int64_t>(o, "integerValue");
         CfNumberValue v;
-        return cf_number_value(ud_get(k), &v) ? (v.is_float ? int64_t(v.f) : v.i) : 0;
+        return cf_number_value(o, &v) ? (v.is_float ? int64_t(v.f) : v.i) : 0;
     });
     M(ud, "setObject:forKey:", +[](void*, SEL, void* v, void* k) {
         if (k) defaults_put(cf_string_utf8(k), v ? pref_keep(v) : nullptr);
@@ -2790,14 +2815,14 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         defaults_put(cf_string_utf8(k), new_number(int64_t(v), v, true));
 
     });
-    M(ud, "floatForKey:", +[](void*, SEL, void* k) -> float {
+    static double (*const ud_double)(void*) = +[](void* k) -> double {
+        void* o = ud_get(k);
+        if (cf_is_string(o)) return fw_msg<double>(o, "doubleValue");
         CfNumberValue v;
-        return cf_number_value(ud_get(k), &v) ? static_cast<float>(v.is_float ? v.f : double(v.i)) : 0.0f;
-    });
-    M(ud, "doubleForKey:", +[](void*, SEL, void* k) -> double {
-        CfNumberValue v;
-        return cf_number_value(ud_get(k), &v) ? (v.is_float ? v.f : double(v.i)) : 0.0;
-    });
+        return cf_number_value(o, &v) ? (v.is_float ? v.f : double(v.i)) : 0.0;
+    };
+    M(ud, "floatForKey:", +[](void*, SEL, void* k) -> float { return static_cast<float>(ud_double(k)); });
+    M(ud, "doubleForKey:", +[](void*, SEL, void* k) -> double { return ud_double(k); });
     M(ud, "dictionaryRepresentation", +[](void*, SEL) -> void* {
         CFDictObj* d = new_dict();
         std::lock_guard lock(g_defaults_mtx);
