@@ -183,8 +183,22 @@ it as `machlator-linux-arm64.tar.gz`; extract it into Steam's `compatibilitytool
   this way has the same saves, deletions included. A damaged cloud copy is found before anything is written and the
   home stays as it is. A device only replaces the cloud's copy it last took; otherwise its home is kept beside it as
   `cloud-conflict-<time>.mlrcloud` in `compatdata/<appid>/machlator`, where `cloud-backup.mlrcloud` also holds the home
-  as it was before the last copy taken from the cloud. On a game first played through Proton, the Windows build's saves that Steam holds go
-  into the Mac home once (Unity games keep the same files on both).
+  as it was before the last copy taken from the cloud. On a game first played through Proton on this device, the Windows
+  build's saves that Steam set aside go into the Mac home once, at the first start, if the game has not used the home
+  yet. Only the files the game's Steam Cloud rules place on a Mac are taken, where Steam's Mac client would put them. To
+  take them into a home the game has used, add `MACHLATOR_CLOUD_SAVES=import %command%` to its launch options: the home
+  is kept first as `windows-import-backup-<time>.mlrcloud` in `compatdata/<appid>/machlator`; delete
+  `cloud.windows-import` there to import again. Games that keep their saves in the install folder on a Mac are not
+  covered.
+- `MACHLATOR_CLOUD_SAVES=sync %command%` syncs a game's saves two-way with its Steam Cloud, the same saves the Windows
+  build uses on a PC (Steam's Linux client cannot do this for a Mac game run through a compatibility tool). At start and
+  exit, with Steam online, each file the game's rules place on a Mac goes the way it changed. A file changed on both
+  sides, or that differs at the first sync, takes the cloud's copy at the next start and keeps this device's in
+  `windows-cloud-conflicts` in `compatdata/<appid>/machlator`; `MACHLATOR_SYNC_RESOLVE=local` keeps this device's copy
+  instead. Deletions are not synced. At the first sync, the Windows saves Steam set aside on this device count as made
+  here. The mode stays on until `cloud.autocloud` is deleted from that folder; meanwhile files outside the rules stay on
+  this device and the home's own copy in the cloud is not used (it comes back when the mode is turned off). Whether the
+  Mac and Windows builds read each other's saves depends on the game: try it first with a save you can lose.
 - `MACHLATOR_GAME_MEMORY_MB=<MiB> %command%` in a game's launch options is the APK's "Memory for the game": what the
   game is told it has (Cyberpunk 2077's profile sizes its texture and ray tracing budgets from it).
 - Cyberpunk 2077 from Steam (2.51) reaches its menus and character creation on an Adreno 830 with 8 GB; entering the
@@ -203,7 +217,7 @@ under other package names.
 The Linux tool is built in Docker with `linux/build.sh --package` (the image in `linux/docker` cross-compiles and
 carries libc++ in the NDK's namespace, which the runtime binds to). The result is `linux/out/machlator-linux-arm64.tar.gz`.
 The workflow `.github/workflows/linux-steam-tool.yml` builds it for every pull request and push to main and keeps it
-as the workflow artifact `machlator-linux-arm64`. Before the build it runs `linux/tests/cloud_test.sh`, the Steam Cloud sync between two devices against a stand-in Steam client.
+as the workflow artifact `machlator-linux-arm64`. Before the build it runs `linux/tests/cloud_test.sh`, the Steam Cloud sync between two devices, the Windows saves' import and the two-way sync, against a stand-in Steam client.
 
 **Releases** come from one workflow, `.github/workflows/release.yml` (Actions → Release → Run workflow):
 1. Build and test locally as usual, then commit the version `build_apk.py` wrote into `AndroidManifest.xml` and
