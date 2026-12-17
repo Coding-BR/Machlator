@@ -503,9 +503,9 @@ void chain_to_previous(int sig, siginfo_t* info, void* uctx) {
 // handlers, and - with MACHLATOR_TRACE_SIGNALS=1 - for a fatal signal a guest handler takes
 // (runtime/darwin/darwin_signals.cpp): that handler gets no siginfo and more than one has hung instead of writing its
 // own dump (No Man's Sky 4.70 blocks in pthread_mutex_lock inside it), so this report is then all there is.
-// `guest_handler_follows`: the guest's own handler runs after this report (say so instead of promising a tombstone).
+// `follow_up`: the sentence the report ends with (caller-supplied; nullptr = the runtime's own handler).
 // Async-signal-safe: raw log writes, probe-pipe reads, no locks.
-void write_fault_report(int sig, void* info_raw, void* uctx_raw, bool guest_handler_follows) {
+void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* follow_up) {
     auto* info = static_cast<siginfo_t*>(info_raw);
     auto* uc = static_cast<ucontext_t*>(uctx_raw);
     const int saved_errno = errno;
@@ -616,9 +616,8 @@ void write_fault_report(int sig, void* info_raw, void* uctx_raw, bool guest_hand
     }
     // A fault inside the Vulkan driver's shader compiler: name the pipeline(s) and dump the SPIR-V.
     gfx::metal::report_pipelines_in_flight(static_cast<int>(self), g_crash_dump_dir, emit_crash_line);
-    if (guest_handler_follows) {
-        emit_crash_line("  (the guest's own crash handler runs after this report: if it does not return, nothing else "
-                        "is written)\n");
+    if (follow_up) {
+        emit_crash_line(follow_up);
     } else if (sig != SIGALRM) {
         emit_crash_line("  (the signal goes on to the system's crash handler: the tombstone has every thread)\n");
     }
@@ -653,7 +652,7 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
         errno = saved_errno;
         return;
     }
-    write_fault_report(sig, info, uctx_raw, false);
+    write_fault_report(sig, info, uctx_raw, nullptr);
     if (sig == SIGALRM) _exit(128 + sig);  // the test timer ends the run quietly, as before
     errno = saved_errno;
     chain_to_previous(sig, info, uctx_raw);
@@ -2452,11 +2451,11 @@ void enter_exec_program(const ExecRequest& request, const RunnerConfig& cfg, Gam
 // handler(int): it gets no siginfo, so it cannot say where the fault was, and more than one has hung instead of
 // writing its own dump (No Man's Sky 4.70 blocks in pthread_mutex_lock inside it). Written before that handler runs;
 // async-signal-safe, like the handlers themselves.
-void report_fault(int sig, void* info_raw, void* uctx_raw, bool guest_handler_follows) {
+void report_fault(int sig, void* info_raw, void* uctx_raw, const char* follow_up) {
     // A signal a guest handler takes is not a crash, and one thread can take several of them (an app's own probes):
     // each gets its own report once the previous one finished.
-    if (guest_handler_follows) release_report_gate();
-    write_fault_report(sig, info_raw, uctx_raw, guest_handler_follows);
+    if (follow_up) release_report_gate();
+    write_fault_report(sig, info_raw, uctx_raw, follow_up);
 }
 
 void copy_game_log(const std::string& path, const char* tag) { game_log_copy().start(path, tag); }

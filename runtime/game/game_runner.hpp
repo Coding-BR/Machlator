@@ -179,10 +179,11 @@ struct RunnerConfig {
 int run_game(const RunnerConfig& cfg);
 
 // The runtime's crash report for a fatal signal (registers, guest call chain, memory at the registers, file IO,
-// pipelines in flight), written to the log. For a signal a guest crash handler takes (MACHLATOR_TRACE_SIGNALS=1,
-// runtime/darwin/darwin_signals.cpp): `guest_handler_follows` makes the report say that the handler still runs after
-// it. Async-signal-safe; `info_raw`/`uctx_raw` are the siginfo_t* / ucontext_t* the handler got.
-void report_fault(int sig, void* info_raw, void* uctx_raw, bool guest_handler_follows);
+// pipelines in flight), written to the log. `follow_up` is the sentence the report ends with - the guest's crash
+// handler still runs after it (MACHLATOR_TRACE_SIGNALS=1) or did not return (the watchdog); nullptr = the runtime's
+// own handler, whose signal goes on to the system's. Async-signal-safe; `info_raw`/`uctx_raw` are the siginfo_t* /
+// ucontext_t* the handler got.
+void report_fault(int sig, void* info_raw, void* uctx_raw, const char* follow_up);
 
 // The overlay's "HDR output" switch while the game runs (RunnerConfig::hdr_output is the value at start). On: an HDR10
 // swapchain when the phone can show it and the game asks for HDR (the game may only ask after it is told the screen's
