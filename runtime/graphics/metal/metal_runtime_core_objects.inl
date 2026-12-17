@@ -147,6 +147,7 @@ void forget_fn_trace_tag(MlrMTLFunction* fn);  // metal_runtime_diag_gpu.inl: dr
 // Created with objc::make_object (game functions) or std::make_unique (PSO warm-up): the destructor runs in both
 // cases. Until 0.1.95 a released function was freed without it, leaking its bitcode, SPIR-V and shader module.
 struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
+    uint8_t bg3_kind = 0;   // bg3fx::Kind (metal_runtime_bg3fx.inl); 0 for every other function
     MetallibFunction meta;  // meta.bitcode is dropped once the PSO library holds it (drop_fn_sources)
     std::vector<uint32_t> spirv;  // dropped once the module exists and the SPIR-V disk cache holds it
     VkShaderModule module = VK_NULL_HANDLE;
@@ -519,7 +520,9 @@ struct MlrMTLCommandQueue : objc::ObjcObject {};
 
 struct VisQueryPool;  // occlusion queries (metal_runtime_rec_encoder_types.inl)
 
+struct Bg3Frame;  // metal_runtime_bg3fx.inl
 struct MlrMTLCommandBuffer : objc::ObjcObject {
+    Bg3Frame* bg3 = nullptr;  // the passes of Baldur's Gate 3 followed in this command buffer (bg3fx); null otherwise
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkSemaphore acquire_sem = VK_NULL_HANDLE;
     VkSemaphore render_done_sem = VK_NULL_HANDLE;

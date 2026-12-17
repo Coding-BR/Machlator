@@ -305,6 +305,7 @@ void enc_draw_primitives_impl(
     uint64_t base_inst) {
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass) return;
     if (vcount == 0 || inst_count == 0) return;  // draws nothing (up to 0.3.7: one instance)
+    if (bg3fx::skip_draw(enc)) return;
     if (!draw_pipeline(enc, {.kind = DrawCall::kDirect, .prim = prim, .first = vstart, .count = vcount, .instances = inst_count,
                              .base_instance = base_inst})) return;
     bool ready = ensure_bindless_infra();
@@ -551,6 +552,7 @@ void enc_draw_indexed_impl(
     uint64_t base_inst) {
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
         !idx_buf || idx_buf->vk_buf.buffer == VK_NULL_HANDLE || idx_count == 0 || inst_count == 0) return;
+    if (bg3fx::skip_draw(enc)) return;
     if (!draw_pipeline(enc, {.kind = DrawCall::kIndexed, .prim = prim, .count = idx_count, .instances = inst_count,
                              .base_instance = base_inst, .base_vertex = base_vertex, .indices = idx_buf, .index_type = idx_type,
                              .indices_at = idx_off})) return;
@@ -973,6 +975,7 @@ void vis_stats_line(double secs) {
 }
 
 void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
+    const bg3fx::PassEnd bg3_end{enc};
     if (enc && enc->cmd_buf && enc->in_render_pass) {
         record_postponed(enc);
         flush_vertex_source(enc);
@@ -1620,6 +1623,7 @@ void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
     uint32_t gy = static_cast<uint32_t>(std::max<uint64_t>(1, groups.height));
     uint32_t gz = static_cast<uint32_t>(std::max<uint64_t>(1, groups.depth));
     if (!dispatch_guard_allows(enc)) return;
+    if (bg3fx::skip_dispatch(enc)) return;
     static const uint32_t no_grid[3] = {0, 0, 0};
     // A kernel with [[stage_in]] (a hull kernel) is given its vertices for the threads of the stage-in region only;
     // whole threadgroups are dispatched over it (Unity: ceil(patches / G) groups of G * N threads for patches * N
@@ -1681,6 +1685,7 @@ void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
 // dispatchThreads:threadsPerThreadgroup: (non-uniform grid; the shader clips threads >= grid).
 void cenc_dispatch_threads(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize threads, MTLSize tg) {
     if (threads.width == 0 || threads.height == 0 || threads.depth == 0) return;
+    if (bg3fx::skip_dispatch(enc)) return;
     {
         const auto groups_of = [](uint64_t n, uint64_t t) { return (n + std::max<uint64_t>(1, t) - 1) / std::max<uint64_t>(1, t); };
         if (!dispatch_groups_plausible(enc, groups_of(threads.width, tg.width), groups_of(threads.height, tg.height),
@@ -1737,6 +1742,7 @@ void cenc_dispatch_threads(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
 }
 void cenc_end_encoding(MlrMTLComputeCommandEncoder* enc, objc::SEL) {
     if (!enc || !enc->cmd_buf) return;
+    const bg3fx::ComputeEnd bg3_end{enc};
     ui_audit::on_compute_end(enc);  // interface audit (returns at once outside its frames)
     if (enc->probe_ndisp == 0) {  // only this command buffer: recording mode
         RecGuard rg(enc->cmd_buf);

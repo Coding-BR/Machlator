@@ -206,6 +206,7 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     uint8_t lrz_tag_mask = 0;
     bool lrz_mask_mixed = false;
     MlrMTLTexture* fs_tex_obj[4]{};
+    MlrMTLTexture* bg3_copy_src = nullptr;  // bg3fx: the pass's only draw was left out; copied into fg_color0 at its end
     // Phase 2 item 4 (docs/runtime-audit.md). Zero (calloc) = nothing pending / nothing known.
     // R10: g_pass_trace has an entry for this encoder (written by cb_render_encoder_impl or enc_set_pso; a sub-encoder
     // sets it on its root): only then does endEncoding take g_trace_mtx to collect it.
@@ -276,7 +277,39 @@ struct MlrMTLComputeCommandEncoder : objc::ObjcObject {
     char rd_names[120]{};
     uint32_t rd_slots[48]{};
     uint32_t rd_nslots = 0;
+    MlrMTLTexture* cs_tex_obj[4]{};  // the textures at 0..3, for bg3fx::on_dispatch
 };
+
+// Baldur's Gate 3 (metal_runtime_bg3fx.inl). Only functions with a bg3_kind get there.
+namespace bg3fx {
+uint8_t kind_of(const MetallibFunction& f);
+bool replace_function(const MetallibFunction& f, MetallibFunction& out);
+bool on_draw(MlrMTLRenderCommandEncoder* enc, uint8_t kind);
+void on_pass_end(MlrMTLRenderCommandEncoder* enc);
+bool on_dispatch(MlrMTLComputeCommandEncoder* enc, uint8_t kind);
+void on_compute_end(MlrMTLComputeCommandEncoder* enc);
+void drop(MlrMTLCommandBuffer* cb);
+struct PassEnd {  // runs when the encoder's end is recorded and its locks are released
+    MlrMTLRenderCommandEncoder* enc;
+    ~PassEnd() {
+        if (enc && enc->bg3_copy_src) on_pass_end(enc);
+    }
+};
+struct ComputeEnd {
+    MlrMTLComputeCommandEncoder* enc;
+    ~ComputeEnd() {
+        if (enc && enc->cmd_buf && enc->cmd_buf->bg3) on_compute_end(enc);
+    }
+};
+inline bool skip_draw(MlrMTLRenderCommandEncoder* enc) {
+    const MlrMTLFunction* fn = enc->active_pso ? enc->active_pso->fragment_fn : nullptr;
+    return fn && fn->bg3_kind && on_draw(enc, fn->bg3_kind);
+}
+inline bool skip_dispatch(MlrMTLComputeCommandEncoder* enc) {
+    const MlrMTLFunction* fn = enc && enc->active_pso ? enc->active_pso->fn : nullptr;
+    return fn && fn->bg3_kind && on_dispatch(enc, fn->bg3_kind);
+}
+}  // namespace bg3fx
 
 // Frame probe (defined with the render-pass code): registry of large storage textures (compute outputs).
 namespace frame_probe {
