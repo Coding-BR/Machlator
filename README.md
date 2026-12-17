@@ -49,6 +49,8 @@ and changes between versions.
 | Stray | Unreal Engine 4 | Experimental |
 | Palworld | Unreal Engine 5 | Experimental |
 | Frostpunk 2 | Unreal Engine 5 | Experimental |
+| Death Stranding Director's Cut (Mac App Store) | Decima | Experimental |
+| Baldur's Gate 3 (Steam, Mac build 4.1.1) | Divinity Engine 4 | Experimental |
 | Most other Unity games | Unity | Start without problems; performance not verified |
 
 "Supported" means the game is playable on the test phone; some features, such as online multiplayer, may not work.
