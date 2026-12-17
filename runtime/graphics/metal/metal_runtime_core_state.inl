@@ -467,6 +467,9 @@ std::atomic<uint64_t> g_rp_log_count{0};
 
 MetalDebugOptions g_debug_opts;
 
+// The shader dump folder (metal_shaders.hpp): read by the shader audit, which writes the AIR and SPIR-V of a shader that
+// translated with warnings there, so the shader a wrong picture belongs to can be read off the device.
+
 
 
 // Thermal state next to every frame-pacing line, so a slower window can be told apart from a heavier scene:

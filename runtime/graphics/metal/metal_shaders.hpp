@@ -593,6 +593,18 @@ uint32_t record_gpu_fault_shader(const std::string& tag, const std::string& cont
 // Minimal valid stage module: vertex = degenerate position, fragment = magenta, compute = empty.
 std::vector<uint32_t> build_stub_spirv(ShaderStage stage);
 
+// The shader dump folder the launcher asked for (MetalDebugOptions::dump_dir; "" = dumps off). A shader that translates
+// with warnings has its AIR and SPIR-V written there as airwarn_<tag>.{air.bc,spv,warnings.txt}, and
+// MACHLATOR_SHADER_AUDIT (non-empty, not "0") reads no shader from the disk cache, so every shader translates — and is
+// audited — on this run even when its SPIR-V is already cached (shader cache bumps aside).
+const std::string& shader_dump_dir();
+// Set once with the launcher's options (set_debug_options): where the audit writes a shader that translated with
+// warnings. Declared here because the two live in different translation units.
+void set_shader_dump_dir(const std::string& dir);
+// MACHLATOR_SHADER_AUDIT (non-empty, not "0"): every shader is translated on this run — the function index and the disk
+// cache are not consulted — so each translation's warnings are logged under its tag. Asked by known_function() too.
+bool shader_audit_enabled();
+
 // Real implementations of the engine's runtime-compiled buffer helpers (CopyBufferCompute,
 // CopyBufferRender, ClearBufferCompute, ClearBufferRender). Empty for any other name.
 std::vector<uint32_t> build_buffer_util_spirv(const std::string& name);

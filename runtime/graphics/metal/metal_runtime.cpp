@@ -501,6 +501,7 @@ void set_debug_options(const MetalDebugOptions& opts) {
         g_perf_diag = opts.perf_diagnostics;
         g_dump_dir_ready = false;
         g_dump_dir_failed = false;
+        set_shader_dump_dir(opts.dump_dir);
     }
     fg_eco::g_on.store(opts.mtlfx_fg_eco, std::memory_order_relaxed);
     heapmem::g_on.store(opts.heap_placement, std::memory_order_relaxed);
