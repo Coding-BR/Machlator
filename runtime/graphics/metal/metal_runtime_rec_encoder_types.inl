@@ -85,6 +85,9 @@ struct VisQuery {
 std::atomic<bool> g_draw_bounds_check{false};
 struct PostponedDraws;     // metal_runtime_rec_postponed.inl
 struct PushConstantsData;  // metal_runtime_core_state.inl
+namespace gbuf_log {
+struct DrawRec;  // metal_runtime_diag_draw_stats.inl
+}
 
 struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     MlrMTLCommandBuffer* cmd_buf = nullptr;
@@ -105,6 +108,7 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     uint64_t att_hash = 0;  // attachment views + extent of the pass (render pass statistics)
     bool in_render_pass = false;
     bool parallel_child = false;
+    uint32_t parallel_idx = 0;  // sub-encoder: 1-based place in its parallel encoder (frame probe lines)
     bool is_swapchain_pass = false;
     bool is_velocity_pass = false;
     VkViewport cur_vp{};
@@ -188,6 +192,17 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     // recorded in this pass, reported with its timing as "{d=<draws> v=<vertices>}".
     uint32_t prof_draws = 0;
     uint64_t prof_verts = 0;
+    // Instances of the direct draws and the number of indirect draws (gbuf_log, 0.4.45).
+    uint64_t prof_inst = 0;
+    uint32_t prof_indirect = 0;
+    // Draw calls the game made on this encoder, recorded or not (gbuf_log, 0.4.50); for a parallel encoder's root:
+    // its sub-encoders made, those the game drew in at all, those with a recorded draw.
+    uint32_t prof_calls = 0;
+    uint32_t par_subs = 0, par_subs_called = 0, par_subs_drew = 0;
+    // The draws of a G-buffer pass one by one (gbuf_log::DrawRec, 0.4.51): a sub-encoder's join its root's when the
+    // parallel encoder ends, the root's (or a plain encoder's) go to the frame's list at its endEncoding. Null until
+    // the first one.
+    std::vector<gbuf_log::DrawRec>* gbuf_draws = nullptr;
     // Auto-HUDLess capture (FSR 3.1 present FG): single colour target of a pass without depth/stencil, noted at pass end.
     MlrMTLTexture* fg_color0 = nullptr;
     bool fg_color0_load = false;

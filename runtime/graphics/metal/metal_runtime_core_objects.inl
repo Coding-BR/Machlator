@@ -44,6 +44,10 @@ struct MlrMTLBuffer : objc::ObjcObject {
     // command buffer with one, and how many are recorded but not committed yet (host_read_* in mem_resources).
     std::atomic<uint64_t> gpu_write_seq{0}, gpu_write_frame{0};
     std::atomic<uint32_t> gpu_writes_uncommitted{0};
+    // The last copyFromTexture:toBuffer: into it: VkFormat and size of the copied region (readback value log).
+    uint32_t rb_fmt = 0, rb_w = 0, rb_h = 0, rb_level = 0;
+    // The game called -contents on it (cull_watch, 0.4.52).
+    std::atomic<bool> host_ptr_taken{false};
 };
 inline constexpr uint32_t kRbufNone = UINT32_MAX;
 
@@ -120,6 +124,9 @@ struct MlrMTLTexture : objc::ObjcObject {
     // The MTLBuffer whose memory the texture buffer uses (Metal's texture.buffer, a strong reference): the one
     // -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:] was called on, or the one newTexture created for it.
     MlrMTLBuffer* tbuf_backing = nullptr;
+    // -[MTLTexture heapOffset]: the offset given to -[MTLHeap newTextureWithDescriptor:offset:] (0 otherwise). The
+    // texture may have memory of its own (heapmem::place_fixed_locked), the game still gets the offset it chose.
+    uint64_t heap_offset = 0;
     // CPU copy of level 0 / layer 0 of a Shared or Managed texture (Metal: the CPU reads it with getBytes:): filled in
     // the command buffer of every blit copy into the texture, tightly packed rows of cpu_shadow_bpp-byte texels. Created
     // at the first such copy (under g_cpu_shadow_mtx: copies are recorded on several threads), released with the

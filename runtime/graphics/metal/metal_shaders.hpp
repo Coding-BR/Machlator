@@ -214,9 +214,15 @@ constexpr uint32_t kTranslatorAbLegacyAddr64 = 8u;
 //     is read as three loads, each behind the wild-address guard, as up to 0.2.16 (now one read-only 16-byte load).
 constexpr uint32_t kTranslatorAbLegacyRootLoad = 16u;
 constexpr uint32_t kTranslatorAbLegacyTexBufEntry = 32u;
+//   kTranslatorAbOcclusionFar (0.4.49, launcher Debug "GPU occlusion culling off", no marker word): a diagnostic, not
+//     a fix. In compute kernels a level sample (sample_texture_2d[_array]) of a texture whose handle the shader loads
+//     from a descriptor struct named *OcclusionTexture* (Metal shader converter keeps the HLSL resource name) reads
+//     3e38 in every channel: a reverse-depth / max-depth occlusion test then lets every instance through. For telling
+//     whether a game's GPU culling hides objects it should draw (Death Stranding's blinking rocks and cliffs).
+constexpr uint32_t kTranslatorAbOcclusionFar = 64u;
 constexpr uint32_t kTranslatorAbCacheBits = kTranslatorAbLegacyVaryings | kTranslatorAbLegacySampleMaskIn |
                                             kTranslatorAbLegacyAddr64 | kTranslatorAbLegacyRootLoad |
-                                            kTranslatorAbLegacyTexBufEntry;
+                                            kTranslatorAbLegacyTexBufEntry | kTranslatorAbOcclusionFar;
 void set_translator_ab(uint32_t mask);
 uint32_t translator_ab();
 // Native texel-buffer views (default on): a texture buffer whose format the device can read as a uniform texel buffer

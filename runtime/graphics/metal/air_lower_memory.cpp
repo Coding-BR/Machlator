@@ -1142,16 +1142,27 @@ uint32_t AirLowering::gep_index_u64(uint32_t idx_vid) {
 
 bool AirLowering::guarded_wg_store(uint32_t pvi, const std::vector<uint32_t>& sub_path, uint32_t elem_t, uint32_t val) {
     if (thread_inactive == 0 || elem_t == 0) return false;
-    auto lp = local_ptrs.find(pvi);
     auto pit = local_paths.find(pvi);
-    if (lp == local_ptrs.end() || lp->second.storage != kSpvStorageWorkgroup || pit == local_paths.end() ||
-        pit->second.root == 0 || pit->second.idxs.size() != pit->second.idx_types.size()) {
+    if (pit == local_paths.end()) return false;
+    return guarded_wg_store_path(pvi, pit->second.root, pit->second.idxs, pit->second.idx_types, sub_path, elem_t, val);
+}
+
+// The same with an explicit access path from `root` (the bytes after the first of a value split into a byte array,
+// whose last index is base + k: until 2026-12-16 they were stored unguarded, so threads outside a dispatchThreads grid
+// wrote bytes 1-3 of their element).
+bool AirLowering::guarded_wg_store_path(uint32_t pvi, uint32_t root, const std::vector<uint32_t>& idxs,
+                                        const std::vector<uint32_t>& idx_types, const std::vector<uint32_t>& sub_path,
+                                        uint32_t elem_t, uint32_t val) {
+    if (thread_inactive == 0 || elem_t == 0) return false;
+    auto lp = local_ptrs.find(pvi);
+    if (lp == local_ptrs.end() || lp->second.storage != kSpvStorageWorkgroup || root == 0 ||
+        idxs.size() != idx_types.size()) {
         return false;
     }
     std::vector<uint32_t> args, path, ptypes;
-    std::string key = std::to_string(pit->second.root) + ":" + std::to_string(elem_t);
-    for (size_t i = 0; i < pit->second.idxs.size(); ++i) {
-        const uint32_t id = pit->second.idxs[i], t = pit->second.idx_types[i];
+    std::string key = std::to_string(root) + ":" + std::to_string(elem_t);
+    for (size_t i = 0; i < idxs.size(); ++i) {
+        const uint32_t id = idxs[i], t = idx_types[i];
         const bool is_const = spv.result_type_of(id) == 0;  // module-level: usable inside the function
         path.push_back(is_const ? id : 0);
         key += is_const ? ",c" + std::to_string(id) : ",p" + std::to_string(t);
@@ -1167,7 +1178,7 @@ bool AirLowering::guarded_wg_store(uint32_t pvi, const std::vector<uint32_t>& su
     WgStoreFn& f = wg_store_fns[key];
     if (f.id == 0) {
         f.id = spv.alloc_id();
-        f.root = pit->second.root;
+        f.root = root;
         f.elem_t = elem_t;
         f.path = std::move(path);
         f.param_types = std::move(ptypes);
@@ -2222,6 +2233,9 @@ void AirLowering::lower_store(const AirInst& inst) {
                                          spv.const_u32(bp.last_count - 1)});
                             std::vector<uint32_t> path_k = bp.idxs;
                             path_k.back() = idx_k;
+                            std::vector<uint32_t> types_k = bp.idx_types;
+                            types_k.back() = t_u32;
+                            if (guarded_wg_store_path(pvi, bp.root, path_k, types_k, {}, dst_et, bytes[k])) continue;
                             const uint32_t sp_k = spv.alloc_id();
                             std::vector<uint32_t> ops{pt, sp_k, bp.root};
                             ops.insert(ops.end(), path_k.begin(), path_k.end());

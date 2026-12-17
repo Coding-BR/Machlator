@@ -17,6 +17,10 @@
 // state consistent, so it may change at run time.
 std::atomic<bool> g_legacy_record_paths{false};
 inline bool legacy_record_paths() { return g_legacy_record_paths.load(std::memory_order_relaxed); }
+// MetalDebugOptions::parallel_inline: parallel render encoders without secondary command buffers.
+std::atomic<bool> g_parallel_inline{false};
+// MetalDebugOptions::sync_commit (cb_commit: sync_commit_wait).
+std::atomic<bool> g_sync_commit{false};
 // Phase 3 M2 A/B switch (MetalDebugOptions::legacy_private_mapped): Private MTLBuffers mapped as up to 0.1.226.
 std::atomic<bool> g_legacy_private_mapped{false};
 // MetalDebugOptions::uncached_buffers: the memory of Shared / Managed MTLBuffers (new_mtl_buffer).

@@ -730,6 +730,9 @@ void register_buffer_range(uint64_t base, uint64_t size, std::string label, cons
         }
     }
     std::lock_guard lock(g_buf_range_mtx);
+    // A buffer placed at offset 0 of a placement heap starts where the buffer over the whole heap does: the larger one
+    // keeps the entry (lookups by address then name the whole-heap buffer for both).
+    if (auto it = g_buf_ranges.find(base); it != g_buf_ranges.end() && it->second.size > size) return;
     g_buf_ranges[base] = {size, std::move(label), mapped, vkb};
 }
 // "args=(x,y,z) in <buffer>": the threadgroup counts at a dispatchIndirect argument address, read through the

@@ -332,6 +332,8 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
     enqueue_order::forget(cb);
     host_read_drop(cb);  // before the keeps below go: never committed, its copies for the CPU never happen
     vis_check_on_complete(cb, false);  // uncommitted: the slots were never written
+    rb_trace::snap_forget(cb);
+    rb_trace::post_forget(cb);
     args_release_refs(cb);
     (void)take_cb_trace(cb);
     const uint32_t kept = std::min(cb->keep_n.exchange(0, std::memory_order_acq_rel), MlrMTLCommandBuffer::kKeepInline);
@@ -876,6 +878,10 @@ void completion_thread_main() {
             g_stat_signals.fetch_add(1, std::memory_order_relaxed);
         }
         if (pc.cb) vis_check_on_complete(pc.cb, status == 4);  // before the game's handlers can read the slots
+        if (pc.cb) rb_trace::resolve_args(pc.cb, true);       // diagnostic: argument tables after the GPU ran them
+        if (pc.cb) cull_watch::on_complete(pc.cb);            // diagnostic: what the culling kernel left
+        if (pc.cb) rb_trace::snap_complete(pc.cb);            // diagnostic: the watched pyramid's levels
+        if (pc.cb) rb_trace::post_complete(pc.cb);            // diagnostic: the same right after its kernels
         // Last: a game polling -status goes on to read what the signals and the query slots above hold (up to 0.3.7 it
         // was visible before them).
         if (pc.cb) pc.cb->status.store(status, std::memory_order_release);
@@ -1170,6 +1176,8 @@ void cb_queue_event_signal(MlrMTLCommandBuffer* cb, void* ev, std::atomic<uint64
 // host_read_wait (mem_resources, declared there): blocks until submission `seq` completed or `max_ns` passed.
 bool host_read_wait_gpu(uint64_t seq, int64_t max_ns) {
     if (g_completed_seq.load(std::memory_order_acquire) >= seq) return true;
+    // From a completion handler (this thread finishes the submissions): waiting would only run out the time.
+    if (t_completion_thread) return false;
     std::unique_lock lock(g_cq_mtx);
     return g_done_cv.wait_for(lock, std::chrono::nanoseconds(max_ns),
                               [seq] { return g_completed_seq.load(std::memory_order_acquire) >= seq; });
@@ -1199,4 +1207,43 @@ void cb_wait_completed(MlrMTLCommandBuffer* cb, objc::SEL) {
     }
     g_stat_wait_completed.fetch_add(1, std::memory_order_relaxed);
     g_stat_wait_completed_ns.fetch_add(static_cast<uint64_t>(mono_now_ns() - t0), std::memory_order_relaxed);
+}
+
+// Launcher Debug "Wait for the GPU at every commit" (MetalDebugOptions::sync_commit, 0.4.53): called at the end of
+// -commit. Waits until the GPU finished the buffer and its completed handlers ran, at most 250 ms (a buffer that
+// waits on an event the game signals after this commit would otherwise hang the game). Not on the completion thread
+// (handlers that commit) and not for a buffer held behind an earlier uncommitted one (no submit number yet).
+void sync_commit_wait(MlrMTLCommandBuffer* cb) {
+    if (!g_sync_commit.load(std::memory_order_relaxed)) return;
+    static std::atomic<uint64_t> s_waits{0}, s_timeouts{0}, s_skipped{0}, s_wait_ns{0};
+    static std::atomic<int64_t> s_last_log{0};
+    const uint64_t seq = cb ? cb->submit_seq : 0;  // nullptr: held behind an earlier buffer
+    if (seq == 0 || t_completion_thread) {
+        s_skipped.fetch_add(1, std::memory_order_relaxed);
+    } else if (g_handled_seq.load(std::memory_order_acquire) < seq) {
+        const int64_t t0 = mono_now_ns();
+        bool ok = false;
+        {
+            std::unique_lock lock(g_cq_mtx);
+            ok = g_done_cv.wait_for(lock, std::chrono::milliseconds(250), [seq] {
+                return g_handled_seq.load(std::memory_order_acquire) >= seq;
+            });
+        }
+        s_waits.fetch_add(1, std::memory_order_relaxed);
+        s_wait_ns.fetch_add(static_cast<uint64_t>(mono_now_ns() - t0), std::memory_order_relaxed);
+        if (!ok) s_timeouts.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        s_waits.fetch_add(1, std::memory_order_relaxed);
+    }
+    const int64_t now = mono_now_ns();
+    int64_t last = s_last_log.load(std::memory_order_relaxed);
+    if (now - last >= 10'000'000'000LL && s_last_log.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+        const uint64_t w = s_waits.exchange(0, std::memory_order_relaxed);
+        const uint64_t ns = s_wait_ns.exchange(0, std::memory_order_relaxed);
+        MLR_LOGI(kTag, "Sync commit: %llu commits waited for (%.2f ms each on average), %llu gave up after 250 ms, %llu "
+                 "not waited for (held behind an earlier buffer / committed from a handler)",
+                 static_cast<unsigned long long>(w), w ? static_cast<double>(ns) / 1e6 / static_cast<double>(w) : 0.0,
+                 static_cast<unsigned long long>(s_timeouts.exchange(0, std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(s_skipped.exchange(0, std::memory_order_relaxed)));
+    }
 }

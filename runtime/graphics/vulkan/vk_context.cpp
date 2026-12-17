@@ -2655,6 +2655,21 @@ bool VkContext::create_image(
         fmt_list.pViewFormats = view_formats;
         ici.pNext = &fmt_list;
     }
+    // Storage images with mip levels are kept uncompressed (2026-12-16, Turnip v27 A8xx): Death Stranding's depth
+    // pyramid (R32Float 208x117, 7 levels, written level by level by compute) held the right level 0 in a GPU copy,
+    // while every level built from it by sampling level 0 and writing the next through a storage view stayed zero
+    // (0.4.35 log 232155). The driver compresses R32Float storage images (UBWC); this takes that out for such chains.
+    VkImageCompressionControlEXT icc{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT};
+    if (has_img_compression_query_ && (usage & VK_IMAGE_USAGE_STORAGE_BIT) && ici.mipLevels > 1) {
+        icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        icc.pNext = ici.pNext;
+        ici.pNext = &icc;
+        static std::atomic<uint32_t> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGI(kTag, "Storage image with %u mip levels (VkFormat %d %ux%u): compression off", ici.mipLevels,
+                     static_cast<int>(format), ici.extent.width, ici.extent.height);
+        }
+    }
 
     if (VkResult r = vkCreateImage(device_, &ici, nullptr, &out_img.image); r != VK_SUCCESS) {
         static int warn = 0;

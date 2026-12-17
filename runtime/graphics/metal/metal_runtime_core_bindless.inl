@@ -1423,7 +1423,7 @@ constexpr size_t kArgsSpareChunks = 2;  // idle chunks kept for the next burst b
 constexpr uint64_t kArgsTrimIdleFrames = 64;  // presents a chunk must have been out of use before it may be freed
 constexpr VkDeviceSize kArgsBlockMin = 16ULL * 1024;   // first block of a recording target
 constexpr VkDeviceSize kArgsBlockMax = 256ULL * 1024;  // blocks double up to this size
-void unregister_buffer_range(uint64_t base, uint64_t released_frame);  // with the resource lifetime code below
+void unregister_buffer_range(uint64_t base, uint64_t released_frame, uint64_t size = 0);  // resource lifetime code below
 struct ArgsChunk {
     vk::VkAllocatedBuffer buf{};
     RetireTicket ticket{};

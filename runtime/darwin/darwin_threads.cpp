@@ -1237,6 +1237,26 @@ int pthread_create_host(
     void* shown_start) {
     const pthread_attr_t* nattr =
         (attr && attr->sig == kReadySig) ? native_attr(attr) : nullptr;
+    // Smallest stack a game thread gets: what Android gives a thread by default, and what -[NSThread start] already
+    // gives (darwin_compat_shims.cpp). On a Mac a small stack is enough for a thread that asks Metal for pipelines (its
+    // compiler runs in another process); here the translator and the Vulkan driver's compiler run on the thread that
+    // asks. Death Stranding's 'AsyncPsoQueue' threads have about 48 KiB: with the Qualcomm driver they overflowed it at
+    // their first pipeline (log 2026-12-16 201459: SIGSEGV with the fault address equal to SP, two threads at once).
+    // Only address space is taken: the pages are committed when touched. The game's attributes stay as it set them.
+    constexpr size_t kMinGuestStack = size_t{1} << 20;
+    pthread_attr_t raised_attr;
+    size_t asked_stack = 0;
+    if (nattr && pthread_attr_getstacksize(nattr, &asked_stack) == 0 && asked_stack < kMinGuestStack) {
+        raised_attr = *nattr;  // a copy, never destroyed: it owns nothing the original does not
+        if (pthread_attr_setstacksize(&raised_attr, kMinGuestStack) == 0) {
+            nattr = &raised_attr;
+            static std::atomic<uint32_t> s_logged{0};
+            if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                MLR_LOGI("MLR_THR", "pthread_create(start=%p): the game asked for a %zu KiB stack, given %zu KiB",
+                         shown_start, asked_stack >> 10, kMinGuestStack >> 10);
+            }
+        }
+    }
     // A QoS class set on the attributes (pthread_attr_set_qos_class_np) is applied by the new thread itself before its
     // start routine runs, as Darwin's libpthread does in _pthread_start.
     int attr_qos = 0, attr_rel = 0;

@@ -862,6 +862,9 @@ private:
     };
     std::map<std::string, WgStoreFn> wg_store_fns{};
     bool guarded_wg_store(uint32_t pvi, const std::vector<uint32_t>& sub_path, uint32_t elem_t, uint32_t val);
+    bool guarded_wg_store_path(uint32_t pvi, uint32_t root, const std::vector<uint32_t>& idxs,
+                               const std::vector<uint32_t>& idx_types, const std::vector<uint32_t>& sub_path,
+                               uint32_t elem_t, uint32_t val);
     void emit_wg_store_fns();
     uint32_t wg_atomic_operand(uint16_t spv_op, uint32_t rt, uint32_t val);
     void resolve_ce(uint32_t vid);

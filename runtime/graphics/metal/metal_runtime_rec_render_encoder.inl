@@ -685,6 +685,28 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
                  cube_trace::level_of(ds_tex, dsa->level), cube_trace::layer_of(ds_tex, dsa->slice), ext.width,
                  ext.height);
     }
+    if (rb_trace::on() && !enc->parallel_child) {  // readback trace: this pass's line (written at endEncoding)
+        std::string d;
+        char b[200];
+        std::snprintf(b, sizeof(b), "R cb=%p enc=%p %ux%u:", static_cast<void*>(cb), static_cast<void*>(enc), ext.width,
+                      ext.height);
+        d = b;
+        auto att = [&](const char* name, const MlrMTLRenderPassColorAttachment* a) {
+            if (!a || !a->texture) return;
+            const MlrMTLTexture* t = a->texture;
+            std::snprintf(b, sizeof(b), " %s[id=0x%llx fmt=%d %ux%u L%u/%u ld%llu st%llu%s]", name,
+                          static_cast<unsigned long long>(t->gpu_id), static_cast<int>(t->vk_img.format),
+                          t->vk_img.width, t->vk_img.height, t->view_base_mip + static_cast<uint32_t>(a->level),
+                          t->vk_img.mip_levels, static_cast<unsigned long long>(a->load_action),
+                          static_cast<unsigned long long>(a->store_action),
+                          rb_trace::watched(t->vk_img.image) ? " *W*" : "");
+            d += b;
+        };
+        static const char* const kC[] = {"c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"};
+        for (uint32_t i = 0; i < kMaxColorAttachments && i < 8; ++i) att(kC[i], catts[i]);
+        att("ds", dsa);
+        rb_trace::pass_begin(enc, std::move(d));
+    }
     if (tex_hist::on()) {  // texture write history (diagnostic a game profile turns on)
         for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
             if (!catts[i] || !catts[i]->texture) continue;
@@ -1177,7 +1199,7 @@ void enc_set_pso(MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLRenderPipelin
     // Read first (no write while unchanged): parallel sub-encoders of one command buffer share this line.
     const bool new_trace = enc->cmd_buf->last_traced_pso.load(std::memory_order_relaxed) != pso &&
                            enc->cmd_buf->last_traced_pso.exchange(pso, std::memory_order_relaxed) != pso;
-    if (new_trace || want_pass_desc) {
+    if (new_trace || want_pass_desc || rb_trace::on()) {
         // "vs:<hash>+fs:<hash>" on the stack: this runs on every change of pipeline state, and the concatenated
         // std::string was a heap allocation each time (the two tags alone fit a small string).
         char tag_buf[96];
@@ -1185,6 +1207,9 @@ void enc_set_pso(MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLRenderPipelin
                                           trace_fn_tag(pso->fragment_fn).c_str());
         const std::string_view tag(tag_buf, static_cast<size_t>(std::clamp(tag_len, 0, static_cast<int>(sizeof(tag_buf)) - 1)));
         if (new_trace) trace_cb(enc->cmd_buf, tag);
+        if (rb_trace::on()) {
+            rb_trace::pass_pso((enc->parallel_child && enc->parallel_root) ? enc->parallel_root : enc, tag);
+        }
         if (want_pass_desc) {
             std::lock_guard lock(g_trace_mtx);
             MlrMTLRenderCommandEncoder* trace_key = (enc->parallel_child && enc->parallel_root) ? enc->parallel_root : enc;

@@ -802,6 +802,32 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
             set_tex_vector_result(inst, c_v4f);
         }
     };
+    // Launcher Debug "GPU occlusion culling off" (kTranslatorAbOcclusionFar): a compute kernel's sample of the texture
+    // it names OcclusionTexture (handle = load of a field of struct *OcclusionTexture_desc*) reads 3e38 = farthest.
+    if ((translator_ab() & kTranslatorAbOcclusionFar) && fn.stage == ShaderStage::Compute) {
+        bool occlusion = false;
+        uint32_t vid = inst.args[0];
+        for (int hop = 0; hop < 6 && vid < mod.values.size(); ++hop) {
+            const AirInst* d = def_of(vid);
+            if (d == nullptr) break;
+            if (d->rec_code == 43 /* GEP */) {
+                occlusion = d->explicit_type < mod.types.size() &&
+                            mod.types[d->explicit_type].name.find("OcclusionTexture") != std::string::npos;
+                break;
+            }
+            if (d->args.empty()) break;
+            vid = d->args[0];  // load / cast: follow the pointer or value it reads
+        }
+        if (occlusion) {
+            const uint32_t far = spv.const_f32(3.0e38f);
+            const uint32_t far4 = spv.alloc_id();
+            spv.emit_op(80 /* OpCompositeConstruct */, {t_v4f32, far4, far, far, far, far});
+            MLR_LOGW("AIR2SPV", "%s: %s of OcclusionTexture reads 3e38 (GPU occlusion culling off, Debug switch)",
+                     fn.name.c_str(), cname.c_str());
+            pack_tex_ret(far4);
+            return true;
+        }
+    }
     pack_tex_ret(col);
     return true;
 }

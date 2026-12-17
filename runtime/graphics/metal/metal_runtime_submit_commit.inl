@@ -232,10 +232,15 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
 void cb_commit(MlrMTLCommandBuffer* cb, objc::SEL) {
     if (!cb || !g_vk || cb->committed.exchange(true, std::memory_order_acq_rel)) return;
     cb->commit_call_ns = mono_now_ns();
+    rb_trace::resolve_args(cb, false);  // diagnostic: kernel argument tables as the game left them at commit
     cb->status.store(2, std::memory_order_release);  // MTLCommandBufferStatusCommitted, also while it is held below
     // Behind a buffer the game enqueued earlier and has not committed yet: submitted when that one is (enqueue_order).
-    if (!enqueue_order::hold(cb)) cb_commit_now(cb);
+    const bool held = enqueue_order::hold(cb);
+    if (!held) cb_commit_now(cb);
     enqueue_order::release_ready();
+    // Launcher Debug "Wait for the GPU at every commit" (off: returns at once). A held buffer gets its submit number on
+    // another thread later: not read here.
+    sync_commit_wait(held ? nullptr : cb);
 }
 
 // The commit itself, for a buffer whose turn it is. Runs on the thread that called -commit, or, for a buffer that
@@ -1250,6 +1255,7 @@ void present_after_commit(const PendingPresent& pp) {
         maybe_save_pipeline_cache();
         log_frame_pacing(fnum, g_total_draw_count.load(std::memory_order_relaxed));
         skin_stats::maybe_log(now_ns, fnum);
+        gbuf_log::on_frame(now_ns);
         geo_stats::maybe_log(now_ns, fnum);
         lrz_stats::maybe_log(now_ns, fnum);
         cs_tg_stats::maybe_log(now_ns, fnum);

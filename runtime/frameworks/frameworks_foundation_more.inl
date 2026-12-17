@@ -173,8 +173,23 @@ bool read_location(const void* where, std::vector<uint8_t>* out, void** error) {
         return false;
     }
     errno = 0;
-    if (read_whole_file(host_of(where), out, size_t{4} << 30)) return true;
+    const std::string host = host_of(where);
+    // Once per path and outside the game's bundle: where a game keeps what it writes (saves, settings) is not seen
+    // otherwise, these reads bypass the logged open() (Death Stranding's saves, 0.4.25 log).
+    static std::atomic<uint32_t> s_logged{0};
+    const bool note = host.find(".app/") == std::string::npos && s_logged.load(std::memory_order_relaxed) < 200;
+    if (read_whole_file(host, out, size_t{4} << 30)) {
+        if (note && log_first_time(("nsread:" + host).c_str())) {
+            s_logged.fetch_add(1, std::memory_order_relaxed);
+            MLR_LOGI(kTag, "Foundation read %s: %zu bytes (logged once per path)", host.c_str(), out->size());
+        }
+        return true;
+    }
     const int e = errno ? errno : ENOENT;
+    if (note && log_first_time(("nsreadfail:" + host).c_str())) {
+        s_logged.fetch_add(1, std::memory_order_relaxed);
+        MLR_LOGI(kTag, "Foundation read %s failed: %s (logged once per path)", host.c_str(), std::strerror(e));
+    }
     set_cocoa_error(error, cocoa_code(e, false), "The file \xE2\x80\x9C" + t + "\xE2\x80\x9D couldn\xE2\x80\x99t be opened: " + std::strerror(e));
     return false;
 }
@@ -195,6 +210,12 @@ bool write_location(const void* where, const void* data, size_t n, bool atomic, 
         e = errno;
     }
     if (!ok) set_cocoa_error(error, cocoa_code(e, true), "The file \xE2\x80\x9C" + host_path(where) + "\xE2\x80\x9D couldn\xE2\x80\x99t be saved: " + std::strerror(e));
+    // Once per path: a game's saves are written here, past the logged open().
+    if (!ok) {
+        MLR_LOGW(kTag, "Foundation write %s (%zu bytes) failed: %s", host.c_str(), n, std::strerror(e));
+    } else if (log_first_time(("nswrite:" + host).c_str())) {
+        MLR_LOGI(kTag, "Foundation write %s: %zu bytes (logged once per path)", host.c_str(), n);
+    }
     return ok;
 }
 // Copies a file, a folder or a link (host paths). false: errno says why.

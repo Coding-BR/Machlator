@@ -591,6 +591,24 @@ void set_debug_options(const MetalDebugOptions& opts) {
         }
     }
     {
+        static std::atomic<int> s_logged{-1};
+        const int mode = opts.parallel_inline ? 1 : 0;
+        g_parallel_inline.store(opts.parallel_inline, std::memory_order_relaxed);
+        if (s_logged.exchange(mode, std::memory_order_relaxed) != mode && mode) {
+            MLR_LOGW(kTag, "Parallel render encoders: sub-encoders draw straight into the pass's command buffer, no "
+                     "secondary command buffers (launcher Debug switch; their occlusion queries write \"visible\")");
+        }
+    }
+    if (g_sync_commit.exchange(opts.sync_commit, std::memory_order_relaxed) != opts.sync_commit && opts.sync_commit) {
+        MLR_LOGW(kTag, "Wait for the GPU at every commit (launcher Debug switch): -commit returns when the GPU has "
+                 "finished the command buffer and its handlers ran (at most 250 ms); \"Sync commit\" lines");
+    }
+    if (opts.translator_ab & kTranslatorAbOcclusionFar) {
+        MLR_LOGW(kTag, "GPU occlusion culling off (launcher Debug switch): in compute kernels every level sample of a "
+                 "texture the shader names OcclusionTexture reads 3e38 (farthest), so every instance passes the "
+                 "occlusion test; shaders are translated anew (cache variant _a64)");
+    }
+    {
         // docs/runtime-audit.md M2: logged at start and whenever the value changes.
         static std::atomic<int> s_logged{-1};
         const int mode = opts.legacy_private_mapped ? 1 : 0;
