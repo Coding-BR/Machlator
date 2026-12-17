@@ -46,10 +46,10 @@ and changes between versions.
 | Path of Exile | Grinding Gear Games' own (Vulkan) | **Supported, CPU + GPU native** |
 | Fallout: New Vegas (fan-made native Mac port) | Gamebryo | **Supported** |
 | Resident Evil Village | RE Engine | **Supported** |
+| Death Stranding Director's Cut (Mac App Store) | Decima | **Supported** |
 | Stray | Unreal Engine 4 | Experimental |
 | Palworld | Unreal Engine 5 | Experimental |
 | Frostpunk 2 | Unreal Engine 5 | Experimental |
-| Death Stranding Director's Cut (Mac App Store) | Decima | Experimental |
 | Baldur's Gate 3 (Steam, Mac build 4.1.1) | Divinity Engine 4 | Experimental |
 | Most other Unity games | Unity | Start without problems; performance not verified |
 
