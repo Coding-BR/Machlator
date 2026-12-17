@@ -462,6 +462,16 @@ bool g_prev_saved[NSIG] = {};
 std::atomic<pid_t> g_crash_tid{0};      // thread writing the report; 0 = none yet
 std::atomic<bool> g_crash_report_done{false};
 
+// A finished report lets its thread write another one (report_fault, the trace path): a guest's own signals are not
+// crashes and can come one after the other on one thread - No Man's Sky's HttpClient probes with SIGILL, the game
+// then takes a SIGSEGV, each wants its own report. Nothing is released while a report is being written, so a report
+// that faults into itself still stops at the first line.
+void release_report_gate() {
+    if (!g_crash_report_done.load(std::memory_order_acquire)) return;
+    pid_t self = static_cast<pid_t>(gettid());
+    g_crash_tid.compare_exchange_strong(self, 0, std::memory_order_acq_rel);
+}
+
 bool is_real_handler(const struct sigaction& sa) {
     return (sa.sa_flags & SA_SIGINFO) ? sa.sa_sigaction != nullptr
                                       : (sa.sa_handler != SIG_DFL && sa.sa_handler != SIG_IGN);
@@ -488,28 +498,17 @@ void chain_to_previous(int sig, siginfo_t* info, void* uctx) {
     }
 }
 
-void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
-    const int saved_errno = errno;
+// The runtime's crash report for a fatal signal: the faulting thread, every general register, the guest call chain,
+// the memory at the registers, the game's file IO and the pipeline(s) in flight. Written for the runtime's own
+// handlers, and - with MACHLATOR_TRACE_SIGNALS=1 - for a fatal signal a guest handler takes
+// (runtime/darwin/darwin_signals.cpp): that handler gets no siginfo and more than one has hung instead of writing its
+// own dump (No Man's Sky 4.70 blocks in pthread_mutex_lock inside it), so this report is then all there is.
+// `guest_handler_follows`: the guest's own handler runs after this report (say so instead of promising a tombstone).
+// Async-signal-safe: raw log writes, probe-pipe reads, no locks.
+void write_fault_report(int sig, void* info_raw, void* uctx_raw, bool guest_handler_follows) {
+    auto* info = static_cast<siginfo_t*>(info_raw);
     auto* uc = static_cast<ucontext_t*>(uctx_raw);
-#if defined(__aarch64__)
-    // A call into the zeroed data slot of an unresolved import (a function the image only took the address of): not
-    // a crash, the call goes to the logging trampoline ("CALL UNRESOLVED ...", returns 0) with its own return address.
-    if (uc && (sig == SIGSEGV || sig == SIGILL || sig == SIGBUS)) {
-        uint64_t x16 = 0, new_pc = 0;
-        if (redirect_data_slot_call(static_cast<uintptr_t>(uc->uc_mcontext.pc), &x16, &new_pc)) {
-            uc->uc_mcontext.regs[16] = x16;
-            uc->uc_mcontext.pc = new_pc;
-            errno = saved_errno;
-            return;
-        }
-    }
-#endif
-    // A fault in the guest's JIT code that the guest's own handler turns into an exception (Mono: a managed
-    // NullReferenceException): not a crash either.
-    if (darwin::guest_fault_dispatch(sig, info, uctx_raw)) {
-        errno = saved_errno;
-        return;
-    }
+    const int saved_errno = errno;
     const auto self = static_cast<pid_t>(gettid());
     // The KGSL power setting outlives the process: put it back first, whatever happens below.
     gfx::vk::restore_gpu_power_signal_safe();
@@ -533,7 +532,6 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
 #endif
         }
         errno = saved_errno;
-        chain_to_previous(sig, info, uctx_raw);
         return;
     }
 #if defined(__aarch64__)
@@ -618,12 +616,44 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
     }
     // A fault inside the Vulkan driver's shader compiler: name the pipeline(s) and dump the SPIR-V.
     gfx::metal::report_pipelines_in_flight(static_cast<int>(self), g_crash_dump_dir, emit_crash_line);
-    if (sig != SIGALRM) {
+    if (guest_handler_follows) {
+        emit_crash_line("  (the guest's own crash handler runs after this report: if it does not return, nothing else "
+                        "is written)\n");
+    } else if (sig != SIGALRM) {
         emit_crash_line("  (the signal goes on to the system's crash handler: the tombstone has every thread)\n");
     }
     int fd = get_log_file_fd();
     if (fd >= 0) ::fsync(fd);
     g_crash_report_done.store(true, std::memory_order_release);
+    errno = saved_errno;
+}
+
+// The runtime's own handler for the fatal signals in kCrashSignals: two fault kinds that are not crashes go first (a
+// call into an unresolved import's data slot, a fault in JIT code the guest turns into an exception), then
+// report_fault writes the report, and the signal goes on to the action before ours (debuggerd: the tombstone).
+void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
+    const int saved_errno = errno;
+    auto* uc = static_cast<ucontext_t*>(uctx_raw);
+#if defined(__aarch64__)
+    // A call into the zeroed data slot of an unresolved import (a function the image only took the address of): not
+    // a crash, the call goes to the logging trampoline ("CALL UNRESOLVED ...", returns 0) with its own return address.
+    if (uc && (sig == SIGSEGV || sig == SIGILL || sig == SIGBUS)) {
+        uint64_t x16 = 0, new_pc = 0;
+        if (redirect_data_slot_call(static_cast<uintptr_t>(uc->uc_mcontext.pc), &x16, &new_pc)) {
+            uc->uc_mcontext.regs[16] = x16;
+            uc->uc_mcontext.pc = new_pc;
+            errno = saved_errno;
+            return;
+        }
+    }
+#endif
+    // A fault in the guest's JIT code that the guest's own handler turns into an exception (Mono: a managed
+    // NullReferenceException): not a crash either.
+    if (darwin::guest_fault_dispatch(sig, info, uctx_raw)) {
+        errno = saved_errno;
+        return;
+    }
+    write_fault_report(sig, info, uctx_raw, false);
     if (sig == SIGALRM) _exit(128 + sig);  // the test timer ends the run quietly, as before
     errno = saved_errno;
     chain_to_previous(sig, info, uctx_raw);
@@ -2416,6 +2446,18 @@ void enter_exec_program(const ExecRequest& request, const RunnerConfig& cfg, Gam
 }
 
 }  // namespace
+
+// The crash report of the handlers above, for a fatal signal that a guest crash handler takes
+// (MACHLATOR_TRACE_SIGNALS=1, runtime/darwin/darwin_signals.cpp). Such a handler is installed with a plain
+// handler(int): it gets no siginfo, so it cannot say where the fault was, and more than one has hung instead of
+// writing its own dump (No Man's Sky 4.70 blocks in pthread_mutex_lock inside it). Written before that handler runs;
+// async-signal-safe, like the handlers themselves.
+void report_fault(int sig, void* info_raw, void* uctx_raw, bool guest_handler_follows) {
+    // A signal a guest handler takes is not a crash, and one thread can take several of them (an app's own probes):
+    // each gets its own report once the previous one finished.
+    if (guest_handler_follows) release_report_gate();
+    write_fault_report(sig, info_raw, uctx_raw, guest_handler_follows);
+}
 
 void copy_game_log(const std::string& path, const char* tag) { game_log_copy().start(path, tag); }
 

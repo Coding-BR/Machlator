@@ -8,9 +8,11 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include "../core/logger.hpp"
+#include "../game/game_runner.hpp"  // report_fault: the runtime's crash report for a guest-handled fatal signal
 
 extern "C" bool darwin_is_jit_address(uintptr_t addr);  // darwin_memory.cpp
 
@@ -116,17 +118,35 @@ bool is_probe_handler(const DarwinSigaction* act) {
     return h > 1 && !(act->sa_flags & 0x0040 /* SA_SIGINFO */);
 }
 
+// MACHLATOR_TRACE_SIGNALS=1: before a guest crash handler for a fatal signal runs, the runtime writes its own crash
+// report (registers, guest call chain, memory at the registers). Such a handler is installed with a plain
+// handler(int), so it gets no siginfo and cannot say where the fault was; and a handler that hangs instead of writing
+// its own dump leaves nothing behind at all (No Man's Sky 4.70 deadlocks in pthread_mutex_lock inside its
+// HandleSignal). Read once, from darwin_sigaction (never from a signal handler).
+bool trace_guest_faults() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_TRACE_SIGNALS");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 // What the guest set for each signal it handles itself (by Linux number), and whether the kernel calls
 // guest_signal_thunk for it (a real handler) or has SIG_DFL / SIG_IGN / something the guest never set.
 DarwinSigaction g_guest_actions[65] = {};
 bool g_guest_thunked[65] = {};
+bool g_trace_logged[65] = {};
 void guest_signal_thunk(int lsig, siginfo_t* info, void* uctx);
+void guest_fault_trace_thunk(int lsig, siginfo_t* info, void* uctx);
 
 }  // namespace
 
 extern "C" int darwin_sigaction(int sig, const DarwinSigaction* act, DarwinSigaction* oact) {
     int lsig = darwin_sig_to_linux(sig);
     const bool fatal = lsig > 0 && lsig < 65 && runtime_keeps_signal(lsig);
+    // MACHLATOR_TRACE_SIGNALS=1: a plain handler(int) for a fatal signal is wrapped below, so the runtime's crash
+    // report is written before the handler runs (the report says so; the handler itself still runs unchanged).
+    const bool trace_guest = fatal && act && is_probe_handler(act) && trace_guest_faults();
     if (fatal) {
         const DarwinSigaction previous = g_guest_fatal_actions[lsig];
         if (act) {
@@ -135,6 +155,11 @@ extern "C" int darwin_sigaction(int sig, const DarwinSigaction* act, DarwinSigac
                 g_runtime_fatal_saved[lsig] = true;
             }
             g_guest_fatal_actions[lsig] = *act;
+            if (trace_guest && !g_trace_logged[lsig]) {
+                g_trace_logged[lsig] = true;
+                MLR_LOGI(kTag, "MACHLATOR_TRACE_SIGNALS=1: signal %d (Darwin %d), guest crash handler %p: the "
+                         "runtime's crash report is written before it runs", lsig, sig, act->handler);
+            }
         }
         if (!act || !is_probe_handler(act)) {
             if (act) {
@@ -173,8 +198,9 @@ extern "C" int darwin_sigaction(int sig, const DarwinSigaction* act, DarwinSigac
     if (act) {
         const bool real_handler = reinterpret_cast<uintptr_t>(act->handler) > 1;
         if (real_handler) {
-            lact.sa_sigaction = &guest_signal_thunk;
+            lact.sa_sigaction = trace_guest ? &guest_fault_trace_thunk : &guest_signal_thunk;
             lact.sa_flags = SA_SIGINFO;
+            if (trace_guest) lact.sa_flags |= SA_ONSTACK;  // the report reads the faulting stack, not ours
         } else {
             lact.sa_handler = reinterpret_cast<void (*)(int)>(act->handler);
             lact.sa_flags = 0;
@@ -321,7 +347,7 @@ std::atomic<uint64_t> g_guest_faults_handled{0};
 // Entry of every guest signal handler (darwin_sigaction): the handler gets the Darwin signal number and, with
 // SA_SIGINFO, Darwin's siginfo_t and a ucontext_t with the interrupted thread's registers (read-only: what the handler
 // changes there is not written back; only faults in JIT code are resumed from a changed context, guest_fault_dispatch).
-void guest_signal_thunk(int lsig, siginfo_t* info, void* uctx) {
+void call_guest_handler(int lsig, siginfo_t* info, void* uctx) {
     if (lsig <= 0 || lsig >= 65) return;
     const DarwinSigaction act = g_guest_actions[lsig];
     if (reinterpret_cast<uintptr_t>(act.handler) <= 1) return;
@@ -379,6 +405,18 @@ void guest_signal_thunk(int lsig, siginfo_t* info, void* uctx) {
 #endif
     reinterpret_cast<void (*)(int, DarwinSiginfo*, DarwinUcontext*)>(act.handler)(dsig, &dinfo, &duc);
     errno = saved_errno;
+}
+
+// The kernel's entry for a guest handler: the handler alone (as before).
+void guest_signal_thunk(int lsig, siginfo_t* info, void* uctx) { call_guest_handler(lsig, info, uctx); }
+
+// The kernel's entry with MACHLATOR_TRACE_SIGNALS=1 (darwin_sigaction): the runtime's crash report first, then the
+// guest's handler, unchanged. A fault in JIT code the guest turns into an exception is handled as without the trace
+// (Mono's NullReferenceException), not reported. A handler that hangs (No Man's Sky's does) leaves the report.
+void guest_fault_trace_thunk(int lsig, siginfo_t* info, void* uctx) {
+    if (guest_fault_dispatch(lsig, info, uctx)) return;
+    machlator::game::report_fault(lsig, info, uctx, /*guest_handler_follows=*/true);
+    call_guest_handler(lsig, info, uctx);
 }
 }  // namespace
 
