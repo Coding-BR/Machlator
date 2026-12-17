@@ -914,6 +914,7 @@ private:
     bool call_sample_texture_3d_cube(const AirInst& inst, const std::string& cname);
     bool call_sample_compare_depth(const AirInst& inst, const std::string& cname);
     bool call_sample_compare_depth_cube(const AirInst& inst, const std::string& cname);
+    uint32_t texel_coord(uint32_t vid);
     bool call_sample_depth_cube(const AirInst& inst, const std::string& cname);
     bool call_gather_compare_depth(const AirInst& inst, const std::string& cname);
     bool call_llvm_memcpy(const AirInst& inst, const std::string& cname);

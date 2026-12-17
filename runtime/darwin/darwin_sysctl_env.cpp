@@ -776,6 +776,11 @@ extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
         MLR_LOGI(kTag, "dlopen(%s) -> /usr/lib/%s: the runtime's libSystem (dlsym searches its shims)", path, path);
         return reinterpret_cast<void*>(1);
     }
+    if (std::strcmp(path, "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport") == 0 ||
+        std::strcmp(path, "/System/Library/PrivateFrameworks/MultitouchSupport.framework/Versions/A/MultitouchSupport") == 0) {
+        MLR_LOGI(kTag, "dlopen(%s) -> the runtime's stand-in (no trackpad)", path);
+        return reinterpret_cast<void*>(1);
+    }
     if (is_system_framework_binary(path)) {
         // A macOS framework by its install path: its functions are the runtime's framework shims. Saleblazers (Unity
         // IL2CPP, 0.2.20): [DllImport("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")] failed

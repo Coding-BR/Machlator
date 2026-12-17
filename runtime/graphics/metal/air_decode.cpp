@@ -414,7 +414,7 @@ void run_static_init(AirModule& mod, const std::string& fn_name, const std::vect
 
 }  // namespace
 
-bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::string& out_error) {
+bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::string& out_error, uint32_t body_fn) {
     mod = AirModule{};
     mod.stage = fn_in.stage;
     // A function specialised with function constant values: the values, then the library's bitcode.
@@ -460,6 +460,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
     uint32_t inline_bb_base = 0;        // callee block j > 0 becomes block inline_bb_base + j - 1
     uint32_t inline_value_base = 0;     // mod.values index of the callee's first own value
     bool inlining = false;
+    bool skip_func = false;             // inside a body that is not the requested one (body_fn)
 
     std::vector<uint32_t> block_stack;
     std::string record_error;  // first record the decoder cannot represent faithfully (fails the translation)
@@ -473,6 +474,12 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                     const uint32_t this_fn =
                         func_blocks_seen < defined_fns.size() ? defined_fns[func_blocks_seen] : ~0u;
                     ++func_blocks_seen;
+                    if (body_fn != ~0u && this_fn != body_fn) {
+                        skip_func = true;
+                        in_func = false;
+                        return;
+                    }
+                    if (body_fn != ~0u) cur_fn_idx = body_fn;
                     in_func = !entry_func_decoded;
                     if (this_fn != ~0u && static_init_fns.count(this_fn)) {
                         if (entry_func_decoded) {
@@ -524,6 +531,11 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
             }
             if (ev.kind == BitcodeRecord::Kind::EndBlock) {
                 if (!block_stack.empty()) {
+                    if (block_stack.back() == 12 && skip_func) {
+                        skip_func = false;
+                        block_stack.pop_back();
+                        return;
+                    }
                     if (block_stack.back() == 12 && capturing_init) {
                         // The static initializer's body is set aside; its local values go (the entry function numbers
                         // its own from the module's value count again).
@@ -545,7 +557,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         const size_t n = mod.insts.size();
                         if (inlining) {
                             inlining = false;
-                        } else if (!entry_func_decoded && n >= 2 && mod.insts[n - 1].rec_code == 10 /* RET */ &&
+                        } else if (body_fn == ~0u && !entry_func_decoded && n >= 2 && mod.insts[n - 1].rec_code == 10 /* RET */ &&
                                    mod.insts[n - 1].args.empty() && mod.insts[n - 2].rec_code == 34 /* CALL */ &&
                                    mod.insts[n - 2].val_idx == ~0u &&
                                    mod.insts[n - 2].bb_idx == mod.insts[n - 1].bb_idx) {
@@ -595,7 +607,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                 }
                 return;
             }
-            if (!ev.ops || block_stack.empty()) return;
+            if (!ev.ops || block_stack.empty() || skip_func) return;
             uint32_t bid = ev.block_id;
             const auto& ops = *ev.ops;
             uint32_t rc = ev.rec_code;
@@ -1058,8 +1070,12 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                             for (size_t i = pos; i < ops.size(); ++i) inst.indices.push_back(static_cast<uint32_t>(ops[i]));
                             uint32_t agg_t = type_of(inst.args[0]);
                             for (uint32_t idx : inst.indices) {
-                                if (agg_t < mod.types.size() && idx < mod.types[agg_t].elems.size()) {
-                                    agg_t = mod.types[agg_t].elems[idx];
+                                if (agg_t >= mod.types.size()) break;
+                                const AirType& at = mod.types[agg_t];
+                                if (at.kind == AirType::Array && !at.elems.empty()) {
+                                    agg_t = at.elems[0];  // one element type for every index
+                                } else if (idx < at.elems.size()) {
+                                    agg_t = at.elems[idx];
                                 }
                             }
                             inst.explicit_type = agg_t;
@@ -1322,6 +1338,8 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                             const std::string& u = get_md_str(onode.elems[++k]);  // "user(texcoord3)"
                             if (u.size() > 6 && u.rfind("user(", 0) == 0 && u.back() == ')') {
                                 om.user_name = u.substr(5, u.size() - 6);
+                            } else if (u.rfind("generated(", 0) == 0) {
+                                om.user_name = u;  // no [[user()]]: the compiler's name, the same in both stages
                             }
                         } else if (s == "air.clip_distance_array_size" && k + 1 < onode.elems.size()) {
                             uint32_t mid = onode.elems[++k];
@@ -1440,6 +1458,9 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                             if (mid > 0 && mid <= mod.md_nodes.size() && mod.md_nodes[mid - 1].is_val) {
                                 uint32_t vid = mod.md_nodes[mid - 1].val_idx;
                                 if (vid < mod.values.size()) pm.location_idx = static_cast<uint32_t>(mod.values[vid].u_val);
+                                if (k + 2 < inode.elems.size()) {
+                                    pm.location_count = std::max<uint32_t>(1, md_u32(inode.elems[k + 2]));
+                                }
                             }
                         } else if (s == "air.arg_unused") {
                             pm.unused = true;
@@ -1484,6 +1505,8 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                             pm.type_name = get_md_str(inode.elems[k + 1]);
                         } else if (s.size() > 6 && s.rfind("user(", 0) == 0 && s.back() == ')') {
                             pm.user_name = s.substr(5, s.size() - 6);
+                        } else if (pm.semantic == "air.fragment_input" && s.rfind("generated(", 0) == 0) {
+                            pm.user_name = s;
                         } else if (s == "air.flat") {
                             pm.interp_flat = true;
                         } else if (s == "air.no_perspective") {

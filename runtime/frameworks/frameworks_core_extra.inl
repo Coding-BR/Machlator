@@ -1075,6 +1075,56 @@ extern "C" void* compat_fw_predicate_with_format_impl(void* cls, objc::SEL, void
     objc::set_object_dtor(p, +[](objc::ObjcObject* o) { static_cast<PredicateObj*>(o)->text.~basic_string(); });
     return objc::autorelease_object(p);
 }
+// "SELF <operator> <text>", the predicates a game filters file names with (Baldur's Gate 3: "SELF like %@", "*.pak").
+// LIKE knows * and ?; [c] / [cd] ignore the case of ASCII letters. false: not of this form.
+static bool self_predicate(const std::string& text, const std::string& value, bool* result) {
+    const auto lower = [](std::string t) {
+        for (char& c : t) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        return t;
+    };
+    const size_t a = text.find_first_not_of(' ');
+    if (a == std::string::npos || lower(text.substr(a, 5)) != "self ") return false;
+    const size_t b = text.find_first_not_of(' ', a + 5);
+    if (b == std::string::npos) return false;
+    size_t e = text.find(' ', b);
+    if (e == std::string::npos) e = text.size();
+    std::string op = lower(text.substr(b, e - b)), arg = e < text.size() ? text.substr(e + 1) : std::string(), v = value;
+    if (arg.size() >= 2 && (arg.front() == '"' || arg.front() == '\'') && arg.back() == arg.front()) arg = arg.substr(1, arg.size() - 2);
+    if (const size_t m = op.find('['); m != std::string::npos) {
+        if (op.find('c', m) != std::string::npos) {
+            arg = lower(arg);
+            v = lower(v);
+        }
+        op.erase(m);
+    }
+    if (op == "==" || op == "=") *result = v == arg;
+    else if (op == "!=" || op == "<>") *result = v != arg;
+    else if (op == "contains") *result = v.find(arg) != std::string::npos;
+    else if (op == "beginswith") *result = v.rfind(arg, 0) == 0;
+    else if (op == "endswith") *result = v.size() >= arg.size() && v.compare(v.size() - arg.size(), arg.size(), arg) == 0;
+    else if (op == "like") {
+        size_t i = 0, j = 0, star = std::string::npos, from = 0;
+        while (i < v.size()) {
+            if (j < arg.size() && arg[j] == '*') {
+                star = j++;
+                from = i;
+            } else if (j < arg.size() && (arg[j] == '?' || arg[j] == v[i])) {
+                ++i;
+                ++j;
+            } else if (star != std::string::npos) {
+                j = star + 1;
+                i = ++from;
+            } else {
+                break;
+            }
+        }
+        while (j < arg.size() && arg[j] == '*') ++j;
+        *result = i == v.size() && j == arg.size();
+    } else {
+        return false;
+    }
+    return true;
+}
 extern "C" void compat_fw_nslog_impl(void* fmt, const uint64_t* va) {
     std::string s = ns_format(cf_string_utf8(fmt).c_str(), va);
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
@@ -1326,6 +1376,13 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(nsobj, "zone", +[](ObjcObject*, SEL) -> void* { return nullptr; });
     M(nsobj, "isMemberOfClass:", +[](ObjcObject* self, SEL, ObjcClass* c) -> bool { return self && self->isa == c; });
     M(nsobj, "conformsToProtocol:", +[](ObjcObject*, SEL, void*) -> bool { return false; });
+    // NSComparisonMethods.
+    static bool (*const same)(void*, void*) = +[](void* x, void* y) -> bool {
+        if (x && y && objc::object_class(x) == g_cls_nsurl && objc::object_class(y) == g_cls_nsurl) return cf_string_utf8(x) == cf_string_utf8(y);
+        return objects_equal(x, y);
+    };
+    M(nsobj, "isEqualTo:", +[](void* self, SEL, void* o) -> bool { return same(self, o); });
+    M(nsobj, "isNotEqualTo:", +[](void* self, SEL, void* o) -> bool { return !same(self, o); });
     M(nsobj, "performSelector:", +[](ObjcObject* self, SEL, SEL s) -> void* {
         using Fn = void* (*)(void*, SEL);
         return reinterpret_cast<Fn>(&objc::mlr_objc_msgSend)(self, s);
@@ -4809,6 +4866,28 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     auto reg_cf = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("CoreFoundation", name, reinterpret_cast<void*>(ptr));
     };
+    // The text is copied; bytes the caller hands over with a deallocator are not freed.
+    reg_cf("_CFStringCreateWithBytesNoCopy", +[](void* a, const uint8_t* b, long n, uint32_t enc, bool ext, void*) -> void* {
+        return cf_string_create_bytes(a, b, n, enc, ext);
+    });
+    reg_cf("_CFStringCreateWithCStringNoCopy", +[](void* a, const char* t, uint32_t enc, void*) -> void* {
+        return cf_string_create_cstr(a, t, enc);
+    });
+    // MultitouchSupport (private; dlopen'ed by Baldur's Gate 3 for trackpad gestures, its functions called unchecked):
+    // a machine without a trackpad, the list of devices is empty.
+    const auto reg_mt = [&](const char* name, auto ptr) {
+        resolver.register_host_library_symbol("MultitouchSupport", name, reinterpret_cast<void*>(ptr));
+    };
+    reg_mt("_MTDeviceCreateList", +[]() -> void* { return new_array(); });
+    for (const char* n : {"_MTDeviceStart", "_MTDeviceStop", "_MTDeviceIsBuiltIn", "_MTDeviceIsRunning", "_MTDeviceCreateDefault",
+                          "_MTDeviceRelease", "_MTRegisterContactFrameCallback", "_MTRegisterContactFrameCallbackWithRefcon",
+                          "_MTUnregisterContactFrameCallback"}) {
+        reg_mt(n, +[]() -> uint64_t { return 0; });
+    }
+    resolver.register_host_library_symbol("Security", "_SecRandomCopyBytes", reinterpret_cast<void*>(+[](void*, size_t n, void* out) -> int {
+        arc4random_buf(out, n);
+        return 0;
+    }));
     reg_cf("_CFDictionaryCreateMutable", &cf_dict_create_mutable);
     reg_cf("_CFDictionaryCreateMutableCopy", &cf_dict_create_mutable_copy);
     reg_cf("_CFAbsoluteTimeGetCurrent", &reference_date_now);

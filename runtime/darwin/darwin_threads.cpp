@@ -964,7 +964,7 @@ extern "C" int darwin_qos_class_self() {
 // is refused (ESRCH) instead of reaching Bionic, which aborts on a pthread_t of a thread that is gone.
 namespace {
 struct GuestThread {
-    int64_t sig;                     // Darwin's _PTHREAD_SIG
+    int64_t sig;                     // Darwin's signature: a value of its own for every thread
     void* cleanup_stack;             // struct __darwin_pthread_handler_rec* (the game's own code reads / writes it)
     std::atomic<pthread_t> host;     // 0 once the thread is gone
     int state;                       // kRunning / kEnded / kGone (g_handle_mtx)
@@ -976,7 +976,10 @@ struct DarwinHandlerRec {  // struct __darwin_pthread_handler_rec
     void* arg;
     DarwinHandlerRec* next;
 };
-constexpr int64_t kGuestThreadSig = 0x54485244;  // _PTHREAD_SIG ("THRD")
+// Since macOS 11 the signature is the thread's address mixed with a token of the process, so it differs from thread to
+// thread, and code uses the first word of pthread_self() as a thread id: Granite (Baldur's Gate 3) keeps one transcoder
+// per id, and with the old constant "THRD" two workers decoded tiles into one object (memcpy from NULL).
+constexpr uintptr_t kGuestThreadSig = 0x5448524400000000;
 constexpr int kRunning = 0, kEnded = 1, kGone = 2;
 constexpr size_t kHandleBytes = 256;              // the start of Darwin's 8 KiB struct; the rest reads as zeros
 constexpr size_t kMaxHandles = size_t{1} << 16;
@@ -1031,7 +1034,7 @@ GuestThread* new_handle_locked() {
         g_handle_used.store(n + 1, std::memory_order_release);
     }
     std::memset(static_cast<void*>(h), 0, kHandleBytes);
-    h->sig = kGuestThreadSig;
+    h->sig = static_cast<int64_t>(reinterpret_cast<uintptr_t>(h) ^ kGuestThreadSig);
     return h;
 }
 

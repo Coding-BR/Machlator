@@ -718,6 +718,7 @@ int mlr_darwin_printf(const char*, ...);
 int mlr_darwin_fprintf(FILE*, const char*, ...);
 int mlr_darwin_sprintf(char*, const char*, ...);
 int mlr_darwin_snprintf(char*, size_t, const char*, ...);
+int mlr_darwin_snprintf_l(char*, size_t, void*, const char*, ...);  // the locale is not looked at
 int mlr_darwin_sscanf(const char*, const char*, ...);
 int mlr_darwin_fscanf(FILE*, const char*, ...);
 void mlr_darwin_syslog(int, const char*, ...);
@@ -751,6 +752,11 @@ __asm__(
     "  b mlr_vsprintf_stk\n"
     ".global mlr_darwin_snprintf\n"
     "mlr_darwin_snprintf:\n"
+    "  mov x3, sp\n"
+    "  b mlr_vsnprintf_stk\n"
+    ".global mlr_darwin_snprintf_l\n"
+    "mlr_darwin_snprintf_l:\n"
+    "  mov x2, x3\n"
     "  mov x3, sp\n"
     "  b mlr_vsnprintf_stk\n"
     ".global mlr_darwin_sscanf\n"
@@ -1777,6 +1783,7 @@ void register_darwin_symbols(
     reg("_sprintf", &mlr_darwin_sprintf);
     reg("_vsprintf", &mlr_vsprintf_stk);
     reg("_snprintf", &mlr_darwin_snprintf);
+    reg("_snprintf_l", &mlr_darwin_snprintf_l);
     reg("_vsnprintf", &mlr_vsnprintf_stk);
     reg("_sscanf", &mlr_darwin_sscanf);
     reg("_fscanf", &mlr_darwin_fscanf);
@@ -1831,6 +1838,30 @@ void register_darwin_symbols(
     reg("_strcpy", &std::strcpy);
     reg("_strncpy", &std::strncpy);
     reg("_strdup", errno_synced<&strdup, Fails::kNull>);
+    // Baldur's Gate 3 (each was an "UNRESOLVED import").
+    reg("_strndup", errno_synced<&strndup, Fails::kNull>);
+    reg("_strsep", &strsep);
+    reg("_isspace", +[](int c) -> int { return c == ' ' || (c >= 9 && c <= 13); });
+    reg("_timingsafe_bcmp", +[](const void* a, const void* b, size_t n) -> int {
+        const auto *x = static_cast<const volatile uint8_t*>(a), *y = static_cast<const volatile uint8_t*>(b);
+        uint8_t d = 0;
+        for (size_t i = 0; i < n; ++i) d = static_cast<uint8_t>(d | (x[i] ^ y[i]));
+        return d != 0;
+    });
+    reg("_pthread_yield_np", +[]() { ::sched_yield(); });
+    reg("_sigemptyset", +[](uint32_t* set) -> int { *set = 0; return 0; });  // macOS sigset_t: 32 bits, signal n = bit n-1
+    reg("_sigaddset", +[](uint32_t* set, int sig) -> int { *set |= 1u << (static_cast<unsigned>(sig - 1) & 31); return 0; });
+    // compiler-rt's calls for atomics whose size the compiler does not handle inline: one lock for all of them.
+    static std::mutex s_atomic_mtx;
+    reg("___atomic_load", +[](size_t n, const void* from, void* to, int) {
+        std::lock_guard lock(s_atomic_mtx);
+        std::memcpy(to, from, n);
+    });
+    reg("___atomic_exchange", +[](size_t n, void* at, const void* value, void* old, int) {
+        std::lock_guard lock(s_atomic_mtx);
+        std::memcpy(old, at, n);
+        std::memcpy(at, value, n);
+    });
     reg("_strlen", &std::strlen);
     reg("_strnlen", &strnlen);
     reg("_strcspn", &std::strcspn);

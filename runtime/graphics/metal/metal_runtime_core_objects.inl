@@ -698,7 +698,16 @@ struct StageArgs {
     // Read-only buffer view words of buffers[] (rbuf_views(): render stages only; 0 = no view). Uploaded only when
     // the feature is on (stage_args_bytes).
     uint32_t buf_views[32]{};
+    uint32_t textures_hi[64]{};  // [[texture(64..127)]]; uploaded only once the game bound one (g_high_textures)
+    uint32_t& texture(uint64_t idx) { return idx < 64 ? textures[idx] : textures_hi[idx - 64]; }
 };
+static_assert(offsetof(StageArgs, textures_hi) == kStageArgsHighTexOffset, "StageArgs layout must match the translator");
+inline std::atomic<bool> g_high_textures{false};
+inline void note_high_texture(uint64_t idx, uint32_t slot) {
+    if (idx >= 64 && slot != 0 && !g_high_textures.load(std::memory_order_relaxed)) {
+        g_high_textures.store(true, std::memory_order_release);
+    }
+}
 static_assert(offsetof(StageArgs, grid_size) == 576 && offsetof(StageArgs, buf_views) == kStageArgsViewOffset,
               "StageArgs layout must match the AIR->SPIR-V translator");
 // Since shader cache v38 the shaders take buffers[0 .. kPcInlineBufs) from the push constants (PushConstantsData
