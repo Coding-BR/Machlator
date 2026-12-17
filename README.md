@@ -173,8 +173,8 @@ it as `machlator-linux-arm64.tar.gz`; extract it into Steam's `compatibilitytool
 
 - Needs an arm64 Linux with glibc 2.38 or newer, an **Adreno 7xx or 8xx** with Mesa Turnip, X11 or Xwayland
   (`libxcb`), and `libpulse` (PulseAudio or PipeWire's pulse server). Used when present: SDL2 for controllers,
-  `libxcb-xinput` for touch (a finger is the mouse, as in the APK), FFmpeg 8 (`libavformat62`, `libavcodec62`,
-  `libswresample6`) for movies, which are skipped without it.
+  `libxcb-xinput` for touch (a finger is the mouse, as in the APK). Movies play through the decode-only FFmpeg 8
+  build the package carries in `lib/` (LGPL-2.1; see `THIRD_PARTY_NOTICES.md`).
 - The game's Steam API reaches the running Steam client through its native arm64 library (`linuxarm64/steamclient.so`).
 - Saves: Steam's Linux client cannot sync a Mac game's Auto-Cloud files when it runs through a tool, so the runtime keeps
   the game's Mac home (saves, preferences) in the game's Steam Cloud itself, as one file (`machlator-home.mlrcloud`):
