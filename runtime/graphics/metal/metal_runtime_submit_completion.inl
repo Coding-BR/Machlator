@@ -329,6 +329,7 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
         cb_drop_unsubmitted(cb);
     }
     g_open_cbs.close(cb->open);
+    if (cb->bg3) bg3fx::drop(cb);
     enqueue_order::forget(cb);
     host_read_drop(cb);  // before the keeps below go: never committed, its copies for the CPU never happen
     vis_check_on_complete(cb, false);  // uncommitted: the slots were never written

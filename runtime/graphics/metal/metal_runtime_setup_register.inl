@@ -3735,6 +3735,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                 (tex && tex->gpu_id >= 0x10000001ULL) ? static_cast<uint32_t>(tex->gpu_id - 0x10000001ULL)
                                                                       : 0u);
             cube_trace::note_bind("compute", enc->cmd_buf, enc, tex, idx);
+            if (idx < 4) enc->cs_tex_obj[idx] = tex;
         }));
     objc::register_method(g_cls_compute_enc, "setTextures:withRange:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLTexture* const* texs, NSRange r) {
@@ -3746,6 +3747,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                     (t && t->gpu_id >= 0x10000001ULL) ? static_cast<uint32_t>(t->gpu_id - 0x10000001ULL)
                                                                       : 0u);
                 cube_trace::note_bind("compute", enc->cmd_buf, enc, t, r.location + i);
+                if (r.location + i < 4) enc->cs_tex_obj[r.location + i] = t;
             }
         }));
     objc::register_method(g_cls_compute_enc, "setSamplerState:atIndex:",

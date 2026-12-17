@@ -7,6 +7,7 @@
 #include "indexed_draw_split.hpp"
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
+#include "metal_bg3fx.hpp"
 #include "metal_runtime_particles.hpp"
 #include "metal_runtime_pso_wait.hpp"
 #include "metal_runtime_present_pacing.hpp"
@@ -830,6 +831,11 @@ void get_startup_progress(int& stage, uint32_t& done, uint32_t& total) {
 #include "metal_runtime_bcn.inl"
 // MetalFX temporal / spatial scaler: metal_runtime_mtlfx.inl
 #include "metal_runtime_mtlfx.inl"
+
+// Baldur's Gate 3: the temporal upscaler in place of FSR 1, the sun shadow mask: metal_runtime_bg3fx.inl
+namespace {
+#include "metal_runtime_bg3fx.inl"
+}  // namespace
 
 // Metal acceleration structures on VK_KHR_acceleration_structure: metal_runtime_raytracing.inl
 #include "metal_runtime_raytracing.inl"

@@ -129,6 +129,7 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/profiles/pathofexile/poe_profile.cpp"
     "${RUNTIME_DIR}/profiles/civilization/civ_profile.cpp"
     "${RUNTIME_DIR}/profiles/bg3/bg3_launch.cpp"
+    "${RUNTIME_DIR}/profiles/bg3/bg3_profile.cpp"
 )
 
 target_include_directories(machlator PRIVATE "${RUNTIME_DIR}")
