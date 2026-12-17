@@ -1626,7 +1626,6 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
     mdo.legacy_private_mapped = bit(RunnerConfig::kAbLegacyPrivateMapped);  // M2
     mdo.uncached_buffers = bit(RunnerConfig::kExpUncachedBuffers);
     mdo.parallel_inline = bit(RunnerConfig::kExpParallelInline);
-    mdo.sync_commit = bit(RunnerConfig::kExpSyncCommit);
     darwin::set_legacy_sync(bit(RunnerConfig::kAbLegacyDarwinSync));
     // Thread policy matrix (docs/runtime-audit.md D4, D2, V2): logged by the darwin layer ("Thread policy" line) and by
     // ADPF ("ADPF (P1): ... measure").
@@ -1640,7 +1639,7 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
                                                                               20.0f, 480.0f)));
     darwin::set_wake_chain(!bit(RunnerConfig::kExpOldWakes));
     darwin::set_reported_cpu_count(static_cast<int>(RunnerConfig::exp_cpu_count(f)));
-    gfx::vk::perf_hint::set_legacy_measure(false);  // V2: retired, its bit is kExpSyncCommit since 0.4.53
+    gfx::vk::perf_hint::set_legacy_measure(false);  // V2: retired
     audio::set_legacy_spatial_output(bit(RunnerConfig::kAbLegacySpatialAudio));  // O2
     // R11: device-level entry points from vkGetDeviceProcAddr (old = loader trampolines); read when the device is made.
     gfx::vk::set_device_dispatch(!bit(RunnerConfig::kAbLegacyVkDispatch));
@@ -1666,15 +1665,14 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
              "draw bounds check %s, ray tracing GPU family %s, free-running frame timer %s, old thread scheduling %s, "
              "old thread wake-ups %s, buffers in uncached memory %s, 16-bit maths in pixel shaders %s, function profiler "
              "%s, Unity's draw order as on an Apple GPU %s, Vulkan games through their MoltenVK %s, parallel passes "
-             "without secondary command buffers %s, wait for the GPU at every commit %s, CPU "
-             "count told to the game %s",
+             "without secondary command buffers %s, CPU count told to the game %s",
              f, on_off(RunnerConfig::kExpRam8Gb), on_off(RunnerConfig::kExpRobustBuffer),
              on_off(RunnerConfig::kExpDrawBounds), on_off(RunnerConfig::kExpRtGpuFamily),
              on_off(RunnerConfig::kExpFreeDisplayLink), on_off(RunnerConfig::kExpOldThreadPlacement),
              on_off(RunnerConfig::kExpOldWakes), on_off(RunnerConfig::kExpUncachedBuffers),
              on_off(RunnerConfig::kExpRelaxedMath), on_off(RunnerConfig::kExpCpuProfile),
              on_off(RunnerConfig::kExpAppleDrawOrder), on_off(RunnerConfig::kExpGameMoltenVk),
-             on_off(RunnerConfig::kExpParallelInline), on_off(RunnerConfig::kExpSyncCommit), cpu_text);
+             on_off(RunnerConfig::kExpParallelInline), cpu_text);
 }
 
 // Options of the Metal layer: shader dump folder, launcher switches, A/B switches, markers, the RelaxedPrecision

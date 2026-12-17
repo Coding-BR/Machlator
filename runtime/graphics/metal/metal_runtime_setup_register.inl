@@ -215,6 +215,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         struct SharedEvent : objc::ObjcObject {
             MlrMTLDevice* device = nullptr;
             std::atomic<uint64_t> signaled_value{0};
+            std::atomic<uint64_t> encoded_max{0};  // highest value a command buffer encoded to signal (gpu_polls)
         };
         struct BlitEncoder : objc::ObjcObject {
             MlrMTLCommandBuffer* cmd_buf = nullptr;
@@ -735,6 +736,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             auto* ev = static_cast<SharedEvent*>(objc::alloc_object(cls_shared_event(), sizeof(SharedEvent)));
             ev->device = dev;
             ev->signaled_value.store(0, std::memory_order_relaxed);
+            ev->encoded_max.store(0, std::memory_order_relaxed);
             objc::set_object_dtor(ev, &shared_event_dtor);  // its listeners and event-order entries go with it
             return ev;
         }
@@ -1006,7 +1008,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
 
     ExtraMetalTypes::cls_shared_event() = objc::register_class("MlrMTLSharedEvent", nsobj, sizeof(ExtraMetalTypes::SharedEvent));
     objc::register_method(ExtraMetalTypes::cls_shared_event(), "device", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::SharedEvent* e, objc::SEL) -> void* { return e ? e->device : nullptr; }));
-    objc::register_method(ExtraMetalTypes::cls_shared_event(), "signaledValue", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::SharedEvent* e, objc::SEL) -> uint64_t { return e ? e->signaled_value.load(std::memory_order_acquire) : 0; }));
+    objc::register_method(ExtraMetalTypes::cls_shared_event(), "signaledValue", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::SharedEvent* e, objc::SEL) -> uint64_t {
+        if (!e) return 0;
+        uint64_t v = e->signaled_value.load(std::memory_order_acquire);
+        gpu_polls::ev_reads.fetch_add(1, std::memory_order_relaxed);
+        if (v < e->encoded_max.load(std::memory_order_relaxed)) gpu_polls::ev_reads_behind.fetch_add(1, std::memory_order_relaxed);
+        return v;
+    }));
     objc::register_method(ExtraMetalTypes::cls_shared_event(), "setSignaledValue:", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::SharedEvent* e, objc::SEL, uint64_t v) {
         if (!e) return;
         ev_order::on_cpu_signal(e, v);
@@ -1018,7 +1026,22 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         if (e) add_event_listener(e, &e->signaled_value, v, block, event_listener_queue(listener));
     }));
     objc::register_method(ExtraMetalTypes::cls_shared_event(), "waitUntilSignaledValue:timeoutMS:", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::SharedEvent* e, objc::SEL, uint64_t v, uint64_t ms) -> bool {
-        return e && wait_shared_event(&e->signaled_value, v, ms);
+        if (!e) return false;
+        gpu_polls::ev_waits.fetch_add(1, std::memory_order_relaxed);
+        gpu_polls::wait_ms[ms == 0 ? 0 : ms <= 16 ? 1 : ms <= 100 ? 2 : 3].fetch_add(1, std::memory_order_relaxed);
+        if (ms > 100) {
+            static std::atomic<bool> s_logged{false};
+            if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+                MLR_LOGI(kTag, "waitUntilSignaledValue: first call with a long timeout: %llu ms (value %llu, current %llu)",
+                         static_cast<unsigned long long>(ms), static_cast<unsigned long long>(v),
+                         static_cast<unsigned long long>(e->signaled_value.load(std::memory_order_relaxed)));
+            }
+        }
+        const int64_t t0 = mono_now_ns();
+        const bool ok = wait_shared_event(&e->signaled_value, v, ms);  // UINT64_MAX ("as long as it takes") capped there
+        gpu_polls::ev_wait_ns.fetch_add(static_cast<uint64_t>(mono_now_ns() - t0), std::memory_order_relaxed);
+        if (!ok) gpu_polls::ev_wait_fails.fetch_add(1, std::memory_order_relaxed);
+        return ok;
     }));
     objc::register_method(ExtraMetalTypes::cls_shared_event(), "newSharedEventHandle", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::SharedEvent*, objc::SEL) -> void* { return nullptr; }));
     objc::register_method(ExtraMetalTypes::cls_shared_event(), "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
@@ -2194,6 +2217,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     // time: CPU code polling signaledValue / listeners must not see it before the GPU work is done.
     objc::register_method(g_cls_cmd_buf, "encodeSignalEvent:value:", reinterpret_cast<objc::IMP>(+[](MlrMTLCommandBuffer* cb, objc::SEL, ExtraMetalTypes::SharedEvent* ev, uint64_t val) {
         if (ev && ev->isa == ExtraMetalTypes::cls_shared_event()) {
+            if (cb) cb->signals_event = true;
+            gpu_polls::signals.fetch_add(1, std::memory_order_relaxed);
+            uint64_t prev = ev->encoded_max.load(std::memory_order_relaxed);
+            while (prev < val && !ev->encoded_max.compare_exchange_weak(prev, val, std::memory_order_relaxed)) {}
             cb_queue_event_signal(cb, ev, &ev->signaled_value, val);
         } else if (ev) {
             ev_order::g_plain_signals.fetch_add(1, std::memory_order_relaxed);  // MTLEvent (newEvent): ignored

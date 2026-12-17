@@ -285,10 +285,6 @@ struct MetalDebugOptions {
     // command buffer run by vkCmdExecuteCommands. For telling whether a pass drawn that way loses its draws in the
     // secondary path (Death Stranding's G-buffer on Turnip, 2026-12-16). Takes effect at the next parallel encoder.
     bool parallel_inline = false;
-    // Launcher Debug "Wait for the GPU at every commit" (0.4.53, a diagnostic): -commit returns only when the GPU has
-    // finished that command buffer and its completed handlers have run (at most 250 ms), so the game never runs ahead
-    // of the GPU: no CPU / GPU overlap, no late completion.
-    bool sync_commit = false;
 };
 void set_debug_options(const MetalDebugOptions& opts);
 

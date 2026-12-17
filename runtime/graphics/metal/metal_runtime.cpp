@@ -600,10 +600,6 @@ void set_debug_options(const MetalDebugOptions& opts) {
                      "secondary command buffers (launcher Debug switch; their occlusion queries write \"visible\")");
         }
     }
-    if (g_sync_commit.exchange(opts.sync_commit, std::memory_order_relaxed) != opts.sync_commit && opts.sync_commit) {
-        MLR_LOGW(kTag, "Wait for the GPU at every commit (launcher Debug switch): -commit returns when the GPU has "
-                 "finished the command buffer and its handlers ran (at most 250 ms); \"Sync commit\" lines");
-    }
     if (opts.translator_ab & kTranslatorAbOcclusionFar) {
         MLR_LOGW(kTag, "GPU occlusion culling off (launcher Debug switch): in compute kernels every level sample of a "
                  "texture the shader names OcclusionTexture reads 3e38 (farthest), so every instance passes the "

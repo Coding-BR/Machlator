@@ -691,11 +691,28 @@ void add_event_listener(void* ev, std::atomic<uint64_t>* value, uint64_t at, voi
     fire_event_listeners(ev, value);
 }
 
+// -waitUntilSignaledValue:timeoutMS: (and the runtime's own waits). Up to 0.4.57 the timeout went straight into
+// std::chrono::milliseconds (signed 64-bit): a "wait as long as it takes" value such as UINT64_MAX became -1 ms and the
+// wait returned NO at once. Death Stranding waits that way for its GPU fences and left rocks / cliffs out of every frame
+// whose fence was not reached yet (the blinking of 0.4.39 - 0.4.57). Long timeouts are capped at kMaxMs; a wait that
+// runs out there is logged (a value nothing will signal).
 bool wait_shared_event(std::atomic<uint64_t>* value, uint64_t v, uint64_t timeout_ms) {
     if (!value) return false;
+    constexpr uint64_t kMaxMs = 10'000;
+    const bool capped = timeout_ms > kMaxMs;
     std::unique_lock lock(g_ev_mtx);
-    return g_ev_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                            [&] { return value->load(std::memory_order_acquire) >= v; });
+    const bool ok = g_ev_cv.wait_for(lock, std::chrono::milliseconds(static_cast<int64_t>(capped ? kMaxMs : timeout_ms)),
+                                     [&] { return value->load(std::memory_order_acquire) >= v; });
+    if (!ok && capped) {
+        static std::atomic<uint32_t> s_log{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 5) {
+            MLR_LOGW(kTag, "waitUntilSignaledValue: value %llu not reached after %llu s (timeout asked %llu ms; current %llu)",
+                     static_cast<unsigned long long>(v), static_cast<unsigned long long>(kMaxMs / 1000),
+                     static_cast<unsigned long long>(timeout_ms),
+                     static_cast<unsigned long long>(value->load(std::memory_order_relaxed)));
+        }
+    }
+    return ok;
 }
 
 // The hold of a gated present (PresentGate above), on the present thread (fg_pacer) after the GPU finished the
@@ -1210,41 +1227,29 @@ void cb_wait_completed(MlrMTLCommandBuffer* cb, objc::SEL) {
     g_stat_wait_completed_ns.fetch_add(static_cast<uint64_t>(mono_now_ns() - t0), std::memory_order_relaxed);
 }
 
-// Launcher Debug "Wait for the GPU at every commit" (MetalDebugOptions::sync_commit, 0.4.53): called at the end of
-// -commit. Waits until the GPU finished the buffer and its completed handlers ran, at most 250 ms (a buffer that
-// waits on an event the game signals after this commit would otherwise hang the game). Not on the completion thread
-// (handlers that commit) and not for a buffer held behind an earlier uncommitted one (no submit number yet).
-void sync_commit_wait(MlrMTLCommandBuffer* cb) {
-    if (!g_sync_commit.load(std::memory_order_relaxed)) return;
-    static std::atomic<uint64_t> s_waits{0}, s_timeouts{0}, s_skipped{0}, s_wait_ns{0};
-    static std::atomic<int64_t> s_last_log{0};
-    const uint64_t seq = cb ? cb->submit_seq : 0;  // nullptr: held behind an earlier buffer
-    if (seq == 0 || t_completion_thread) {
-        s_skipped.fetch_add(1, std::memory_order_relaxed);
-    } else if (g_handled_seq.load(std::memory_order_acquire) < seq) {
-        const int64_t t0 = mono_now_ns();
-        bool ok = false;
-        {
-            std::unique_lock lock(g_cq_mtx);
-            ok = g_done_cv.wait_for(lock, std::chrono::milliseconds(250), [seq] {
-                return g_handled_seq.load(std::memory_order_acquire) >= seq;
-            });
-        }
-        s_waits.fetch_add(1, std::memory_order_relaxed);
-        s_wait_ns.fetch_add(static_cast<uint64_t>(mono_now_ns() - t0), std::memory_order_relaxed);
-        if (!ok) s_timeouts.fetch_add(1, std::memory_order_relaxed);
-    } else {
-        s_waits.fetch_add(1, std::memory_order_relaxed);
-    }
-    const int64_t now = mono_now_ns();
-    int64_t last = s_last_log.load(std::memory_order_relaxed);
-    if (now - last >= 10'000'000'000LL && s_last_log.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
-        const uint64_t w = s_waits.exchange(0, std::memory_order_relaxed);
-        const uint64_t ns = s_wait_ns.exchange(0, std::memory_order_relaxed);
-        MLR_LOGI(kTag, "Sync commit: %llu commits waited for (%.2f ms each on average), %llu gave up after 250 ms, %llu "
-                 "not waited for (held behind an earlier buffer / committed from a handler)",
-                 static_cast<unsigned long long>(w), w ? static_cast<double>(ns) / 1e6 / static_cast<double>(w) : 0.0,
-                 static_cast<unsigned long long>(s_timeouts.exchange(0, std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(s_skipped.exchange(0, std::memory_order_relaxed)));
-    }
+// "GPU polls" line every 10 s (gpu_polls counters), from the end of -commit (gpu_polls_commit).
+void gpu_polls_log(int64_t now) {
+    static std::atomic<int64_t> s_last{0};
+    int64_t last = s_last.load(std::memory_order_relaxed);
+    if (last == 0) { s_last.compare_exchange_strong(last, now, std::memory_order_relaxed); return; }
+    if (now - last < 10'000'000'000LL || !s_last.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+    using namespace gpu_polls;
+    auto take = [](std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.exchange(0, std::memory_order_relaxed)); };
+    const unsigned long long er = take(ev_reads), erb = take(ev_reads_behind), ew = take(ev_waits), ewf = take(ev_wait_fails);
+    const unsigned long long ewn = take(ev_wait_ns);
+    const unsigned long long m0 = take(wait_ms[0]), m1 = take(wait_ms[1]), m2 = take(wait_ms[2]), m3 = take(wait_ms[3]);
+    const unsigned long long sr = take(status_reads), snd = take(status_not_done), su = take(status_uncommitted);
+    const unsigned long long scb = take(signal_cbs), sg = take(signals);
+    MLR_LOGI(kTag, "GPU polls %.1fs: signaledValue %llu (%llu below a value already encoded = GPU work not done yet) | "
+             "waitUntilSignaledValue %llu (%.2f ms each on average, %llu returned NO; game's timeout 0 ms: %llu, 1-16: %llu, "
+             "17-100: %llu, more: %llu) | status %llu (%llu committed but not completed, %llu not committed) | %llu "
+             "shared-event signals encoded in %llu committed command buffers",
+             static_cast<double>(now - last) / 1e9, er, erb, ew,
+             ew ? static_cast<double>(ewn) / 1e6 / static_cast<double>(ew) : 0.0, ewf, m0, m1, m2, m3, sr, snd, su, sg, scb);
+}
+
+// End of -commit: counts a buffer that signals a shared event and writes the "GPU polls" line when it is due.
+void gpu_polls_commit(MlrMTLCommandBuffer* cb) {
+    if (cb && cb->signals_event) gpu_polls::signal_cbs.fetch_add(1, std::memory_order_relaxed);
+    gpu_polls_log(mono_now_ns());
 }

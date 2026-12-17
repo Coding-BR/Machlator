@@ -639,6 +639,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // and called commit, from which thread, the recording-lock waits of all threads by then, and whether it presents.
     int64_t created_ns = 0;
     int64_t commit_call_ns = 0;      // top of cb_commit
+    bool signals_event = false;      // encodeSignalEvent:value: of a shared event was encoded ("GPU polls", gpu_polls_commit)
     int64_t commit_unlocked_ns = 0;  // after the frame-generation plan, before the recording lock
     uint64_t lock_wait_at_commit_ns = 0;
     int32_t commit_tid = 0;

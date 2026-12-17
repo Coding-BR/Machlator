@@ -104,10 +104,11 @@ struct RunnerConfig {
     // 0x20 was kAbLegacyAdpfMeasure (perf_hint::set_legacy_measure, V2; retired 2026-12-08, no launcher has passed it
     // since). 0.4.49: GPU occlusion culling off (gfx::metal::kTranslatorAbOcclusionFar: compute samples of a texture
     // named OcclusionTexture read "farthest"). In the test builds 0.4.43 - 0.4.46 it filled read-back depth pyramids
-    // with "far", in 0.4.47 / 0.4.48 it raised the GPU memory budget (no change seen with any of them, all removed).
-    // 0.4.53: -commit waits until the GPU finished the buffer (MetalDebugOptions::sync_commit).
-    static constexpr uint32_t kExpSyncCommit = 0x20u;
-    static constexpr uint32_t kAbLegacyRuntimeThreads = 64u;   // darwin::set_runtime_thread_policy(false) (D4a)
+    // with "far", in 0.4.47 / 0.4.48 it raised the GPU memory budget, in 0.4.53 - 0.4.58 -commit waited for the GPU
+    // (Death Stranding diagnostics; all removed: the blinking was -waitUntilSignaledValue's timeout, fixed in 0.4.58).
+    // 0x40 was kAbLegacyRuntimeThreads (darwin::set_runtime_thread_policy(false), D4a; retired 2026-12-08); in 0.4.54 -
+    // 0.4.58 it waited for the GPU where the game checks a shared event (removed with the above). jni_bridge drops both.
+    static constexpr uint32_t kAbLegacyRuntimeThreads = 64u;   // retired, see above
     static constexpr uint32_t kAbLegacySpatialAudio = 128u;    // audio: 36-channel spatial output (O2)
     static constexpr uint32_t kAbLegacyVkDispatch = 256u;      // gfx::vk::set_device_dispatch(false) (R11)
     // Phase 3 (memory).
@@ -168,7 +169,7 @@ struct RunnerConfig {
                                          kExpBarriersAll | kExpRobustBuffer | kExpDrawBounds | kExpRtGpuFamily |
                                          kExpNoUboCbuffers | kExpFreeDisplayLink | kExpOldThreadPlacement |
                                          kExpOldWakes | kExpUncachedBuffers | kExpAppleDrawOrder | kExpRelaxedMath |
-                                         kExpCpuProfile | kExpGameMoltenVk | kExpParallelInline | kExpSyncCommit;
+                                         kExpCpuProfile | kExpGameMoltenVk | kExpParallelInline;
     uint32_t ab_flags = 0;
 };
 

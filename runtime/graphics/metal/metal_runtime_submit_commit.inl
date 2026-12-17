@@ -238,9 +238,8 @@ void cb_commit(MlrMTLCommandBuffer* cb, objc::SEL) {
     const bool held = enqueue_order::hold(cb);
     if (!held) cb_commit_now(cb);
     enqueue_order::release_ready();
-    // Launcher Debug "Wait for the GPU at every commit" (off: returns at once). A held buffer gets its submit number on
-    // another thread later: not read here.
-    sync_commit_wait(held ? nullptr : cb);
+    // "GPU polls" statistics (a held buffer is counted when it is submitted on another thread: not here).
+    gpu_polls_commit(held ? nullptr : cb);
 }
 
 // The commit itself, for a buffer whose turn it is. Runs on the thread that called -commit, or, for a buffer that
