@@ -2088,10 +2088,11 @@ void* compat_cf_bundle_copy_resource_url(void*, void* name, void* type, void* su
 // life of the process as CFBundle does (CFBundleCreate on the same path answers the same bundle, +1). A folder that
 // is not there or has no executable answers NULL, logged once per path.
 struct PluginBundle {
-    std::string path;        // the .bundle folder
+    std::string path;        // the .bundle / .framework folder (or identifier for system frameworks)
     std::string executable;  // Contents/MacOS/<CFBundleExecutable>
-    void* handle = nullptr;  // the runtime's dlopen handle once loaded
+    void* handle = nullptr;  // the runtime's dlopen handle once loaded (or (void*)1 for system frameworks)
     bool load_failed = false;
+    bool system_framework = false;
 };
 std::recursive_mutex g_plugin_mtx;  // recursive: a plugin's initializers may ask CFBundle again while it loads
 std::unordered_map<std::string, objc::ObjcObject*> g_plugin_by_path;
@@ -2146,6 +2147,21 @@ void* compat_cf_bundle_create(void*, void* url) {
         return it->second;
     }
     objc::ObjcObject* obj = nullptr;
+    // System frameworks (/System/Library/Frameworks/<Name>.framework): LWJGL's MacOSXLibraryBundle and GLFW open
+    // OpenGL.framework / CoreFoundation.framework / Cocoa.framework via CFBundleCreate + CFBundleGetFunctionPointerForName.
+    // Backing them with the runtime's pseudo-handle (void*)1 routes lookups straight through darwin_dlsym (including gl*).
+    if (dir.rfind("/System/Library/Frameworks/", 0) == 0 || dir.rfind("/System/Library/PrivateFrameworks/", 0) == 0) {
+        obj = objc::alloc_object(plugin_bundle_class(), sizeof(objc::ObjcObject));
+        PluginBundle& p = g_plugins[obj];
+        p.path = dir;
+        p.handle = reinterpret_cast<void*>(1);
+        p.system_framework = true;
+        MLR_LOGI(kTag, "CFBundleCreate(%s) from %s: system framework bundle -> runtime shims", dir.c_str(),
+                 caller_text(__builtin_return_address(0)).c_str());
+        g_plugin_by_path[dir] = obj;
+        objc::retain_object(obj);
+        return obj;
+    }
     struct stat st{};
     if (!dir.empty() && ::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
         const std::string exe = dir + "/Contents/MacOS/" + plugin_executable_name(dir);
@@ -2193,6 +2209,40 @@ void* cf_bundle_lookup(void* bundle, void* name, const char* what) {
     MLR_LOGW(kTag, "%s('%s') on bundle %p from %s: not a loaded plugin bundle (NULL)", what, n.c_str(), bundle,
              caller_text(__builtin_return_address(0)).c_str());
     return nullptr;
+}
+// CFBundleGetBundleWithIdentifier(bundleID): GLFW asks for "com.apple.opengl" and "com.apple.HIToolbox", and LWJGL's
+// MacOSXLibraryBundle asks for framework identifiers like "org.lwjgl.*" / "com.apple.opengl" before calling
+// CFBundleGetFunctionPointerForName / CFBundleGetDataPointerForName.
+void* compat_cf_bundle_get_with_identifier(void* ident) {
+    const std::string id = ident ? cf_string_utf8(ident) : std::string();
+    if (id.empty()) return nullptr;
+    const auto& info = info_plist();
+    if (auto it = info.find("CFBundleIdentifier"); it != info.end() && it->second == id) {
+        return main_bundle();
+    }
+    if (id.rfind("com.apple.", 0) == 0) {
+        const std::string key = "id:" + id;
+        std::lock_guard lock(g_plugin_mtx);
+        if (auto it = g_plugin_by_path.find(key); it != g_plugin_by_path.end()) {
+            return it->second;  // Get rule: caller does not own
+        }
+        objc::ObjcObject* obj = objc::alloc_object(plugin_bundle_class(), sizeof(objc::ObjcObject));
+        PluginBundle& p = g_plugins[obj];
+        p.path = id;
+        p.handle = reinterpret_cast<void*>(1);
+        p.system_framework = true;
+        g_plugin_by_path[key] = obj;
+        MLR_LOGI(kTag, "CFBundleGetBundleWithIdentifier('%s') -> system framework bundle %p", id.c_str(),
+                 static_cast<void*>(obj));
+        return obj;
+    }
+    return nullptr;
+}
+void* compat_cf_bundle_copy_resources_dir_url(void* bundle) {
+    (void)bundle;
+    const std::string b = bundle_dir();
+    if (b.empty()) return nullptr;
+    return path_to_url(cf_make_string(b + "/Contents/Resources"));
 }
 void* compat_cf_bundle_get_function(void* bundle, void* name) {
     return cf_bundle_lookup(bundle, name, "CFBundleGetFunctionPointerForName");
@@ -2301,6 +2351,11 @@ std::string home_dir() {
 void* compat_ns_home_directory() { return cf_make_string(home_dir()); }
 void* compat_ns_user_name() { return cf_make_string("player"); }
 void* compat_ns_string_from_selector(objc::SEL sel) { return sel ? cf_make_string(sel) : nullptr; }
+objc::SEL compat_ns_selector_from_string(void* str) {
+    if (!str) return nullptr;
+    const std::string name = cf_string_utf8(str);
+    return name.empty() ? nullptr : objc::register_selector(name.c_str());
+}
 void (*g_uncaught_handler)(void*) = nullptr;
 void compat_ns_set_uncaught_exception_handler(void (*fn)(void*)) { g_uncaught_handler = fn; }
 // NSSearchPathForDirectoriesInDomains(directory, domainMask, expandTilde): the user domain under HOME.
@@ -2939,6 +2994,10 @@ void* compat_tis_get_property(void* source, void* key) {
     else if (k == "TISPropertyInputSourceType") v = cf_make_string("TISTypeKeyboardLayout");
     else if (k == "TISPropertyInputSourceCategory") v = cf_make_string("TISCategoryKeyboardInputSource");
     else if (k == "TISPropertyInputSourceLanguages") v = make_array({cf_make_string("en")});
+    else if (k == "TISPropertyInputSourceIsSelectCapable") {
+        auto** yes = g_resolver ? static_cast<void**>(g_resolver->resolve("CoreFoundation", "_kCFBooleanTrue", true)) : nullptr;
+        v = yes ? *yes : nullptr;
+    }
     else MLR_LOGW(kTag, "TISGetInputSourceProperty('%s'): not a property of this input source (NULL)", k.c_str());
     return v;
 }
@@ -3593,6 +3652,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg_str("Carbon", "_kTISPropertyInputSourceType", "TISPropertyInputSourceType");
     reg_str("Carbon", "_kTISPropertyInputSourceCategory", "TISPropertyInputSourceCategory");
     reg_str("Carbon", "_kTISPropertyInputSourceLanguages", "TISPropertyInputSourceLanguages");
+    reg_str("Carbon", "_kTISCategoryKeyboardInputSource", "TISCategoryKeyboardInputSource");
+    reg_str("Carbon", "_kTISPropertyInputSourceIsSelectCapable", "TISPropertyInputSourceIsSelectCapable");
+    reg_str("Carbon", "_kTISTypeKeyboardInputMethodModeEnabled", "TISTypeKeyboardInputMethodModeEnabled");
     reg_str("Security", "_kSecAttrKeyType", "type");
     reg_str("Security", "_kSecAttrKeySizeInBits", "bsiz");
     reg_str("Security", "_kSecAttrKeyTypeRSA", "42");
@@ -4678,6 +4740,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFBundleGetValueForInfoDictionaryKey", &compat_cf_bundle_get_info_value);
     reg(cf, "_CFBundleCopyResourceURL", &compat_cf_bundle_copy_resource_url);
     reg(cf, "_CFBundleCreate", &compat_cf_bundle_create);
+    reg(cf, "_CFBundleGetBundleWithIdentifier", &compat_cf_bundle_get_with_identifier);
+    reg(cf, "_CFBundleCopyResourcesDirectoryURL", &compat_cf_bundle_copy_resources_dir_url);
     reg(cf, "_CFBundleGetFunctionPointerForName", &compat_cf_bundle_get_function);
     reg(cf, "_CFBundleGetDataPointerForName", &cf_bundle_get_data);
     reg(cf, "_CFBundleLoadExecutable", &cf_bundle_load_executable);
@@ -4781,6 +4845,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(fnd, "_NSHomeDirectory", &compat_ns_home_directory);
     reg(fnd, "_NSUserName", &compat_ns_user_name);
     reg(fnd, "_NSStringFromSelector", &compat_ns_string_from_selector);
+    reg(fnd, "_NSSelectorFromString", &compat_ns_selector_from_string);
     reg(fnd, "_NSSetUncaughtExceptionHandler", &compat_ns_set_uncaught_exception_handler);
     reg(fnd, "_NSSearchPathForDirectoriesInDomains", &compat_ns_search_path);
     const char* ak = "AppKit";
@@ -4955,6 +5020,11 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("Carbon", "_TISCopyCurrentKeyboardLayoutInputSource", &compat_tis_copy_current_layout);
     reg("Carbon", "_TISCopyCurrentKeyboardInputSource", &compat_tis_copy_current_layout);
     reg("Carbon", "_TISCopyCurrentASCIICapableKeyboardLayoutInputSource", &compat_tis_copy_current_layout);
+    reg("Carbon", "_TISCopyCurrentASCIICapableKeyboardInputSource", &compat_tis_copy_current_layout);
+    reg("Carbon", "_TISCopyInputSourceForLanguage", +[](void*) -> void* { return compat_tis_copy_current_layout(); });
+    reg("Carbon", "_TISCreateInputSourceList", +[](void*, bool) -> void* { return make_array({tis_source()}); });
+    reg("Carbon", "_TISCreateASCIICapableInputSourceList", +[]() -> void* { return make_array({tis_source()}); });
+    reg("Carbon", "_TISSelectInputSource", +[](void*) -> int32_t { return 0; });
     reg("Carbon", "_TISGetInputSourceProperty", &compat_tis_get_property);
     reg("Carbon", "_LMGetKbdType", &compat_lm_get_kbd_type);
     reg("CoreServices", "_UCKeyTranslate", &compat_uc_key_translate);

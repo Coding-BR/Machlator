@@ -874,6 +874,24 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_cg("_CGDisplayIsOnline", +[](uint32_t display) -> bool { return display == 1; });
     reg_cg("_CGDisplayIsActive", +[](uint32_t display) -> bool { return display == 1; });
     reg_cg("_CGDisplayMirrorsDisplay", +[](uint32_t) -> uint32_t { return 0; });  // kCGNullDirectDisplay: mirrors none
+    reg_cg("_CGDisplayIsAsleep", +[](uint32_t) -> bool { return false; });
+    reg_cg("_CGDisplayUnitNumber", +[](uint32_t) -> uint32_t { return 0; });
+    reg_cg("_CGOpenGLDisplayMaskToDisplayID", +[](uint32_t) -> uint32_t { return 1; });
+    reg_cg("_CGDisplayGammaTableCapacity", +[](uint32_t) -> uint32_t { return 256; });
+    reg_cg("_CGGetDisplayTransferByTable", +[](uint32_t, uint32_t capacity, float* r, float* g, float* b, uint32_t* count) -> int32_t {
+        const uint32_t n = capacity > 256 ? 256 : capacity;
+        for (uint32_t i = 0; i < n; ++i) {
+            const float v = n > 1 ? static_cast<float>(i) / static_cast<float>(n - 1) : 0.0f;
+            if (r) r[i] = v;
+            if (g) g[i] = v;
+            if (b) b[i] = v;
+        }
+        if (count) *count = n;
+        return 0;
+    });
+    reg_cg("_CGSetDisplayTransferByTable", +[](uint32_t, uint32_t, const float*, const float*, const float*) -> int32_t {
+        return 0;
+    });
     // The swapchain is 8-bit RGBA: IO32BitDirectPixels, which SDL maps to SDL_PIXELFORMAT_ARGB8888. Deprecated in
     // macOS but still answered there. A constant string: the caller's CFRelease leaves it alone.
     reg_cg("_CGDisplayModeCopyPixelEncoding", +[](void*) -> void* {
