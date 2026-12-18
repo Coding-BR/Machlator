@@ -954,7 +954,38 @@ extern "C" const char* darwin_dlerror() {
     return t_dl_error_out.c_str();
 }
 
-extern "C" int darwin_dladdr(const void* /*addr*/, void* /*info*/) {
+// dladdr(addr, &info): fill the guest's Dl_info (same four pointers in the same order as glibc's) from the loader's
+// lock-free image-range table, falling back to host dladdr for runtime/host addresses. dli_sname stays null (valid
+// "no symbol" answer on macOS).
+extern "C" int darwin_dladdr(const void* addr, void* info) {
+    if (!addr || !info) return 0;
+    auto* di = static_cast<Dl_info*>(info);
+    uintptr_t base = 0;
+    const char* name = nullptr;
+    if (g_dyld && g_dyld->find_image_for_address(reinterpret_cast<uintptr_t>(addr), base, name) && name) {
+        di->dli_fname = name;
+        di->dli_fbase = reinterpret_cast<void*>(base);
+        di->dli_sname = nullptr;
+        di->dli_saddr = nullptr;
+        static std::atomic<int> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGI(kTag, "dladdr(%p) -> %s + 0x%lx", addr, name,
+                     static_cast<unsigned long>(reinterpret_cast<uintptr_t>(addr) - base));
+        }
+        return 1;
+    }
+    Dl_info host{};
+    if (::dladdr(addr, &host) && host.dli_fname) {
+        di->dli_fname = host.dli_fname;
+        di->dli_fbase = host.dli_fbase;
+        di->dli_sname = nullptr;
+        di->dli_saddr = nullptr;
+        static std::atomic<int> s_logged_host{0};
+        if (s_logged_host.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGI(kTag, "dladdr(%p) -> host %s", addr, host.dli_fname);
+        }
+        return 1;
+    }
     return 0;
 }
 
