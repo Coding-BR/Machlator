@@ -184,12 +184,16 @@ void* darwin_opendir(const char*);
 DarwinDirent* darwin_readdir(void*);
 int darwin_readdir_r(void*, DarwinDirent*, DarwinDirent**);
 int darwin_closedir(void*);
+int darwin_scandir(const char*, DarwinDirent***, int (*)(const DarwinDirent*),
+                   int (*)(const DarwinDirent**, const DarwinDirent**));
+int darwin_alphasort(const DarwinDirent**, const DarwinDirent**);
 int darwin_dirfd(void*);
 int darwin_statvfs(const char*, DarwinStatvfs*);
 const char* darwin_strerror(int);
 int darwin_strerror_r(int, char*, size_t);
 
 void* darwin_mmap(void*, size_t, int, int, int, off_t);
+void* darwin_sbrk(int);
 int darwin_munmap(void*, size_t);
 int darwin_mprotect(void*, size_t, int);
 int darwin_madvise(void*, size_t, int);
@@ -1649,6 +1653,7 @@ void register_darwin_symbols(
 
     // Memory
     reg("_mmap", &darwin_mmap);
+    reg("_sbrk", &darwin_sbrk);
     reg("_munmap", &darwin_munmap);
     reg("_mprotect", &darwin_mprotect);
     reg("_madvise", &darwin_madvise);
@@ -1709,6 +1714,8 @@ void register_darwin_symbols(
     reg("_readdir", &darwin_readdir);
     reg("_readdir_r", &darwin_readdir_r);
     reg("_closedir", &darwin_closedir);
+    reg("_scandir", &darwin_scandir);
+    reg("_alphasort", &darwin_alphasort);
     reg("_dirfd", &darwin_dirfd);
     reg("_statvfs", &darwin_statvfs);
     reg("_strerror", &darwin_strerror);

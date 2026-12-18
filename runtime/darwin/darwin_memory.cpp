@@ -523,4 +523,27 @@ extern "C" void darwin_bzero(void* s, size_t n) {
     std::memset(s, 0, n);
 }
 
+// sbrk as macOS emulates it: a 4 MiB region reserved on the first call, handed out in order and never returned. A zero
+// or negative increment answers the current break; one past the region fails with ENOMEM, and an allocator built on it
+// (dlmalloc's MORECORE) then falls back to mmap.
+extern "C" void* darwin_sbrk(int incr) {
+    constexpr size_t kSize = 4u << 20;
+    static std::mutex s_mtx;
+    static char* s_base = nullptr;
+    static size_t s_used = 0;
+    std::lock_guard lock(s_mtx);
+    if (!s_base) {
+        void* p = ::mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) s_base = static_cast<char*>(p);
+    }
+    if (!s_base || (incr > 0 && static_cast<size_t>(incr) > kSize - s_used)) {
+        errno = ENOMEM;
+        sync_darwin_errno_from_host();
+        return reinterpret_cast<void*>(-1);
+    }
+    char* old = s_base + s_used;
+    if (incr > 0) s_used += static_cast<size_t>(incr);
+    return old;
+}
+
 }  // namespace machlator::darwin

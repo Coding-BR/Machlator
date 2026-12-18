@@ -6923,6 +6923,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         resolver.register_host_library_symbol("AppKit", name, reinterpret_cast<void*>(ptr));
     };
     reg_ak("_NSApp", &g_shared_app);
+    // AppKit's version as on the macOS 15 the runtime reports. Unresolved it read 0, older than 10.6: an older SDL 2
+    // then took its pre-10.6 display mode path, added no display and could not start its video (Baldur's Gate EE).
+    static double s_appkit_version = 2575.0;
+    reg_ak("_NSAppKitVersionNumber", &s_appkit_version);
     reg_ak("_NSApplicationMain", &ns_application_main);
     reg_cf_str_ptr("AppKit", "_NSEventTrackingRunLoopMode", &g_ns_event_tracking_mode);
 

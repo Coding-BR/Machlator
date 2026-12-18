@@ -2319,6 +2319,8 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev", &ThisReturning<&_ZNSt6__ndk113basic_filebufIcNS_11char_traitsIcEEEC1Ev>::call);
     reg("__ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev", &ThisReturning<&_ZNSt6__ndk113basic_filebufIcNS_11char_traitsIcEEED1Ev>::call);
     reg("__ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj", &d_filebuf_open);
+    // char is signed on Apple arm64, unsigned here.
+    reg("__ZNSt3__16__sortIRNS_6__lessIccEEPcEEvT0_S5_T_", &d_sort_less<signed char>);
     reg("__ZNSt3__16__sortIRNS_6__lessIaaEEPaEEvT0_S5_T_", &d_sort_less<signed char>);
     reg("__ZNSt3__16__sortIRNS_6__lessIddEEPdEEvT0_S5_T_", &d_sort_less<double>);
     reg("__ZNSt3__16__sortIRNS_6__lessIffEEPfEEvT0_S5_T_", &d_sort_less<float>);
@@ -2617,6 +2619,8 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTVSt9exception", ndk_ztv_exception);
     reg("__ZNSt9exceptionD1Ev", &ThisReturning<&ndk_exception_d1>::call);
     reg("__ZSt15set_new_handlerPFvvE", &ndk_set_new_handler);
+    // The handler is the game's own code, called by the host's std::terminate as on a Mac.
+    reg("__ZSt13set_terminatePFvvE", +[](std::terminate_handler h) { return std::set_terminate(h); });
     reg("___cxa_get_exception_ptr", &ndk_cxa_get_exception_ptr);
     // std::wstring, the wchar_t streams, locales and facets, stream positions.
     add_host_streambuf_vtable(apple_stringbuf_vtable() + 2);
