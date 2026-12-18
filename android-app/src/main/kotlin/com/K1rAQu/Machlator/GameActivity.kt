@@ -1738,6 +1738,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         Rumble.attach(this)
         if (!psoWarmupOnly) MachlatorJni.attachUrlOpener(this)
         if (!psoWarmupOnly) UiForms.attach()
+        // Steam Cloud saves that differ on both sides: the player chooses on the start screen (steam_cloud.cpp).
+        if (!psoWarmupOnly) MachlatorJni.attachCloudChoice { line -> askCloudChoice(line) }
         // A game that quits and starts another app of its own (The Long Dark's WINTERMUTE build): the launcher starts it.
         if (!psoWarmupOnly) {
             Relaunch.runningDataDir = dataDir
@@ -1918,7 +1920,59 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         return ""
     }
 
-    private enum class StoreAnswer { RETRY, WITHOUT, CLOSE }
+    private enum class StoreAnswer { RETRY, WITHOUT, CLOSE, CLOUD, PHONE }
+
+    /**
+     * Steam Cloud saves that changed both on the phone and in the cloud (steam_cloud.cpp, before the game's main()): the
+     * player chooses on the start screen which copies the game gets, as Steam asks on a PC. [line]: files, first
+     * download (0/1), the cloud's newest time (s) and bytes, the phone's newest time and bytes, tab-separated.
+     * 0: the cloud's, 1: the phone's, -1: the screen was closed (the phone's stay).
+     */
+    private fun askCloudChoice(line: String): Int {
+        val f = line.split('\t').map { it.toLongOrNull() ?: 0L }
+        if (f.size < 6) return -1
+        val files = f[0].toInt()
+        val first = f[1] != 0L
+        val fmt = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT)
+        fun at(s: Long) = if (s > 0) fmt.format(java.util.Date(s * 1000)) else "?"
+        fun size(b: Long) = if (b >= 1 shl 20) String.format(java.util.Locale.US, "%.1f MB", b / 1048576.0)
+            else String.format(java.util.Locale.US, "%.0f KB", maxOf(1.0, b / 1024.0))
+        val cloudNewer = f[2] > f[4]
+        val title = tr("Steam Cloud: which saves to keep?", "Steam Cloud: какие сохранения оставить?", "Steam Cloud: які збереження залишити?")
+        val detail = (if (first)
+            tr("The cloud has saves of this game and the phone has its own ($files files differ).",
+                "В облаке есть сохранения этой игры, а на телефоне — свои ($files файлов отличаются).",
+                "У хмарі є збереження цієї гри, а на телефоні — свої ($files файлів відрізняються).")
+        else tr("$files save files changed both on the phone and in the cloud.",
+            "$files файлов сохранений изменились и на телефоне, и в облаке.",
+            "$files файлів збережень змінилися і на телефоні, і в хмарі.")) + "\n\n" +
+            tr("Cloud: ${at(f[2])}, ${size(f[3])}", "Облако: ${at(f[2])}, ${size(f[3])}", "Хмара: ${at(f[2])}, ${size(f[3])}") +
+            (if (cloudNewer) tr(" (newer)", " (новее)", " (новіші)") else "") + "\n" +
+            tr("Phone: ${at(f[4])}, ${size(f[5])}", "Телефон: ${at(f[4])}, ${size(f[5])}", "Телефон: ${at(f[4])}, ${size(f[5])}") +
+            (if (!cloudNewer) tr(" (newer)", " (новее)", " (новіші)") else "")
+        val hint = tr("The copies that are replaced are kept in steam-cloud-backup in the game's data folder. Nothing is uploaded to the cloud yet.",
+            "Заменённые копии сохраняются в steam-cloud-backup в папке данных игры. В облако пока ничего не выгружается.",
+            "Замінені копії зберігаються в steam-cloud-backup у теці даних гри. До хмари поки нічого не вивантажується.")
+        val cloud = tr("Download from the cloud", "Скачать из облака", "Завантажити з хмари") to StoreAnswer.CLOUD
+        val phone = tr("Keep the phone's", "Оставить на телефоне", "Залишити на телефоні") to StoreAnswer.PHONE
+        // The newer copy is the main button.
+        val choices = if (cloudNewer) listOf(cloud, phone) else listOf(phone, cloud)
+        runOnUiThread {
+            front?.let { a ->
+                a.storeSigningIn = true
+                if (!a.isDestroyed) a.loadingView.translationZ = 1000f
+            }
+        }
+        val answer = askOnStartScreen(title, detail, hint, choices)
+        runOnUiThread {
+            val a = front ?: return@runOnUiThread
+            a.storeSigningIn = false
+            if (a.isDestroyed || a.quitting) return@runOnUiThread
+            a.loadingView.translationZ = 0f
+            a.loadingView.signedIn()
+        }
+        return when (answer) { StoreAnswer.CLOUD -> 0; StoreAnswer.PHONE -> 1; else -> -1 }
+    }
 
     /**
      * A choice on the start screen (from the game thread): the buttons of [choices], the first one the main one. Waits
@@ -2002,7 +2056,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     tr("Close", "Закрыть", "Закрити") to StoreAnswer.CLOSE))) {
                 StoreAnswer.RETRY -> continue
                 StoreAnswer.WITHOUT -> return true
-                StoreAnswer.CLOSE -> return false
+                else -> return false  // CLOSE (the cloud saves' answers are not offered here)
             }
         }
     }
@@ -2082,7 +2136,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     while (SteamHost.alive(this) && SystemClock.elapsedRealtime() < until) Thread.sleep(200)
                 }
                 StoreAnswer.WITHOUT -> return true
-                StoreAnswer.CLOSE -> return false
+                else -> return false  // CLOSE (the cloud saves' answers are not offered here)
             }
         }
     }

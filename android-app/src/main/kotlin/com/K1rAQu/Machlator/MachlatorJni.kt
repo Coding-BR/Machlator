@@ -98,6 +98,22 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetRelaunchSink(present: Boolean)
 
+    /** The game screen's question about Steam Cloud saves that differ on both sides: 0 cloud, 1 phone, -1 none. */
+    @Volatile private var cloudAsker: ((String) -> Int)? = null
+
+    /** Before nativeRunGame: the runtime asks [asker] which saves to keep (steam_cloud.cpp). */
+    fun attachCloudChoice(asker: (String) -> Int) {
+        cloudAsker = asker
+        nativeSetCloudChoiceSink(true)
+    }
+
+    /** Called by the runtime before the game's main(); waits for the player. See CloudChoiceInfo in steam_cloud.hpp. */
+    @JvmStatic
+    fun cloudChoice(line: String): Int = runCatching { cloudAsker?.invoke(line) ?: -1 }.getOrDefault(-1)
+
+    @JvmStatic
+    external fun nativeSetCloudChoiceSink(present: Boolean)
+
     // Before nativeRunGame: the game's NSURLConnection requests and SecTrust checks go to HostNet (Android's network
     // and the phone's trusted authorities). false = the game has no network (every request fails "not connected").
     @JvmStatic

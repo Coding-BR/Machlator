@@ -4,6 +4,7 @@
 
 namespace machlator::frameworks {
 void steam_cloud_before_start(const std::string&) {}
+void set_cloud_choice_sink(CloudChoiceSink) {}
 }  // namespace machlator::frameworks
 
 #else
@@ -17,7 +18,9 @@ void steam_cloud_before_start(const std::string&) {}
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -671,6 +674,20 @@ struct Remote {
     const Mapping* map;
 };
 
+std::atomic<CloudChoiceSink> g_choice_sink{nullptr};
+
+// 0: the cloud's copies, 1: the phone's, -1: no answer. The question goes to the launcher as one line of tab-separated
+// numbers: files, first download (0/1), cloud newest time, cloud bytes, phone newest time, phone bytes.
+int ask_cloud_choice(const CloudChoiceInfo& i) {
+    const CloudChoiceSink sink = g_choice_sink.load();
+    if (!sink) return -1;
+    char line[160];
+    std::snprintf(line, sizeof(line), "%zu\t%d\t%llu\t%llu\t%llu\t%llu", i.files, i.first ? 1 : 0,
+                  static_cast<unsigned long long>(i.cloud_time), static_cast<unsigned long long>(i.cloud_bytes),
+                  static_cast<unsigned long long>(i.phone_time), static_cast<unsigned long long>(i.phone_bytes));
+    return sink(line);
+}
+
 // The launcher's rules file: written by its own Steam session while the game's start signs the Steam host in. Up to
 // 30 s more for it; a ".err" file next to it says why there are none.
 bool read_rules(const std::string& data_dir, Kv& ufs) {
@@ -844,38 +861,94 @@ void download(const std::string& data_dir) {
     State state = load_state(state_file, steam.steam_id());
     size_t got = 0, same_here = 0, kept_here = 0, failed = 0, backed_up = 0;
     uint64_t bytes = 0;
+
+    // 1. What each file needs. Which side changed since both last had the same copy (the base): the cloud only -> the
+    // cloud's is taken; the phone only -> its copy stays; both, or no base yet while the phone has its own copy (the
+    // first download over the game's own saves) -> contested: the player chooses for all of them at once.
+    enum class Need { kTake, kKeep, kContested };
+    struct Plan {
+        const Remote* c;
+        fs::path to;
+        std::string key;
+        bool here;
+        Need need;
+        uint64_t phone_time, phone_size;
+    };
+    std::vector<Plan> plans;
+    size_t contested = 0;
+    bool any_base = false;
+    CloudChoiceInfo info{};
     for (const Remote& c : files) {
-        const fs::path to = resolve(home, (c.map->mac.empty() ? "" : c.map->mac + "/") + c.tail);
-        const std::string key = fold(c.name);
+        Plan p{&c, resolve(home, (c.map->mac.empty() ? "" : c.map->mac + "/") + c.tail), fold(c.name), false, Need::kTake,
+               0, 0};
         std::error_code ec;
-        const bool here = fs::is_regular_file(to, ec);
-        if (here) {
-            // Which side changed since both last had the same copy (the base): the phone only -> its copy stays; the
-            // cloud only, or no base yet (the first download: the game made its own new files here) -> the cloud's
-            // is taken; both -> the newer one by time.
+        p.here = fs::is_regular_file(p.to, ec);
+        if (p.here) {
             std::string local;
-            if (!read_whole(to, local)) {
+            if (!read_whole(p.to, local)) {
                 ++failed;
-                MLR_LOGW(kTag, "Steam Cloud: %s could not be read: left as it is", to.c_str());
+                MLR_LOGW(kTag, "Steam Cloud: %s could not be read: left as it is", p.to.c_str());
                 continue;
             }
             const std::string local_sha = sha1_hex(local);
             if (local_sha == c.sha) {
                 ++same_here;
-                state.base[key] = c.sha;
+                state.base[p.key] = c.sha;
                 continue;
             }
-            const auto b = state.base.find(key);
-            const bool phone_changed = b != state.base.end() && b->second != local_sha;
+            const auto b = state.base.find(p.key);
+            any_base = any_base || b != state.base.end();
+            const bool phone_changed = b == state.base.end() || b->second != local_sha;
             const bool cloud_changed = b == state.base.end() || b->second != c.sha;
             struct stat st {};
-            const bool phone_newer = ::stat(to.c_str(), &st) == 0 && static_cast<uint64_t>(st.st_mtime) >= c.time;
-            if (phone_changed && (!cloud_changed || phone_newer)) {
-                ++kept_here;
-                MLR_LOGI(kTag, "Steam Cloud: %s: changed on the phone%s: the phone's copy kept", c.tail.c_str(),
-                         cloud_changed ? " and in the cloud, the phone's is newer" : " only");
-                continue;
+            if (::stat(p.to.c_str(), &st) == 0) p.phone_time = static_cast<uint64_t>(st.st_mtime);
+            p.phone_size = local.size();
+            if (phone_changed && cloud_changed) {
+                p.need = Need::kContested;
+                ++contested;
+                info.cloud_time = std::max(info.cloud_time, c.time);
+                info.cloud_bytes += c.size;
+                info.phone_time = std::max(info.phone_time, p.phone_time);
+                info.phone_bytes += p.phone_size;
+            } else if (phone_changed) {
+                p.need = Need::kKeep;
             }
+        }
+        plans.push_back(std::move(p));
+    }
+
+    // 2. The player's choice for the contested files, asked once on the game's start screen. Without an answer (no
+    // screen to ask, the game closed) the phone's copies stay: nothing is replaced unasked.
+    bool take_cloud = false, kept_by_player = false;
+    if (contested) {
+        info.files = contested;
+        info.first = !any_base;
+        const int answer = ask_cloud_choice(info);
+        take_cloud = answer == 0;
+        kept_by_player = answer == 1;
+        MLR_LOGI(kTag, "Steam Cloud: %zu file(s) differ here and in the cloud%s (cloud newest %llu, %llu bytes; phone "
+                 "newest %llu, %llu bytes): %s", contested, info.first ? " at the first download" : "",
+                 static_cast<unsigned long long>(info.cloud_time), static_cast<unsigned long long>(info.cloud_bytes),
+                 static_cast<unsigned long long>(info.phone_time), static_cast<unsigned long long>(info.phone_bytes),
+                 answer == 0   ? "the player took the cloud's"
+                 : answer == 1 ? "the player kept the phone's"
+                               : "no answer, the phone's kept");
+    }
+
+    // 3. The downloads.
+    for (const Plan& p : plans) {
+        const Remote& c = *p.c;
+        const fs::path& to = p.to;
+        const std::string& key = p.key;
+        const bool here = p.here;
+        std::error_code ec;
+        if (p.need == Need::kKeep || (p.need == Need::kContested && !take_cloud)) {
+            ++kept_here;
+            // The player saw the cloud's copy and kept this one: it is not asked again until the cloud's changes.
+            if (p.need == Need::kContested && kept_by_player) state.base[key] = c.sha;
+            MLR_LOGI(kTag, "Steam Cloud: %s: the phone's copy kept (%s)", c.tail.c_str(),
+                     p.need == Need::kKeep ? "changed on the phone only" : "the player's choice");
+            continue;
         }
         std::string body;
         int status = 0;
@@ -930,6 +1003,8 @@ void download(const std::string& data_dir) {
 }
 
 }  // namespace
+
+void set_cloud_choice_sink(CloudChoiceSink sink) { g_choice_sink.store(sink); }
 
 void steam_cloud_before_start(const std::string& data_dir) {
     const char* mode = std::getenv("MACHLATOR_CLOUD_SAVES");

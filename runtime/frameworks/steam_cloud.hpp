@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace machlator::frameworks {
@@ -12,5 +14,17 @@ namespace machlator::frameworks {
 // <data_dir>/steam-cloud-backup/<time>/. Nothing is uploaded or deleted. Does nothing outside Steam mode, and nothing on
 // other systems (the Linux build syncs both ways in its host).
 void steam_cloud_before_start(const std::string& data_dir);
+
+// Files that changed both here and in the cloud since they last were the same (or differ at the first download): the
+// player chooses on the game's start screen. The sink (the launcher, through JNI) gets one line of tab-separated
+// numbers (files, first download 0/1, the cloud's newest time and bytes, the phone's newest time and bytes) and
+// returns 0 for the cloud's copies, 1 for the phone's, -1 without an answer (then the phone's stay).
+struct CloudChoiceInfo {
+    size_t files = 0;
+    bool first = false;
+    uint64_t cloud_time = 0, cloud_bytes = 0, phone_time = 0, phone_bytes = 0;
+};
+using CloudChoiceSink = int (*)(const char* line);
+void set_cloud_choice_sink(CloudChoiceSink sink);
 
 }  // namespace machlator::frameworks
