@@ -45,6 +45,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <semaphore.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -53,6 +54,7 @@
 
 #include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
+#include "../../core/memory_fault_hook.hpp"
 #include "../../core/thread_annotations.hpp"
 #include "../../darwin/thread_placement.hpp"
 #include "../../darwin/thread_policy.hpp"

@@ -76,6 +76,11 @@ struct Block {
     VkDeviceSize chunk = 0, view_size = 0, committed = 0;
     void* view_base = nullptr;
     std::vector<VkDeviceMemory> chunks;
+    // Host-visible: the reservation has no access; the first CPU touch of a chunk backs it (sparse_fault_commit). A
+    // chunk the CPU had to get anonymous pages for instead (the backing could not be made in time) is marked here; its
+    // bytes are copied into the chunk's memory when that comes. view_slot: its entry in g_views.
+    std::unique_ptr<std::atomic<uint8_t>[]> anon;
+    int view_slot = -1;
     struct SparseBuf {
         VkBuffer buf = VK_NULL_HANDLE;
         VkDeviceSize off = 0, size = 0;
@@ -133,6 +138,10 @@ struct Stats {
     uint64_t sblocks = 0, sdeclared = 0, schunks = 0, scommitted = 0, sbuffers = 0, splaced = 0;
     uint64_t sbind_calls = 0, sbind_ranges = 0, sbind_fail = 0;
     uint64_t sfb_align = 0, sfb_end = 0, sfb_alloc = 0, sfb_other = 0;
+    // ... chunks backed at the CPU's first touch, and such touches that found no memory for the chunk.
+    uint64_t sfault_chunks = 0, sfault_fail = 0;
+    // ... buffers over half the heap or more (they back nothing themselves), and chunks backed for the other buffers.
+    uint64_t sspan = 0, sbuf_chunks = 0;
 };
 
 std::atomic<bool> g_on{false};     // MetalDebugOptions::heap_placement (marker machlator_heap_placement)
@@ -153,6 +162,9 @@ thread_local bool t_stale_ok = false;
 // -[MTLHeap newBufferWithLength:options:offset:] / newTextureWithDescriptor:offset: (FixedScope): the game's offset.
 thread_local bool t_fixed = false;
 thread_local uint64_t t_fixed_off = 0;
+// The buffer being made went into a sparse heap (place_sparse): not zeroed by the CPU. A Mac does not zero a placement
+// heap's buffers either, its chunks come zeroed, and a write over a spanning buffer would back the whole heap.
+thread_local bool t_sparse_placed = false;
 std::atomic<bool> g_placement_heaps{true};  // placement heaps honoured (off: every resource its own memory, as before)
 // Launcher Debug "Textures in the game's heap memory" (MetalDebugOptions::placement_heap_textures, 2026-12-18): a
 // placement heap's texture is bound at the game's offset in the heap's block, uncompressed, as on a Mac, instead of
@@ -160,6 +172,53 @@ std::atomic<bool> g_placement_heaps{true};  // placement heaps honoured (off: ev
 std::atomic<bool> g_tex_place{false};
 // g_tex_place, except with sparse placement heaps: their textures keep memory of their own (only buffers are sparse).
 bool tex_place_on() { return g_tex_place.load(std::memory_order_relaxed) && !(g_vk && g_vk->sparse_heaps()); }
+// Sparse heaps' host reservations, readable without a lock (the fault handler): begin, end, chunk size, the block's
+// `anon` marks. An entry is filled under g_mtx when its block is made and cleared under g_mtx before the block goes.
+struct ViewEntry {
+    std::atomic<uintptr_t> begin{0}, end{0};
+    std::atomic<VkDeviceSize> chunk{0};
+    std::atomic<std::atomic<uint8_t>*> anon{nullptr};
+};
+constexpr int kMaxViews = 2048;
+ViewEntry g_views[kMaxViews];
+std::atomic<int> g_view_count{0};
+Block* g_view_block[kMaxViews];  // the block of each entry (g_mtx)
+// Fault-side counters (the handler takes no lock): touches answered with anonymous pages because the backing did not
+// come in time / could not be made, and read() ranges made accessible ahead.
+std::atomic<uint64_t> g_sfault_anon{0}, g_sfault_timeout{0}, g_sprepare{0};
+
+int view_register(Block* blk, void* base, VkDeviceSize size, VkDeviceSize chunk, std::atomic<uint8_t>* anon) {
+    for (int i = 0; i < kMaxViews; ++i) {
+        if (g_views[i].end.load(std::memory_order_relaxed) != 0) continue;
+        g_views[i].begin.store(reinterpret_cast<uintptr_t>(base), std::memory_order_relaxed);
+        g_views[i].chunk.store(chunk, std::memory_order_relaxed);
+        g_views[i].anon.store(anon, std::memory_order_relaxed);
+        g_view_block[i] = blk;
+        g_views[i].end.store(reinterpret_cast<uintptr_t>(base) + size, std::memory_order_release);
+        g_view_count.fetch_add(1, std::memory_order_relaxed);
+        return i;
+    }
+    return -1;
+}
+void view_unregister(int slot) {
+    if (slot < 0 || slot >= kMaxViews) return;
+    g_views[slot].end.store(0, std::memory_order_release);
+    g_views[slot].begin.store(0, std::memory_order_relaxed);
+    g_views[slot].anon.store(nullptr, std::memory_order_relaxed);
+    g_view_block[slot] = nullptr;
+    g_view_count.fetch_sub(1, std::memory_order_relaxed);
+}
+// The entry holding addr, -1 if none (lock-free: the fault handler).
+int view_find(uintptr_t a) {
+    if (g_view_count.load(std::memory_order_relaxed) == 0) return -1;
+    for (int i = 0; i < kMaxViews; ++i) {
+        const uintptr_t e = g_views[i].end.load(std::memory_order_acquire);
+        if (e == 0 || a >= e) continue;
+        if (a >= g_views[i].begin.load(std::memory_order_relaxed)) return i;
+    }
+    return -1;
+}
+
 // The size heapTextureSizeAndAlign told the game for the texture being made at t_fixed_off (heap_new_tex_off).
 thread_local uint64_t t_fixed_tex_size = 0;
 struct FixedScope {
@@ -167,7 +226,10 @@ struct FixedScope {
         t_fixed = true;
         t_fixed_off = off;
     }
-    ~FixedScope() { t_fixed = false; }
+    ~FixedScope() {
+        t_fixed = false;
+        t_sparse_placed = false;
+    }
     FixedScope(const FixedScope&) = delete;
     FixedScope& operator=(const FixedScope&) = delete;
 };
@@ -254,6 +316,8 @@ void free_block(Heap& h, Block* b) {
             if (g_st.schunks) --g_st.schunks;
             g_st.scommitted -= std::min<uint64_t>(g_st.scommitted, b->chunk);
         }
+        view_unregister(b->view_slot);
+        b->view_slot = -1;
         if (b->view_base) munmap(b->view_base, b->view_size);
         b->view_base = b->mapped = nullptr;
         if (g_st.sblocks) --g_st.sblocks;
@@ -502,14 +566,215 @@ bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRe
 // them:
 // - a new buffer: its chunks are allocated (host-visible ones mapped in place into the heap's reservation, so `contents`
 //   is one address range as on a Mac); then bound for it, and for every live buffer over them (the whole-heap ones);
-// - a buffer over the whole heap allocates nothing: it gets the chunks there are, and later ones as they come;
-// - the bytes outside every placed buffer have no memory: GPU reads give zero, GPU writes are dropped, CPU writes land in
-//   the anonymous reservation (the scan line "written outside backed chunks" counts them);
+// - a buffer over half the heap or more allocates nothing: it gets the chunks there are, and later ones as they come
+//   (0.4.83 asked for the whole heap from offset 0 and backed 2.3 of 3.7 GiB: the game's spanning buffers are not
+//   exactly that);
+// - the game also keeps data in its spanning buffers where it places nothing (0.4.83: 202 MiB written by the CPU
+//   there, never seen by the GPU, a white screen). So a host-visible block's reservation has no access: the CPU's
+//   first touch of a chunk faults, and the fault handler has the chunk backed and bound before the access runs again
+//   (on_memory_fault, the fault worker); read() into it gets its chunks first (on_memory_prepare);
+// - what only the GPU writes where no buffer is placed and the CPU never touched is still dropped (reads give zero);
 // - chunks stay until the heap is gone and its last buffer with it (a buffer's death gives nothing back yet);
 // - textures keep memory of their own (tex_place_on is off), as before 0.4.73's Debug switch.
 // The binds go on the graphics queue in submission order, before the command buffers that use the buffer.
 constexpr VkDeviceSize kSparseChunkHost = 256 * 1024;  // host-visible: one placed map (one kernel mapping) each
 constexpr VkDeviceSize kSparseChunkDev = 64 * 1024;
+
+using SparseBinds = std::vector<vk::VkContext::SparseBufferBind>;
+
+// The part of a buffer at [boff, boff + bsz) of the block that lies in chunk c, if the chunk is backed.
+void add_chunk_bind(const Block& blk, size_t c, VkBuffer buf, VkDeviceSize boff, VkDeviceSize bsz, SparseBinds& binds) {
+    if (blk.chunks[c] == VK_NULL_HANDLE) return;
+    const VkDeviceSize cb = static_cast<VkDeviceSize>(c) * blk.chunk, ce = cb + blk.chunk;
+    const VkDeviceSize s = std::max(boff, cb), e = std::min(boff + bsz, ce);
+    if (e <= s) return;
+    binds.push_back(vk::VkContext::SparseBufferBind{buf, s - boff, e - s, blk.chunks[c], s - cb});
+}
+
+// Backs chunk c of a sparse block (g_mtx held): allocated, mapped in place into the reservation (a host type; what the
+// CPU wrote there on anonymous pages first is copied in), and bound for every live buffer over it.
+bool commit_chunk_locked(Block& blk, size_t c, SparseBinds& binds) {
+    if (blk.chunks[c] != VK_NULL_HANDLE) return true;
+    VkDeviceMemory m = VK_NULL_HANDLE;
+    if (!g_vk->allocate_block(blk.chunk, blk.type, m)) return false;
+    uint8_t* at = blk.mapped ? static_cast<uint8_t*>(blk.mapped) + c * blk.chunk : nullptr;
+    std::unique_ptr<uint8_t[]> saved;
+    if (at && blk.anon && blk.anon[c].load(std::memory_order_acquire)) {
+        saved.reset(new (std::nothrow) uint8_t[blk.chunk]);
+        if (saved && mprotect(at, blk.chunk, PROT_READ | PROT_WRITE) == 0) {
+            std::memcpy(saved.get(), at, blk.chunk);
+        } else {
+            saved.reset();
+        }
+    }
+    if (at && !g_vk->map_block_at(m, blk.chunk, at)) {
+        g_vk->free_block(m, blk.chunk, false);
+        return false;
+    }
+    if (saved) std::memcpy(at, saved.get(), blk.chunk);
+    if (blk.anon) blk.anon[c].store(0, std::memory_order_release);
+    blk.chunks[c] = m;
+    blk.committed += blk.chunk;
+    ++g_st.schunks;
+    g_st.scommitted += blk.chunk;
+    for (const auto& [handle, sb] : blk.sbufs) add_chunk_bind(blk, c, sb.buf, sb.off, sb.size, binds);
+    return true;
+}
+
+// --- The CPU's first touch of a sparse block's chunk ---------------------------------------------------------------
+// The fault handler runs on the faulting thread's small signal stack and may interrupt anything, so it does no work
+// itself: it posts the address to the fault worker (a thread of the runtime's own) and waits for it. If the worker
+// does not answer in kFaultWait (the faulting thread holds a lock the worker needs) or cannot back the chunk, the chunk
+// gets anonymous pages: the CPU goes on, the GPU does not see those bytes until the chunk is backed later (they are
+// copied in then).
+enum : int { kSlotFree = 0, kSlotClaimed, kSlotPosted, kSlotDone, kSlotAbandoned };
+struct FaultSlot {
+    std::atomic<int> state{kSlotFree};
+    uintptr_t addr = 0;
+    std::atomic<bool> ok{false};
+    sem_t done;
+};
+constexpr int kFaultSlots = 128;
+constexpr int kFaultWaitSec = 3;
+FaultSlot g_fault_slots[kFaultSlots];
+sem_t g_fault_sem;
+std::atomic<bool> g_fault_ready{false};
+std::atomic<pid_t> g_fault_worker_tid{0};
+
+bool sparse_fault_commit(uintptr_t a) {
+    SparseBinds binds;
+    bool ok = false;
+    std::lock_guard bl(g_bind_mtx);
+    {
+        std::lock_guard lk(g_mtx);
+        const int v = view_find(a);
+        Block* blk = v >= 0 ? g_view_block[v] : nullptr;
+        if (!blk || !blk->mapped) return false;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(blk->mapped);
+        if (a < base || a >= base + blk->chunks.size() * blk->chunk) return false;  // the alignment slack
+        const size_t c = static_cast<size_t>((a - reinterpret_cast<uintptr_t>(blk->mapped)) / blk->chunk);
+        const bool had = blk->chunks[c] != VK_NULL_HANDLE;
+        ok = commit_chunk_locked(*blk, c, binds);
+        if (!ok) {
+            ++g_st.sfault_fail;
+        } else if (!had) {
+            ++g_st.sfault_chunks;
+        }
+        if (!binds.empty()) {
+            ++g_st.sbind_calls;
+            g_st.sbind_ranges += binds.size();
+        }
+    }
+    if (!binds.empty() && !g_vk->bind_sparse_buffers(binds)) {
+        std::lock_guard lk(g_mtx);
+        ++g_st.sbind_fail;
+    }
+    return ok;
+}
+
+void fault_worker() {
+    g_fault_worker_tid.store(static_cast<pid_t>(syscall(SYS_gettid)), std::memory_order_release);
+    for (;;) {
+        if (sem_wait(&g_fault_sem) != 0) continue;
+        for (FaultSlot& s : g_fault_slots) {
+            if (s.state.load(std::memory_order_acquire) != kSlotPosted) continue;
+            s.ok.store(sparse_fault_commit(s.addr), std::memory_order_relaxed);
+            int exp = kSlotPosted;
+            if (s.state.compare_exchange_strong(exp, kSlotDone, std::memory_order_acq_rel)) {
+                sem_post(&s.done);
+            } else {
+                s.state.store(kSlotFree, std::memory_order_release);  // the faulting thread stopped waiting
+            }
+        }
+    }
+}
+
+// core::g_memory_fault_hook: from the crash handler, on the faulting thread (async-signal context).
+bool on_memory_fault(void* addr) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+    const int v = view_find(a);
+    if (v < 0) return false;
+    const uintptr_t base = g_views[v].begin.load(std::memory_order_relaxed);
+    const VkDeviceSize chunk = g_views[v].chunk.load(std::memory_order_relaxed);
+    if (!chunk) return false;
+    FaultSlot* s = nullptr;
+    if (g_fault_ready.load(std::memory_order_acquire) &&
+        g_fault_worker_tid.load(std::memory_order_acquire) != static_cast<pid_t>(syscall(SYS_gettid))) {
+        for (FaultSlot& f : g_fault_slots) {
+            int exp = kSlotFree;
+            if (f.state.compare_exchange_strong(exp, kSlotClaimed, std::memory_order_acq_rel)) {
+                s = &f;
+                break;
+            }
+        }
+    }
+    if (s) {
+        s->addr = a;
+        s->ok.store(false, std::memory_order_relaxed);
+        s->state.store(kSlotPosted, std::memory_order_release);
+        sem_post(&g_fault_sem);
+        timespec dl{};
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_sec += kFaultWaitSec;
+        int r;
+        while ((r = sem_timedwait(&s->done, &dl)) != 0 && errno == EINTR) {
+        }
+        bool answered = r == 0;
+        if (!answered) {
+            int exp = kSlotPosted;
+            if (s->state.compare_exchange_strong(exp, kSlotAbandoned, std::memory_order_acq_rel)) {
+                g_sfault_timeout.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                while (sem_wait(&s->done) != 0) {  // answered just now
+                }
+                answered = true;
+            }
+        }
+        if (answered) {
+            const bool ok = s->ok.load(std::memory_order_relaxed);
+            s->state.store(kSlotFree, std::memory_order_release);
+            if (ok) return true;
+        }
+    }
+    // Anonymous pages for the chunk: the CPU goes on; the bytes reach the GPU when the chunk is backed.
+    const uintptr_t idx = (a - base) / chunk;
+    if (auto* an = g_views[v].anon.load(std::memory_order_acquire)) an[idx].store(1, std::memory_order_release);
+    if (mprotect(reinterpret_cast<void*>(base + idx * chunk), chunk, PROT_READ | PROT_WRITE) != 0) return false;
+    g_sfault_anon.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// core::g_memory_prepare_hook: read() / pread() into a sparse block's reservation touch each chunk first (the kernel
+// would answer EFAULT instead of faulting).
+void on_memory_prepare(const void* p, size_t n) {
+    if (g_view_count.load(std::memory_order_relaxed) == 0) return;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p), e = a + n;
+    for (int i = 0; i < kMaxViews; ++i) {
+        const uintptr_t ve = g_views[i].end.load(std::memory_order_acquire);
+        if (ve == 0) continue;
+        const uintptr_t vb = g_views[i].begin.load(std::memory_order_relaxed);
+        const uintptr_t s = std::max(a, vb), t = std::min(e, ve);
+        const VkDeviceSize ch = g_views[i].chunk.load(std::memory_order_relaxed);
+        if (s >= t || !ch) continue;
+        g_sprepare.fetch_add(1, std::memory_order_relaxed);
+        for (uintptr_t q = vb + (s - vb) / ch * ch; q < t; q += ch) {
+            (void)*reinterpret_cast<const volatile uint8_t*>(std::max<uintptr_t>(q, s));
+        }
+    }
+}
+
+// Once, with the first host-visible sparse block (g_mtx held).
+void start_fault_worker() {
+    static bool started = false;
+    if (started) return;
+    started = true;
+    for (FaultSlot& s : g_fault_slots) sem_init(&s.done, 0, 0);
+    sem_init(&g_fault_sem, 0, 0);
+    std::thread(fault_worker).detach();
+    g_fault_ready.store(true, std::memory_order_release);
+    machlator::core::g_memory_prepare_hook.store(&on_memory_prepare, std::memory_order_release);
+    machlator::core::g_memory_fault_hook.store(&on_memory_fault, std::memory_order_release);
+}
 
 // MemoryPlacer::sparse (ctx = the MTLHeap): a buffer at the game's offset in a sparse heap.
 bool wants_sparse(void* ctx) {
@@ -574,11 +839,10 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
             nb->chunk = chunk;
             nb->chunks.assign(static_cast<size_t>(bsize / chunk), VK_NULL_HANDLE);
             if (host) {
-                // Address space only: pages get memory when written (which only a write outside the game's buffers does).
+                // Address space only, without access: the CPU's first touch of a chunk backs it (on_memory_fault).
                 const VkDeviceSize a = g_vk->placed_map_alignment();
                 nb->view_size = bsize + (a > kPage ? a : 0);
-                void* v = mmap(nullptr, nb->view_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-                               -1, 0);
+                void* v = mmap(nullptr, nb->view_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
                 if (v == MAP_FAILED) {
                     ++g_st.sfb_alloc;
                     log_fb("no address space for the heap");
@@ -586,6 +850,16 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
                 }
                 nb->view_base = v;
                 nb->mapped = reinterpret_cast<void*>(round_up(reinterpret_cast<uintptr_t>(v), a));
+                nb->anon.reset(new std::atomic<uint8_t>[nb->chunks.size()]);
+                for (size_t i = 0; i < nb->chunks.size(); ++i) nb->anon[i].store(0, std::memory_order_relaxed);
+                nb->view_slot = view_register(nb.get(), nb->mapped, bsize, chunk, nb->anon.get());
+                if (nb->view_slot < 0) {
+                    munmap(v, nb->view_size);
+                    ++g_st.sfb_alloc;
+                    log_fb("too many sparse heaps");
+                    return false;
+                }
+                start_fault_worker();
             }
             nb->free[0] = bsize;  // never taken from: free_block finds it whole
             g_st.free_bytes += bsize;
@@ -603,49 +877,41 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
         if (auto pit = g_placed.find(r.handle); pit != g_placed.end() && pit->second.block && pit->second.block->sparse) {
             pit->second.block->sbufs.erase(r.handle);
         }
-        // A buffer over the whole heap allocates nothing; any other one backs the chunks it covers.
-        const bool whole = off == 0 && rsize >= h.declared;
+        // A buffer over half the heap or more allocates nothing; any other one backs the chunks it covers (and the live
+        // buffers over those get them too, whether or not this one is placed in the end).
+        const bool spanning = rsize >= h.declared / 2;
         const size_t c0 = static_cast<size_t>(off / chunk);
         const size_t c1 = std::min(static_cast<size_t>((off + rsize - 1) / chunk), blk->chunks.size() - 1);
-        std::vector<size_t> fresh;
         bool failed = false;
-        if (!whole) {
+        size_t fresh = 0;
+        if (!spanning) {
             for (size_t c = c0; c <= c1; ++c) {
                 if (blk->chunks[c] != VK_NULL_HANDLE) continue;
-                VkDeviceMemory m = VK_NULL_HANDLE;
-                if (!g_vk->allocate_block(chunk, blk->type, m)) {
+                if (!commit_chunk_locked(*blk, c, binds)) {
                     failed = true;
                     break;
                 }
-                if (blk->mapped && !g_vk->map_block_at(m, chunk, static_cast<uint8_t*>(blk->mapped) + c * chunk)) {
-                    g_vk->free_block(m, chunk, false);
-                    failed = true;
-                    break;
-                }
-                blk->chunks[c] = m;
-                blk->committed += chunk;
-                ++g_st.schunks;
-                g_st.scommitted += chunk;
-                fresh.push_back(c);
+                ++fresh;
             }
+            g_st.sbuf_chunks += fresh;
         }
-        auto add_bind = [&](VkBuffer buf, VkDeviceSize boff, VkDeviceSize bsz, size_t c) {
-            if (blk->chunks[c] == VK_NULL_HANDLE) return;
-            const VkDeviceSize cb = static_cast<VkDeviceSize>(c) * chunk, ce = cb + chunk;
-            const VkDeviceSize s = std::max(boff, cb), e = std::min(boff + bsz, ce);
-            if (e <= s) return;
-            binds.push_back(vk::VkContext::SparseBufferBind{buf, s - boff, e - s, blk->chunks[c], s - cb});
-        };
-        // The live buffers over the new chunks (the whole-heap ones above all), whether or not this one is placed.
-        for (const auto& [handle, sb] : blk->sbufs) {
-            for (size_t c : fresh) add_bind(sb.buf, sb.off, sb.size, c);
+        {
+            static uint32_t s_n = 0;
+            if (s_n++ < 40) {
+                MLR_LOGI(kTag, "Sparse placement heap %u (%.1f MiB): buffer of %.2f MiB at +0x%llx%s, %zu chunks of "
+                         "%llu KiB backed for it", h.id, static_cast<double>(h.declared) / (1024.0 * 1024.0),
+                         static_cast<double>(rsize) / (1024.0 * 1024.0), static_cast<unsigned long long>(off),
+                         spanning ? " (over half the heap: backs nothing)" : "", fresh,
+                         static_cast<unsigned long long>(chunk / 1024));
+            }
         }
         if (failed) {
             ++g_st.sfb_alloc;
             log_fb("a chunk could not be allocated or mapped");
         } else {
             const VkBuffer nbuf = reinterpret_cast<VkBuffer>(r.handle);
-            for (size_t c = c0; c <= c1; ++c) add_bind(nbuf, off, rsize, c);
+            if (spanning) ++g_st.sspan;
+            for (size_t c = c0; c <= c1; ++c) add_chunk_bind(*blk, c, nbuf, off, rsize, binds);
             ++blk->bound;
             auto [it, inserted] = g_placed.try_emplace(r.handle);
             if (!inserted) unplace_locked(it->second);
@@ -667,6 +933,7 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
             out.sparse = true;
             out.mapped = blk->mapped ? static_cast<uint8_t*>(blk->mapped) + off : nullptr;
             placed = true;
+            t_sparse_placed = true;
         }
         if (!binds.empty()) {
             ++g_st.sbind_calls;
@@ -1290,17 +1557,24 @@ void scan_heap_pages() {
         const VkDeviceSize size = it.block->size / kGranule * kGranule;
         VkDeviceSize t = 0;
         for (VkDeviceSize g = 0; g < size; g += kGranule) {
+            // A sparse block's chunk without memory has no access (reading it would back it): skipped, unless the CPU
+            // got anonymous pages there (bytes the GPU does not see yet).
+            bool lost = false;
+            if (it.block->sparse && it.block->chunk) {
+                const size_t c = static_cast<size_t>(g / it.block->chunk);
+                if (c >= it.block->chunks.size()) break;
+                if (it.block->chunks[c] == VK_NULL_HANDLE) {
+                    if (!it.block->anon || !it.block->anon[c].load(std::memory_order_acquire)) continue;
+                    lost = true;
+                }
+            }
             bool any = false;
             for (VkDeviceSize o = g; o < g + kGranule && !any; o += kStep) {
                 const volatile uint64_t* p = base + o / sizeof(uint64_t);
                 any = (p[0] | p[1]) != 0;
             }
             if (any) t += kGranule;
-            // A sparse heap's bytes without a chunk: the CPU wrote where no placed buffer is (the GPU never sees it).
-            if (any && it.block->sparse && it.block->chunk &&
-                it.block->chunks[static_cast<size_t>(g / it.block->chunk)] == VK_NULL_HANDLE) {
-                outside += kGranule;
-            }
+            if (any && lost) outside += kGranule;
         }
         ++blocks;
         scanned += size;
@@ -1316,7 +1590,8 @@ void scan_heap_pages() {
     auto mib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
     MLR_LOGI(kTag, "Placement heap touched (Debug scan, %.0f ms): CPU-visible %u blocks %.1f MiB, %.1f MiB (%.0f %%) in "
              "64 KiB pages with data, %u blocks all written, %u untouched | largest block %.1f MiB: %.1f MiB written | "
-             "GPU-only (not readable here) %u blocks %.1f MiB | sparse heaps: %.1f MiB written outside backed chunks",
+             "GPU-only (not readable here) %u blocks %.1f MiB | sparse heaps: %.1f MiB written on anonymous pages (not "
+             "seen by the GPU yet)",
              ms, blocks, mib(scanned), mib(touched), scanned ? 100.0 * static_cast<double>(touched) / scanned : 0.0,
              full_blocks, empty_blocks, mib(biggest), mib(biggest_touched), gpu_only_n, mib(gpu_only), mib(outside));
 }
@@ -1356,13 +1631,21 @@ void log_stats(double secs) {
     }
     if (s.sblocks || s.splaced || s.sfb_align || s.sfb_end || s.sfb_alloc || s.sfb_other) {
         MLR_LOGI(kTag, "Sparse placement heaps (runtime switch) %.1fs: %llu blocks, %.1f MiB declared, %.1f MiB backed in "
-                 "%llu chunks (%.0f %%) | sparse buffers alive %llu (run %llu) | binds: %llu calls, %llu ranges, %llu "
-                 "failed | own memory instead: %llu offset off alignment, %llu past the end, %llu chunk allocation / "
-                 "map failed, %llu other",
+                 "%llu chunks (%.0f %%): %llu for placed buffers, %llu at the CPU's first touch (%llu could not be "
+                 "made; %llu touches on anonymous pages, %llu of them after %d s without an answer; %llu reads into "
+                 "them) | sparse buffers alive %llu (run %llu, %llu over half a heap) | binds: %llu calls, %llu ranges, "
+                 "%llu failed | own memory instead: %llu offset off alignment, %llu past the end, %llu chunk "
+                 "allocation / map failed, %llu other",
                  secs, static_cast<unsigned long long>(s.sblocks), mib(s.sdeclared), mib(s.scommitted),
                  static_cast<unsigned long long>(s.schunks),
                  s.sdeclared ? 100.0 * static_cast<double>(s.scommitted) / static_cast<double>(s.sdeclared) : 0.0,
+                 static_cast<unsigned long long>(s.sbuf_chunks), static_cast<unsigned long long>(s.sfault_chunks),
+                 static_cast<unsigned long long>(s.sfault_fail),
+                 static_cast<unsigned long long>(g_sfault_anon.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_sfault_timeout.load(std::memory_order_relaxed)), kFaultWaitSec,
+                 static_cast<unsigned long long>(g_sprepare.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(s.sbuffers), static_cast<unsigned long long>(s.splaced),
+                 static_cast<unsigned long long>(s.sspan),
                  static_cast<unsigned long long>(s.sbind_calls), static_cast<unsigned long long>(s.sbind_ranges),
                  static_cast<unsigned long long>(s.sbind_fail), static_cast<unsigned long long>(s.sfb_align),
                  static_cast<unsigned long long>(s.sfb_end), static_cast<unsigned long long>(s.sfb_alloc),

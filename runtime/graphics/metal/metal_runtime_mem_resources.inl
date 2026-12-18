@@ -939,7 +939,8 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
                               (!buf->vk_buf.mapped || (storage == 2 && len >= kGpuZeroMinBytes));
         const bool heap_stale = gpu_zero && heapmem::t_heap != nullptr && heapmem::t_stale_ok;
         if (heap_stale) g_stat_buf_heap_stale.fetch_add(1, std::memory_order_relaxed);
-        if ((buf->vk_buf.mapped || gpu_zero) && len > zero_from && !heapmem::t_over_alias && !heap_stale) {
+        if ((buf->vk_buf.mapped || gpu_zero) && len > zero_from && !heapmem::t_over_alias && !heap_stale &&
+            !heapmem::t_sparse_placed) {
             if (gpu_zero) {
                 // Ordered before every later submission by the init batch (see flush_init_locked). The buffer is not
                 // published yet: the init batch's own lock is all it needs (g_vk_cmd_mtx exclusively until 2026-11-30).

@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../core/memory_fault_hook.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
 
@@ -1222,6 +1223,7 @@ void journal_failed_read(const char* call, int fd, ssize_t r, int host_errno, in
 extern "C" ssize_t darwin_read(int fd, void* buf, size_t n) {
     const void* caller = __builtin_return_address(0);
     if (!guest_fd_io_begin(fd, "read", caller)) return -1;
+    machlator::core::prepare_memory(buf, n);  // a sparse heap's memory gets its pages before the kernel writes there
     ssize_t r = 0;
     if (!vfs::active() || !vfs::read_fd(fd, buf, n, r)) r = complete_short_read(fd, buf, n, ::read(fd, buf, n), -1, caller);
     const int host_errno = r < 0 ? errno : 0;
@@ -1255,6 +1257,7 @@ extern "C" ssize_t darwin_write(int fd, const void* buf, size_t n) {
 extern "C" ssize_t darwin_pread(int fd, void* buf, size_t n, off_t off) {
     const void* caller = __builtin_return_address(0);
     if (!guest_fd_io_begin(fd, "pread", caller)) return -1;
+    machlator::core::prepare_memory(buf, n);
     ssize_t r = 0;
     if (!vfs::active() || !vfs::pread_fd(fd, buf, n, off, r)) {
         r = complete_short_read(fd, buf, n, ::pread(fd, buf, n, off), off, caller);

@@ -48,6 +48,7 @@
 #include "../audio/audio_shim.hpp"
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
+#include "../core/memory_fault_hook.hpp"
 #include "../core/trampoline_pool.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/playfab_party_stub.hpp"
@@ -642,6 +643,13 @@ void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* fol
 // report_fault writes the report, and the signal goes on to the action before ours (debuggerd: the tombstone).
 void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
     const int saved_errno = errno;
+    // Memory the runtime backs at its first touch (sparse placement heaps): backed now, the access runs again.
+    if (sig == SIGSEGV && info && info->si_code == SEGV_ACCERR) {
+        if (auto hook = core::g_memory_fault_hook.load(std::memory_order_acquire); hook && hook(info->si_addr)) {
+            errno = saved_errno;
+            return;
+        }
+    }
     auto* uc = static_cast<ucontext_t*>(uctx_raw);
 #if defined(__aarch64__)
     // A call into the zeroed data slot of an unresolved import (a function the image only took the address of): not

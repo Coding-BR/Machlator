@@ -604,9 +604,9 @@ class MainActivity : Activity() {
                 "Примерно раз в 30 с пишет в лог, какая часть куч размещения игры заполнена данными (какие части могли бы обойтись без памяти). Каждый раз даёт короткую паузу.",
                 "Приблизно раз на 30 с пише в лог, яка частина куп розміщення гри заповнена даними (які частини могли б обійтися без пам'яті). Щоразу дає коротку паузу.")),
             RuntimeSwitch("MACHLATOR_SPARSE_HEAPS", "1", tr(
-                "Experimental: the game's placement heaps get memory only where it puts its buffers, not their whole size at once (sparse binding; Turnip). Saves a lot of memory in Assassin's Creed Shadows; data written outside those buffers is lost.",
-                "Экспериментально: кучи размещения игры получают память только там, где игра кладёт свои буферы, а не сразу на весь размер (sparse; Turnip). Сильно экономит память в Assassin's Creed Shadows; данные, записанные мимо этих буферов, теряются.",
-                "Експериментально: купи розміщення гри отримують пам'ять лише там, де гра кладе свої буфери, а не одразу на весь розмір (sparse; Turnip). Сильно заощаджує пам'ять в Assassin's Creed Shadows; дані, записані повз ці буфери, втрачаються."))),
+                "Experimental: the game's placement heaps get memory only where it puts its buffers or first writes, not their whole size at once (sparse binding; Turnip). Meant for games that reserve far more than they use (Assassin's Creed Shadows); what only the GPU writes elsewhere in a heap is lost.",
+                "Экспериментально: кучи размещения игры получают память только там, где игра кладёт свои буферы или впервые пишет, а не сразу на весь размер (sparse; Turnip). Для игр, которые резервируют гораздо больше, чем используют (Assassin's Creed Shadows); то, что пишет в другие места кучи только видеокарта, теряется.",
+                "Експериментально: купи розміщення гри отримують пам'ять лише там, де гра кладе свої буфери або вперше пише, а не одразу на весь розмір (sparse; Turnip). Для ігор, які резервують набагато більше, ніж використовують (Assassin's Creed Shadows); те, що пише в інші місця купи лише відеокарта, втрачається."))),
         "OpenGL" to listOf(
             RuntimeSwitch("MACHLATOR_GL_PROBE", "1", tr(
                 "A few seconds after the start, makes an OpenGL context through Zink once and logs what it is (works with any game, also one without OpenGL).",
