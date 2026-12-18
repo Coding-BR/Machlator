@@ -106,6 +106,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/game/runner_markers.cpp"
     "${RUNTIME_DIR}/game/verified_patch.cpp"
     "${RUNTIME_DIR}/game/cpu_compat.cpp"
+    "${RUNTIME_DIR}/game/stub_pool.cpp"
     "${RUNTIME_DIR}/vfs/net_crypto.cpp"
     "${RUNTIME_DIR}/vfs/net_client.cpp"
     "${RUNTIME_DIR}/vfs/net_cache.cpp"
