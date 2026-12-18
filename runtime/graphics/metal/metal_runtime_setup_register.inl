@@ -410,7 +410,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                  static_cast<unsigned long long>(d->mipmap_level_count),
                                  static_cast<unsigned long long>(d->usage), static_cast<unsigned long long>(off),
                                  tbuf ? " (texture buffer: at the game's offset)"
-                                 : heapmem::g_tex_place.load(std::memory_order_relaxed)
+                                 : heapmem::tex_place_on()
                                      ? " (at the game's offset if it fits, uncompressed: Debug switch)"
                                      : " (memory of its own)");
                     }
@@ -419,7 +419,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             if (!tbuf) {
                 // Debug switch "Textures in the game's heap memory": the image goes at the game's offset in the
                 // heap's block, uncompressed, if it fits what the game was told (heapmem::place_fixed_tex_locked).
-                const bool in_heap = heapmem::g_tex_place.load(std::memory_order_relaxed) &&
+                const bool in_heap = heapmem::tex_place_on() &&
                                      heapmem::g_placement_heaps.load(std::memory_order_relaxed) && d;
                 void* nt = nullptr;
                 if (in_heap) {

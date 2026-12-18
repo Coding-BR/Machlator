@@ -53,6 +53,7 @@
     X(vkGetDeviceQueue)                           \
     X(vkDeviceWaitIdle)                           \
     X(vkQueueSubmit)                              \
+    X(vkQueueBindSparse)                          \
     X(vkQueueWaitIdle)                            \
     X(vkQueuePresentKHR)                          \
     X(vkCreateSwapchainKHR)                       \

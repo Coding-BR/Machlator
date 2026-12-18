@@ -80,6 +80,7 @@ struct MemoryPlacement {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize offset = 0;
     void* mapped = nullptr;  // host address of `offset` (set for buffers that asked for host-visible memory)
+    bool sparse = false;     // a sparse buffer the placer bound itself (memory / offset unused)
 };
 struct MemoryPlaceRequest {
     uint64_t handle = 0;  // the new VkBuffer / VkImage
@@ -89,6 +90,7 @@ struct MemoryPlaceRequest {
     bool need_map = false;            // host-visible memory was asked for: `mapped` must be set
     bool prefers_dedicated = false;   // VkMemoryDedicatedRequirements of an image (a hint)
     bool requires_dedicated = false;  // ... (placing it is not allowed)
+    bool sparse = false;              // made as a sparse buffer (MemoryPlacer::sparse said so): only the placer binds it
 };
 // Set by the caller around create_image (this thread only): the image is made with VK_IMAGE_COMPRESSION_DISABLED_EXT
 // where the device has VK_EXT_image_compression_control (VkContext::can_disable_image_compression). For an image bound
@@ -106,6 +108,10 @@ struct MemoryPlacer {
     bool (*place)(void* ctx, const MemoryPlaceRequest& r, MemoryPlacement& out) = nullptr;
     void (*cancel)(void* ctx, uint64_t handle) = nullptr;
     void* ctx = nullptr;
+    // Asked by create_buffer before the buffer exists: true = make it a sparse buffer (sparse binding, residency,
+    // aliased), which `place` binds itself (VkContext::sparse_heaps). If `place` then refuses it, create_buffer makes
+    // the buffer again without the flags. Null: never.
+    bool (*sparse)(void* ctx) = nullptr;
 };
 
 class VkContext {
@@ -231,6 +237,27 @@ public:
     void* map_block(VkDeviceMemory mem, VkDeviceSize size);  // the whole block; nullptr on failure
     void free_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped);
     VkDeviceSize buffer_image_granularity() const { return buffer_image_granularity_; }
+
+    // Metal placement heaps backed only where the game places buffers (launcher runtime switch
+    // MACHLATOR_SPARSE_HEAPS=1, read in init()): on when the driver offers sparse buffers with aliased residency on the
+    // graphics queue and placed memory maps (VK_EXT_map_memory_placed); its features are enabled only then.
+    bool sparse_heaps() const { return sparse_heaps_; }
+    // Alignment of an address map_block_at() may map at (minPlacedMemoryMapAlignment).
+    VkDeviceSize placed_map_alignment() const { return placed_map_align_; }
+    // Maps the whole of `mem` at `addr` (MAP_FIXED over what is there, e.g. an anonymous reservation of the caller).
+    bool map_block_at(VkDeviceMemory mem, VkDeviceSize size, void* addr);
+    // Undoes map_block_at: the range becomes inaccessible anonymous memory, still reserved (the caller unmaps it).
+    void unmap_block_at(VkDeviceMemory mem, VkDeviceSize size);
+    // One range of a sparse buffer bound to `memory` (VK_NULL_HANDLE: unbound) at memory_offset.
+    struct SparseBufferBind {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize resource_offset = 0, size = 0;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize memory_offset = 0;
+    };
+    // vkQueueBindSparse on the graphics queue (takes queue_mutex()). Ordered before the command buffers submitted after
+    // it on that queue (Turnip on KGSL: an aux command in the GPU's queue). Sorts `binds` by buffer.
+    bool bind_sparse_buffers(std::vector<SparseBufferBind>& binds);
 
     // Device memory sub-allocation (GpuAllocator, docs/runtime-audit.md M1 + M3): buffers and images that no placer
     // took get a range of a shared block instead of a vkAllocateMemory of their own, and dedicated memory is freed on
@@ -622,6 +649,11 @@ private:
     bool has_gpl_ = false;
     bool has_image_atomic64_ = false;
     bool has_dmabuf_export_ = false;
+    bool sparse_heaps_ = false;              // see sparse_heaps()
+    VkDeviceSize placed_map_align_ = 4096;   // see placed_map_alignment()
+    PFN_vkVoidFunction map_memory2_ = nullptr;    // vkMapMemory2KHR (own structures in vk_context.cpp: older headers)
+    PFN_vkVoidFunction unmap_memory2_ = nullptr;  // vkUnmapMemory2KHR
+    bool unmap_reserve_ = false;             // VK_MEMORY_UNMAP_RESERVE_BIT_EXT is offered
     bool gpl_fast_linking_ = false;
     bool has_cache_control_ = false;
     bool has_int_dot_ = false;

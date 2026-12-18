@@ -68,11 +68,25 @@ struct Block {
     uint64_t base_bda = 0;  // placement heap: device address of offset 0 (from its first buffer), 0 = not known yet
     std::map<VkDeviceSize, VkDeviceSize> free;  // offset -> length, coalesced
     std::vector<AliasRange> alias_live;         // aliasable resources still alive
+    // Sparse placement heap (place_sparse): `mem` stays null. The block is backed in pieces of `chunk` bytes, each
+    // allocated when the game first places a buffer over it and kept until the block goes; the heap's buffers are sparse
+    // buffers bound to them (`sbufs`, by handle). For a host-visible type `mapped` lies in an anonymous reservation of
+    // the block's size (`view_base`, `view_size`; no memory until written) with the chunks mapped into it in place.
+    bool sparse = false;
+    VkDeviceSize chunk = 0, view_size = 0, committed = 0;
+    void* view_base = nullptr;
+    std::vector<VkDeviceMemory> chunks;
+    struct SparseBuf {
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceSize off = 0, size = 0;
+    };
+    std::unordered_map<uint64_t, SparseBuf> sbufs;
 };
 struct Heap {
     VkDeviceSize declared = 0, chunk = 0, block_bytes = 0;
     bool dead = false;  // the game released the MTLHeap; resources made from it may live on
     bool placement = false;  // MTLHeapTypePlacement: buffers at the game's offsets in one block per memory type
+    bool sparse = false;     // ... backed only where the game places buffers (VkContext::sparse_heaps, place_sparse)
     std::vector<std::unique_ptr<Block>> blocks;
     // Diagnostics ("Heap memory per heap"): creation order, MTLStorageMode, resources alive, bytes of ranges they hold;
     // new blocks beyond the declared size because the heap's resources already filled it (Metal would have answered
@@ -113,12 +127,21 @@ struct Stats {
     uint64_t tfb_size = 0, tfb_align = 0, tfb_noblock = 0, tfb_nocc = 0;
     // heapTextureSizeAndAlign answers made larger than the plain texel size (the image's real size, g_tex_place).
     uint64_t tsize_grown = 0, tsize_grown_bytes = 0;
+    // Sparse placement heaps: blocks, their declared bytes, chunks allocated and their bytes; sparse buffers alive / run;
+    // vkQueueBindSparse calls, ranges and failures; buffers that kept memory of their own instead (offset off the
+    // buffer's alignment, past the heap's end, a chunk could not be allocated or mapped, anything else).
+    uint64_t sblocks = 0, sdeclared = 0, schunks = 0, scommitted = 0, sbuffers = 0, splaced = 0;
+    uint64_t sbind_calls = 0, sbind_ranges = 0, sbind_fail = 0;
+    uint64_t sfb_align = 0, sfb_end = 0, sfb_alloc = 0, sfb_other = 0;
 };
 
 std::atomic<bool> g_on{false};     // MetalDebugOptions::heap_placement (marker machlator_heap_placement)
 std::atomic<bool> g_alias{false};  // MetalDebugOptions::heap_aliasing (the word "alias" in that marker)
 std::atomic<bool> g_small_chunks{false};  // MetalDebugOptions::heap_small_blocks (the low-memory default)
 std::atomic<bool> g_any{false};  // something was placed: the release path and makeAliasable look resources up
+// Sparse heaps: held from working out a placement's sparse binds to submitting them, and while a sparse buffer leaves
+// the tables (take, cancel), so a bind never names a destroyed buffer. Taken before g_mtx; the queue lock after both.
+std::mutex g_bind_mtx;
 std::mutex g_mtx;                // guards everything below; taken after g_vk_cmd_mtx, never before it
 std::unordered_map<const void*, std::shared_ptr<Heap>> g_heaps;  // automatic MTLHeaps the game holds
 std::unordered_map<uint64_t, Placed> g_placed;                    // VkBuffer / VkImage handle -> its range
@@ -135,6 +158,8 @@ std::atomic<bool> g_placement_heaps{true};  // placement heaps honoured (off: ev
 // placement heap's texture is bound at the game's offset in the heap's block, uncompressed, as on a Mac, instead of
 // memory of its own next to the heap (Assassin's Creed Shadows: ~0.55 GiB of such textures on a phone out of memory).
 std::atomic<bool> g_tex_place{false};
+// g_tex_place, except with sparse placement heaps: their textures keep memory of their own (only buffers are sparse).
+bool tex_place_on() { return g_tex_place.load(std::memory_order_relaxed) && !(g_vk && g_vk->sparse_heaps()); }
 // The size heapTextureSizeAndAlign told the game for the texture being made at t_fixed_off (heap_new_tex_off).
 thread_local uint64_t t_fixed_tex_size = 0;
 struct FixedScope {
@@ -219,8 +244,26 @@ void free_block(Heap& h, Block* b) {
                  static_cast<unsigned long long>(b->size), static_cast<unsigned long long>(free_sum), b->free.size());
     }
     g_st.free_bytes -= std::min<uint64_t>(g_st.free_bytes, free_sum);
-    g_vk->free_block(b->mem, b->size, b->mapped != nullptr);
-    if (h.placement) {
+    if (b->sparse) {
+        // Its buffers are gone (nothing bound): the chunks out of the reservation, then freed, then the reservation.
+        for (VkDeviceMemory& m : b->chunks) {
+            if (m == VK_NULL_HANDLE) continue;
+            if (b->mapped) g_vk->unmap_block_at(m, b->chunk);
+            g_vk->free_block(m, b->chunk, false);
+            m = VK_NULL_HANDLE;
+            if (g_st.schunks) --g_st.schunks;
+            g_st.scommitted -= std::min<uint64_t>(g_st.scommitted, b->chunk);
+        }
+        if (b->view_base) munmap(b->view_base, b->view_size);
+        b->view_base = b->mapped = nullptr;
+        if (g_st.sblocks) --g_st.sblocks;
+        g_st.sdeclared -= std::min<uint64_t>(g_st.sdeclared, b->size);
+    } else {
+        g_vk->free_block(b->mem, b->size, b->mapped != nullptr);
+    }
+    if (b->sparse) {
+        // counted above
+    } else if (h.placement) {
         if (g_st.pblocks) --g_st.pblocks;
         g_st.pblock_bytes -= std::min<uint64_t>(g_st.pblock_bytes, b->size);
     } else {
@@ -251,6 +294,8 @@ void unplace_locked(Placed& p) {
         if (p.tex) {
             if (g_st.tlive) --g_st.tlive;
             g_st.tlive_bytes -= std::min<uint64_t>(g_st.tlive_bytes, p.size);
+        } else if (b.sparse) {
+            if (g_st.sbuffers) --g_st.sbuffers;
         } else if (g_st.plive) {
             --g_st.plive;
         }
@@ -359,7 +404,7 @@ bool place_fixed_tex_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPla
 }
 bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out) {
     Heap& h = *hp;
-    if (!r.is_buffer && t_fixed && g_tex_place.load(std::memory_order_relaxed)) return place_fixed_tex_locked(hp, r, out);
+    if (!r.is_buffer && t_fixed && tex_place_on()) return place_fixed_tex_locked(hp, r, out);
     if (!r.is_buffer || !t_fixed) {
         ++g_st.pfb_tex;
         return false;
@@ -449,13 +494,201 @@ bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRe
     return true;
 }
 
+// Sparse placement heaps (launcher runtime switch MACHLATOR_SPARSE_HEAPS=1, VkContext::sparse_heaps; 2026-12-18,
+// Assassin's Creed Shadows: 3.9 GiB of placement heaps from its start on a phone that runs out of memory, ~19 % of them
+// covered by the resources it places, data in 11-13 % of the CPU-visible part). Every such heap has buffers over all of
+// it, so its memory cannot be one allocation per piece with plain binding. Here each buffer at the game's offset is a
+// sparse buffer (aliased residency), and the heap is backed in chunks allocated the first time a buffer is placed over
+// them:
+// - a new buffer: its chunks are allocated (host-visible ones mapped in place into the heap's reservation, so `contents`
+//   is one address range as on a Mac); then bound for it, and for every live buffer over them (the whole-heap ones);
+// - a buffer over the whole heap allocates nothing: it gets the chunks there are, and later ones as they come;
+// - the bytes outside every placed buffer have no memory: GPU reads give zero, GPU writes are dropped, CPU writes land in
+//   the anonymous reservation (the scan line "written outside backed chunks" counts them);
+// - chunks stay until the heap is gone and its last buffer with it (a buffer's death gives nothing back yet);
+// - textures keep memory of their own (tex_place_on is off), as before 0.4.73's Debug switch.
+// The binds go on the graphics queue in submission order, before the command buffers that use the buffer.
+constexpr VkDeviceSize kSparseChunkHost = 256 * 1024;  // host-visible: one placed map (one kernel mapping) each
+constexpr VkDeviceSize kSparseChunkDev = 64 * 1024;
+
+// MemoryPlacer::sparse (ctx = the MTLHeap): a buffer at the game's offset in a sparse heap.
+bool wants_sparse(void* ctx) {
+    if (!t_fixed) return false;
+    std::lock_guard lk(g_mtx);
+    auto hit = g_heaps.find(ctx);
+    return hit != g_heaps.end() && hit->second->sparse;
+}
+
+bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out) {
+    std::vector<vk::VkContext::SparseBufferBind> binds;
+    bool placed = false;
+    std::lock_guard bl(g_bind_mtx);
+    {
+        std::lock_guard lk(g_mtx);
+        t_over_alias = false;
+        t_last_handle = 0;
+        auto hit = g_heaps.find(ctx);
+        if (hit == g_heaps.end() || !hit->second->sparse || !t_fixed || !r.is_buffer) {
+            ++g_st.sfb_other;
+            return false;
+        }
+        const std::shared_ptr<Heap> hp = hit->second;
+        Heap& h = *hp;
+        const VkDeviceSize off = t_fixed_off;
+        const VkDeviceSize rsize = std::max<VkDeviceSize>(1, r.req.size);
+        const VkDeviceSize align = std::max<VkDeviceSize>(1, r.req.alignment);
+        const bool host = (g_vk->memory_type_flags(r.mem_type) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+        const VkDeviceSize chunk = round_up(host ? kSparseChunkHost : kSparseChunkDev, g_vk->placed_map_alignment());
+        const VkDeviceSize bsize = round_up(h.declared + (1ULL << 20), chunk);  // slack for a rounded-up last buffer
+        auto log_fb = [&](const char* why) {
+            static uint32_t s_n = 0;
+            if (s_n++ < 12) {
+                MLR_LOGW(kTag, "Sparse placement heap %u (%.1f MiB): buffer of %llu B at +0x%llx keeps its own memory "
+                         "(%s, alignment %llu)", h.id, static_cast<double>(h.declared) / (1024.0 * 1024.0),
+                         static_cast<unsigned long long>(rsize), static_cast<unsigned long long>(off), why,
+                         static_cast<unsigned long long>(align));
+            }
+        };
+        if (off % align != 0) {
+            ++g_st.sfb_align;
+            log_fb("offset not at the sparse buffer's alignment");
+            return false;
+        }
+        if (off + rsize > bsize) {
+            ++g_st.sfb_end;
+            log_fb("past the heap's end");
+            return false;
+        }
+        Block* blk = nullptr;
+        for (auto& b : h.blocks) {
+            if (b->type == r.mem_type) {
+                blk = b.get();
+                break;
+            }
+        }
+        if (!blk) {
+            auto nb = std::make_unique<Block>();
+            nb->sparse = true;
+            nb->type = r.mem_type;
+            nb->size = bsize;
+            nb->chunk = chunk;
+            nb->chunks.assign(static_cast<size_t>(bsize / chunk), VK_NULL_HANDLE);
+            if (host) {
+                // Address space only: pages get memory when written (which only a write outside the game's buffers does).
+                const VkDeviceSize a = g_vk->placed_map_alignment();
+                nb->view_size = bsize + (a > kPage ? a : 0);
+                void* v = mmap(nullptr, nb->view_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                               -1, 0);
+                if (v == MAP_FAILED) {
+                    ++g_st.sfb_alloc;
+                    log_fb("no address space for the heap");
+                    return false;
+                }
+                nb->view_base = v;
+                nb->mapped = reinterpret_cast<void*>(round_up(reinterpret_cast<uintptr_t>(v), a));
+            }
+            nb->free[0] = bsize;  // never taken from: free_block finds it whole
+            g_st.free_bytes += bsize;
+            ++g_st.sblocks;
+            g_st.sdeclared += bsize;
+            blk = nb.get();
+            h.blocks.push_back(std::move(nb));
+        }
+        if (!blk->sparse || (r.need_map && !blk->mapped)) {
+            ++g_st.sfb_other;
+            log_fb(!blk->sparse ? "the heap has a plain block of this memory type" : "no host mapping for its type");
+            return false;
+        }
+        // A handle still listed belongs to a buffer destroyed without take(): its old range must get no binds below.
+        if (auto pit = g_placed.find(r.handle); pit != g_placed.end() && pit->second.block && pit->second.block->sparse) {
+            pit->second.block->sbufs.erase(r.handle);
+        }
+        // A buffer over the whole heap allocates nothing; any other one backs the chunks it covers.
+        const bool whole = off == 0 && rsize >= h.declared;
+        const size_t c0 = static_cast<size_t>(off / chunk);
+        const size_t c1 = std::min(static_cast<size_t>((off + rsize - 1) / chunk), blk->chunks.size() - 1);
+        std::vector<size_t> fresh;
+        bool failed = false;
+        if (!whole) {
+            for (size_t c = c0; c <= c1; ++c) {
+                if (blk->chunks[c] != VK_NULL_HANDLE) continue;
+                VkDeviceMemory m = VK_NULL_HANDLE;
+                if (!g_vk->allocate_block(chunk, blk->type, m)) {
+                    failed = true;
+                    break;
+                }
+                if (blk->mapped && !g_vk->map_block_at(m, chunk, static_cast<uint8_t*>(blk->mapped) + c * chunk)) {
+                    g_vk->free_block(m, chunk, false);
+                    failed = true;
+                    break;
+                }
+                blk->chunks[c] = m;
+                blk->committed += chunk;
+                ++g_st.schunks;
+                g_st.scommitted += chunk;
+                fresh.push_back(c);
+            }
+        }
+        auto add_bind = [&](VkBuffer buf, VkDeviceSize boff, VkDeviceSize bsz, size_t c) {
+            if (blk->chunks[c] == VK_NULL_HANDLE) return;
+            const VkDeviceSize cb = static_cast<VkDeviceSize>(c) * chunk, ce = cb + chunk;
+            const VkDeviceSize s = std::max(boff, cb), e = std::min(boff + bsz, ce);
+            if (e <= s) return;
+            binds.push_back(vk::VkContext::SparseBufferBind{buf, s - boff, e - s, blk->chunks[c], s - cb});
+        };
+        // The live buffers over the new chunks (the whole-heap ones above all), whether or not this one is placed.
+        for (const auto& [handle, sb] : blk->sbufs) {
+            for (size_t c : fresh) add_bind(sb.buf, sb.off, sb.size, c);
+        }
+        if (failed) {
+            ++g_st.sfb_alloc;
+            log_fb("a chunk could not be allocated or mapped");
+        } else {
+            const VkBuffer nbuf = reinterpret_cast<VkBuffer>(r.handle);
+            for (size_t c = c0; c <= c1; ++c) add_bind(nbuf, off, rsize, c);
+            ++blk->bound;
+            auto [it, inserted] = g_placed.try_emplace(r.handle);
+            if (!inserted) unplace_locked(it->second);
+            Placed p;
+            p.heap = hp;
+            p.block = blk;
+            p.off = off;
+            p.size = rsize;
+            p.fixed = true;
+            it->second = std::move(p);
+            blk->sbufs[r.handle] = Block::SparseBuf{nbuf, off, rsize};
+            add_span_locked(h, r.handle, off, rsize, 'B', Desc{});  // overlap audit (0.4.48)
+            ++h.res;
+            ++g_st.sbuffers;
+            ++g_st.splaced;
+            g_any.store(true, std::memory_order_relaxed);
+            out.memory = VK_NULL_HANDLE;
+            out.offset = 0;
+            out.sparse = true;
+            out.mapped = blk->mapped ? static_cast<uint8_t*>(blk->mapped) + off : nullptr;
+            placed = true;
+        }
+        if (!binds.empty()) {
+            ++g_st.sbind_calls;
+            g_st.sbind_ranges += binds.size();
+        }
+    }
+    // Outside g_mtx (the queue lock comes after it), still under g_bind_mtx: no buffer named here is destroyed meanwhile.
+    if (!binds.empty() && !g_vk->bind_sparse_buffers(binds)) {
+        std::lock_guard lk(g_mtx);
+        ++g_st.sbind_fail;
+    }
+    return placed;
+}
+
 // After a buffer was placed at the game's offset: its device address must be the block's base + offset (the game adds
-// offsets to the whole-heap buffer's address). Vulkan does not promise it; Turnip and Adreno's driver give it.
+// offsets to the whole-heap buffer's address). Vulkan does not promise it; Turnip and Adreno's driver give it. Sparse
+// heaps: every buffer has an address range of its own over the same memory, so the check does not apply.
 void note_bda(uint64_t handle, uint64_t addr) {
     if (!handle || !addr || !g_any.load(std::memory_order_relaxed)) return;
     std::lock_guard lk(g_mtx);
     auto it = g_placed.find(handle);
-    if (it == g_placed.end() || !it->second.fixed || !it->second.block) return;
+    if (it == g_placed.end() || !it->second.fixed || !it->second.block || it->second.block->sparse) return;
     Block& b = *it->second.block;
     const uint64_t base = addr - it->second.off;
     if (b.base_bda == 0) {
@@ -604,6 +837,7 @@ uint64_t fixed_offset(uint64_t handle) {
 
 // MemoryPlacer::place (ctx = the MTLHeap).
 bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out) {
+    if (r.sparse) return place_sparse(ctx, r, out);
     std::lock_guard lk(g_mtx);
     t_over_alias = false;
     auto hit = g_heaps.find(ctx);
@@ -618,6 +852,12 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out)
     if (r.prefers_dedicated) ++g_st.prefers_dedicated;
     const std::shared_ptr<Heap> hp = hit->second;
     Heap& h = *hp;
+    if (h.sparse) {
+        // A sparse heap's blocks have no memory of their own: textures, buffers without an offset (and the plain buffer a
+        // refused sparse one was made again as) keep memory of their own.
+        ++g_st.pfb_tex;
+        return false;
+    }
     if (h.placement) return place_fixed_locked(hp, r, out);
     const VkDeviceSize gran = g_vk->buffer_image_granularity();
     const VkDeviceSize align = std::max<VkDeviceSize>(std::max<VkDeviceSize>(1, r.req.alignment), gran);
@@ -709,11 +949,14 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out)
 
 // MemoryPlacer::cancel: the object could not be completed after place().
 void cancel(void*, uint64_t handle) {
+    std::unique_lock<std::mutex> bl;
+    if (g_vk && g_vk->sparse_heaps()) bl = std::unique_lock<std::mutex>(g_bind_mtx);
     std::lock_guard lk(g_mtx);
     auto it = g_placed.find(handle);
     if (it == g_placed.end()) return;
     Placed p = std::move(it->second);
     g_placed.erase(it);
+    if (p.block && p.block->sparse) p.block->sbufs.erase(handle);
     unplace_locked(p);
 }
 
@@ -721,12 +964,16 @@ void cancel(void*, uint64_t handle) {
 // another thread as soon as the object is gone). Empty (block == nullptr) when it was not placed.
 Placed take(uint64_t handle) {
     if (!handle || !g_any.load(std::memory_order_relaxed)) return {};
+    // Sparse heaps: a bind being worked out or submitted may name this buffer; it is destroyed only after that.
+    std::unique_lock<std::mutex> bl;
+    if (g_vk && g_vk->sparse_heaps()) bl = std::unique_lock<std::mutex>(g_bind_mtx);
     std::lock_guard lk(g_mtx);
     remove_span_locked(handle);  // overlap audit: buffers and placement heap textures
     auto it = g_placed.find(handle);
     if (it == g_placed.end()) return {};
     Placed p = std::move(it->second);
     g_placed.erase(it);
+    if (p.block && p.block->sparse) p.block->sbufs.erase(handle);  // no bind names it from now on
     return p;
 }
 
@@ -825,6 +1072,7 @@ void heap_created(const void* heap, uint64_t type, uint64_t size, uint64_t stora
         h->id = s_next_id;
         h->storage = storage;
         h->placement = true;
+        h->sparse = g_vk && g_vk->sparse_heaps();  // place_sparse
         g_heaps.emplace(heap, std::move(h));
         ++g_st.pheaps;
         return;
@@ -1026,7 +1274,7 @@ void scan_heap_pages() {
         }
     }
     constexpr VkDeviceSize kGranule = 64 * 1024, kStep = 4096;
-    VkDeviceSize scanned = 0, touched = 0;
+    VkDeviceSize scanned = 0, touched = 0, outside = 0;
     uint32_t blocks = 0, full_blocks = 0, empty_blocks = 0;
     VkDeviceSize biggest = 0, biggest_touched = 0;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1048,6 +1296,11 @@ void scan_heap_pages() {
                 any = (p[0] | p[1]) != 0;
             }
             if (any) t += kGranule;
+            // A sparse heap's bytes without a chunk: the CPU wrote where no placed buffer is (the GPU never sees it).
+            if (any && it.block->sparse && it.block->chunk &&
+                it.block->chunks[static_cast<size_t>(g / it.block->chunk)] == VK_NULL_HANDLE) {
+                outside += kGranule;
+            }
         }
         ++blocks;
         scanned += size;
@@ -1063,9 +1316,9 @@ void scan_heap_pages() {
     auto mib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
     MLR_LOGI(kTag, "Placement heap touched (Debug scan, %.0f ms): CPU-visible %u blocks %.1f MiB, %.1f MiB (%.0f %%) in "
              "64 KiB pages with data, %u blocks all written, %u untouched | largest block %.1f MiB: %.1f MiB written | "
-             "GPU-only (not readable here) %u blocks %.1f MiB",
+             "GPU-only (not readable here) %u blocks %.1f MiB | sparse heaps: %.1f MiB written outside backed chunks",
              ms, blocks, mib(scanned), mib(touched), scanned ? 100.0 * static_cast<double>(touched) / scanned : 0.0,
-             full_blocks, empty_blocks, mib(biggest), mib(biggest_touched), gpu_only_n, mib(gpu_only));
+             full_blocks, empty_blocks, mib(biggest), mib(biggest_touched), gpu_only_n, mib(gpu_only), mib(outside));
 }
 
 // "Heap memory" line, every ~10 s next to "Heaps (M4)".
@@ -1101,7 +1354,21 @@ void log_stats(double secs) {
                  static_cast<unsigned long long>(s.pfb_end), static_cast<unsigned long long>(s.pfb_alloc),
                  static_cast<unsigned long long>(s.pbda_bad));
     }
-    if (g_tex_place.load(std::memory_order_relaxed) && (s.pheaps || s.tplaced)) {
+    if (s.sblocks || s.splaced || s.sfb_align || s.sfb_end || s.sfb_alloc || s.sfb_other) {
+        MLR_LOGI(kTag, "Sparse placement heaps (runtime switch) %.1fs: %llu blocks, %.1f MiB declared, %.1f MiB backed in "
+                 "%llu chunks (%.0f %%) | sparse buffers alive %llu (run %llu) | binds: %llu calls, %llu ranges, %llu "
+                 "failed | own memory instead: %llu offset off alignment, %llu past the end, %llu chunk allocation / "
+                 "map failed, %llu other",
+                 secs, static_cast<unsigned long long>(s.sblocks), mib(s.sdeclared), mib(s.scommitted),
+                 static_cast<unsigned long long>(s.schunks),
+                 s.sdeclared ? 100.0 * static_cast<double>(s.scommitted) / static_cast<double>(s.sdeclared) : 0.0,
+                 static_cast<unsigned long long>(s.sbuffers), static_cast<unsigned long long>(s.splaced),
+                 static_cast<unsigned long long>(s.sbind_calls), static_cast<unsigned long long>(s.sbind_ranges),
+                 static_cast<unsigned long long>(s.sbind_fail), static_cast<unsigned long long>(s.sfb_align),
+                 static_cast<unsigned long long>(s.sfb_end), static_cast<unsigned long long>(s.sfb_alloc),
+                 static_cast<unsigned long long>(s.sfb_other));
+    }
+    if (tex_place_on() && (s.pheaps || s.tplaced)) {
         MLR_LOGI(kTag, "Placement heap textures in heap memory (Debug switch): alive %llu, %.1f MiB (run %llu) | own "
                  "memory instead: %llu larger than the game's reservation, %llu offset off alignment, %llu no block of "
                  "their memory type, %llu compression cannot be turned off | heapTextureSizeAndAlign answers grown to "

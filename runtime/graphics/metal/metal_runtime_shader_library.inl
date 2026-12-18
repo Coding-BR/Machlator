@@ -806,7 +806,7 @@ MTLSizeAndAlign heap_tex_texel_size_and_align(const MlrMTLTextureDescriptor* d);
 // in the log's counters (the game's own call, not the runtime's look-up of what the game was told).
 MTLSizeAndAlign heap_tex_size_and_align(const MlrMTLTextureDescriptor* d, bool count) {
     MTLSizeAndAlign plain = heap_tex_texel_size_and_align(d);
-    if (!d || !heapmem::g_tex_place.load(std::memory_order_relaxed) || !g_vk || !g_vk->can_disable_image_compression()) {
+    if (!d || !heapmem::tex_place_on() || !g_vk || !g_vk->can_disable_image_compression()) {
         return plain;
     }
     const VkFormat fmt = mtl_pixel_format_to_vk(d->pixel_format);

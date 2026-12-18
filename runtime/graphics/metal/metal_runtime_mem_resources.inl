@@ -907,7 +907,8 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
                                         : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         if (storage <= 1 && wc == 0 && !g_uncached_buffers.load(std::memory_order_relaxed)) mem |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         // From -[MTLHeap newBuffer...]: placed in the heap's memory (heapmem).
-        const vk::MemoryPlacer placer{&heapmem::place, &heapmem::cancel, const_cast<void*>(heapmem::t_heap)};
+        const vk::MemoryPlacer placer{&heapmem::place, &heapmem::cancel, const_cast<void*>(heapmem::t_heap),
+                                      &heapmem::wants_sparse};
         heapmem::t_over_alias = false;
         const auto create = [&] {
             return g_vk->create_buffer(
@@ -1746,7 +1747,8 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
         tex->vk_usage = u;
         const VkImageUsageFlags own_view_usage = view_usage_for(tex, vk_fmt);
         // From -[MTLHeap newTexture...]: placed in the heap's memory (heapmem).
-        const vk::MemoryPlacer placer{&heapmem::place, &heapmem::cancel, const_cast<void*>(heapmem::t_heap)};
+        const vk::MemoryPlacer placer{&heapmem::place, &heapmem::cancel, const_cast<void*>(heapmem::t_heap),
+                                      &heapmem::wants_sparse};
         // Otherwise a streamed-in texture (read-only usage, not depth, not memoryless) goes into the texture memory
         // pool (texmem, P10); create_image keeps its own allocation for what the pool does not take.
         const vk::MemoryPlacer pool{&texmem::place, &texmem::cancel, nullptr};
