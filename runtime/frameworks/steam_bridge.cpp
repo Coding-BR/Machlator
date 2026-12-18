@@ -164,12 +164,19 @@ void probe_client_state(void* steam_client) {
 // On ARM64 Linux handhelds running Steam Game Mode (e.g. Odin 3 / SteamOS), built-in ABXY controls reach Steam Input
 // as Steam Deck / Neptune (type 14, origins 333..405). Games whose macOS build lacks Steam Deck glyph atlases (or
 // cannot decode Steam's runtime PNG glyph files, e.g. No Man's Sky) show "unknown controller" icons for every prompt.
-// Wrap every ISteamClient* (distinct versions like 017/020 have distinct pointers and vtables) to intercept
-// ISteamInput006 (slots 12/34) and translate Steam Deck type (slot 37) and digital/analog origins (slots 18/22 via
-// TranslateActionOrigin slot 43) to XboxOne (3). MACHLATOR_CONTROLLER_TYPE=none|auto|xbox360|xboxone|ps4|ps5 overrides.
+// Wrap each ISteamClient* of a known layout (distinct versions have distinct pointers and vtables; see
+// kClientLayouts) to intercept ISteamInput006 (GetISteamGenericInterface and GetISteamInput) and translate Steam Deck
+// type (slot 37) and digital/analog origins (slots 18/22 via TranslateActionOrigin slot 43) to XboxOne (3).
+// MACHLATOR_CONTROLLER_TYPE=none|auto|xbox360|xboxone|ps4|ps5 overrides. Android: off unless that variable is set
+// (Valve's Android client reports no Steam Deck controller, so the wrap would only add risk there).
 enum SteamInputType { kInUnknown = 0, kInXbox360 = 2, kInXboxOne = 3, kInPs4 = 5, kInPs5 = 13, kInDeck = 14 };
 
-std::atomic<int> g_pad_type_mode{-1};  // -1 = auto (Deck -> XboxOne), 0 = pass through, >0 = forced ESteamInputType
+// -1 = auto (Deck -> XboxOne), 0 = pass through (no wrapping), >0 = forced ESteamInputType
+#if defined(__ANDROID__)
+std::atomic<int> g_pad_type_mode{0};
+#else
+std::atomic<int> g_pad_type_mode{-1};
+#endif
 std::once_flag g_pad_env_once;
 int pad_type_override() {
     std::call_once(g_pad_env_once, [] {
@@ -307,10 +314,25 @@ void wrap_input_interface(void* in, const char* version) {
     MLR_LOGI(kTag, "Steam: wrapped %s (%p) for handheld controller type/origin translation", version, in);
 }
 
+// ISteamClient vtable layouts, from the Steamworks SDK's isteamclient.h of each version: the whole vtable is copied
+// (a short copy leaves later slots null: DestroyAllInterfaces at SteamAPI_Shutdown, GetISteamRemotePlay) and only
+// these slots are replaced. Another version is left alone: its slots are not known (in SteamClient020 slot 34 is
+// Set_SteamAPI_CCheckCallbackRegisteredInProcess, which libsteam_api calls at SteamAPI_Init with a function pointer).
+struct ClientLayout {
+    int version;      // N of "SteamClient0NN"
+    int slots;        // virtual methods in all
+    int input_slot;   // GetISteamInput (GetISteamGenericInterface is slot 12 in all of them)
+};
+constexpr ClientLayout kClientLayouts[] = {
+    {20, 42, 38},  // SDK 1.46 - 1.58: + DEPRECATED_GetISteamUnifiedMessages, GetISteamAppList
+    {21, 40, 36},  // SDK 1.59 - 1.62
+    {23, 38, 34},  // SDK 1.63+: GetISteamGameSearch, GetISteamMusicRemote removed
+};
+
 struct WrappedClient {
     void* obj = nullptr;
-    void* vtable[40] = {};
-    void* orig[40] = {};
+    void* vtable[64] = {};
+    void* orig[64] = {};
 };
 std::mutex g_client_wrap_mtx;
 std::vector<std::unique_ptr<WrappedClient>> g_wrapped_clients;
@@ -343,23 +365,35 @@ void wrap_client_vtable(void* client, const char* version) {
     }
     void** vt = *static_cast<void***>(client);
     if (!vt) return;
-    // ISteamClient017+ all have GetISteamGenericInterface at slot 12; ISteamClient018+ have GetISteamInput at slot 34.
     const int ver_num = (version && std::strncmp(version, "SteamClient", 11) == 0) ? std::atoi(version + 11) : 0;
-    if (ver_num < 17) return;
-    const int nslots = ver_num >= 20 ? 38 : (ver_num >= 18 ? 37 : 34);
+    const ClientLayout* layout = nullptr;
+    for (const ClientLayout& l : kClientLayouts) {
+        if (l.version == ver_num) layout = &l;
+    }
+    if (!layout) {
+        MLR_LOGI(kTag, "Steam: %s not wrapped for controller type translation (vtable layout not known)",
+                 version ? version : "<null>");
+        return;
+    }
+    void* input_thunk = nullptr;
+    switch (layout->input_slot) {
+        case 34: input_thunk = reinterpret_cast<void*>(&client_get_interface_thunk<34>); break;
+        case 36: input_thunk = reinterpret_cast<void*>(&client_get_interface_thunk<36>); break;
+        case 38: input_thunk = reinterpret_cast<void*>(&client_get_interface_thunk<38>); break;
+        default: return;
+    }
     auto w = std::make_unique<WrappedClient>();
     w->obj = client;
-    for (int i = 0; i < nslots; ++i) {
+    for (int i = 0; i < layout->slots; ++i) {
         w->vtable[i] = vt[i];
         w->orig[i] = vt[i];
     }
     w->vtable[12] = reinterpret_cast<void*>(&client_get_interface_thunk<12>);
-    if (ver_num >= 18) {
-        w->vtable[34] = reinterpret_cast<void*>(&client_get_interface_thunk<34>);
-    }
+    w->vtable[layout->input_slot] = input_thunk;
     *reinterpret_cast<void***>(client) = w->vtable;
     g_wrapped_clients.push_back(std::move(w));
-    MLR_LOGI(kTag, "Steam: wrapped %s (%p) to intercept ISteamInput", version, client);
+    MLR_LOGI(kTag, "Steam: wrapped %s (%p, %d slots, GetISteamInput at %d) to intercept ISteamInput", version, client,
+             layout->slots, layout->input_slot);
 }
 
 // --- steamclient.dylib's exports ------------------------------------------------------------------------------------
