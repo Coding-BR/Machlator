@@ -205,4 +205,9 @@ void set_game_end_hook(void (*hook)());
 void set_launch_script(std::vector<std::string> args, std::vector<std::pair<std::string, std::string>> env,
                        std::string cwd);
 
+// Environment variables the player typed in the game's debug settings (the runtime's MACHLATOR_* switches, the
+// driver's): set at the start of the next run_game after the launch script's (so they win), before the graphics driver
+// loads, each one logged. TU_DEBUG / TU_AUTOTUNE_ALGO / IR3_SHADER_DEBUG chosen in their own fields still replace these.
+void set_user_env(std::vector<std::pair<std::string, std::string>> env);
+
 }  // namespace machlator::game

@@ -1014,6 +1014,21 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetLaunchScript(JNIEnv* env, jclass
     machlator::game::set_launch_script(read(args), std::move(kv), jstring_to_std(env, cwd));
 }
 
+// The debug tab's environment variables, "KEY=VALUE" each (game::set_user_env); before nativeRunGame.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetUserEnv(JNIEnv* env, jclass /*clazz*/, jobjectArray vars) {
+    std::vector<std::pair<std::string, std::string>> kv;
+    const jsize n = vars ? env->GetArrayLength(vars) : 0;
+    for (jsize i = 0; i < n; ++i) {
+        auto s = static_cast<jstring>(env->GetObjectArrayElement(vars, i));
+        const std::string line = jstring_to_std(env, s);
+        if (s) env->DeleteLocalRef(s);
+        const size_t eq = line.find('=');
+        if (eq != std::string::npos && eq > 0) kv.emplace_back(line.substr(0, eq), line.substr(eq + 1));
+    }
+    machlator::game::set_user_env(std::move(kv));
+}
+
 // "Do not wait for shader compiles" (gfx::metal::set_render_pipelines_no_wait); before or while the game runs.
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetPipelinesNoWait(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {

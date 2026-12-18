@@ -159,6 +159,14 @@ LaunchScriptSettings take_launch_script() {
     std::swap(out, g_launch_script);
     return out;
 }
+// set_user_env: the debug settings' own variables for the next start. Guarded by g_store_args_mtx.
+std::vector<std::pair<std::string, std::string>> g_user_env;
+std::vector<std::pair<std::string, std::string>> take_user_env() {
+    std::lock_guard lk(g_store_args_mtx);
+    std::vector<std::pair<std::string, std::string>> out;
+    out.swap(g_user_env);
+    return out;
+}
 loader::DyldRuntime* g_dyld_for_crash = nullptr;
 char g_crash_dump_dir[512] = {};  // folder of the log file: crash_*.spv go there (set before handlers)
 
@@ -1587,6 +1595,11 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
             }
         }
         g_script_args = std::move(ls.args);
+        // The player's own variables from the debug settings, after the script's so they win.
+        for (const auto& [k, v] : take_user_env()) {
+            setenv(k.c_str(), v.c_str(), 1);
+            MLR_LOGI(kTag, "Debug variable: %s=%s", k.c_str(), v.c_str());
+        }
     }
 
     darwin::set_path_mappings(cfg.game_root, cfg.data_dir);
@@ -2435,6 +2448,11 @@ void set_launch_script(std::vector<std::string> args, std::vector<std::pair<std:
     g_launch_script.args = std::move(args);
     g_launch_script.env = std::move(env);
     g_launch_script.cwd = std::move(cwd);
+}
+
+void set_user_env(std::vector<std::pair<std::string, std::string>> env) {
+    std::lock_guard lk(g_store_args_mtx);
+    g_user_env = std::move(env);
 }
 
 void set_hdr_output_setting(bool on) {

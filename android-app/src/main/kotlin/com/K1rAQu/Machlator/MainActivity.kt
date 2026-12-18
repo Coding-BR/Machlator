@@ -216,6 +216,7 @@ class MainActivity : Activity() {
     private lateinit var driversBox: LinearLayout
     private lateinit var tuDebugValue: TextView
     private lateinit var tuDebugExtra: EditText
+    private lateinit var envVarsField: EditText
     private lateinit var turboSelect: (Int) -> Unit
     private lateinit var lsfgStatusText: TextView
     private lateinit var debugBody: LinearLayout
@@ -536,6 +537,7 @@ class MainActivity : Activity() {
             .putString(LogStorage.KEY_TU_DEBUG_EXTRA, tuDebugExtraText().trim())
             .putString(LogStorage.KEY_TU_AUTOTUNE, tuAutotune)
             .putString(LogStorage.KEY_IR3_DEBUG, ir3Debug)
+            .putString(LogStorage.KEY_ENV_VARS, envVarsText())
             .apply()
         val trimmedMac = macAddress.trim()
         if (isMacAddress(trimmedMac)) {
@@ -552,6 +554,11 @@ class MainActivity : Activity() {
         else prefs().getString(LogStorage.KEY_TU_DEBUG_EXTRA, "") ?: ""
 
     private fun tuDebugString(): String = TuDebugFlags.join(tuFlags, tuDebugExtraText())
+
+    /** The debug tab's environment variables: its field once that page exists, the stored text until then. */
+    private fun envVarsText(): String =
+        if (::envVarsField.isInitialized) envVarsField.text.toString().trim()
+        else prefs().getString(LogStorage.KEY_ENV_VARS, "") ?: ""
 
     /** The game's folder: the library entry's (another folder = add the game again in the library). */
     private fun gameRootPath(): String = game.dataRoot.trim()
@@ -1890,6 +1897,27 @@ class MainActivity : Activity() {
             "Для DEVICE_LOST на Adreno 830 (Snapdragon 8 Elite): indexed draw понад 6144 індекси йде на GPU частинами з " +
             "очікуванням між ними. «Авто» вмикає це лише для Turnip на Adreno 830; «Увімк» — на будь-якому драйвері, " +
             "зокрема Qualcomm. Трохи повільніше."), Ui.DIM, 11f))
+        diag.addView(ui.label(tr("Environment variables", "Переменные окружения", "Змінні оточення"), top = 14))
+        envVarsField = ui.input(prefs().getString(LogStorage.KEY_ENV_VARS, "") ?: "").apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            isSingleLine = false
+            minLines = 2
+            maxLines = 8
+            gravity = Gravity.TOP or Gravity.START
+            hint = "MACHLATOR_SHADER_AUDIT=1"
+            setOnFocusChangeListener { _, focused -> if (!focused) savePrefs() }
+        }
+        diag.addView(envVarsField)
+        diag.addView(ui.body(tr("One NAME=value a line, set for this game's process at its start, after the ones of its " +
+            "launch script. For the runtime's own diagnostic switches (MACHLATOR_...) and the driver's. Only in debug " +
+            "mode; every value goes into the log.",
+            "По одной ИМЯ=значение в строке, ставятся процессу этой игры при запуске, после переменных её скрипта " +
+                "запуска. Для диагностических переключателей рантайма (MACHLATOR_...) и драйвера. Только в режиме " +
+                "отладки; каждое значение пишется в лог.",
+            "По одній НАЗВА=значення в рядку, ставляться процесу цієї гри під час запуску, після змінних її скрипта " +
+                "запуску. Для діагностичних перемикачів рантайму (MACHLATOR_...) і драйвера. Лише в режимі " +
+                "налагодження; кожне значення пишеться в лог."), Ui.DIM, 11f))
         debugBody.addView(diag, ui.panelLp())
 
         val tu = ui.panel(Ui.ACCENT)
@@ -2647,6 +2675,7 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_TU_DEBUG, if (dbg) tuDebugString() else "")
             putExtra(GameActivity.EXTRA_TU_AUTOTUNE, if (dbg && mesa) tuAutotune else "")
             putExtra(GameActivity.EXTRA_IR3_DEBUG, if (dbg && mesa) ir3Debug else "")
+            putExtra(GameActivity.EXTRA_ENV_VARS, if (dbg) LogStorage.parseEnvVars(envVarsText()).toTypedArray() else emptyArray())
             putExtra(GameActivity.EXTRA_GPU_TURBO, live.gpuTurbo)
             putExtra(GameActivity.EXTRA_PERF_DIAG, dbg && perfDiag)
             putExtra(GameActivity.EXTRA_GPU_BREADCRUMBS, dbg && gpuBreadcrumbs)

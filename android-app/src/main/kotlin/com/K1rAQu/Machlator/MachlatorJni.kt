@@ -470,6 +470,10 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetLaunchScript(args: Array<String>, vars: Array<String>, cwd: String)
 
+    /** The debug tab's environment variables, "NAME=value" each, for the next start (game::set_user_env). */
+    @JvmStatic
+    external fun nativeSetUserEnv(vars: Array<String>)
+
     // Presents stop waiting for the display's refresh (swapchain MAILBOX instead of FIFO): lifts the cap the game's
     // FSR 3 frame generation gets from vsync (half the refresh rate in game frames). Before or while the game runs.
     @JvmStatic
