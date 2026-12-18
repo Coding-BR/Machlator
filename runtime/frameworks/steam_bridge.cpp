@@ -126,6 +126,183 @@ void load_client() {
 // either the client's answer or the game's own check. Slots of the public, stable interfaces: ISteamClient
 // 0 CreateSteamPipe, 1 BReleaseSteamPipe, 2 ConnectToGlobalUser, 4 ReleaseUser, 5 GetISteamUser; ISteamUser
 // 1 BLoggedOn, 2 GetSteamID.
+#ifdef __ANDROID__
+// --- Steam Cloud probe (read only) ------------------------------------------------------------------------------------
+// Whether Valve's Android client can do what a save sync needs (the Linux build's host_autocloud.cpp): the game's cloud
+// switches and quota, its files as ISteamRemoteStorage lists them, and its Auto-Cloud files as the Cloud service lists
+// them (Cloud.EnumerateUserFiles through ISteamUnifiedMessages). Nothing is written, downloaded or uploaded: only the
+// log says what came back. Runs once, on the check thread's own pipe, when the user is signed in.
+// Slots: ISteamClient 12 GetISteamGenericInterface (the same in every ISteamClient version); ISteamRemoteStorage016
+// 18 GetFileCount, 19 GetFileNameAndSize, 20 GetQuota, 21 IsCloudEnabledForAccount, 22 IsCloudEnabledForApp;
+// ISteamUnifiedMessages001 0 SendMethod, 1 GetMethodResponseInfo, 2 GetMethodResponseData, 3 ReleaseMethod.
+template <typename R, typename... A>
+R (*vslot(void* obj, int slot))(void*, A...) {
+    return reinterpret_cast<R (*)(void*, A...)>((*static_cast<void***>(obj))[slot]);
+}
+
+// The few protocol-buffer pieces the Cloud service's messages need: varint fields out, varint and bytes fields in.
+void pb_varint(std::string& b, uint64_t v) {
+    do {
+        b += static_cast<char>((v & 0x7f) | (v > 0x7f ? 0x80 : 0));
+        v >>= 7;
+    } while (v);
+}
+void pb_num(std::string& b, int field, uint64_t v) {
+    pb_varint(b, static_cast<uint64_t>(field) << 3);
+    pb_varint(b, v);
+}
+struct PbFields {
+    std::map<int, std::vector<uint64_t>> nums;
+    std::map<int, std::vector<std::string>> strs;
+    uint64_t num(int f) const {
+        const auto it = nums.find(f);
+        return it == nums.end() || it->second.empty() ? 0 : it->second.front();
+    }
+    std::string str(int f) const {
+        const auto it = strs.find(f);
+        return it == strs.end() || it->second.empty() ? std::string() : it->second.front();
+    }
+};
+bool pb_decode(const std::string& in, PbFields& out) {
+    size_t i = 0;
+    auto varint = [&](uint64_t& v) {
+        v = 0;
+        for (int shift = 0; shift < 64; shift += 7) {
+            if (i >= in.size()) return false;
+            const auto c = static_cast<uint8_t>(in[i++]);
+            v |= static_cast<uint64_t>(c & 0x7f) << shift;
+            if (!(c & 0x80)) return true;
+        }
+        return false;
+    };
+    while (i < in.size()) {
+        uint64_t key = 0, v = 0;
+        if (!varint(key)) return false;
+        const int field = static_cast<int>(key >> 3);
+        switch (key & 7) {
+        case 0:
+            if (!varint(v)) return false;
+            out.nums[field].push_back(v);
+            break;
+        case 1:
+        case 5: {
+            const size_t n = (key & 7) == 1 ? 8 : 4;
+            if (in.size() - i < n) return false;
+            std::memcpy(&v, in.data() + i, n);
+            i += n;
+            out.nums[field].push_back(v);
+            break;
+        }
+        case 2:
+            if (!varint(v) || in.size() - i < v) return false;
+            out.strs[field].push_back(in.substr(i, static_cast<size_t>(v)));
+            i += static_cast<size_t>(v);
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+void probe_cloud(void* game_client, int32_t pipe, int32_t user) {
+    const char* app_env = std::getenv("SteamAppId");
+    const uint64_t appid = app_env ? std::strtoull(app_env, nullptr, 10) : 0;
+    // ISteamClient017 of its own (slot 12 is GetISteamGenericInterface there; a very old game's version may differ);
+    // the pipe and the user are the library's, good for any version.
+    int rc = 0;
+    void* steam_client = p_create_interface ? p_create_interface("SteamClient017", &rc) : nullptr;
+    restore_signals("cloud probe");
+    if (!steam_client) {
+        MLR_LOGW(kTag, "Steam Cloud probe: no SteamClient017 from Valve's Android client: probe not run");
+        return;
+    }
+    (void)game_client;
+    auto generic = [&](const char* version) {
+        return vslot<void*, int32_t, int32_t, const char*>(steam_client, 12)(steam_client, user, pipe, version);
+    };
+    // 1. ISteamRemoteStorage: the switches, the quota and the files the Steam Cloud API knows.
+    void* rs = generic("STEAMREMOTESTORAGE_INTERFACE_VERSION016");
+    if (!rs) {
+        MLR_LOGW(kTag, "Steam Cloud probe: no ISteamRemoteStorage016 from Valve's Android client");
+    } else {
+        const bool account = vslot<bool>(rs, 21)(rs);
+        const bool app = vslot<bool>(rs, 22)(rs);
+        uint64_t total = 0, avail = 0;
+        const bool quota = vslot<bool, uint64_t*, uint64_t*>(rs, 20)(rs, &total, &avail);
+        const int32_t count = vslot<int32_t>(rs, 18)(rs);
+        MLR_LOGI(kTag, "Steam Cloud probe (app %llu): Steam Cloud %s for the account, %s for the game; quota %s "
+                 "(%llu of %llu bytes free); ISteamRemoteStorage lists %d file(s)",
+                 static_cast<unsigned long long>(appid), account ? "on" : "OFF", app ? "on" : "OFF",
+                 quota ? "known" : "unknown", static_cast<unsigned long long>(avail),
+                 static_cast<unsigned long long>(total), count);
+        for (int32_t k = 0; k < count && k < 20; ++k) {
+            int32_t size = 0;
+            const char* name = vslot<const char*, int32_t, int32_t*>(rs, 19)(rs, k, &size);
+            MLR_LOGI(kTag, "Steam Cloud probe:   remote storage file %d: %s (%d bytes)", k, name ? name : "<null>", size);
+        }
+    }
+    // 2. The Cloud service: the game's Auto-Cloud files, as the Linux build's two-way sync lists them.
+    void* um = generic("STEAMUNIFIEDMESSAGES_INTERFACE_VERSION001");
+    if (!um) {
+        MLR_LOGW(kTag, "Steam Cloud probe: no ISteamUnifiedMessages001 from Valve's Android client: no Auto-Cloud listing");
+        return;
+    }
+    std::string body;
+    pb_num(body, 1, appid);  // appid
+    pb_num(body, 2, 1);      // extended_details
+    pb_num(body, 3, 500);    // count
+    pb_num(body, 4, 0);      // start_index
+    const char* method = "Cloud.EnumerateUserFiles#1";
+    const uint64_t h = vslot<uint64_t, const char*, const void*, uint32_t, uint64_t>(um, 0)(
+        um, method, body.data(), static_cast<uint32_t>(body.size()), 1);
+    if (!h) {
+        MLR_LOGW(kTag, "Steam Cloud probe: %s was not sent (no handle)", method);
+        return;
+    }
+    uint32_t size = 0;
+    int32_t result = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    bool answered = false;
+    while (!(answered = vslot<bool, uint64_t, uint32_t*, int32_t*>(um, 1)(um, h, &size, &result))) {
+        alignas(8) uint8_t msg[32];  // CallbackMsg_t: this pipe's callbacks are taken (none is for the probe)
+        while (p_get_callback && p_get_callback(pipe, msg)) {
+            if (p_free_callback) p_free_callback(pipe);
+        }
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!answered) {
+        vslot<bool, uint64_t>(um, 3)(um, h);
+        MLR_LOGW(kTag, "Steam Cloud probe: %s: no answer from Steam in 30 s", method);
+        return;
+    }
+    std::string data(size, '\0');
+    vslot<bool, uint64_t, void*, uint32_t, bool>(um, 2)(um, h, data.data(), size, true);
+    PbFields out;
+    if (result != 1 || !pb_decode(data, out)) {
+        MLR_LOGW(kTag, "Steam Cloud probe: %s answered EResult %d (%u bytes)%s", method, result, size,
+                 result == 1 ? ", not readable" : "");
+        return;
+    }
+    const auto files = out.strs.count(1) ? out.strs.at(1) : std::vector<std::string>();
+    MLR_LOGI(kTag, "Steam Cloud probe: %s answered: %llu file(s) in the game's cloud, %zu in this page", method,
+             static_cast<unsigned long long>(out.num(2)), files.size());
+    for (size_t k = 0; k < files.size() && k < 30; ++k) {
+        PbFields f;
+        if (!pb_decode(files[k], f)) continue;
+        // CCloud_UserFile: 3 filename, 4 timestamp, 5 file_size, 9 platforms_to_sync (repeated).
+        std::string platforms;
+        if (f.strs.count(9)) {
+            for (const std::string& p : f.strs.at(9)) platforms += (platforms.empty() ? "" : ",") + p;
+        }
+        MLR_LOGI(kTag, "Steam Cloud probe:   cloud file %zu: %s (%llu bytes, time %llu, platforms %s)", k,
+                 f.str(3).c_str(), static_cast<unsigned long long>(f.num(5)),
+                 static_cast<unsigned long long>(f.num(4)), platforms.empty() ? "all" : platforms.c_str());
+    }
+}
+#endif  // __ANDROID__
+
 std::once_flag g_probe_once;
 void probe_client_state(void* steam_client) {
     std::thread([steam_client] {
@@ -153,6 +330,13 @@ void probe_client_state(void* steam_client) {
                 const uint64_t id = reinterpret_cast<uint64_t (*)(void*)>(uvt[2])(su);
                 MLR_LOGI(kTag, "Steam check (%d s after start): the game's client is %s, Steam ID %llu", round == 0 ? 15 : 15 + 60 * round,
                          on ? "signed in (BLoggedOn yes)" : "NOT signed in (BLoggedOn no)", static_cast<unsigned long long>(id));
+#ifdef __ANDROID__
+                static bool cloud_probed = false;  // this thread only
+                if (on && !cloud_probed) {
+                    cloud_probed = true;
+                    probe_cloud(steam_client, pipe, user);
+                }
+#endif
             }
             if (user) reinterpret_cast<ReleaseUserFn>(vt[4])(steam_client, pipe, user);
             reinterpret_cast<ReleasePipeFn>(vt[1])(steam_client, pipe);
