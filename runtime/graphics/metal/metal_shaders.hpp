@@ -499,7 +499,11 @@ bool translate_linked_vertex_to_spirv(
 //      (2026-12-17, No Man's Sky, still v69): unknown varying names take the full 0..30 Location pool (linear probing
 //      on collision) when a stage has no known varying names: 0 duplicate Locations and 0 VS/FS mismatches over NMS's
 //      285 vertex/fragment pairs.
-constexpr uint32_t kShaderCacheVersion = 69;
+// v70 (2026-12-18, performance, PR #73): rotate entry-block uniform constant-load chains ahead of leading structured-CFG
+//      BlockBegin wrappers on all stages (not only compute shaders with a grid clip), and promote read-only local
+//      allocas copied from constant-buffer parameters directly to those parameters (promote_const_buffer_allocas),
+//      their dynamic array indices still clamped to the array.
+constexpr uint32_t kShaderCacheVersion = 70;
 
 // Compute [[stage_in]] (a kernel fetching through the MTLStageInputOutputDescriptor of its pipeline: UE4's and
 // Unity's hull kernels). The descriptor is pipeline state: specialization constants SpecId kStageInSpecBase +

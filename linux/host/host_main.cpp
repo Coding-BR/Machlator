@@ -30,6 +30,7 @@
 #include "frameworks/frameworks_core.hpp"
 #include "game/game_profile.hpp"
 #include "game/game_runner.hpp"
+#include "graphics/metal/metal_api.hpp"
 #include "host_cloud.hpp"
 #include "host_input.hpp"
 #include "host_net.hpp"
@@ -312,6 +313,22 @@ int main(int argc, char** argv) {
 
     std::fprintf(stderr, "machlator: %s (%s) %ux%u, data %s, log %s\n", bundle.c_str(), id.c_str(), cfg.width,
                  cfg.height, data_dir.c_str(), log_file.c_str());
+
+    // Select the MetalFX temporal upscaler backend (Linux counterpart of the Android launcher's setting):
+    //   sgsr2 / 1 = Snapdragon Game Super Resolution 2 (2-pass compute; 4x faster than FSR 3.1 on Adreno)
+    //   fsr3  / 2 = AMD FSR 3.1 (8-pass compute, current default)
+    //   fsr4  / 3 = FSR 3.1 + INT8 network
+    if (const char* up = std::getenv("MACHLATOR_MTLFX_UPSCALER"); up && *up) {
+        if (std::strcmp(up, "sgsr2") == 0 || std::strcmp(up, "1") == 0) {
+            machlator::gfx::metal::set_mtlfx_upscaler(1u);
+        } else if (std::strcmp(up, "fsr3") == 0 || std::strcmp(up, "2") == 0) {
+            machlator::gfx::metal::set_mtlfx_upscaler(2u);
+        } else if (std::strcmp(up, "fsr4") == 0 || std::strcmp(up, "3") == 0) {
+            machlator::gfx::metal::set_mtlfx_upscaler(3u);
+        } else {
+            std::fprintf(stderr, "machlator: unknown MACHLATOR_MTLFX_UPSCALER='%s' (expected sgsr2|fsr3|fsr4)\n", up);
+        }
+    }
 
     struct sigaction sa{};
     sa.sa_handler = on_quit_signal;

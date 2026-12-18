@@ -238,6 +238,10 @@ uint64_t air_type_align(const AirModule& mod, uint32_t tid, int depth = 0);
 uint64_t air_type_byte_size(const AirModule& mod, uint32_t tid, int depth = 0);
 uint64_t air_struct_field_offset(const AirModule& mod, uint32_t tid, uint32_t field_idx);
 
+// Promotes read-only local allocas that are field-for-field copies of a `constant` (addrspace 2) buffer parameter
+// to direct accesses on that parameter, eliminating giant private register arrays and inner-loop stp/ldp spills.
+void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name);
+
 // Moves the entry block's uniform constant-load chains to its top (sets mod.entry_uniform_prefix).
 void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name);
 
