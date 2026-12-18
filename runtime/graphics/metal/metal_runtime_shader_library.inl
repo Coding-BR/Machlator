@@ -806,7 +806,9 @@ MTLSizeAndAlign heap_tex_texel_size_and_align(const MlrMTLTextureDescriptor* d);
 // in the log's counters (the game's own call, not the runtime's look-up of what the game was told).
 MTLSizeAndAlign heap_tex_size_and_align(const MlrMTLTextureDescriptor* d, bool count) {
     MTLSizeAndAlign plain = heap_tex_texel_size_and_align(d);
-    if (!d || !heapmem::tex_place_on() || !g_vk || !g_vk->can_disable_image_compression()) {
+    // Sparse placement heaps put textures there too: 0.4.85 left their answer at the texel size, so the images ran over
+    // the data next to them in the heap (Assassin's Creed Shadows: a lost GPU).
+    if (!d || !g_vk || !(heapmem::tex_place_on() || g_vk->sparse_heaps()) || !g_vk->can_disable_image_compression()) {
         return plain;
     }
     const VkFormat fmt = mtl_pixel_format_to_vk(d->pixel_format);

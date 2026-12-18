@@ -424,14 +424,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 const bool in_heap = heapmem::tex_place_on() &&
                                      heapmem::g_placement_heaps.load(std::memory_order_relaxed) && d;
                 // Sparse placement heaps (runtime switch): a sparse-binding image over the heap's chunks at the game's
-                // offset (heapmem::place_sparse), sharing memory with what lies there; compression stays.
+                // offset (heapmem::place_sparse), uncompressed and only if it fits what the game was told, as in_heap.
                 const bool sparse_heap = g_vk && g_vk->sparse_heaps() &&
                                          heapmem::g_placement_heaps.load(std::memory_order_relaxed) && d;
                 void* nt = nullptr;
-                if (sparse_heap) {
-                    heapmem::FixedScope at(off);
-                    nt = heap_new_tex(h, nullptr, td);
-                } else if (in_heap) {
+                if (in_heap || sparse_heap) {
                     heapmem::FixedScope at(off);
                     heapmem::t_fixed_tex_size = heap_tex_size_and_align(d, false).size;
                     vk::UncompressedImageScope uncompressed(true);

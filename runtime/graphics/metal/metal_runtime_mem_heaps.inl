@@ -810,9 +810,7 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
         const bool img = !r.is_buffer;
         const VkDeviceSize rsize = std::max<VkDeviceSize>(1, r.req.size);
         const VkDeviceSize align = std::max<VkDeviceSize>(1, r.req.alignment);
-        // A texture's bytes are opaque (its tiled layout is the driver's, not Metal's): it goes at the game's offset
-        // rounded down to its alignment, sharing memory with what lies there as on a Mac.
-        const VkDeviceSize off = img ? t_fixed_off / align * align : t_fixed_off;
+        const VkDeviceSize off = t_fixed_off;
         const bool host = (g_vk->memory_type_flags(r.mem_type) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
         const VkDeviceSize chunk = round_up(host ? kSparseChunkHost : kSparseChunkDev, g_vk->placed_map_alignment());
         const VkDeviceSize bsize = round_up(h.declared + (1ULL << 20), chunk);  // slack for a rounded-up last buffer
@@ -825,6 +823,18 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
                          static_cast<unsigned long long>(off), why, static_cast<unsigned long long>(align));
             }
         };
+        // A texture must stay inside what the game reserved for it (heapTextureSizeAndAlign answers the image's real
+        // size) and be uncompressed: the heap's other resources lie right next to it and, over time, under it.
+        if (img && !g_vk->can_disable_image_compression()) {
+            ++g_st.tfb_nocc;
+            log_fb("the driver cannot turn its compression off");
+            return false;
+        }
+        if (img && (t_fixed_tex_size == 0 || rsize > t_fixed_tex_size)) {
+            ++g_st.tfb_size;
+            log_fb("image larger than the game's reservation");
+            return false;
+        }
         if (img && (chunk % align != 0)) {
             ++g_st.sfb_align;
             log_fb("texture alignment larger than a chunk");
@@ -1681,8 +1691,9 @@ void log_stats(double secs) {
                  static_cast<unsigned long long>(s.sfb_end), static_cast<unsigned long long>(s.sfb_alloc),
                  static_cast<unsigned long long>(s.sfb_other));
     }
-    if (tex_place_on() && (s.pheaps || s.tplaced)) {
-        MLR_LOGI(kTag, "Placement heap textures in heap memory (Debug switch): alive %llu, %.1f MiB (run %llu) | own "
+    if ((tex_place_on() && (s.pheaps || s.tplaced)) || s.stex_placed || (s.sblocks && s.tfb_size)) {
+        MLR_LOGI(kTag, "Placement heap textures in heap memory (Debug switch; sparse ones are in the line above, what "
+                 "was left out and grown counts for both): alive %llu, %.1f MiB (run %llu) | own "
                  "memory instead: %llu larger than the game's reservation, %llu offset off alignment, %llu no block of "
                  "their memory type, %llu compression cannot be turned off | heapTextureSizeAndAlign answers grown to "
                  "the image's size: %llu (+%.1f MiB)",
