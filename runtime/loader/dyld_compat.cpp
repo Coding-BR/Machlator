@@ -18,6 +18,20 @@ bool is_apple_system_path(const std::string& name) {
            name.rfind("/usr/lib/", 0) == 0;
 }
 
+// Crash reporters a game bundles: they install signal and Mach exception handlers and send reports home, nothing the
+// game needs to run, and the Swift ones need a Swift runtime the runtime does not have. Treated as absent, as a missing
+// bundled dylib is: their classes become placeholders and their setup calls return nil. Hades II's Backtrace.framework
+// (Swift, around PLCrashReporter) crashed it at launch in Foundation.URL.
+bool is_crash_reporter(const std::string& name) {
+    static constexpr const char* kNames[] = {"Backtrace", "Sentry", "Crashlytics", "FirebaseCrashlytics",
+                                             "Bugsnag", "CrashReporter", "Raygun4Apple", "Instabug"};
+    // The framework's binary: <Name>.framework/<Name> or <Name>.framework/Versions/<v>/<Name>.
+    const std::string base = dylib_basename(name);
+    return std::any_of(std::begin(kNames), std::end(kNames), [&](const char* n) {
+        return base == n && name.find("/" + base + ".framework/") != std::string::npos;
+    });
+}
+
 // RssAnon / RssFile of this process from /proc/self/status, in KiB; false when it cannot be read.
 bool read_rss_kib(long& anon_kib, long& file_kib) {
     anon_kib = file_kib = -1;
@@ -219,6 +233,10 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
         }
         if (is_host_provided_dylib(dep.name)) {
             MLR_LOGI(kTag, "Bundled dylib %s is provided by the runtime (host shim), not mapped", dep.name.c_str());
+            continue;
+        }
+        if (is_crash_reporter(dep.name)) {
+            MLR_LOGI(kTag, "Bundled dylib %s is a crash reporter: not mapped, as if absent", dep.name.c_str());
             continue;
         }
         std::string dep_path = resolve_dylib_path(dep.name, parsed);
