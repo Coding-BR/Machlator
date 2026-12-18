@@ -1414,6 +1414,8 @@ void AirLowering::lower_gep(const AirInst& inst) {
         // Runtime indices with their element strides, emitted after the walk (u64 sum + full guard, or
         // a masked u32 word index off the guarded root).
         std::vector<std::pair<uint32_t, uint64_t>> dyn_terms;
+        // inst.clamp_array_indices: runtime array indices already clamped to their array, as SPIR-V u32 ids.
+        std::vector<std::pair<uint32_t, uint64_t>> clamped_terms;
         for (size_t k = 1; k < inst.args.size(); ++k) {
             uint32_t idx_vid = inst.args[k];
             const auto& idx_av = mod.values[idx_vid];
@@ -1438,6 +1440,8 @@ void AirLowering::lower_gep(const AirInst& inst) {
                     uint64_t stride = air_type_byte_size(mod, et);
                     if (is_const_idx) {
                         const_delta += idx_av.i_val * static_cast<int64_t>(stride);
+                    } else if (inst.clamp_array_indices && ct.count > 0) {
+                        clamped_terms.emplace_back(clamped_index(idx_vid, ct.count), stride);
                     } else {
                         dyn_terms.emplace_back(idx_vid, stride);
                     }
@@ -1445,7 +1449,7 @@ void AirLowering::lower_gep(const AirInst& inst) {
                 }
             }
         }
-        const bool has_dynamic = !dyn_terms.empty();
+        const bool has_dynamic = !dyn_terms.empty() || !clamped_terms.empty();
         struct {
             uint32_t guarded_off, guarded_root, guarded_dyn, guard_mask;
             bool dyn_signed;
@@ -1464,9 +1468,11 @@ void AirLowering::lower_gep(const AirInst& inst) {
             uint32_t vid;
             uint64_t stride;
             bool nonneg;  // known non-negative regardless of is_nonneg(vid) (peeled through a zext)
+            uint32_t spv_u32;  // != 0: a clamped index (clamped_terms), this u32 id instead of vid's value
         };
         std::vector<PeeledTerm> peeled_terms;
-        for (const auto& [idx_vid0, stride0] : dyn_terms) peeled_terms.push_back({idx_vid0, stride0, false});
+        for (const auto& [idx_vid0, stride0] : dyn_terms) peeled_terms.push_back({idx_vid0, stride0, false, 0});
+        for (const auto& [c32, stride0] : clamped_terms) peeled_terms.push_back({~0u, stride0, true, c32});
         auto const_val = [&](uint32_t c, int64_t& out) {
             const AirValue& cv = mod.values[c];
             if (cv.kind != AirValue::Const || cv.ce_rec_code != 0 || !cv.elems.empty() || cv.is_undef)
@@ -1475,6 +1481,7 @@ void AirLowering::lower_gep(const AirInst& inst) {
             return true;
         };
         for (auto& pt : peeled_terms) {
+            if (pt.spv_u32 != 0) continue;  // a clamped index is used as it is
             uint32_t& idx_vid = pt.vid;
             const uint64_t stride = pt.stride;
             for (int peel = 0; peel < 6; ++peel) {
@@ -1522,8 +1529,12 @@ void AirLowering::lower_gep(const AirInst& inst) {
         // The word offset is unsigned (root-relative loads: Turnip zero-extends their 32-bit offset) when
         // every index is provably non-negative; otherwise it is sign-extended into a 64-bit base.
         bool dyn_signed = bv.dyn_signed;
-        for (const auto& [idx_vid, stride, known_nonneg] : peeled_terms) {
+        for (const auto& [idx_vid, stride, known_nonneg, spv_u32] : peeled_terms) {
             if (!dyn_ok) break;
+            if (spv_u32 != 0) {  // u32, non-negative
+                dyn_ok = stride != 0 && (stride % 4) == 0 && stride / 4 <= 0x7FFFFFFFull;
+                continue;
+            }
             const uint32_t itid = mod.values[idx_vid].type_id;
             const bool int_ok = itid < mod.types.size() && mod.types[itid].kind == AirType::Int &&
                                 (mod.types[itid].bits == 32 || mod.types[itid].bits == 64);
@@ -1532,11 +1543,11 @@ void AirLowering::lower_gep(const AirInst& inst) {
         }
         if (dyn_ok) {
             uint32_t words = bv.guarded_dyn;  // 0 = none yet
-            for (const auto& [idx_vid, stride, known_nonneg] : peeled_terms) {
-                const uint32_t itid = mod.values[idx_vid].type_id;
-                const uint32_t iv = get_val(idx_vid);
+            for (const auto& [idx_vid, stride, known_nonneg, spv_u32] : peeled_terms) {
+                const uint32_t itid = spv_u32 != 0 ? 0 : mod.values[idx_vid].type_id;
+                const uint32_t iv = spv_u32 != 0 ? spv_u32 : get_val(idx_vid);
                 uint32_t iv32 = iv;  // AIR i32 maps to t_u32
-                if (mod.types[itid].bits == 64) {
+                if (spv_u32 == 0 && mod.types[itid].bits == 64) {
                     iv32 = spv.alloc_id();
                     spv.emit_op(113 /* OpUConvert */, {t_u32, iv32, iv});  // low word
                 }
@@ -1606,6 +1617,13 @@ void AirLowering::lower_gep(const AirInst& inst) {
             uint32_t mul_id = spv.alloc_id();
             spv.emit_op(132 /* OpIMul */, {t_u64, mul_id, iv64, spv.const_u64(stride)});
             uint32_t nxt = spv.alloc_id();
+            spv.emit_op(128 /* OpIAdd */, {t_u64, nxt, addr, mul_id});
+            addr = nxt;
+        }
+        for (const auto& [c32, stride] : clamped_terms) {
+            const uint32_t mul_id = spv.alloc_id();
+            spv.emit_op(132 /* OpIMul */, {t_u64, mul_id, zext_u64(c32), spv.const_u64(stride)});
+            const uint32_t nxt = spv.alloc_id();
             spv.emit_op(128 /* OpIAdd */, {t_u64, nxt, addr, mul_id});
             addr = nxt;
         }

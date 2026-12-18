@@ -95,6 +95,10 @@ struct AirInst {
     uint32_t explicit_type = 0;
     uint32_t callee_val_idx = ~0u;
     uint32_t align = 0;  // LOAD / STORE: alignment in bytes the record states (0 = none given: the type's ABI alignment)
+    // GEP: clamp its runtime array indices to [0, count - 1] although its base is a buffer pointer. Set on the GEPs
+    // promote_const_buffer_allocas moves from a local copy onto the constant buffer: a local array's index was clamped
+    // (clamped_index; DXIL->AIR reads element -1 ahead of a select), and an unclamped one would read before the buffer.
+    bool clamp_array_indices = false;
     std::vector<uint32_t> args;
     std::vector<uint32_t> indices;  // extractval/insertval
     std::vector<std::pair<int64_t, uint32_t>> phi_incoming;  // (signed val/rel, bb)

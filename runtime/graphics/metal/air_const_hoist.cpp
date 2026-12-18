@@ -89,6 +89,22 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
         bool ok = true;
         uint32_t src_param = UINT32_MAX;
         int matched_stores = 0;
+        // Every pointer into the alloca first (its direct GEPs, the bitcasts of lifetime markers), then the uses: the
+        // instructions are in block order, not dominance order, so a use listed before the GEP that defines its
+        // pointer would otherwise go unchecked.
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (size_t i = 0; i < ni; ++i) {
+                const AirInst& ins = mod.insts[i];
+                if (ins.val_idx >= nv || ins.args.empty()) continue;
+                if (ins.rec_code == 43 /* GEP */ && ins.args[0] == av && ins.explicit_type == aet) {
+                    grew |= ptrs.insert(ins.val_idx).second;
+                } else if (ins.rec_code == 3 /* CAST */ && ins.op_kind == 11 /* BITCAST */ &&
+                           (ins.args[0] == av || lifetime_casts.count(ins.args[0]))) {
+                    grew |= lifetime_casts.insert(ins.val_idx).second;
+                }
+            }
+        }
 
         for (size_t i = 0; i < ni && ok; ++i) {
             const AirInst& ins = mod.insts[i];
@@ -182,6 +198,7 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
         if (ins.rec_code == 43 /* GEP */ && !ins.args.empty()) {
             if (auto it = promote.find(ins.args[0]); it != promote.end()) {
                 ins.args[0] = it->second;
+                ins.clamp_array_indices = true;  // the local array's index was clamped; the buffer's must be too
                 ++rewritten_geps;
             }
         }
