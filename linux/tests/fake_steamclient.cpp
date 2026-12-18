@@ -3,10 +3,10 @@
 // The home's archive is one file in $FAKE_CLOUD_DIR; the game's Auto-Cloud files are $FAKE_CLOUD_DIR/auto/<cloud name>
 // (names compared without case, the first spelling kept), each listed with its file's time. $FAKE_CLOUD_DIR/calls
 // logs the Cloud service's upload calls.
-// FAKE_MODE: no_user, read_fail, damaged, cloud_off, enum_fail, short_page, dotdot (a name leaving its folder), busy,
-// get_fail, corrupt, corrupt_second (the second download), refuse_first (the first file upload), kill_after_commit,
-// stop_in_put (Steam's Stop as a file's upload is answered), stop_in_wait (an upload never answered, Steam's Stop while
-// it is awaited), complete_lost (no answer to a batch's completion).
+// FAKE_MODE: no_user, read_fail, damaged, cloud_off, offline (signed in, not logged on), enum_fail, short_page,
+// dotdot (a name leaving its folder), busy, get_fail, corrupt, corrupt_second (the second download), refuse_first (the
+// first file upload), kill_after_commit, stop_in_put (Steam's Stop as a file's upload is answered), stop_in_wait (an
+// upload never answered, Steam's Stop while it is awaited), complete_lost (no answer to a batch's completion).
 // FAKE_ACCOUNT: the signed-in account (1). FAKE_FREE: the cloud's free bytes.
 #include <fcntl.h>
 #include <signal.h>
@@ -152,7 +152,7 @@ int g_commits = 0;
 std::string handle(const std::string& method, const Msg& in, int32_t& result) {
     result = 1;
     if (method == "Cloud.EnumerateUserFiles#1") {
-        if (mode() == "enum_fail") {
+        if (mode() == "enum_fail" || mode() == "offline") {  // offline: real Steam answers 2 (Fail)
             result = 2;
             return "";
         }
@@ -303,6 +303,7 @@ bool http_raw(void*, uint32_t h, const char*, const void* body, uint32_t size) {
     return true;
 }
 
+bool user_logged_on(void*) { return mode() != "offline"; }
 uint64_t user_id(void*) {
     const char* a = std::getenv("FAKE_ACCOUNT");
     return 76561197960265728ull + (a ? std::strtoull(a, nullptr, 10) : 1);
@@ -339,6 +340,7 @@ extern "C" void* CreateInterface(const char*, int* rc) {
     http_vt[0] = (void*)http_create; http_vt[2] = (void*)http_stall; http_vt[3] = (void*)http_header;
     http_vt[5] = (void*)http_send; http_vt[11] = (void*)http_body_size; http_vt[12] = (void*)http_body;
     http_vt[14] = (void*)http_release; http_vt[16] = (void*)http_raw;
+    user_vt[1] = (void*)user_logged_on;
     user_vt[2] = (void*)user_id;
     c_vt[0] = (void*)c_pipe; c_vt[1] = (void*)c_release_pipe; c_vt[2] = (void*)c_user; c_vt[4] = (void*)c_release_user;
     c_vt[5] = (void*)c_steam_user; c_vt[12] = (void*)c_generic; c_vt[17] = (void*)c_rs;

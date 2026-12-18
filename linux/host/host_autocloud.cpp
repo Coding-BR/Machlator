@@ -286,7 +286,7 @@ bool decode(const std::string& in, Fields& out) {
 // --- the signed-in Steam client --------------------------------------------------------------------------------------
 // ISteamClient017: 0 CreateSteamPipe, 1 BReleaseSteamPipe, 2 ConnectToGlobalUser,
 // 4 ReleaseUser, 5 GetISteamUser, 12 GetISteamGenericInterface, 17 GetISteamRemoteStorage. ISteamUser021:
-// 2 GetSteamID. ISteamRemoteStorage016: 20 GetQuota, 21 IsCloudEnabledForAccount, 22 IsCloudEnabledForApp.
+// 1 BLoggedOn, 2 GetSteamID. ISteamRemoteStorage016: 20 GetQuota, 21 IsCloudEnabledForAccount, 22 IsCloudEnabledForApp.
 // ISteamUnifiedMessages001: 0 SendMethod, 1 GetMethodResponseInfo, 2 GetMethodResponseData, 3 ReleaseMethod.
 // ISteamHTTP003: 0 CreateHTTPRequest, 2 SetHTTPRequestNetworkActivityTimeout, 3 SetHTTPRequestHeaderValue,
 // 5 SendHTTPRequest, 11 GetHTTPResponseBodySize, 12 GetHTTPResponseBodyData, 14 ReleaseHTTPRequest,
@@ -302,7 +302,7 @@ public:
         if (pipe_) fn<bool, int32_t>(client_, 1)(client_, pipe_);
     }
 
-    // False, logged, without a signed-in client with Steam Cloud on for the account and the game (offline: off).
+    // False, logged, without a signed-in client that is online with Steam Cloud on for the account and the game.
     bool connect() {
         const char* lib = std::getenv("MACHLATOR_STEAM_LIBDIR");
         if (!lib || !*lib) return false;
@@ -329,6 +329,7 @@ public:
                                                                        "STEAMREMOTESTORAGE_INTERFACE_VERSION016");
             void* su = fn<void*, int32_t, int32_t, const char*>(client_, 5)(client_, user_, pipe_, "SteamUser021");
             steam_id_ = su ? fn<uint64_t>(su, 2)(su) : 0;
+            logged_on_ = su && fn<bool>(su, 1)(su);  // false in offline mode
             um_ = generic("STEAMUNIFIEDMESSAGES_INTERFACE_VERSION001");
             http_ = generic("STEAMHTTP_INTERFACE_VERSION003");
         }
@@ -336,9 +337,13 @@ public:
             say("the Steam client has no signed-in user: Steam Cloud saves not synced");
             return false;
         }
+        if (!logged_on_) {
+            say("Steam is offline: saves stay here and are synced at the next start with Steam online");
+            return false;
+        }
         if (!fn<bool>(rs_, 21)(rs_) || !fn<bool>(rs_, 22)(rs_)) {
-            say("Steam Cloud is off for this account or game (or Steam is offline): saves stay here and are synced at "
-                "the next start with Steam Cloud on");
+            say("Steam Cloud is off for this account or game: saves stay here and are synced at the next start with "
+                "Steam Cloud on");
             return false;
         }
         return true;
@@ -434,6 +439,7 @@ private:
     void *rs_ = nullptr, *um_ = nullptr, *http_ = nullptr;
     int32_t pipe_ = 0, user_ = 0;
     uint64_t steam_id_ = 0, context_ = 0;
+    bool logged_on_ = false;
     bool (*get_result_)(int32_t, uint64_t, void*, int, int, bool*) = nullptr;
     bool (*next_callback_)(int32_t, void*) = nullptr;
     bool (*free_callback_)(int32_t) = nullptr;
@@ -670,7 +676,7 @@ private:
     std::map<std::string, Remote> cloud_;
     std::map<std::string, Local> local_;
     std::set<std::string> windows_;  // taken from the Windows build's saves at the first sync
-    size_t done_down_ = 0, done_up_ = 0, conflicts_ = 0, left_ = 0;
+    size_t done_down_ = 0, done_up_ = 0, conflicts_ = 0, left_ = 0, deleted_here_ = 0, deleted_cloud_ = 0;
 };
 
 bool Sync::list_cloud() {
@@ -1007,12 +1013,14 @@ void Sync::run(State& st) {
             else clash.push_back(key);                         // 4, 12: changed on both sides, or made on both
         } else if (c) {
             if (!b || c->sha != *b) down.push_back(key);      // 6, 11: new or changed in the cloud
+            else ++deleted_here_;                              // 5: deleted here, the cloud's as it was: left
         } else if (l) {
             if (!b || l->sha != *b) up.push_back(key);        // 8, 10: new or changed here
+            // 7: deleted in the cloud, here as it was: left (a seeded file here was never in the cloud)
+            else if (!st.seeded.count(key)) ++deleted_cloud_;
         } else {
             st.drop(key);                                      // 9: gone on both sides
         }
-        // 5 (deleted here, the cloud's as it was) and 7 (deleted in the cloud, here as it was): left as they are.
     }
     if (when_ == When::kExit) {
         left_ += clash.size();  // decided at the next start, with the time to download
@@ -1072,12 +1080,17 @@ void Sync::run(State& st) {
     std::error_code ec;
     fs::remove_all(fs::path(data_) / kStaging, ec);
     if (!up.empty()) upload(up, st);
-    if (done_down_ || done_up_ || conflicts_ || left_) {
+    const bool moved = done_down_ || done_up_ || conflicts_ || left_;
+    const bool apart = deleted_here_ || deleted_cloud_;
+    if (moved) {
         say("Steam Cloud saves: %zu downloaded, %zu uploaded, %zu conflict(s) kept in %s/%s, %zu left for the next sync",
             done_down_, done_up_, conflicts_, data_.c_str(), kConflicts, left_);
-    } else {
-        say("Steam Cloud saves in step with the cloud");
     }
+    if (apart) {
+        say("Steam Cloud saves: deletions are not synced: %zu file(s) deleted here still in the cloud, %zu file(s) "
+            "deleted in the cloud still here", deleted_here_, deleted_cloud_);
+    }
+    if (!moved && !apart) say("Steam Cloud saves in step with the cloud");
 }
 
 bool synced_two_way(const std::string& data_dir) {
