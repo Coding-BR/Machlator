@@ -302,6 +302,7 @@ bool AirLowering::begin() {
         if (!stage_in_link(mod, *linked, out_error, linked_uses)) return false;
     }
     canonical_calls(mod);
+    retype_scratch_allocas(mod);
     promote_const_buffer_allocas(mod, fn.name);
     hoist_uniform_constant_loads(mod, fn.name);
     spv.add_capability(kSpvCapShader);
@@ -377,7 +378,9 @@ void AirLowering::declare_globals() {
         for (size_t ii = 0; ii < mod.insts.size(); ++ii) {
             const AirInst& ins = mod.insts[ii];
             if (ins.val_idx != ~0u && ins.val_idx < def.size()) def[ins.val_idx] = static_cast<int32_t>(ii);
-            if ((ins.rec_code == 38 /* ATOMICRMW_OLD */ || ins.rec_code == 59 /* ATOMICRMW */) && !ins.args.empty()) {
+            if ((ins.rec_code == 38 /* ATOMICRMW_OLD */ || ins.rec_code == 59 /* ATOMICRMW */ ||
+                 ins.rec_code == 46 /* CMPXCHG */) &&
+                !ins.args.empty()) {
                 atomic_ptrs.push_back(ins.args[0]);
             }
         }
@@ -792,6 +795,10 @@ void AirLowering::emit_instructions() {
             case 38: /* ATOMICRMW_OLD */
             case 59: /* ATOMICRMW */
                 lower_atomicrmw(inst);
+                break;
+
+            case 46: /* CMPXCHG */
+                lower_cmpxchg(inst);
                 break;
 
             case 15: /* UNREACHABLE */

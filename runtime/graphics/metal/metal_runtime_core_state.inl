@@ -556,7 +556,7 @@ constexpr uint32_t kMaxBindlessTextures = 65536;
 constexpr uint32_t kMaxBindlessSamplers = 1024;
 constexpr VkDeviceSize kArgsRingBytes = 16ULL * 1024 * 1024;
 
-// Null-page guard: translated shaders redirect buffer addresses below kNullGuardLimit (nil Metal buffer
+// Null-page guard: translated shaders redirect buffer addresses below kMinValidAddr (nil Metal buffer
 // pointers + offset) into this zero-filled scratch buffer instead of faulting the GPU. Its address is
 // passed in push-constant member 3 (air_lower.hpp: kNullGuardLimit must match).
 constexpr VkDeviceSize kNullBufBytes = 1024 * 1024;
@@ -761,6 +761,16 @@ void register_buffer_range(uint64_t base, uint64_t size, std::string label, cons
                      "shaders will read zeros from it (raise kWildAddrLimit in air_lower.hpp)",
                      label.c_str(), static_cast<unsigned long long>(base), static_cast<unsigned long long>(size),
                      static_cast<unsigned long long>(kMaxGuardedBda));
+        }
+    }
+    constexpr uint64_t kMinGuardedBda = 1ULL << 24;
+    if (base < kMinGuardedBda) {
+        static std::atomic<uint32_t> s_low_warn{0};
+        if (s_low_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
+            MLR_LOGE("MLR_MTL", "Buffer '%s' at 0x%llx (+%llu) is below the shader pointer guard limit 0x%llx: "
+                     "shaders will read zeros from it (lower kMinValidAddr in air_lower.hpp)",
+                     label.c_str(), static_cast<unsigned long long>(base), static_cast<unsigned long long>(size),
+                     static_cast<unsigned long long>(kMinGuardedBda));
         }
     }
     std::lock_guard lock(g_buf_range_mtx);

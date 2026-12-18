@@ -609,7 +609,7 @@ private:
     uint32_t stage_args_bda{};
     // Null-page guard: Metal code dereferences nil buffers / argument-buffer pointers (address 0 +
     // offset), which faults the GPU on Vulkan (VK_EXT_device_fault reported reads at 0x0). Addresses
-    // below kNullGuardLimit are redirected into the runtime's zero-filled scratch buffer, whose address
+    // below kMinValidAddr are redirected into the runtime's zero-filled scratch buffer, whose address
     // arrives in push-constant member 3 (metal_runtime kNullBufBytes must be >= 2 * kNullGuardLimit).
     static constexpr uint64_t kNullGuardLimit = 0x80000;
     uint32_t null_pc_ptr{};
@@ -625,10 +625,12 @@ private:
     uint32_t thread_inactive{};  // bool id, 0 = every launched thread is real
     uint32_t write_sink{};  // u64 id: null_bda + kWriteSinkOffset
     // Wild pointers: game data read as a pointer (e.g. 0x492492490000 from fs:7249 / cs:704) faults just like
-    // nil. Valid addresses are [kNullGuardLimit, kWildAddrLimit) (one unsigned compare after the subtract);
+    // nil. Valid addresses are [kMinValidAddr, kWildAddrLimit) (one unsigned compare, addr_valid);
     // anything else reads the null buffer at (addr & (kNullGuardLimit - 1)). The runtime warns if Vulkan
-    // ever hands out a buffer address at or above kWildAddrLimit (metal_runtime kMaxGuardedBda).
+    // ever hands out a buffer address outside these limits (metal_runtime kMinGuardedBda / kMaxGuardedBda; Turnip's
+    // start at 4 GiB).
     static constexpr uint64_t kWildAddrLimit = 1ULL << 40;
+    static constexpr uint64_t kMinValidAddr = 1ULL << 24;
     uint32_t t_v2u32{};
     bool split_by_bitcast{};
     // Unguarded address arithmetic (texture-buffer elements, generic consumers of a guarded root + dynamic offset)
@@ -831,6 +833,7 @@ private:
 
     // --- air_lower_memory.cpp: Memory: pointer guard and pointers.
     void split_u64(uint32_t v64, uint32_t& lo, uint32_t& hi);
+    uint32_t addr_valid(uint32_t lo, uint32_t hi);
     uint32_t guard_addr(uint32_t addr_u64, uint32_t* mask_out = nullptr);
     uint32_t store_addr(uint32_t addr_u64);
     uint32_t store_addr_of(uint32_t pvi);
@@ -880,6 +883,8 @@ private:
     void lower_load(const AirInst& inst);
     void lower_store(const AirInst& inst);
     void lower_atomicrmw(const AirInst& inst);
+    void lower_cmpxchg(const AirInst& inst);
+    uint32_t emit_compare_exchange(uint32_t pvi, uint32_t cmp, uint32_t val);
     void setup_memory_guard();
     void setup_local_pointers();
     void resolve_constant_exprs();
@@ -997,6 +1002,7 @@ private:
     bool call_simd_is_helper_thread(const AirInst& inst, const std::string& cname);
     bool call_atomic_memory(const AirInst& inst, const std::string& cname);
     bool atomic_load_store(const AirInst& inst, const std::string& cname, bool store);
+    bool atomic_cmpxchg(const AirInst& inst, const std::string& cname);
     bool call_inverse_trig(const AirInst& inst, const std::string& cname);
     bool call_atomic_fence(const AirInst& inst, const std::string& cname);
     bool call_tan(const AirInst& inst, const std::string& cname);

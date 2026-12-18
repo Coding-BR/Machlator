@@ -1417,6 +1417,32 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         }
                         break;
                     }
+                    case 46: /* CMPXCHG: [ptr(vt), cmp(vt), new(v), volatile, ordering, ssid, fail ordering, weak, align] */ {
+                        if (ops.size() >= 3) {
+                            inst.args.push_back(vt());  // ptr
+                            inst.args.push_back(vt());  // cmp
+                            inst.args.push_back(v());   // new
+                            // The value is { T, i1 }: an unpacked literal struct of the module's type table.
+                            const uint32_t ct = type_of(inst.args[1]);
+                            bool found = false;
+                            for (uint32_t ti = 0; ti < mod.types.size() && !found; ++ti) {
+                                const AirType& st = mod.types[ti];
+                                if (st.kind != AirType::Struct || st.packed || st.elems.size() != 2 || st.elems[0] != ct ||
+                                    st.elems[1] >= mod.types.size()) {
+                                    continue;
+                                }
+                                const AirType& bt = mod.types[st.elems[1]];
+                                if (bt.kind == AirType::Int && bt.bits == 1) {
+                                    inst.explicit_type = ti;
+                                    found = true;
+                                }
+                            }
+                            if (!found && record_error.empty()) record_error = "CMPXCHG without its { T, i1 } type";
+                        } else if (record_error.empty()) {
+                            record_error = "Short CMPXCHG record (" + std::to_string(ops.size()) + " operands)";
+                        }
+                        break;
+                    }
                     case 15: /* UNREACHABLE */ {
                         produces_val = false;
                         ++func_inst_bb;
@@ -1430,7 +1456,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                             return;
                         }
                         // Anything else the decoder does not model fails the translation: skipping a record that
-                        // defines a value (CMPXCHG, VAARG, LANDINGPAD, the pre-LLVM-3.3 GEP / CMP forms, ...) shifts
+                        // defines a value (CMPXCHG_OLD, VAARG, LANDINGPAD, the pre-LLVM-3.3 GEP / CMP forms, ...) shifts
                         // every later relative operand id and gives wrong code that still validates; FENCE defines
                         // none but orders memory, which would be dropped (until cache v43 all of them were skipped
                         // with a debug-level log line).

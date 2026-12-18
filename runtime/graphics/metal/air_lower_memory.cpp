@@ -49,6 +49,25 @@ uint32_t AirLowering::zext_u64(uint32_t v32) {
     return r;
 }
 
+// bool: kMinValidAddr <= {lo, hi} < kWildAddrLimit. With t = hi | (lo >> 24): an address at or above 2^40 has hi >= 256, so
+// t >= 256; below it t < 256, and t is 0 only under 2^24. One compare of t - 1 then tests both ends. Three comparisons
+// and two logical operations did this before (and nil ended at kNullGuardLimit): 4-9 % more instructions in the
+// pointer-chasing vertex shaders of Assassin's Creed Shadows (offline Turnip, Adreno 830).
+uint32_t AirLowering::addr_valid(uint32_t lo, uint32_t hi) {
+    auto op = [&](uint32_t opcode, uint32_t type, std::initializer_list<uint32_t> args) {
+        uint32_t id = spv.alloc_id();
+        std::vector<uint32_t> w{type, id};
+        w.insert(w.end(), args.begin(), args.end());
+        spv.emit_op(opcode, w);
+        return id;
+    };
+    static_assert(kMinValidAddr == (1ULL << 24) && kWildAddrLimit == (1ULL << (32 + 8)), "one compare covers both limits");
+    const uint32_t top = op(194 /* OpShiftRightLogical */, t_u32, {lo, spv.const_u32(24)});
+    const uint32_t t = op(197 /* OpBitwiseOr */, t_u32, {hi, top});
+    const uint32_t t1 = op(130 /* OpISub */, t_u32, {t, spv.const_u32(1)});
+    return op(176 /* OpULessThan */, t_bool, {t1, spv.const_u32(255)});
+}
+
 uint32_t AirLowering::guard_addr(uint32_t addr_u64, uint32_t* mask_out) {
     auto op = [&](uint32_t opcode, uint32_t type, std::initializer_list<uint32_t> args) {
         uint32_t id = spv.alloc_id();
@@ -59,13 +78,7 @@ uint32_t AirLowering::guard_addr(uint32_t addr_u64, uint32_t* mask_out) {
     };
     uint32_t lo = 0, hi = 0;
     split_u64(addr_u64, lo, hi);
-    const uint32_t below_limit = op(176 /* OpULessThan */, t_bool,
-                                    {hi, spv.const_u32(static_cast<uint32_t>(kWildAddrLimit >> 32))});
-    const uint32_t hi_nz = op(171 /* OpINotEqual */, t_bool, {hi, spv.const_u32(0)});
-    const uint32_t lo_ok = op(174 /* OpUGreaterThanEqual */, t_bool,
-                              {lo, spv.const_u32(static_cast<uint32_t>(kNullGuardLimit))});
-    const uint32_t above_null = op(166 /* OpLogicalOr */, t_bool, {hi_nz, lo_ok});
-    const uint32_t valid = op(167 /* OpLogicalAnd */, t_bool, {below_limit, above_null});
+    const uint32_t valid = addr_valid(lo, hi);
     const uint32_t low = op(199 /* OpBitwiseAnd */, t_u32, {lo, spv.const_u32(static_cast<uint32_t>(kNullGuardLimit - 1))});
     const uint32_t red_lo = op(128 /* OpIAdd */, t_u32, {null_lo, low});
     const uint32_t g_lo = op(169 /* OpSelect */, t_u32, {valid, lo, red_lo});
@@ -134,13 +147,7 @@ uint32_t AirLowering::store_addr(uint32_t addr_u64) {
     };
     uint32_t lo = 0, hi = 0;
     split_u64(addr_u64, lo, hi);
-    const uint32_t below_limit = op(176 /* OpULessThan */, t_bool,
-                                    {hi, spv.const_u32(static_cast<uint32_t>(kWildAddrLimit >> 32))});
-    const uint32_t hi_nz = op(171 /* OpINotEqual */, t_bool, {hi, spv.const_u32(0)});
-    const uint32_t lo_ok = op(174 /* OpUGreaterThanEqual */, t_bool,
-                              {lo, spv.const_u32(static_cast<uint32_t>(kNullGuardLimit))});
-    const uint32_t above_null = op(166 /* OpLogicalOr */, t_bool, {hi_nz, lo_ok});
-    const uint32_t valid = op(167 /* OpLogicalAnd */, t_bool, {below_limit, above_null});
+    const uint32_t valid = addr_valid(lo, hi);
     // null_bda is 1 MiB-aligned: addr in [null_bda, null_bda + kWriteSinkOffset) <=> same high word and
     // lo - null_lo < kWriteSinkOffset (unsigned).
     const uint32_t same_hi = op(170 /* OpIEqual */, t_bool, {hi, null_hi});
@@ -2473,6 +2480,75 @@ void AirLowering::lower_atomicrmw(const AirInst& inst) {
     mod.values[inst.val_idx].spv_type = rt;
 }
 
+// OpAtomicCompareExchange on a 32-bit integer (relaxed, as the other atomics): the value that was there, 0 with
+// fail_reason set. `pvi` is a device pointer or a threadgroup variable; per-invocation memory is a plain
+// read-modify-write. A thread outside the grid exchanges the compared value for itself, which changes nothing.
+uint32_t AirLowering::emit_compare_exchange(uint32_t pvi, uint32_t cmp, uint32_t val) {
+    if (multi_ptrs.count(pvi)) {
+        fail_reason = "Compare-exchange through a phi/select of local pointers";
+        return 0;
+    }
+    const bool local = local_ptrs.count(pvi) != 0;
+    const bool wg_ptr = local && local_ptrs[pvi].storage == kSpvStorageWorkgroup;
+    uint32_t ptr = 0;
+    if (local) {
+        ptr = local_ptrs[pvi].spv_ptr;
+        if (local_ptrs[pvi].elem_spv_type != t_u32) {
+            auto [lp_ptr, lp_ty] = first_leaf_ptr(local_ptrs[pvi], 32);
+            if (lp_ty != t_u32) {
+                fail_reason = "Mismatched local compare-exchange pointer element type";
+                return 0;
+            }
+            ptr = lp_ptr;
+        }
+    } else {
+        ptr = spv.alloc_id();
+        spv.emit_op(120 /* OpConvertUToPtr */, {spv.type_pointer(kSpvStoragePhysicalStorageBuffer, t_u32), ptr,
+                                                store_addr_of(pvi)});
+    }
+    const uint32_t old = spv.alloc_id();
+    if (local && !wg_ptr) {
+        spv.emit_op(61 /* OpLoad */, {t_u32, old, ptr});
+        const uint32_t eq = spv.alloc_id();
+        spv.emit_op(170 /* OpIEqual */, {spv.type_bool(), eq, old, cmp});
+        const uint32_t nv = spv.alloc_id();
+        spv.emit_op(169 /* OpSelect */, {t_u32, nv, eq, val, old});
+        spv.emit_op(62 /* OpStore */, {ptr, nv});
+        return old;
+    }
+    if (wg_ptr && thread_inactive != 0) {
+        const uint32_t nv = spv.alloc_id();
+        spv.emit_op(169 /* OpSelect */, {t_u32, nv, thread_inactive, cmp, val});
+        val = nv;
+    }
+    spv.emit_op(230 /* OpAtomicCompareExchange */,
+                {t_u32, old, ptr, spv.const_u32(wg_ptr ? 2 /* Workgroup */ : 1 /* Device */),
+                 spv.const_u32(0 /* Relaxed */), spv.const_u32(0 /* Relaxed */), val, cmp});
+    return old;
+}
+
+// cmpxchg [ptr, compared, new] -> { value that was there, i1: they were equal }. First seen: CalcMeshMinDistance_cs of
+// Assassin's Creed Shadows (a threadgroup hash map).
+void AirLowering::lower_cmpxchg(const AirInst& inst) {
+    if (inst.args.size() < 3 || inst.explicit_type >= mod.types.size()) return;
+    const AirType& agg = mod.types[inst.explicit_type];
+    if (agg.elems.size() != 2 || map_type(agg.elems[0]) != t_u32) {
+        fail_reason = "Unsupported cmpxchg type";
+        return;
+    }
+    const uint32_t bool_t = map_type(agg.elems[1]);
+    const uint32_t cmp = get_val(inst.args[1]);
+    const uint32_t old = emit_compare_exchange(inst.args[0], cmp, get_val(inst.args[2]));
+    if (old == 0) return;
+    const uint32_t eq = spv.alloc_id();
+    spv.emit_op(170 /* OpIEqual */, {bool_t, eq, old, cmp});
+    const uint32_t rt = map_type(inst.explicit_type);
+    const uint32_t res = spv.alloc_id();
+    spv.emit_op(80 /* OpCompositeConstruct */, {rt, res, old, eq});
+    mod.values[inst.val_idx].spv_id = res;
+    mod.values[inst.val_idx].spv_type = rt;
+}
+
 // Push-constant loads (StageArgs table, null buffer) and the pointer guard's constants.
 void AirLowering::setup_memory_guard() {
     // Late Function variables (structured CFG phis and spills) are inserted here, right after the alloca variables.
@@ -2488,8 +2564,8 @@ void AirLowering::setup_memory_guard() {
     null_bda = spv.alloc_id();
     spv.emit_op(61 /* OpLoad */, {t_u64, null_bda, null_pc_ptr});
     // The guard works on the two 32-bit halves of the address: Adreno has no 64-bit integer ALU, so 64-bit
-    // sub / compare / add / select each lower to several instructions (~17 per guard); this form is ~9.
-    //   valid      = hi < 2^(40-32) && (hi != 0 || lo >= kNullGuardLimit)   <=>  kNullGuardLimit <= addr < 2^40
+    // sub / compare / add / select each lower to several instructions (~17 per guard); this form is ~8.
+    //   valid      = (hi | (lo >> 24)) - 1 < 255   <=>  kMinValidAddr <= addr < 2^40 (addr_valid)
     //   redirected = {null_lo + (lo & (kNullGuardLimit - 1)), null_hi}
     // The runtime aligns null_bda to 1 MiB (metal_runtime kNullBufAlign), so the low-word add never carries and
     // the redirected address equals null_bda + (addr & (kNullGuardLimit - 1)) exactly.

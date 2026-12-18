@@ -13,6 +13,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <tuple>
 #include <unordered_map>
 
 #include "../../core/logger.hpp"
@@ -2084,6 +2085,7 @@ bool AirLowering::call_atomic_memory(const AirInst& inst, const std::string& cna
     std::string rest = cname.substr(cname.find('.', 11) + 1);
     std::string opn = rest.substr(0, rest.find('.'));
     if (opn == "load" || opn == "store") return atomic_load_store(inst, cname, opn == "store");
+    if (opn == "cmpxchg") return atomic_cmpxchg(inst, cname);
     if (inst.args.size() < 2 || inst.val_idx == ~0u) return false;
     bool is_signed = rest.find(".s.") != std::string::npos;
     uint16_t op = 0;
@@ -2164,6 +2166,58 @@ bool AirLowering::atomic_load_store(const AirInst& inst, const std::string& cnam
     spv.emit_op(227 /* OpAtomicLoad */, {rt, res, ptr_id, spv.const_u32(scope), spv.const_u32(0)});
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;
+    return true;
+}
+
+// air.atomic.<space>.cmpxchg.weak.i32(ptr, thread expected*, new, order, fail order, scope, volatile):
+// atomic_compare_exchange_weak_explicit. *expected receives the value that was there (the same value on success). The
+// exchange here never fails spuriously, which "weak" allows. Its i32 result was used by no shader seen so far, so what it
+// means is not known: a use fails the translation instead of guessing.
+bool AirLowering::atomic_cmpxchg(const AirInst& inst, const std::string& cname) {
+    if (inst.args.size() < 3) return false;
+    const uint32_t evi = inst.args[1];
+    const uint32_t vt = inst.args[2] < mod.values.size() ? mod.values[inst.args[2]].type_id : ~0u;
+    const bool int_t = vt < mod.types.size() && mod.types[vt].kind == AirType::Int && mod.types[vt].bits == 32;
+    auto ep = local_ptrs.find(evi);
+    if (!int_t || ep == local_ptrs.end() || ep->second.storage == kSpvStorageWorkgroup) {
+        fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
+        return true;
+    }
+    if (inst.val_idx != ~0u) {
+        for (const AirInst& in : mod.insts) {
+            bool used = std::find(in.args.begin(), in.args.end(), inst.val_idx) != in.args.end();
+            for (const auto& pi : in.phi_incoming) used = used || pi.first == static_cast<int64_t>(inst.val_idx);
+            if (used) {
+                fail_reason = "Unsupported call " + cname + " (its result is used)";
+                return true;
+            }
+        }
+    }
+    uint32_t ptr = ep->second.spv_ptr, pt = ep->second.elem_spv_type;
+    if (spv.numeric_type_bits(pt) != 32) std::tie(ptr, pt) = first_leaf_ptr(ep->second, 32);
+    if (spv.numeric_type_bits(pt) != 32) {
+        fail_reason = "Mismatched expected value type of " + cname;
+        return true;
+    }
+    uint32_t cmp = spv.alloc_id();
+    spv.emit_op(61 /* OpLoad */, {pt, cmp, ptr});
+    if (pt != t_u32) {
+        const uint32_t bc = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_u32, bc, cmp});
+        cmp = bc;
+    }
+    uint32_t old = emit_compare_exchange(inst.args[0], cmp, get_val(inst.args[2]));
+    if (old == 0) return true;
+    if (inst.val_idx != ~0u) {
+        mod.values[inst.val_idx].spv_id = old;
+        mod.values[inst.val_idx].spv_type = t_u32;
+    }
+    if (pt != t_u32) {
+        const uint32_t bc = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {pt, bc, old});
+        old = bc;
+    }
+    spv.emit_op(62 /* OpStore */, {ptr, old});
     return true;
 }
 

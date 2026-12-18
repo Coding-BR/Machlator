@@ -16,6 +16,87 @@
 
 namespace machlator::gfx::metal::air {
 
+// Metal Shader Converter passes the expected value of air.atomic.*.cmpxchg through one `alloca <4 x i64>` (DXIL's
+// InterlockedCompareExchange): stored as i32, handed to the call, loaded as i32. A 32-bit access to a 64-bit lane has no
+// SPIR-V access chain (Assassin's Creed Shadows: HashCulledPassBatches_cs, MPHUpdateGum_cs and its second pass were
+// stubs: "Mismatched local alloca OpStore type"). Such an alloca -- reached only through bitcasts, at offset 0, by loads,
+// stores and cmpxchg calls of 32-bit scalars or of one vector of them -- becomes a variable of the widest type accessed.
+void retype_scratch_allocas(AirModule& mod) {
+    const size_t nv = mod.values.size();
+    auto lanes32 = [&](uint32_t t) -> uint32_t {  // 32-bit lanes of a scalar / vector type, 0 = another type
+        if (t >= mod.types.size()) return 0;
+        uint32_t n = 1;
+        if (mod.types[t].kind == AirType::Vector && !mod.types[t].elems.empty()) {
+            n = mod.types[t].count;
+            t = mod.types[t].elems[0];
+            if (t >= mod.types.size()) return 0;
+        }
+        const AirType& s = mod.types[t];
+        return s.kind == AirType::Float || (s.kind == AirType::Int && s.bits == 32) ? n : 0;
+    };
+    for (AirInst& al : mod.insts) {
+        if (al.rec_code != 19 /* ALLOCA */ || al.val_idx >= nv) continue;
+        const uint32_t et = mod.values[al.val_idx].local_alloca_elem_air_type;
+        if (et >= mod.types.size() || mod.types[et].kind != AirType::Vector || mod.types[et].elems.empty()) continue;
+        const uint32_t lane = mod.types[et].elems[0];
+        if (lane >= mod.types.size() || mod.types[lane].kind != AirType::Int || mod.types[lane].bits != 64) continue;
+        std::unordered_set<uint32_t> ptrs{al.val_idx};
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (const AirInst& in : mod.insts) {
+                if (in.rec_code == 3 /* CAST */ && in.op_kind == 11 /* BITCAST */ && in.val_idx < nv && !in.args.empty() &&
+                    ptrs.count(in.args[0])) {
+                    grew |= ptrs.insert(in.val_idx).second;
+                }
+            }
+        }
+        uint32_t best = ~0u, best_n = 0, vec_t = ~0u;
+        bool ok = true;
+        auto access = [&](uint32_t t) {
+            const uint32_t n = lanes32(t);
+            if (n == 0 || (n > 1 && vec_t != ~0u && vec_t != t)) {
+                ok = false;
+                return;
+            }
+            if (n > 1) vec_t = t;
+            if (n > best_n) {
+                best = t;
+                best_n = n;
+            }
+        };
+        for (const AirInst& in : mod.insts) {
+            for (const auto& pi : in.phi_incoming) {
+                if (pi.first >= 0 && ptrs.count(static_cast<uint32_t>(pi.first))) ok = false;
+            }
+            for (size_t k = 0; k < in.args.size() && ok; ++k) {
+                if (!ptrs.count(in.args[k])) continue;
+                if (in.rec_code == 3 /* CAST */ && in.op_kind == 11 /* BITCAST */) continue;
+                if (in.rec_code == 20 /* LOAD */ && k == 0) {
+                    access(in.explicit_type);
+                } else if ((in.rec_code == 44 || in.rec_code == 24) /* STORE */ && k == 0 && in.args.size() >= 2 &&
+                           in.args[1] < nv) {
+                    access(mod.values[in.args[1]].type_id);
+                } else if (in.rec_code == 34 /* CALL */ && in.callee_val_idx < nv) {
+                    const std::string& n = mod.values[in.callee_val_idx].name;
+                    if (n.rfind("llvm.lifetime.", 0) == 0) continue;
+                    if (k == 1 && n.rfind("air.atomic.", 0) == 0 && n.find(".cmpxchg.") != std::string::npos &&
+                        in.args.size() >= 3 && in.args[2] < nv) {
+                        access(mod.values[in.args[2]].type_id);
+                    } else {
+                        ok = false;
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+            if (!ok) break;
+        }
+        if (!ok || best == ~0u || best_n * 4ull > air_type_byte_size(mod, et)) continue;
+        mod.values[al.val_idx].local_alloca_elem_air_type = best;
+        al.op_kind = best;
+    }
+}
+
 // Promotes read-only local allocas that are field-for-field copies of a `constant` (addrspace 2) buffer parameter
 // (created when Apple's compiler passes a large uniform struct with arrays by value to an inlined helper function,
 // and the callee spills it to a local alloca to dynamically index an array member). Rewriting the alloca's GEPs to
