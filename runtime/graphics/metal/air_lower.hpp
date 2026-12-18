@@ -166,7 +166,10 @@ constexpr uint32_t kVaryingHashBase = 20;
 // stages must reach the same Location for a name while their name lists differ (a fragment shader reads a subset),
 // so nothing here depends on the order or on the position of a name:
 //   1. names varying_location() knows take its Location;
-//   2. the others, in name order, take the one their hash picks among kVaryingHashBase..kVaryingMaxLocation.
+//   2. the others, in name order, take the one their hash picks among base..kVaryingMaxLocation (with linear probing
+//      on collision). When a stage has *only* unknown names (e.g. No Man's Sky's `generated(...)` varyings, 0 known
+//      names and up to 16 per shader), base = 0 so all 31 Locations 0..30 are used instead of crowding into 20..30;
+//      when a stage mixes known and unknown names, base = kVaryingHashBase (20) to stay out of 0..19.
 // Up to 0.2.33 step 2 numbered the unknown names from 26 in declaration order, per stage: Unity's shader graph names
 // (INTERP0..12, CUSTOM_INSTANCE_ID0) met at one Location only when both stages listed exactly the same names, and a
 // stage with more than five of them lost the rest (Combat Master, Death Must Die, Dredge, Saleblazers: no scene, or
@@ -202,19 +205,20 @@ inline std::vector<uint32_t> assign_varying_locations(const std::vector<std::str
         return locs;
     }
     std::stable_sort(rest.begin(), rest.end(), [&](size_t a, size_t b) { return names[a] < names[b]; });
-    const uint32_t span = kVaryingMaxLocation - kVaryingHashBase + 1;
+    const uint32_t hash_base = (used == 0) ? 0u : kVaryingHashBase;
+    const uint32_t span = kVaryingMaxLocation - hash_base + 1;
     for (size_t i : rest) {
         uint32_t h = 2166136261u;  // FNV-1a
         for (unsigned char c : names[i]) h = (h ^ c) * 16777619u;
         uint32_t loc = UINT32_MAX;
         for (uint32_t step = 0; step < span && loc == UINT32_MAX; ++step) {
-            const uint32_t s = kVaryingHashBase + (h % span + step) % span;
+            const uint32_t s = hash_base + (h % span + step) % span;
             if (!(used & (1u << s))) {
                 loc = s;
                 if (step != 0 && clashed) (*clashed)[i] = true;
             }
         }
-        for (uint32_t s = kVaryingHashBase; s-- > 0 && loc == UINT32_MAX;) {
+        for (uint32_t s = hash_base; s-- > 0 && loc == UINT32_MAX;) {
             if (!(used & (1u << s))) {
                 loc = s;
                 if (clashed) (*clashed)[i] = true;
@@ -813,6 +817,10 @@ private:
     bool is_compute_builtin(const std::string& s);
     uint32_t load_u32_builtin(uint32_t var);
     uint32_t splat_x(uint32_t s);
+    // A 0 or 1 constant of the SPIR-V type `spv_t` whose AIR type is `air_tid`: bool, an integer of any width (the
+    // SPIR-V type's signedness is map_type's, so a constant of the width is built and bitcast when they differ), half,
+    // float, or a vector of those. `[[front_facing]]` is whatever the MSL source declared (No Man's Sky: float).
+    uint32_t scalar_const_of(uint32_t spv_t, uint32_t air_tid, bool one);
     uint32_t load_compute_builtin_u3(const std::string& s);
     uint32_t adapt_u3_to(uint32_t u3, uint32_t spv_t, uint32_t air_t);
     void emit_grid_clip();

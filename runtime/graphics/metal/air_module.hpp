@@ -108,6 +108,7 @@ struct AirParamMeta {
     uint32_t location_idx = UINT32_MAX;
     uint32_t location_count = 1;  // array<texture2d<...>, N>: N slots from location_idx on
     bool unused = false;
+    std::string arg_name;     // air.arg_name (e.g. vertex attribute name for -[MTLFunction vertexAttributes])
     std::string type_name;    // air.arg_type_name ("float4", "uint2", "int", ...): signedness of vertex inputs
     // [[stage_in]] fragment inputs: the [[user(name)]] they link by and their interpolation qualifiers.
     std::string user_name;
@@ -133,6 +134,14 @@ struct AirParamMeta {
 // The layout of the argument buffer a function reads at [[buffer(index)]]: false when the function has no argument
 // buffer there (a plain buffer, or nothing) or its bitcode cannot be decoded (`err`).
 bool air_argument_buffer_layout(const MetallibFunction& fn, uint32_t buffer_index, AirParamMeta& out, std::string& err);
+
+// One vertex attribute ([[attribute(n)]]) declared in a vertex function's AIR metadata, for -[MTLFunction vertexAttributes].
+struct AirVertexAttrInfo {
+    uint32_t location = 0;
+    std::string name;       // air.arg_name (e.g. "mkLocalPositionVec4"); empty when AIR omits it
+    std::string type_name;  // air.arg_type_name (e.g. "float4", "uint", "uchar4")
+};
+bool air_vertex_attributes(const MetallibFunction& fn, std::vector<AirVertexAttrInfo>& out);
 
 struct AirOutputMeta {
     uint32_t field_idx = 0;
@@ -205,6 +214,9 @@ struct AirModule {
     // constants (their value, or 0 when undefined) and the globals the module's static initializer (a function in
     // section "air.static_init", run by Metal when the function is created) stores to, evaluated here.
     std::unordered_map<uint32_t, std::vector<uint64_t>> global_init_words;
+    // A global whose static initializer is a whole-global copy of another (`store @table, @table2`: an aggregate
+    // table copied into another global): its initializer is the source global's. No Man's Sky's stageMain does this.
+    std::unordered_map<uint32_t, uint32_t> global_init_alias;
 };
 
 // Decodes the function's bitcode (fn.air_bitcode) into `mod`; false with the reason in out_error.

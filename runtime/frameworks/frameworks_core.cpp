@@ -1076,6 +1076,32 @@ std::atomic<bool> g_window_occluded{false};
 // The window the player saw was closed (-[NSWindow close]) at g_window_closed_ms; a window made or shown since clears it.
 std::atomic<int64_t> g_window_closed_ms{0};
 
+// A window AppKit shows holds a reference of its own while it is on screen: a game that releases its last reference right
+// after -makeKeyAndOrderFront: / -orderFront: still finds its window through [NSApp mainWindow], as on a Mac. The Forge's
+// openWindow in No Man's Sky 4.70 releases its window at once; without this the runtime freed it, its memory was reused
+// and the next message to it found no class (mac-experiment/recon/02-fault-2026-12-17.md). -close and a window made
+// invisible drop the reference again.
+std::mutex g_shown_windows_mtx;
+std::unordered_set<void*> g_shown_windows;
+
+void window_hold_reference(void* w) {
+    if (!w) return;
+    {
+        std::lock_guard lock(g_shown_windows_mtx);
+        if (!g_shown_windows.insert(w).second) return;
+    }
+    objc::retain_object(static_cast<objc::ObjcObject*>(w));
+}
+
+void window_drop_reference(void* w) {
+    if (!w) return;
+    {
+        std::lock_guard lock(g_shown_windows_mtx);
+        if (g_shown_windows.erase(w) == 0) return;
+    }
+    objc::release_object(static_cast<objc::ObjcObject*>(w));
+}
+
 // The window key events belong to (-[NSEvent window]): the key window, else the one about to become key, else the
 // main window, else `fallback` (the last window created).
 void* event_window(void* fallback) {
@@ -1698,6 +1724,41 @@ void* nspi_processInfo(objc::ObjcClass*, objc::SEL) {
     if (!g_process_info) g_process_info = objc::alloc_object(g_cls_nsprocessinfo, sizeof(objc::ObjcObject));
     return g_process_info;
 }
+
+// +[NSHost currentHost] and its -name / -addresses / -address: the device's own host, as a Mac answers it. The class did
+// not exist at all until 2026-12-17 (the loader logged "UNRESOLVED ObjC class ... NSHost: placeholder NSObject subclass"
+// and every message came back nil), and No Man's Sky 4.70 asks for it while it builds its device/telemetry identity:
+// a nil host left the host and address strings empty in the data it sends to the Hello Games / PlayFab services. The
+// name is the one `kern.hostname` and SCDynamicStoreCopyComputerName answer ("Machlator"); the address is loopback,
+// which is what a single-homed Mac reports for itself when no interface address is wanted.
+void* nshost_currentHost(objc::ObjcClass* cls, objc::SEL) {
+    static objc::ObjcObject* s_host = nullptr;
+    if (!s_host) {
+        s_host = objc::alloc_object(cls ? cls : objc::lookup_class("NSHost"), sizeof(objc::ObjcObject));
+    }
+    return s_host;
+}
+void* nshost_cls_hostWithName(objc::ObjcClass* cls, objc::SEL, void* name) {
+    // Metal/Foundation answer a host for any name (a lookup may fail later): ours is always the local one.
+    if (!name) return nullptr;
+    return nshost_currentHost(cls, nullptr);
+}
+void* nshost_name(objc::ObjcObject*, objc::SEL) { return make_nsstring("machlator"); }
+void* nshost_localizedName(objc::ObjcObject*, objc::SEL) { return make_nsstring("Machlator"); }
+void* nshost_address(objc::ObjcObject*, objc::SEL) { return make_nsstring("127.0.0.1"); }
+void* nshost_addresses(objc::ObjcObject*, objc::SEL) {
+    auto* arr = static_cast<CFArrayObj*>(objc::alloc_object(g_cls_nsarray, sizeof(CFArrayObj)));
+    new (&arr->items) std::vector<void*>();
+    objc::set_object_dtor(arr, &cf_array_obj_dtor);
+    arr->items.push_back(make_nsstring("127.0.0.1"));
+    arr->items.push_back(make_nsstring("::1"));
+    // An NSArray holds a reference to each element (make_owning_array retains them): releasing the strings in this
+    // array's dtor without that reference freed them under the game, and the autorelease pool drain after a main-queue
+    // block then crashed in rt_objc_release (No Man's Sky, reaching the planet: the device identity asks for -addresses).
+    return make_owning_array(arr);
+}
+bool nshost_isEqualToHost(objc::ObjcObject*, objc::SEL, void* other) { return other != nullptr; }
+void* nshost_description(objc::ObjcObject*, objc::SEL) { return make_nsstring("<NSHost: machlator (127.0.0.1)>"); }
 extern "C" uint64_t darwin_reported_memory_override();  // darwin_sysctl_env.cpp: 0 = no override
 
 uint64_t nspi_physicalMemory(objc::ObjcObject*, objc::SEL) {
@@ -2343,6 +2404,34 @@ void darwin_nslog(void* fmt, ...) {
 }
 
 void* foundation_temp_dir() { return make_nsstring(g_docs_dir + "/tmp/"); }
+
+// --- The GameController category constants -------------------------------------------------------------------------
+// On a Mac -[GCController productCategory] answers the GameController framework's own constant object, and a game may
+// compare it by pointer (`cat == GCProductCategoryXboxOne`), not only by string. register_framework_shims binds
+// _GCProductCategory* to a slot holding one object; these keep that same object so every -productCategory can hand it
+// back. No Man's Sky's controller UI drew its "missing glyph" placeholder for every button label because the category
+// it compared against the framework's constant did not match.
+struct GcCategoryConstant {
+    const char* text;
+    void* obj;
+};
+GcCategoryConstant g_gc_category_constants[8];
+std::atomic<int> g_gc_category_count{0};
+// The object the constant for `text` resolves to (nullptr until register_framework_shims has run).
+void* gc_category_constant(const char* text) {
+    const int n = g_gc_category_count.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i) {
+        if (std::strcmp(g_gc_category_constants[i].text, text) == 0) return g_gc_category_constants[i].obj;
+    }
+    return nullptr;
+}
+void note_gc_category_constant(const char* text, void* obj) {
+    const int i = g_gc_category_count.load(std::memory_order_relaxed);
+    if (i >= 8 || !obj) return;
+    g_gc_category_constants[i].text = text;
+    g_gc_category_constants[i].obj = obj;
+    g_gc_category_count.store(i + 1, std::memory_order_release);
+}
 
 // --- GameController.framework: one virtual controller fed by the Android on-screen pad ---
 // CP2077 never polls -value. -[GameApplicationDelegate setupController:] (0x100030c5c) installs
@@ -3128,8 +3217,9 @@ void register_virtual_game_controller() {
             return s_name;
         }));
         objc::register_method(cls_mouse, "productCategory", reinterpret_cast<IMP>(+[](GCMouseObj*, objc::SEL) -> void* {
-            static void* s_cat = make_nsstring("Mouse");  // == GCProductCategoryMouse
-            return s_cat;
+            static void* const s_fallback = make_nsstring("Mouse");
+            void* cat = gc_category_constant("Mouse");
+            return cat ? cat : s_fallback;  // the framework constant (== GCProductCategoryMouse)
         }));
         objc::register_method(cls_mouse, "handlerQueue", reinterpret_cast<IMP>(+[](GCMouseObj* m, objc::SEL) -> void* { return m ? m->handler_queue : nullptr; }));
         objc::register_method(cls_mouse, "setHandlerQueue:", reinterpret_cast<IMP>(+[](GCMouseObj* m, objc::SEL, void* q) {
@@ -3186,8 +3276,9 @@ void register_virtual_game_controller() {
             return s_name;
         }));
         objc::register_method(cls_kb, "productCategory", reinterpret_cast<IMP>(+[](GCKeyboardObj*, objc::SEL) -> void* {
-            static void* s_cat = make_nsstring("Keyboard");  // == GCProductCategoryKeyboard
-            return s_cat;
+            static void* const s_fallback = make_nsstring("Keyboard");
+            void* cat = gc_category_constant("Keyboard");
+            return cat ? cat : s_fallback;  // the framework constant (== GCProductCategoryKeyboard)
         }));
         objc::register_method(cls_kb, "handlerQueue", reinterpret_cast<IMP>(+[](GCKeyboardObj* k, objc::SEL) -> void* { return k ? k->handler_queue : nullptr; }));
         objc::register_method(cls_kb, "setHandlerQueue:", reinterpret_cast<IMP>(+[](GCKeyboardObj* k, objc::SEL, void* q) {
@@ -3269,8 +3360,16 @@ void register_virtual_game_controller() {
     }));
     objc::register_method(cls_ctrl, "microGamepad", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
     objc::register_method(cls_ctrl, "productCategory", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* {
-        static void* s_cat = make_nsstring("Xbox One");  // == GCProductCategoryXboxOne
-        return s_cat;
+        // The framework's own constant object, not a fresh string: a game may compare the category by pointer
+        // (gc_category_constant; register_framework_shims binds _GCProductCategoryXboxOne to it). A string is answered
+        // only if this is asked before those shims have run.
+        static void* const s_fallback = make_nsstring("Xbox One");
+        void* cat = gc_category_constant("Xbox One");
+        if (log_first_time("mlr-gc-controller-category")) {
+            MLR_LOGI(kTag, "GCController -productCategory: \"Xbox One\" (%s the framework constant %p)",
+                     cat ? "is" : "is NOT", cat);
+        }
+        return cat ? cat : s_fallback;
     }));
     objc::register_method(cls_ctrl, "vendorName", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* {
         static void* s_name = make_nsstring("Machlator Virtual Controller");
@@ -3929,6 +4028,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsstring, "initWithUTF8String:", reinterpret_cast<objc::IMP>(&nsstr_initWithUTF8String));
     objc::register_method(g_cls_nsstring, "initWithCString:encoding:", reinterpret_cast<objc::IMP>(&nsstr_initWithCStringEncoding));
     objc::register_method(g_cls_nsstring, "UTF8String", reinterpret_cast<objc::IMP>(&nsstr_UTF8String));
+    // -cString (deprecated in 10.4, still asked for): The Forge's crash handler calls it on every string it reports,
+    // and an unimplemented one answers nil into the middle of that report (No Man's Sky 4.70, recon/03-boot-log.md).
+    objc::register_method(g_cls_nsstring, "cString", reinterpret_cast<objc::IMP>(&nsstr_UTF8String));
     objc::register_method(g_cls_nsstring, "fileSystemRepresentation", reinterpret_cast<objc::IMP>(&nsstr_UTF8String));
     objc::register_method(g_cls_nsstring, "cStringUsingEncoding:", reinterpret_cast<objc::IMP>(&nsstr_UTF8String));
     objc::register_method(g_cls_nsstring, "getFileSystemRepresentation:maxLength:", reinterpret_cast<objc::IMP>(&nsstr_getFileSystemRepresentation));
@@ -4079,6 +4181,48 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
     objc::register_method(g_cls_nsdict, "objectForKey:", reinterpret_cast<objc::IMP>(&nsdict_objectForKey));
     objc::register_method(g_cls_nsdict, "objectForKeyedSubscript:", reinterpret_cast<objc::IMP>(&nsdict_objectForKey));
+    // +[NSDictionary dictionaryWithContentsOfFile:]: the file's top-level <key>/<string> pairs, XML or binary (the
+    // reader Info.plist uses). No game asked for one until No Man's Sky 4.70, and it crashed there: PlayFab Party reads
+    // /System/Library/CoreServices/SystemVersion.plist for "ProductVersion" and builds a std::string from
+    // [[dictionary objectForKey:@"ProductVersion"] UTF8String] with no nil check, so an unimplemented selector (nil
+    // dictionary -> nil string -> a null c_str) was a strlen(NULL) in Party's event tracer ~16 s into the game
+    // (mac-experiment/recon/03-boot-log.md, standalone: the framework was linked, so the offline-Party dlsym stub could
+    // not answer it). Every Mac has that file and the runtime has no /System, so the standard contents - the version
+    // the rest of the runtime reports (kern.osproductversion "15.5", kern.osversion "24F74",
+    // -[NSProcessInfo operatingSystemVersion]) - are answered for it when the disk has no copy.
+    static constexpr char kSystemVersionPlist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n<dict>\n"
+        "  <key>ProductBuildVersion</key><string>24F74</string>\n"
+        "  <key>ProductCopyright</key><string>1983-2025 Apple Inc.</string>\n"
+        "  <key>ProductName</key><string>macOS</string>\n"
+        "  <key>ProductUserVisibleVersion</key><string>15.5</string>\n"
+        "  <key>ProductVersion</key><string>15.5</string>\n"
+        "</dict>\n</plist>\n";
+    objc::register_class_method(g_cls_nsdict, "dictionaryWithContentsOfFile:",
+        reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* cls, objc::SEL, void* path) -> void* {
+            if (!path) return nullptr;
+            const std::string t = cf_string_utf8(path);
+            if (t.empty()) return nullptr;
+            const bool standard = t == "/System/Library/CoreServices/SystemVersion.plist";
+            bool synthetic = false;
+            std::string bytes = read_file_bytes(darwin::remap_darwin_path(t.c_str()));
+            if (bytes.empty() && standard) {
+                bytes = kSystemVersionPlist;
+                synthetic = true;
+            }
+            if (bytes.empty()) {
+                MLR_LOGW(kTag, "+[NSDictionary dictionaryWithContentsOfFile:'%s']: not readable, nil", t.c_str());
+                return nullptr;
+            }
+            auto* d = static_cast<CFDictObj*>(nsdict_cls_dict(cls, nullptr));
+            for (const auto& [k, v] : plist_top_strings(bytes)) d->kv[k] = make_nsstring(v);
+            MLR_LOGI(kTag, "+[NSDictionary dictionaryWithContentsOfFile:'%s']: %zu string key(s)%s", t.c_str(),
+                     d->kv.size(),
+                     synthetic ? " (the standard macOS SystemVersion.plist; the runtime has no /System)" : "");
+            return d;
+        }));
     // @{...} of constants (-fobjc-constant-literals): {isa, options, count, keys, objects}. Rewritten in place to the
     // dictionary every function here reads; like a constant array, it is never changed or freed.
     resolver.register_host_symbol("_OBJC_CLASS_$_NSConstantDictionary",
@@ -4177,6 +4321,18 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsprocessinfo, "activeProcessorCount", reinterpret_cast<objc::IMP>(&nspi_processorCount));
     objc::register_method(g_cls_nsprocessinfo, "operatingSystemVersion", reinterpret_cast<objc::IMP>(&nspi_operatingSystemVersion));
     objc::register_method(g_cls_nsprocessinfo, "operatingSystemVersionString", reinterpret_cast<objc::IMP>(&nspi_operatingSystemVersionString));
+
+    // NSHost (see nshost_currentHost): the class No Man's Sky asks for while it builds its device identity.
+    objc::ObjcClass* g_cls_nshost = objc::register_class("NSHost", nsobj);
+    objc::register_class_method(g_cls_nshost, "currentHost", reinterpret_cast<objc::IMP>(&nshost_currentHost));
+    objc::register_class_method(g_cls_nshost, "hostWithName:", reinterpret_cast<objc::IMP>(&nshost_cls_hostWithName));
+    objc::register_class_method(g_cls_nshost, "hostWithAddress:", reinterpret_cast<objc::IMP>(&nshost_cls_hostWithName));
+    objc::register_method(g_cls_nshost, "name", reinterpret_cast<objc::IMP>(&nshost_name));
+    objc::register_method(g_cls_nshost, "localizedName", reinterpret_cast<objc::IMP>(&nshost_localizedName));
+    objc::register_method(g_cls_nshost, "address", reinterpret_cast<objc::IMP>(&nshost_address));
+    objc::register_method(g_cls_nshost, "addresses", reinterpret_cast<objc::IMP>(&nshost_addresses));
+    objc::register_method(g_cls_nshost, "isEqualToHost:", reinterpret_cast<objc::IMP>(&nshost_isEqualToHost));
+    objc::register_method(g_cls_nshost, "description", reinterpret_cast<objc::IMP>(&nshost_description));
 
     g_cls_nsfilemanager = objc::register_class("NSFileManager", nsobj);
     objc::register_class_method(g_cls_nsfilemanager, "defaultManager", reinterpret_cast<objc::IMP>(&nsfm_defaultManager));
@@ -4381,6 +4537,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         wake_main_run_loop();
         MLR_LOGI(kTag, "NSWindow makeKeyAndOrderFront: window=%p (becomes key on next run loop tick)", w);
         window_shown(w);
+        window_hold_reference(w);
     }));
     // NSWindowOcclusionStateVisible = 1 << 1.
     objc::register_method(g_cls_nswindow, "occlusionState", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> uint64_t {
@@ -4406,15 +4563,21 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nswindow, "orderFront:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) {
         g_window_closed_ms.store(0, std::memory_order_release);
         window_shown(w);
+        window_hold_reference(w);
     }));
     objc::register_method(g_cls_nswindow, "orderFrontRegardless", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) {
         g_window_closed_ms.store(0, std::memory_order_release);
         window_shown(w);
+        window_hold_reference(w);
+    }));
+    objc::register_method(g_cls_nswindow, "orderOut:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) {
+        window_drop_reference(w);
     }));
     // A closed window is no longer key or main (a splash window closed and released must not stay the window of the
     // key events).
     objc::register_method(g_cls_nswindow, "close", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) {
         if (!w) return;
+        window_drop_reference(w);
         void* expected = w;
         g_key_window_pending.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
         expected = w;
@@ -4439,6 +4602,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         if (v) {
             g_window_closed_ms.store(0, std::memory_order_release);
             window_shown(w);
+            window_hold_reference(w);
+        } else {
+            window_drop_reference(w);
         }
     }));
     objc::register_method(g_cls_nswindow, "isVisible", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> bool {
@@ -6698,7 +6864,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         resolver.register_host_library_symbol(lib, sym, slot);
     };
     auto reg_cf_new_str = [&](const char* lib, const char* sym, const char* text) {
-        auto** slot = new void*(make_nsstring(text));
+        void* obj = make_nsstring(text);
+        auto** slot = new void*(obj);
+        // A GameController category constant: -productCategory answers this same object (gc_category_constant), so a
+        // game that compares the category by pointer matches, as it does on a Mac.
+        if (std::strncmp(sym, "_GCProductCategory", 18) == 0) note_gc_category_constant(text, obj);
         resolver.register_host_library_symbol(lib, sym, slot);
     };
     auto reg_cf = [&](const char* name, auto ptr) {
@@ -6814,6 +6984,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf_new_str("GameController", "_GCProductCategoryDualSense", "DualSense");
     reg_cf_new_str("GameController", "_GCProductCategoryDualShock4", "DualShock 4");
     reg_cf_new_str("GameController", "_GCProductCategoryXboxOne", "Xbox One");
+    reg_cf_new_str("GameController", "_GCProductCategoryMouse", "Mouse");
+    reg_cf_new_str("GameController", "_GCProductCategoryKeyboard", "Keyboard");
     reg_cf_new_str("GameController", "_GCMouseDidConnectNotification", "GCMouseDidConnectNotification");
     reg_cf_new_str("GameController", "_GCMouseDidDisconnectNotification", "GCMouseDidDisconnectNotification");
     // NSString constants of GameController and CoreHaptics, one string per name (Control's input.dylib, 0.1.67 log
