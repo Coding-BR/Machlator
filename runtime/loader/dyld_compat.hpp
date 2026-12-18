@@ -24,6 +24,11 @@ public:
     explicit DyldRuntime(SymbolResolver& resolver);
 
     void set_executable_dir(const std::string& dir);
+    // DYLD_LIBRARY_PATH of the game's launch script: folders searched by file name for a library that is not where it
+    // was asked for. Relative entries are taken from the process's working folder at the time of the search.
+    void set_library_path(std::vector<std::string> dirs);
+    // The file of this name in one of those folders; empty when none has it.
+    std::string find_in_library_path(const std::string& path_or_name) const;
 
     // Called before the initializers of newly loaded images run (load_image with run_inits, run_all_initializers),
     // with the lock held: the runner makes the trampoline stubs bound into those images executable here.
@@ -81,6 +86,7 @@ private:
     SymbolResolver& resolver_;
     mutable std::recursive_mutex mtx_;  // everything below except the range table
     std::string executable_dir_;
+    std::vector<std::string> library_path_;
     // Expanded LC_RPATH entries of every image loaded so far (resolve_dylib_path).
     std::vector<std::string> extra_rpaths_;
     std::vector<std::unique_ptr<LoadedImage>> images_;

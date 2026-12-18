@@ -93,6 +93,23 @@ void DyldRuntime::set_executable_dir(const std::string& dir) {
     executable_dir_ = dir;
 }
 
+void DyldRuntime::set_library_path(std::vector<std::string> dirs) {
+    std::lock_guard lock(mtx_);
+    library_path_ = std::move(dirs);
+}
+
+std::string DyldRuntime::find_in_library_path(const std::string& path_or_name) const {
+    std::lock_guard lock(mtx_);
+    const std::string base = dylib_basename(path_or_name);
+    if (base.empty()) return {};
+    for (const std::string& dir : library_path_) {
+        std::error_code ec;
+        const std::filesystem::path file = std::filesystem::absolute(std::filesystem::path(dir) / base, ec);
+        if (!ec && std::filesystem::is_regular_file(file, ec)) return file.lexically_normal().string();
+    }
+    return {};
+}
+
 void DyldRuntime::add_host_provided_dylib(const std::string& basename) {
     std::lock_guard lock(mtx_);
     host_provided_.push_back(basename);
@@ -249,6 +266,9 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
             continue;
         }
         std::string dep_path = resolve_dylib_path(dep.name, parsed);
+        if (!std::filesystem::exists(dep_path)) {
+            if (std::string found = find_in_library_path(dep.name); !found.empty()) dep_path = std::move(found);
+        }
         if (!std::filesystem::exists(dep_path)) {
             if (dep.weak) {
                 MLR_LOGW(kTag, "Optional weak dylib missing: %s", dep.name.c_str());

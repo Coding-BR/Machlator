@@ -154,6 +154,22 @@ struct LaunchScriptSettings {
 };
 LaunchScriptSettings g_launch_script;  // guarded by g_store_args_mtx
 std::vector<std::string> g_script_args;  // this start's launch-script arguments (set before main, read once)
+std::vector<std::string> g_library_path;  // folders of its DYLD_LIBRARY_PATH (DyldRuntime::set_library_path)
+
+// The entries of a DYLD_LIBRARY_PATH. A relative one is kept twice: from the script's working folder, where the game is
+// started, and as it is, from wherever the game's working folder is later (Mono changes it before it loads anything).
+std::vector<std::string> library_path_dirs(const std::string& value, const std::string& base) {
+    std::vector<std::string> out;
+    for (size_t at = 0; at <= value.size();) {
+        const size_t end = std::min(value.find(':', at), value.size());
+        const std::string dir = value.substr(at, end - at);
+        at = end + 1;
+        if (dir.empty()) continue;
+        if (dir[0] != '/') out.push_back((std::filesystem::path(base) / dir).lexically_normal().string());
+        out.push_back(dir);
+    }
+    return out;
+}
 // This start's log file (RunnerConfig::log_file_path): Unity players get their own log next to it (run_game_main).
 std::string g_run_log_path;
 LaunchScriptSettings take_launch_script() {
@@ -1615,10 +1631,18 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
     }
     {
         // The bundle's launch script (launcher.sh, Launch.sh), read by the launcher as data: its variables, working
-        // folder and arguments. Variables are set in this process (the game's own); DYLD_* ones are logged only: the
-        // runtime's loader finds a game's libraries next to its executable and in its bundle by itself.
+        // folder and arguments. Variables are set in this process (the game's own); of the DYLD_* ones the runtime's loader
+        // takes DYLD_LIBRARY_PATH, the others are logged only.
         LaunchScriptSettings ls = take_launch_script();
         for (const auto& [k, v] : ls.env) {
+            if (k == "DYLD_LIBRARY_PATH") {
+                g_library_path = library_path_dirs(v, ls.cwd.empty() ? cfg.game_root : ls.cwd);
+                std::string shown;
+                for (const std::string& d : g_library_path) shown += (shown.empty() ? "" : ", ") + d;
+                MLR_LOGI(kTag, "Launch script: %s=%s (libraries are also looked for in: %s)", k.c_str(), v.c_str(),
+                         shown.empty() ? "nothing" : shown.c_str());
+                continue;
+            }
             if (k.rfind("DYLD_", 0) == 0) {
                 MLR_LOGI(kTag, "Launch script: %s=%s (handled by the runtime's loader, not set)", k.c_str(), v.c_str());
                 continue;
@@ -2566,6 +2590,7 @@ int run_game(const RunnerConfig& cfg) {
     loader::SymbolResolver& resolver = world->resolver;
     loader::DyldRuntime& dyld = world->dyld;
     g_dyld_for_crash = &dyld;
+    dyld.set_library_path(g_library_path);
     // When the world ends with this function, a late crash report must not read it.
     struct ClearDyld {
         const std::unique_ptr<GameWorld>& world;

@@ -18,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -1368,6 +1369,117 @@ int fstatfs_impl(int fd, DarwinStatfs* out) {
     std::strncpy(out->f_fstypename, "apfs", sizeof(out->f_fstypename) - 1);
     std::strncpy(out->f_mntonname, "/", sizeof(out->f_mntonname) - 1);
     std::strncpy(out->f_mntfromname, "/dev/disk1s1", sizeof(out->f_mntfromname) - 1);
+    return 0;
+}
+
+// getfsstat(buf, bytes, flags): the mounted volumes; one here, the root. buf null: how many there are.
+int getfsstat_impl(DarwinStatfs* buf, int bytes, int) {
+    if (!buf) return 1;
+    if (bytes < static_cast<int>(sizeof(DarwinStatfs))) return 0;
+    const char* home = std::getenv("HOME");
+    const int fd = ::open(home ? home : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return fail_host();
+    const int r = fstatfs_impl(fd, buf);
+    ::close(fd);
+    return r == 0 ? 1 : -1;
+}
+
+int mkstemps_impl(char* tmpl, int suffix) {
+    const size_t n = tmpl ? std::strlen(tmpl) : 0;
+    if (suffix < 0 || n < static_cast<size_t>(suffix) + 6) {
+        set_err(kDarwinEINVAL);
+        return -1;
+    }
+    std::string host = remap_darwin_path(tmpl);
+    vfs::prepare_create(host);  // a network game's folder: the file lands in the overlay (runtime/vfs)
+    const int fd = guest_fd_adopt(::mkstemps(host.data(), suffix));
+    if (fd < 0) return fail_host();
+    // The generated letters back into the caller's template.
+    const size_t s = static_cast<size_t>(suffix), m = host.size();
+    for (size_t i = 0; i < 6 && s + i < m; ++i) tmpl[n - 1 - s - i] = host[m - 1 - s - i];
+    return fd;
+}
+
+int getpeereid_impl(int fd, uid_t* uid, gid_t* gid) {
+    struct ucred c {};
+    socklen_t len = sizeof(c);
+    if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &c, &len) != 0) return fail_host();
+    if (uid) *uid = c.uid;
+    if (gid) *gid = c.gid;
+    return 0;
+}
+
+// macOS: sendfile(file, socket, offset, &len, headers and trailers, flags). *len: in, how many bytes of the file at
+// most (0: to its end), headers included; out, how many bytes went out, also when it fails (EAGAIN).
+struct DarwinSfHdtr {
+    const struct iovec* headers;
+    int hdr_cnt;
+    const struct iovec* trailers;
+    int trl_cnt;
+};
+int sendfile_impl(int file, int sock, off_t offset, off_t* len, const DarwinSfHdtr* hd, int) {
+    const off_t limit = len ? *len : 0;
+    off_t sent = 0;
+    if (len) *len = 0;
+    auto vec = [&](const struct iovec* v, int n) {
+        for (int i = 0; v && i < n; ++i) {
+            size_t done = 0;
+            while (done < v[i].iov_len) {
+                const ssize_t w = ::send(sock, static_cast<const char*>(v[i].iov_base) + done, v[i].iov_len - done,
+                                         MSG_NOSIGNAL);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) return false;
+                done += static_cast<size_t>(w);
+                sent += w;
+            }
+        }
+        return true;
+    };
+    bool ok = !hd || vec(hd->headers, hd->hdr_cnt);
+    while (ok && (limit == 0 || sent < limit)) {
+        const size_t want = limit == 0 ? 0x100000 : static_cast<size_t>(std::min<off_t>(limit - sent, 0x100000));
+        const ssize_t w = ::sendfile(sock, file, &offset, want);
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0) ok = false;
+        if (w <= 0) break;
+        sent += w;
+    }
+    if (ok && hd) ok = vec(hd->trailers, hd->trl_cnt);
+    const int e = errno;
+    if (len) *len = sent;
+    if (ok) return 0;
+    errno = e;
+    return fail_host();
+}
+
+// POSIX shared memory: Android has none. A file of the app's temporary folder does the same for the programs of one app.
+// The mode is not read (Apple passes a variadic argument on the stack); the file is the app's own.
+std::string shm_file(const char* name) {
+    const char* tmp = std::getenv("TMPDIR");
+    std::string n = name ? name : "";
+    for (char& c : n) {
+        if (c == '/') c = '_';
+    }
+    return (tmp ? std::string(tmp) : std::string("/data/local/tmp")) + "/mlr_shm_" + n;
+}
+int shm_open_impl(const char* name, int flags) {
+    int h = (flags & 3) | O_CLOEXEC;
+    if (flags & 0x0200) h |= O_CREAT;
+    if (flags & 0x0400) h |= O_TRUNC;
+    if (flags & 0x0800) h |= O_EXCL;
+    const int fd = guest_fd_adopt(::open(shm_file(name).c_str(), h, 0600));
+    return fd < 0 ? fail_host() : fd;
+}
+int shm_unlink_impl(const char* name) { return ::unlink(shm_file(name).c_str()) == 0 ? 0 : fail_host(); }
+
+// GSS.framework (Kerberos / NTLM sign-in, imported by Mono's System.Net.Security): not here. Every call answers
+// GSS_S_UNAVAILABLE; without this the stub's 0 meant "complete", with nothing in the results.
+uint32_t gss_unavailable(uint32_t* minor) {
+    if (minor) *minor = 0;
+    return 16u << 16;
+}
+uint32_t gss_released(uint32_t* minor) {
+    if (minor) *minor = 0;
     return 0;
 }
 
@@ -3280,6 +3392,54 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         return 0;
     });
     reg(sys, "_fsctl", &fsctl_impl);
+    // What the Mono runtime of FNA games imports beyond the rest (Terraria, 0.4.91 log: each an "UNRESOLVED import",
+    // whose stub answers 0; isxdigit was called at once, as Mono reads an assembly's public key token).
+    reg(sys, "_getfsstat", &getfsstat_impl);
+    reg(sys, "_mkstemps", &mkstemps_impl);
+    reg(sys, "_getpeereid", &getpeereid_impl);
+    reg(sys, "_sendfile", &sendfile_impl);
+    reg(sys, "_shm_open", &shm_open_impl);
+    reg(sys, "_shm_unlink", &shm_unlink_impl);
+    reg(sys, "_lchflags", +[](const char*, uint32_t) -> int { return 0; });  // file flags: as _chflags, accepted
+    reg(sys, "_seteuid", +[](uid_t u) -> int {
+        if (u == ::geteuid()) return 0;
+        set_err(1);  // EPERM
+        return -1;
+    });
+    reg(sys, "___stpcpy_chk", +[](char* d, const char* s, size_t) -> char* { return ::stpcpy(d, s); });
+    reg(sys, "___stpncpy_chk", +[](char* d, const char* s, size_t n, size_t) -> char* { return ::stpncpy(d, s, n); });
+    reg(sys, "_isascii", +[](int c) -> int { return (c & ~0x7f) == 0; });
+    reg(sys, "_isdigit", +[](int c) -> int { return c >= '0' && c <= '9'; });
+    reg(sys, "_isxdigit", +[](int c) -> int {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    });
+    reg(sys, "_isalpha", +[](int c) -> int { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); });
+    reg(sys, "_isalnum", +[](int c) -> int {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    });
+    reg(sys, "_isupper", +[](int c) -> int { return c >= 'A' && c <= 'Z'; });
+    reg(sys, "_islower", +[](int c) -> int { return c >= 'a' && c <= 'z'; });
+    reg(sys, "_isprint", +[](int c) -> int { return c >= 0x20 && c < 0x7f; });
+    reg(sys, "_isgraph", +[](int c) -> int { return c > 0x20 && c < 0x7f; });
+    reg(sys, "_iscntrl", +[](int c) -> int { return (c >= 0 && c < 0x20) || c == 0x7f; });
+    reg(sys, "_ispunct", +[](int c) -> int {
+        return c > 0x20 && c < 0x7f && !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
+    });
+    reg(sys, "_tolower", +[](int c) -> int { return c >= 'A' && c <= 'Z' ? c + 32 : c; });
+    reg(sys, "_toupper", +[](int c) -> int { return c >= 'a' && c <= 'z' ? c - 32 : c; });
+    {
+        const char* const gss = "/System/Library/Frameworks/GSS.framework/Versions/A/GSS";
+        for (const char* n : {"_gss_accept_sec_context", "_gss_acquire_cred", "_gss_acquire_cred_with_password",
+                              "_gss_display_name", "_gss_display_status", "_gss_import_name", "_gss_indicate_mechs",
+                              "_gss_init_sec_context", "_gss_inquire_context", "_gss_unwrap", "_gss_wrap"}) {
+            reg(gss, n, &gss_unavailable);
+        }
+        for (const char* n : {"_gss_delete_sec_context", "_gss_release_buffer", "_gss_release_cred",
+                              "_gss_release_name", "_gss_release_oid_set"}) {
+            reg(gss, n, &gss_released);
+        }
+        reg(gss, "_gss_oid_equal", +[](const void* a, const void* b) -> int { return a == b; });
+    }
     reg(sys, "_clonefile", &clonefile_impl);
     reg(sys, "_copyfile", &copyfile_impl);
     reg(sys, "_fcopyfile", &fcopyfile_impl);

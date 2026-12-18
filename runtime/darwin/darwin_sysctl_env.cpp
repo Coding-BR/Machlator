@@ -822,9 +822,15 @@ extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
     std::string err;
     // Found in any letter case, as on a default macOS volume: Stray asks for libAPEXFramework.dylib and ships
     // libApexFramework.dylib.
-    const std::string file = path[0] == '@' ? std::string(path) : remap_darwin_path(path);
+    std::string file = path[0] == '@' ? std::string(path) : remap_darwin_path(path);
+    // Not there: the folders of the launch script's DYLD_LIBRARY_PATH, by file name, as dyld does. Terraria (FNA on
+    // Mono, 0.4.91 log 20261219_014016): its script sets "./osx/", where libSDL3.0.dylib and the other native libraries
+    // are, and Mono asks for the bare name after the folders it knows: DllNotFoundException before the first window.
+    if (path[0] != '@' && ::access(file.c_str(), F_OK) != 0) {
+        if (std::string found = g_dyld->find_in_library_path(path); !found.empty()) file = std::move(found);
+    }
     auto* loaded = g_dyld->load_image(file, err);
-    MLR_LOGI(kTag, "dlopen(%s) -> %p (%s)", path, static_cast<void*>(loaded), loaded ? "ok" : err.c_str());
+    MLR_LOGI(kTag, "dlopen(%s) -> %p (%s)", path, static_cast<void*>(loaded), loaded ? file.c_str() : err.c_str());
     if (!loaded) t_dl_error = std::string("dlopen(") + path + "): " + err;
     return loaded;
 }
