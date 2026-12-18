@@ -598,6 +598,11 @@ class MainActivity : Activity() {
                 "Blending off: a draw whose alpha is 0 still shows.",
                 "Смешивание выключено: отрисовка с альфой 0 всё равно видна.",
                 "Змішування вимкнено: малювання з альфою 0 однаково видно."))),
+        tr("Memory", "Память", "Пам'ять") to listOf(
+            RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", tr(
+                "Every ~30 s logs how much of the game's placement heaps holds data (which parts could stay without memory). Costs a short pause each time.",
+                "Примерно раз в 30 с пишет в лог, какая часть куч размещения игры заполнена данными (какие части могли бы обойтись без памяти). Каждый раз даёт короткую паузу.",
+                "Приблизно раз на 30 с пише в лог, яка частина куп розміщення гри заповнена даними (які частини могли б обійтися без пам'яті). Щоразу дає коротку паузу."))),
         "OpenGL" to listOf(
             RuntimeSwitch("MACHLATOR_GL_PROBE", "1", tr(
                 "A few seconds after the start, makes an OpenGL context through Zink once and logs what it is (works with any game, also one without OpenGL).",

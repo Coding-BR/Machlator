@@ -991,12 +991,90 @@ void log_heap_use_locked() {
     MLR_LOGI(kTag, "%s", line.c_str());
 }
 
+// "Placement heap touched" line (Debug switch MACHLATOR_HEAP_SCAN=1, every ~30 s; 2026-12-18, Assassin's Creed Shadows:
+// 3.8 GiB of placement heaps, every one with whole-heap buffers, so the resources the game places say nothing of what
+// it really uses). For each CPU-visible block: which 64 KiB pages (the sparse binding granule) hold anything but zeros,
+// sampled at 16 bytes per 4 KiB. Memory comes zeroed from the driver, so a page still all zero was most likely never
+// written: what backing only the written pages (sparse heaps) could save. GPU-only blocks cannot be read here and are
+// counted apart. One block at a time under g_mtx (the block cannot go away while it is read).
+void scan_heap_pages() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_HEAP_SCAN");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    static uint32_t s_calls = 0;
+    if (!on || s_calls++ % 3 != 0) return;
+    struct Item {
+        const Heap* heap;
+        const Block* block;
+    };
+    std::vector<Item> items;
+    VkDeviceSize gpu_only = 0;
+    uint32_t gpu_only_n = 0;
+    {
+        std::lock_guard lk(g_mtx);
+        for (const auto& [ptr, hp] : g_heaps) {
+            if (!hp || !hp->placement) continue;
+            for (const auto& b : hp->blocks) {
+                if (b->mapped) {
+                    items.push_back({hp.get(), b.get()});
+                } else {
+                    gpu_only += b->size;
+                    ++gpu_only_n;
+                }
+            }
+        }
+    }
+    constexpr VkDeviceSize kGranule = 64 * 1024, kStep = 4096;
+    VkDeviceSize scanned = 0, touched = 0;
+    uint32_t blocks = 0, full_blocks = 0, empty_blocks = 0;
+    VkDeviceSize biggest = 0, biggest_touched = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (const Item& it : items) {
+        std::lock_guard lk(g_mtx);
+        bool alive = false;  // the block is still one of a live heap's
+        for (const auto& [ptr, hp] : g_heaps) {
+            if (hp.get() != it.heap) continue;
+            for (const auto& b : hp->blocks) alive = alive || b.get() == it.block;
+        }
+        if (!alive || !it.block->mapped) continue;
+        const auto* base = static_cast<const volatile uint64_t*>(it.block->mapped);
+        const VkDeviceSize size = it.block->size / kGranule * kGranule;
+        VkDeviceSize t = 0;
+        for (VkDeviceSize g = 0; g < size; g += kGranule) {
+            bool any = false;
+            for (VkDeviceSize o = g; o < g + kGranule && !any; o += kStep) {
+                const volatile uint64_t* p = base + o / sizeof(uint64_t);
+                any = (p[0] | p[1]) != 0;
+            }
+            if (any) t += kGranule;
+        }
+        ++blocks;
+        scanned += size;
+        touched += t;
+        full_blocks += t == size;
+        empty_blocks += t == 0;
+        if (size > biggest) {
+            biggest = size;
+            biggest_touched = t;
+        }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    auto mib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
+    MLR_LOGI(kTag, "Placement heap touched (Debug scan, %.0f ms): CPU-visible %u blocks %.1f MiB, %.1f MiB (%.0f %%) in "
+             "64 KiB pages with data, %u blocks all written, %u untouched | largest block %.1f MiB: %.1f MiB written | "
+             "GPU-only (not readable here) %u blocks %.1f MiB",
+             ms, blocks, mib(scanned), mib(touched), scanned ? 100.0 * static_cast<double>(touched) / scanned : 0.0,
+             full_blocks, empty_blocks, mib(biggest), mib(biggest_touched), gpu_only_n, mib(gpu_only));
+}
+
 // "Heap memory" line, every ~10 s next to "Heaps (M4)".
 void log_stats(double secs) {
     {
         std::lock_guard lk(g_mtx);
         log_heap_use_locked();
     }
+    scan_heap_pages();
     Stats s;
     OverlapStats ov;
     {
