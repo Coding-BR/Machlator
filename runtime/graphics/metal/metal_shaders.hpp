@@ -490,7 +490,10 @@ bool translate_linked_vertex_to_spirv(
 //      hull kernels fetch the mesh's own vertex streams.
 // v68 (2026-12-16, Baldur's Gate 3): the module's own functions are inlined, float to bool conversions are comparisons,
 //      arrays of textures as parameters, [[texture(64..127)]], varyings without [[user()]] linked by name.
-constexpr uint32_t kShaderCacheVersion = 68;
+// v69 (2026-12-17, performance): rotate entry-block uniform constant-load chains ahead of leading structured-CFG
+//      BlockBegin wrappers on all stages (not only compute shaders with a grid clip), and promote read-only local
+//      allocas copied from constant-buffer parameters directly to those parameters (promote_const_buffer_allocas).
+constexpr uint32_t kShaderCacheVersion = 69;
 
 // Compute [[stage_in]] (a kernel fetching through the MTLStageInputOutputDescriptor of its pipeline: UE4's and
 // Unity's hull kernels). The descriptor is pipeline state: specialization constants SpecId kStageInSpecBase +
