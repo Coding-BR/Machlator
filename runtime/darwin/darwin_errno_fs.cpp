@@ -2253,6 +2253,44 @@ extern "C" int darwin_closedir(void* raw_dir) {
     return r;
 }
 
+// The folder's entries as readdir gives them to the game (virtual files, hidden names), each and the array malloc'd for
+// the game to free. `select` and `compar` are the game's own functions.
+extern "C" int darwin_scandir(const char* path, DarwinDirent*** out, int (*select)(const DarwinDirent*),
+                              int (*compar)(const DarwinDirent**, const DarwinDirent**)) {
+    void* dir = darwin_opendir(path);
+    if (!dir) return -1;
+    std::vector<DarwinDirent*> list;
+    bool failed = false;
+    while (const DarwinDirent* e = darwin_readdir(dir)) {
+        if (select && !select(e)) continue;
+        auto* copy = static_cast<DarwinDirent*>(std::malloc(sizeof(DarwinDirent)));
+        if (!copy) {
+            failed = true;
+            break;
+        }
+        std::memcpy(copy, e, sizeof(DarwinDirent));
+        list.push_back(copy);
+    }
+    darwin_closedir(dir);
+    auto** array = failed ? nullptr : static_cast<DarwinDirent**>(std::malloc((list.size() + 1) * sizeof(DarwinDirent*)));
+    if (!array) {
+        for (DarwinDirent* e : list) std::free(e);
+        errno = ENOMEM;
+        sync_darwin_errno_from_host();
+        return -1;
+    }
+    std::copy(list.begin(), list.end(), array);
+    if (compar) {
+        std::qsort(array, list.size(), sizeof(DarwinDirent*), reinterpret_cast<int (*)(const void*, const void*)>(compar));
+    }
+    *out = array;
+    return static_cast<int>(list.size());
+}
+
+extern "C" int darwin_alphasort(const DarwinDirent** a, const DarwinDirent** b) {
+    return std::strcoll((*a)->d_name, (*b)->d_name);
+}
+
 extern "C" int darwin_dirfd(void* raw_dir) {
     auto* wrap = static_cast<DarwinDirWrapper*>(raw_dir);
     if (wrap && !wrap->host_dir && wrap->table) wrap->host_dir = ::opendir(wrap->host_path.c_str());

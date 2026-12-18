@@ -1974,10 +1974,25 @@ void* nsbundle_info_dictionary(objc::ObjcObject*, objc::SEL) {
 }
 void* resource_path_for(void* name, void* type, void* subdir) {
     std::string file = name ? cf_string_utf8(name) : "";
-    const std::string ext = type ? cf_string_utf8(type) : "";
-    if (!ext.empty()) file += (ext[0] == '.' ? "" : ".") + ext;
+    std::string ext = type ? cf_string_utf8(type) : "";
+    if (!ext.empty() && ext[0] != '.') ext.insert(0, ".");
     std::string dir = bundle_dir() + "/Contents/Resources";
     if (subdir) dir += "/" + cf_string_utf8(subdir);
+    if (file.empty() && !ext.empty()) {
+        // No name: the first resource of that type, smallest name first (how LOVE finds the game's .love file).
+        if (DIR* d = ::opendir(dir.c_str())) {
+            while (const dirent* x = ::readdir(d)) {
+                const std::string n = x->d_name;
+                if (n.size() > ext.size() && n.compare(n.size() - ext.size(), ext.size(), ext) == 0 && (file.empty() || n < file)) {
+                    file = n;
+                }
+            }
+            ::closedir(d);
+        }
+        if (file.empty()) return nullptr;
+    } else {
+        file += ext;
+    }
     const std::string path = dir + "/" + file;
     if (::access(path.c_str(), F_OK) != 0) return nullptr;
     return cf_make_string(path);
@@ -3574,6 +3589,16 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         auto it = m.find("CFBundleExecutable");
         if (it == m.end()) return nullptr;
         void* url = path_to_url(cf_make_string(bundle_dir() + "/Contents/MacOS/" + it->second));
+        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // a "Copy" function: the caller releases
+        return url;
+    });
+    reg("CoreFoundation", "_CFBundleCopyResourcesDirectoryURL", +[](void* bundle) -> void* {
+        std::string dir;
+        {
+            std::lock_guard lock(g_plugin_mtx);
+            if (PluginBundle* p = plugin_of(bundle)) dir = p->path;
+        }
+        void* url = path_to_url(cf_make_string((dir.empty() ? bundle_dir() : dir) + "/Contents/Resources"));
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // a "Copy" function: the caller releases
         return url;
     });
