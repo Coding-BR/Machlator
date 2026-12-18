@@ -334,14 +334,20 @@ synced A ok ok true
 check "two-way: ... and taken at the next start" "is '$U/user1.dat' pc4 && grep -rqx mac4 '$W/A/windows-cloud-conflicts'"
 
 rm "$U/user3.dat"
+: > "$W/log"
 synced A ok ok true
 check "two-way: deleted here, stays deleted, and the cloud's copy stays" "[ ! -e '$U/user3.dat' ] && [ -e '$CL/user3.dat' ]"
+check "two-way: ... and the log says so rather than in step" \
+    "grep -q '1 file(s) deleted here still in the cloud' '$W/log' && ! grep -q 'in step' '$W/log'"
 echo pc5 > "$CL/user3.dat"
 synced A ok ok true
 check "two-way: deleted here, then changed in the cloud: comes down" "is '$U/user3.dat' pc5"
 rm "$CL/user3.dat"
 : > "$W/cloud/calls"
+: > "$W/log"
 synced A ok ok true
+check "two-way: deleted in the cloud, the log says so" \
+    "grep -q '1 file(s) deleted in the cloud still here' '$W/log' && ! grep -q 'in step' '$W/log'"
 check "two-way: deleted in the cloud, stays here and is not uploaded again" \
     "[ -e '$U/user3.dat' ] && [ ! -e '$CL/user3.dat' ] && ! grep -q user3 '$W/cloud/calls'"
 echo mac6 > "$U/user3.dat"
@@ -457,8 +463,12 @@ check "two-way: a failed download is not taken" "! is '$U/user1.dat' pc8"
 synced A ok ok true
 check "two-way: ... and taken at the next sync" "is '$U/user1.dat' pc8 && is '$U/user2.dat' pc8b"
 
-synced A no_user cloud_off "echo off > '$U/user1.dat'"
-check "two-way: offline, nothing synced" "is '$CL/user1.dat' pc8"
+: > "$W/log"
+synced A offline offline "echo off > '$U/user1.dat'"
+check "two-way: Steam offline, nothing synced, and said so" \
+    "is '$CL/user1.dat' pc8 && grep -q 'Steam is offline' '$W/log' && ! grep -q 'could not be listed' '$W/log'"
+synced A no_user cloud_off true
+check "two-way: no user, then Steam Cloud off: nothing synced" "is '$CL/user1.dat' pc8"
 synced A ok ok true
 check "two-way: ... and synced at the next online start" "is '$CL/user1.dat' off"
 : > "$W/log"
@@ -487,6 +497,7 @@ two B ok ok true
 check "two-way: entering takes the home's archive first" "is '$UB/user7.dat' a-save"
 check "two-way: a save only here at entry is not uploaded as it is" \
     "[ ! -e '$CL/user7.dat' ] && ! grep -q user7 '$W/cloud/calls' && grep -q user7 '$W/B/cloud.autocloud'"
+check "two-way: ... nor reported as deleted in the cloud" "! grep -q 'deleted in the cloud' '$W/log'"
 synced B ok ok "echo b-save > '$UB/user7.dat'"
 check "two-way: ... and goes up once changed" "is '$CL/user7.dat' b-save"
 reset2
