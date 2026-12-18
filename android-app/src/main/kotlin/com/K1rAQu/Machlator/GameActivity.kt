@@ -92,6 +92,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_GAME_RAM_MB = "game_ram_mb"           // memory the game is told the machine has; 0 = real
         // "Steam" mode: the app id to sign the Steam host in for on the start screen (steamSignIn); 0 = offline.
         const val EXTRA_STEAM_APP_ID = "steam_app_id"
+        /** The launcher is reading the game's Steam Cloud rules: its saves are downloaded before the start. */
+        const val EXTRA_STEAM_CLOUD_SAVES = "steam_cloud_saves"
         const val EXTRA_DISCORD_STUB = "discord_stub"         // a bundled Discord SDK replaced by the runtime's stub
         const val EXTRA_STEAM_DRM_FREE = "steam_drm_free"    // offline Steam API pretends init succeeded
         const val EXTRA_MAC_ADDRESS = "mac_address"           // Mac App Store game: en0 address of the Mac it came from
@@ -2151,6 +2153,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             android.system.Os.setenv("Steam3Master", SteamHost.MASTER, true)
             android.system.Os.setenv("SteamClientService", SteamHost.SERVICE, true)
             android.system.Os.setenv("STEAM_SSL_CERT_FILE", File(SteamRuntime.root(this), "home/cacert.pem").path, true)
+            // The game's Steam Cloud saves, downloaded before it starts (steam_cloud.cpp; the debug variables may
+            // still turn it off: they are set later, in the runtime).
+            if (intent.getBooleanExtra(EXTRA_STEAM_CLOUD_SAVES, false)) android.system.Os.setenv("MACHLATOR_CLOUD_SAVES", "download", true)
+            else android.system.Os.unsetenv("MACHLATOR_CLOUD_SAVES")
             // The add-ons the launcher installed with this game: Valve's client on the phone installed nothing and
             // says "not installed" for each (steam_bridge.cpp; The Long Dark offered to download WINTERMUTE).
             val addOns = SteamStore.installedAddOnIds(this, appId)

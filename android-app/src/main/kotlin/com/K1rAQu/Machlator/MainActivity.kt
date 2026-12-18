@@ -568,10 +568,10 @@ class MainActivity : Activity() {
 
     private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = listOf(
         tr("Saves", "Сохранения", "Збереження") to listOf(
-            RuntimeSwitch("MACHLATOR_CLOUD_SAVES", "download", tr(
-                "Steam mode: the game's Steam Cloud saves are downloaded before it starts. A phone copy that is replaced is kept in steam-cloud-backup in the game's data folder. Nothing is uploaded.",
-                "Режим Steam: сохранения игры из Steam Cloud скачиваются перед запуском. Заменённая копия с телефона сохраняется в steam-cloud-backup в папке данных игры. Ничего не выгружается.",
-                "Режим Steam: збереження гри зі Steam Cloud завантажуються перед запуском. Замінена копія з телефона зберігається в steam-cloud-backup у теці даних гри. Нічого не вивантажується."))),
+            RuntimeSwitch("MACHLATOR_CLOUD_SAVES", "off", tr(
+                "Turns off the download of the game's Steam Cloud saves before a start with Steam (on by default).",
+                "Выключает скачивание сохранений игры из Steam Cloud перед запуском через Steam (по умолчанию включено).",
+                "Вимикає завантаження збережень гри зі Steam Cloud перед запуском через Steam (типово увімкнено)."))),
         tr("Shaders", "Шейдеры", "Шейдери") to listOf(
             RuntimeSwitch("MACHLATOR_SHADER_AUDIT", "1", tr(
                 "The shader translator's warnings in the log, and each such shader's AIR and SPIR-V in the dump folder.",
@@ -2700,12 +2700,12 @@ class MainActivity : Activity() {
         // pipelines are compiled, not on this page), then the game starts with Valve's client or, if the player chooses,
         // offline. Only a Steam install shows the switch, so only one starts with Steam (a stored "on" of another game is kept).
         val steamApp = if (steamMode && !psoWarmupOnly && canUseSteamMode()) steamAppId() else 0
-        // Steam Cloud saves downloaded before the start (debug variable MACHLATOR_CLOUD_SAVES=download): the runtime
-        // needs the game's save rules, which the launcher's own Steam session reads meanwhile.
-        if (steamApp > 0 && dbg && "MACHLATOR_CLOUD_SAVES=download" in LogStorage.parseEnvVars(envVarsText())) {
-            SteamStore.writeCloudRules(this, steamApp, dataDir)
-        }
-        startGameNow(psoWarmupOnly, gameRoot, exe, driver, mesa, dbg, logFile, dataDir, steamApp)
+        // Steam Cloud saves downloaded before every start with Steam (owner, 2026-12-18: on by default on Android; the
+        // debug switch MACHLATOR_CLOUD_SAVES=off turns it off): the runtime needs the game's save rules, which the
+        // launcher's own Steam session reads meanwhile.
+        val cloudSaves = steamApp > 0 && !(dbg && "MACHLATOR_CLOUD_SAVES=off" in LogStorage.parseEnvVars(envVarsText()))
+        if (cloudSaves) SteamStore.writeCloudRules(this, steamApp, dataDir)
+        startGameNow(psoWarmupOnly, gameRoot, exe, driver, mesa, dbg, logFile, dataDir, steamApp, cloudSaves)
     }
 
     /** The game came from the Mac App Store (has Contents/_MASReceipt or exited with 173): it checks a receipt at start. */
@@ -2762,12 +2762,13 @@ class MainActivity : Activity() {
     }
 
     private fun startGameNow(psoWarmupOnly: Boolean, gameRoot: String, exe: File, driver: DriverStore.Driver?, mesa: Boolean,
-                             dbg: Boolean, logFile: File, dataDir: File, steamApp: Int) {
+                             dbg: Boolean, logFile: File, dataDir: File, steamApp: Int, cloudSaves: Boolean = false) {
         // EXPERIMENTAL (branch experimental/steam): downloads from the stores make way for the game.
         StoreJob.pauseForGame(this)
         val intent = Intent(this, GameActivity::class.java).apply {
             // > 0: the game screen signs the Steam host in for this app before the runtime starts.
             putExtra(GameActivity.EXTRA_STEAM_APP_ID, steamApp)
+            putExtra(GameActivity.EXTRA_STEAM_CLOUD_SAVES, cloudSaves)
             putExtra(GameActivity.EXTRA_GAME_ROOT, gameRoot)
             putExtra(GameActivity.EXTRA_GAME_ID, game.id)
             putExtra(GameActivity.EXTRA_PROFILE_ID, game.profileId)

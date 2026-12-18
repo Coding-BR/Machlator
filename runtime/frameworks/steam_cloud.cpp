@@ -1009,8 +1009,12 @@ void set_cloud_choice_sink(CloudChoiceSink sink) { g_choice_sink.store(sink); }
 void steam_cloud_before_start(const std::string& data_dir) {
     const char* mode = std::getenv("MACHLATOR_CLOUD_SAVES");
     if (!mode || !*mode) return;
+    if (std::strcmp(mode, "off") == 0) {
+        MLR_LOGI(kTag, "Steam Cloud: the download of the game's saves is switched off (MACHLATOR_CLOUD_SAVES=off)");
+        return;
+    }
     if (std::strcmp(mode, "download") != 0) {
-        MLR_LOGW(kTag, "MACHLATOR_CLOUD_SAVES=%s is not known here (download): not used", mode);
+        MLR_LOGW(kTag, "MACHLATOR_CLOUD_SAVES=%s is not known here (download, off): not used", mode);
         return;
     }
     if (!steam_bridge_enabled()) {
