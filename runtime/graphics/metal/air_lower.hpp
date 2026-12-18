@@ -817,6 +817,7 @@ private:
 
     // --- air_lower_interface.cpp: Stage interface.
     bool is_compute_builtin(const std::string& s);
+    bool is_fragment_lane_builtin(const std::string& s);
     uint32_t load_u32_builtin(uint32_t var);
     uint32_t splat_x(uint32_t s);
     // A 0 or 1 constant of the SPIR-V type `spv_t` whose AIR type is `air_tid`: bool, an integer of any width (the
