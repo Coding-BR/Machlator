@@ -199,6 +199,11 @@ bool SymbolResolver::lookup_tables(const std::string& base, const std::string& s
     return false;
 }
 
+void* SymbolResolver::find(const std::string& lib_name, const std::string& sym_name) const {
+    void* found = nullptr;
+    return lookup_tables(dylib_basename(lib_name), sym_name, found) ? found : nullptr;
+}
+
 void* SymbolResolver::resolve(const std::string& lib_name, const std::string& sym_name, bool weak_import,
                               ImportUse use) {
     std::string base = dylib_basename(lib_name);

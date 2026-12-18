@@ -65,6 +65,7 @@ public:
 
 private:
     LoadedImage* load_image_locked(const std::string& path, std::string& out_error, bool run_inits);
+    LoadedImage* known_locked(const std::string& path_or_name) const;  // under mtx_
     std::string resolve_dylib_path(const std::string& dylib_ref, const ParsedImage& parent) const;
     // One line after load_image mapped new images: what was kept out of anonymous memory, and RssAnon / RssFile.
     void log_image_memory(const std::string& path, size_t first_new_image,
@@ -86,6 +87,7 @@ private:
     std::vector<std::unique_ptr<LoadedImage>> retired_images_;  // of programs replaced by begin_new_program
     std::unordered_map<std::string, LoadedImage*> by_basename_;
     std::unordered_set<std::string> loading_;  // basenames whose dependencies are being loaded (cycle guard)
+    LoadedImage* executable_ = nullptr;        // of the current program
     uint64_t next_image_id_ = 1;
     mutable std::string last_error_;
     std::function<void()> before_initializers_;
