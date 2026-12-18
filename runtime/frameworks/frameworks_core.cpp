@@ -1266,6 +1266,42 @@ const char* cf_string_get_cstr_ptr(void* s) {
     if (cstr->flags == kCFConstUtf16) return utf16_constant_as_utf8(cstr);
     return cstr->str ? cstr->str : "";
 }
+// CFStringCreateMutable(allocator, maxLength): an empty mutable CFString backed by CFStringObj / NSMutableString.
+void* cf_string_create_mutable(void* allocator, long max_length) {
+    (void)allocator;
+    (void)max_length;
+    objc::ObjcClass* cls = g_cls_nsmutablestring ? g_cls_nsmutablestring : g_cls_nsstring;
+    auto* o = static_cast<CFStringObj*>(objc::alloc_object(cls, sizeof(CFStringObj)));
+    new (&o->utf8) std::string();
+    objc::set_object_dtor(o, &cf_string_obj_dtor);
+    return o;
+}
+// CFStringAppendCString(str, cStr, encoding): append NUL-terminated cStr into a mutable CFString.
+void cf_string_append_cstring(void* str, const char* cstr, uint32_t encoding) {
+    if (!str || !cstr) return;
+    if (!cf_is_string(str) || !is_host_nsstring(static_cast<objc::ObjcObject*>(str))) {
+        cf_log_once_per_class("CFStringAppendCString on a non-mutable/non-string (ignored)", str,
+                              __builtin_return_address(0));
+        return;
+    }
+    auto* o = static_cast<CFStringObj*>(str);
+    if (encoding == 0x0201 || encoding == 0x0500) {  // ISOLatin1 / WindowsLatin1 -> UTF-8
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(cstr); *p; ++p) {
+            cf_put_utf8(o->utf8, *p);
+        }
+        return;
+    }
+    if (encoding != 0x08000100 && encoding != 0x0600 && encoding != 0 && encoding != 0x0BFF) {
+        static std::atomic<int> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGW(kTag, "CFStringAppendCString: encoding 0x%x appended as UTF-8, caller %p", encoding,
+                     __builtin_return_address(0));
+        }
+    }
+    o->utf8.append(cstr);
+}
+// CFStringNormalize(str, form): identity for ASCII/UTF-8 paths (no ICU in the runtime).
+void cf_string_normalize(void* /*str*/, long /*form*/) {}
 // CFString lengths are UTF-16 units (Apple); this was the UTF-8 byte count, so any non-ASCII string looked longer.
 long cf_string_get_length(void* s) {
     return static_cast<long>(cf_string_utf16(s).size());
@@ -6888,6 +6924,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFStringGetCStringPtr", &cf_string_get_cstr_ptr);
     reg_cf("_CFStringGetLength", &cf_string_get_length);
     reg_cf("_CFStringGetCString", &cf_string_get_cstr);
+    reg_cf("_CFStringCreateMutable", &cf_string_create_mutable);
+    reg_cf("_CFStringAppendCString", &cf_string_append_cstring);
+    reg_cf("_CFStringNormalize", &cf_string_normalize);
     reg_cf("_CFArrayCreate", &cf_array_create);
     reg_cf("_CFArrayGetCount", &cf_array_get_count);
     reg_cf("_CFArrayGetValueAtIndex", &cf_array_get_value);
