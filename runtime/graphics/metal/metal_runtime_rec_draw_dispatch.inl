@@ -1466,6 +1466,11 @@ void xfer_begin_locked(MlrMTLCommandBuffer* cb, uint64_t rd_b, uint64_t rd_e, ui
 // GPU address range of `size` bytes at `off` in a buffer; unknown address -> the whole address space (conflicts with
 // everything).
 void xfer_range(const vk::VkAllocatedBuffer& b, uint64_t off, uint64_t size, uint64_t& begin, uint64_t& end) {
+    if (b.alias_addr != 0) {  // a sparse heap's buffer: its neighbours reach the same bytes at other addresses
+        begin = b.alias_addr + off;
+        end = begin + size;
+        return;
+    }
     if (b.device_address == 0) {
         begin = 0;
         end = ~0ULL;

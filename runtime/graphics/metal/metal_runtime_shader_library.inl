@@ -792,8 +792,12 @@ struct MTLSizeAndAlign {
 };
 
 MTLSizeAndAlign dev_heap_size_and_align(MlrMTLDevice*, objc::SEL, uint64_t len) {
-    uint64_t aligned = (len + 255ULL) & ~255ULL;
-    return {aligned > 0 ? aligned : 256ULL, 256ULL};
+    // Sparse placement heaps: a sparse buffer can only be bound at a multiple of the page. At the 256 bytes told
+    // otherwise the game puts small buffers between pages, and those kept memory of their own, which nothing reading the
+    // heap at that offset saw (Assassin's Creed Shadows: 2298 of them by 0.4.86's log).
+    const uint64_t align = g_vk && g_vk->sparse_heaps() ? std::max<uint64_t>(4096, g_vk->placed_map_alignment()) : 256ULL;
+    const uint64_t aligned = (len + align - 1) / align * align;
+    return {aligned > 0 ? aligned : align, align};
 }
 
 // heapTextureSizeAndAlignWithDescriptor: the game also sizes texture READBACK buffers with it. A fixed 64 KiB

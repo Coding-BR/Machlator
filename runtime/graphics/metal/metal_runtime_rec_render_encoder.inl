@@ -1314,6 +1314,7 @@ inline void enc_set_view_word(StageArgs& args, bool& dirty, uint64_t idx, uint32
 // VkBuffer + offset (fixed-function vertex input of PSOs with an MTLVertexDescriptor).
 void enc_set_vertex_buffer(MlrMTLRenderCommandEncoder* enc, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
     if (!enc || idx >= 32) return;
+    heapmem::back_bound(buf ? &buf->vk_buf : nullptr, off);
     uint64_t base = buf ? buf->vk_buf.device_address : 0;
     uint64_t bda = base ? (base + off) : 0;
     if (enc->vs_args.buffers[idx] != bda) {

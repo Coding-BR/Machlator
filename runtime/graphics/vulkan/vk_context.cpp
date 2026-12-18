@@ -2333,6 +2333,8 @@ bool VkContext::create_buffer(
 
     out_buf.suballoc = 0;
     out_buf.memory_bytes = 0;
+    out_buf.alias_addr = 0;
+    out_buf.sparse_span = false;
     out_buf.lazily_mapped = false;
     out_buf.host_mappable = (memory_type_flags(mem_type) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
     if (placer && placer->place) {
@@ -2348,6 +2350,8 @@ bool VkContext::create_buffer(
             if (sparse && pl.sparse && (!pr.need_map || pl.mapped)) {
                 out_buf.memory = VK_NULL_HANDLE;        // the placer's
                 out_buf.bound_memory = VK_NULL_HANDLE;  // many allocations: nothing can be bound over its bytes
+                out_buf.alias_addr = pl.alias_addr;
+                out_buf.sparse_span = pl.sparse_span;
                 out_buf.bound_offset = 0;
                 out_buf.mem_type = mem_type;
                 out_buf.size = size;

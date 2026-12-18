@@ -2417,6 +2417,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             uint64_t rb, re, wb, we;
             xfer_range(src->vk_buf, soff, sz, rb, re);
             xfer_range(dst->vk_buf, doff, sz, wb, we);
+            heapmem::back_blit_dst(dst->vk_buf, doff, sz);
             // Recording mode: xfer_begin_locked and the copy only touch this command buffer (130-150 buffer copies
             // per frame took the lock exclusively until 0.1.95, each one stopping all recording threads).
             RecGuard rg(be->cmd_buf);
@@ -2451,6 +2452,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             const uint64_t a_end = std::max<uint64_t>(a_begin, end & kAlignMask);
             uint64_t wb, we;
             xfer_range(buf->vk_buf, begin, end - begin, wb, we);
+            heapmem::back_blit_dst(buf->vk_buf, begin, end - begin);
             RecGuard rg(be->cmd_buf);  // recording mode: only this command buffer is touched
             VkCommandBuffer cmd = be->cmd_buf->cmd;
             xfer_begin_locked(be->cmd_buf, 0, 0, wb, we);  // the edge pattern buffer is never written after setup
@@ -2485,6 +2487,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             MLR_LOGI(kTag, "blit %s (texture buffer): %llu bytes", what, static_cast<unsigned long long>(bytes));
         }
         // Recording mode (blit_needs_exclusive): only this command buffer is touched.
+        heapmem::back_range(reinterpret_cast<uint64_t>(dst), doff, bytes, /*blit=*/true);
         RecOrExclusive cmd_lock(be->cmd_buf, blit_needs_exclusive(nullptr), kExBlitTexBuf);
         flush_compute_writes_locked(be->cmd_buf);  // deferred buffer copies: ordered like before
         transfer_barrier_in(be->cmd_buf->cmd);
@@ -2879,6 +2882,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         if (fmt == VK_FORMAT_D24_UNORM_S8_UINT || fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
             bar_aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         }
+        heapmem::back_blit_dst(dst->vk_buf, doff, need - doff);
         // Recording mode unless src is a swapchain image (blit_needs_exclusive).
         RecOrExclusive cmd_lock(be->cmd_buf, blit_needs_exclusive(src), kExBlitReadback);
         g_stat_layout_site[kLaySiteReadback].fetch_add(2, std::memory_order_relaxed);
@@ -3627,6 +3631,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_render_enc, "setFragmentBuffer:offset:atIndex:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
             if (!enc || idx >= 32) return;
+            heapmem::back_bound(buf ? &buf->vk_buf : nullptr, off);
             uint64_t base = buf ? buf->vk_buf.device_address : 0;
             uint64_t bda = base ? (base + off) : 0;
             enc->fs_buf_base[idx] = base;
@@ -3657,6 +3662,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 uint64_t idx = r.location + i;
                 MlrMTLBuffer* b = bufs ? bufs[i] : nullptr;
                 uint64_t off = offs ? offs[i] : 0;
+                heapmem::back_bound(b ? &b->vk_buf : nullptr, off);
                 uint64_t base = b ? b->vk_buf.device_address : 0;
                 uint64_t bda = base ? (base + off) : 0;
                 enc->fs_buf_base[idx] = base;
@@ -3829,6 +3835,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_compute_enc, "setBuffer:offset:atIndex:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
             if (!enc || idx >= 32) return;
+            enc->cs_span[idx] = heapmem::back_bound(buf ? &buf->vk_buf : nullptr, off);
             uint64_t base = buf ? buf->vk_buf.device_address : 0;
             enc->cs_buf_base[idx] = base;
             ubo_slot_set_buffer(enc->cs_ubo, idx, buf);
@@ -3837,6 +3844,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_compute_enc, "setBufferOffset:atIndex:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, uint64_t off, uint64_t idx) {
             if (!enc || idx >= 32 || !enc->cs_buf_base[idx]) return;
+            if (enc->cs_span[idx]) heapmem::back_range(enc->cs_span[idx], off, 1, /*blit=*/false);
             cenc_set_buffer_slot(enc, idx, enc->cs_buf_base[idx] + off);
         }));
     objc::register_method(g_cls_compute_enc, "setBuffers:offsets:withRange:",
@@ -3846,6 +3854,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 uint64_t idx = r.location + i;
                 MlrMTLBuffer* b = bufs ? bufs[i] : nullptr;
                 uint64_t off = offs ? offs[i] : 0;
+                enc->cs_span[idx] = heapmem::back_bound(b ? &b->vk_buf : nullptr, off);
                 uint64_t base = b ? b->vk_buf.device_address : 0;
                 enc->cs_buf_base[idx] = base;
                 ubo_slot_set_buffer(enc->cs_ubo, idx, b);
@@ -3859,6 +3868,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             VkDeviceSize vo = 0;
             uint64_t bda = alloc_args_ring(enc->cmd_buf, enc->cmd_buf, bytes, static_cast<size_t>(len), &vb, &vo);
             enc->cs_buf_base[idx] = bda;
+            enc->cs_span[idx] = 0;
             ubo_slot_set_ring(enc->cs_ubo, idx, vb, bda, vo, kArgsRingBytes);
             cenc_set_buffer_slot(enc, idx, bda);
         }));

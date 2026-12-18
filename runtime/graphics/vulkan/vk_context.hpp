@@ -53,6 +53,12 @@ struct VkAllocatedBuffer {
     VkDeviceSize bound_offset = 0;
     VkDeviceSize memory_bytes = 0;  // size of `memory` (at least alloc_bytes: it may come from a larger released buffer)
     uint32_t mem_type = UINT32_MAX;
+    // A sparse placement heap's buffer (MemoryPlacement::sparse): every such buffer has device addresses of its own over
+    // the memory it shares with the heap's others. alias_addr names its first byte by heap and offset instead, so
+    // overlaps between them can be told (0: device_address does). sparse_span: it covers half the heap or more and
+    // backs nothing itself, so what the GPU is to write through it needs memory first (heapmem::back_range).
+    uint64_t alias_addr = 0;
+    bool sparse_span = false;
 };
 
 struct VkAllocatedImage {
@@ -81,6 +87,8 @@ struct MemoryPlacement {
     VkDeviceSize offset = 0;
     void* mapped = nullptr;  // host address of `offset` (set for buffers that asked for host-visible memory)
     bool sparse = false;     // a sparse buffer the placer bound itself (memory / offset unused)
+    uint64_t alias_addr = 0;   // ... VkAllocatedBuffer::alias_addr
+    bool sparse_span = false;  // ... VkAllocatedBuffer::sparse_span
 };
 struct MemoryPlaceRequest {
     uint64_t handle = 0;  // the new VkBuffer / VkImage

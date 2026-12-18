@@ -74,6 +74,7 @@ struct Block {
     // the block's size (`view_base`, `view_size`; no memory until written) with the chunks mapped into it in place.
     bool sparse = false;
     VkDeviceSize chunk = 0, view_size = 0, committed = 0;
+    uint64_t alias_base = 0;  // VkAllocatedBuffer::alias_addr of its offset 0
     void* view_base = nullptr;
     std::vector<VkDeviceMemory> chunks;
     // Host-visible: the reservation has no access; the first CPU touch of a chunk backs it (sparse_fault_commit). A
@@ -144,6 +145,9 @@ struct Stats {
     uint64_t sfault_chunks = 0, sfault_fail = 0;
     // ... buffers over half the heap or more (they back nothing themselves), and chunks backed for the other buffers.
     uint64_t sspan = 0, sbuf_chunks = 0;
+    // ... chunks backed because the GPU copies / fills into a spanning buffer there, or because one is bound to a shader
+    // at an offset there (back_range), and such chunks that could not be backed.
+    uint64_t sblit_chunks = 0, sbound_chunks = 0, sgpu_fail = 0;
     // ... textures bound to the chunks: alive / run / bytes alive (their memory requirement), chunks backed for them.
     uint64_t stex = 0, stex_placed = 0, stex_bytes = 0, stex_chunks = 0;
 };
@@ -580,7 +584,8 @@ bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRe
 //   there, never seen by the GPU, a white screen). So a host-visible block's reservation has no access: the CPU's
 //   first touch of a chunk faults, and the fault handler has the chunk backed and bound before the access runs again
 //   (on_memory_fault, the fault worker); read() into it gets its chunks first (on_memory_prepare);
-// - what only the GPU writes where no buffer is placed and the CPU never touched is still dropped (reads give zero);
+// - copies and fills into a spanning buffer back their range, a spanning buffer bound to a shader the chunk at its offset
+//   (back_range); what a shader writes elsewhere, where nothing is placed, is still dropped (reads give zero);
 // - chunks stay until the heap is gone and its last buffer with it (a buffer's death gives nothing back yet);
 // - textures keep memory of their own (tex_place_on is off), as before 0.4.73's Debug switch.
 // The binds go on the graphics queue in submission order, before the command buffers that use the buffer.
@@ -864,6 +869,8 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
             nb->size = bsize;
             nb->chunk = chunk;
             nb->chunks.assign(static_cast<size_t>(bsize / chunk), VK_NULL_HANDLE);
+            static uint64_t s_alias = 0;  // above every device address; 2^40 bytes apart
+            nb->alias_base = (1ULL << 62) + ((++s_alias & 0x1fffffULL) << 40);
             if (host) {
                 // Address space only, without access: the CPU's first touch of a chunk backs it (on_memory_fault).
                 const VkDeviceSize a = g_vk->placed_map_alignment();
@@ -969,6 +976,8 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
             out.offset = 0;
             out.sparse = true;
             out.mapped = blk->mapped && !img ? static_cast<uint8_t*>(blk->mapped) + off : nullptr;
+            out.alias_addr = blk->alias_base + off;
+            out.sparse_span = spanning;
             placed = true;
             t_sparse_placed = true;
         }
@@ -983,6 +992,66 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
         ++g_st.sbind_fail;
     }
     return placed;
+}
+
+// The GPU is about to write [off, off + size) of a buffer that spans a sparse heap (a blit's destination), or a shader
+// gets it bound at `off` (size 1: how much it reaches is not known): the chunks there get memory first, or the writes
+// would be dropped. The binds go on the queue now, before the command buffer being recorded. Any other handle: nothing.
+// Called without the recording lock.
+void back_range(uint64_t handle, VkDeviceSize off, VkDeviceSize size, bool blit) {
+    if (!handle || !size || !g_any.load(std::memory_order_relaxed)) return;
+    auto range = [&](Block*& blk, size_t& c0, size_t& c1) {
+        auto it = g_placed.find(handle);
+        if (it == g_placed.end() || !it->second.block || !it->second.block->sparse || off >= it->second.size) return false;
+        blk = it->second.block;
+        const VkDeviceSize b = it->second.off + off, e = b + std::min(size, it->second.size - off);
+        c0 = static_cast<size_t>(b / blk->chunk);
+        c1 = std::min(static_cast<size_t>((e - 1) / blk->chunk), blk->chunks.size() - 1);
+        for (size_t c = c0; c <= c1; ++c) {
+            if (blk->chunks[c] == VK_NULL_HANDLE) return true;
+        }
+        return false;
+    };
+    Block* blk = nullptr;
+    size_t c0 = 0, c1 = 0;
+    {
+        std::lock_guard lk(g_mtx);
+        if (!range(blk, c0, c1)) return;
+    }
+    SparseBinds binds;
+    std::lock_guard bl(g_bind_mtx);
+    {
+        std::lock_guard lk(g_mtx);
+        if (!range(blk, c0, c1)) return;
+        for (size_t c = c0; c <= c1; ++c) {
+            if (blk->chunks[c] != VK_NULL_HANDLE) continue;
+            if (!commit_chunk_locked(*blk, c, binds)) {
+                if (g_st.sgpu_fail++ < 4) {
+                    MLR_LOGE(kTag, "Sparse placement heap: no memory for a chunk the GPU writes: the write is lost");
+                }
+                break;
+            }
+            ++(blit ? g_st.sblit_chunks : g_st.sbound_chunks);
+        }
+        if (!binds.empty()) {
+            ++g_st.sbind_calls;
+            g_st.sbind_ranges += binds.size();
+        }
+    }
+    if (!binds.empty() && !g_vk->bind_sparse_buffers(binds)) {
+        std::lock_guard lk(g_mtx);
+        ++g_st.sbind_fail;
+    }
+}
+void back_blit_dst(const vk::VkAllocatedBuffer& b, VkDeviceSize off, VkDeviceSize size) {
+    if (b.sparse_span) back_range(reinterpret_cast<uint64_t>(b.buffer), off, size, /*blit=*/true);
+}
+// A buffer bound to a shader. Returns the handle for a later change of the offset alone, 0 when it needs no care.
+uint64_t back_bound(const vk::VkAllocatedBuffer* b, VkDeviceSize off) {
+    if (!b || !b->sparse_span) return 0;
+    const uint64_t h = reinterpret_cast<uint64_t>(b->buffer);
+    back_range(h, off, 1, /*blit=*/false);
+    return h;
 }
 
 // After a buffer was placed at the game's offset: its device address must be the block's base + offset (the game adds
@@ -1690,6 +1759,10 @@ void log_stats(double secs) {
                  static_cast<unsigned long long>(s.sbind_fail), static_cast<unsigned long long>(s.sfb_align),
                  static_cast<unsigned long long>(s.sfb_end), static_cast<unsigned long long>(s.sfb_alloc),
                  static_cast<unsigned long long>(s.sfb_other));
+        MLR_LOGI(kTag, "Sparse placement heaps, the GPU's own writes through buffers over half a heap (run): %llu chunks "
+                 "backed for copies and fills, %llu for buffers bound to shaders, %llu without memory",
+                 static_cast<unsigned long long>(s.sblit_chunks), static_cast<unsigned long long>(s.sbound_chunks),
+                 static_cast<unsigned long long>(s.sgpu_fail));
     }
     if ((tex_place_on() && (s.pheaps || s.tplaced)) || s.stex_placed || (s.sblocks && s.tfb_size)) {
         MLR_LOGI(kTag, "Placement heap textures in heap memory (Debug switch; sparse ones are in the line above, what "
