@@ -12,9 +12,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1107,6 +1110,14 @@ void register_opengl_framework(loader::SymbolResolver& resolver, vk::VkContext* 
     reg("_CGLDestroyRendererInfo", &cgl_destroy_renderer_info);
     register_classes();
     resolver.set_lazy_provider(resolve_gl_import);
+    // A first check of the GL without an OpenGL game (Debug switch): a few seconds in, once the game's Vulkan device
+    // stands, so Zink takes the same driver.
+    if (const char* probe = std::getenv("MACHLATOR_GL_PROBE"); probe && std::strcmp(probe, "1") == 0) {
+        std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(8));
+            probe_opengl();
+        }).detach();
+    }
 }
 
 }  // namespace machlator::gfx::gl

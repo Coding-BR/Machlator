@@ -15,6 +15,11 @@
 #include <vector>
 
 #include "../../core/logger.hpp"
+#ifdef __ANDROID__
+#include <cstdlib>
+
+#include "../vulkan/vk_context.hpp"
+#endif
 #include "gl_api.hpp"
 #include "gl_host.hpp"
 
@@ -83,16 +88,42 @@ std::once_flag g_egl_once;
 Egl g_egl;
 bool g_egl_ok = false;
 
-// The host's libEGL, opened once for the imports and the contexts. Without it (Android, which has no desktop GL) the
-// game has no OpenGL, logged here once.
+// The host's libEGL, opened once for the imports and the contexts. Android has no desktop GL of its own: there it is
+// the APK's Mesa build (Zink, OpenGL over Vulkan), named apart from the system's libEGL.so. Without it the game has no
+// OpenGL, logged here once.
+#ifdef __ANDROID__
+constexpr const char* kEglLibrary = "libEGL_mesa.so";
+#else
+constexpr const char* kEglLibrary = "libEGL.so.1";
+#endif
+
 void* egl_library() {
     static void* const lib = [] {
-        void* l = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
-        if (!l) MLR_LOGE(kTag, "EGL: libEGL.so.1 not loaded (%s): no OpenGL", dlerror());
+        void* l = dlopen(kEglLibrary, RTLD_NOW | RTLD_LOCAL);
+        if (!l) MLR_LOGE(kTag, "EGL: %s not loaded (%s): no OpenGL", kEglLibrary, dlerror());
         return l;
     }();
     return lib;
 }
+
+#ifdef __ANDROID__
+// Zink draws through the Vulkan driver the runtime loaded (the player's choice, e.g. Turnip), not the system's
+// libvulkan.so: Machlator's patch to zink_screen.c reads these two addresses at eglInitialize.
+void hand_vulkan_to_zink() {
+    char gipa[32], gdpa[32];
+    if (!vkGetInstanceProcAddr || !vkGetDeviceProcAddr) {
+        MLR_LOGW(kTag, "Zink: the runtime's Vulkan is not loaded yet: Zink takes the system's driver");
+        return;
+    }
+    std::snprintf(gipa, sizeof(gipa), "%llx",
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vkGetInstanceProcAddr)));
+    std::snprintf(gdpa, sizeof(gdpa), "%llx",
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vkGetDeviceProcAddr)));
+    setenv("MLR_ZINK_VK_GIPA", gipa, 1);
+    setenv("MLR_ZINK_VK_GDPA", gdpa, 1);
+    MLR_LOGI(kTag, "Zink: draws through the runtime's Vulkan driver");
+}
+#endif
 
 bool has_ext(const char* list, const char* name) {
     if (!list) return false;
@@ -128,9 +159,12 @@ void init_egl() {
               load(lib, e.ReleaseThread, "eglReleaseThread") && load(lib, e.GetPlatformDisplay, "eglGetPlatformDisplay") &&
               load(lib, e.CreateImage, "eglCreateImage") && load(lib, e.DestroyImage, "eglDestroyImage");
     if (!ok) {
-        MLR_LOGE(kTag, "EGL: libEGL.so.1 lacks an EGL 1.5 function: no OpenGL");
+        MLR_LOGE(kTag, "EGL: %s lacks an EGL 1.5 function: no OpenGL", kEglLibrary);
         return;
     }
+#ifdef __ANDROID__
+    hand_vulkan_to_zink();
+#endif
     e.dpy = e.GetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, nullptr, nullptr);
     EGLint major = 0, minor = 0;
     if (!e.dpy || !e.Initialize(e.dpy, &major, &minor)) {
@@ -278,6 +312,51 @@ void mac_glGetIntegerv(GLenum name, GLint* data) {
 const Egl* egl() {
     std::call_once(g_egl_once, init_egl);
     return g_egl_ok ? &g_egl : nullptr;
+}
+
+void probe_opengl() {
+    const Egl* e = egl();
+    if (!e) {
+        MLR_LOGW(kTag, "OpenGL probe: no EGL (see above)");
+        return;
+    }
+    const EGLint cfg_attrs[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE};
+    EGLConfig cfg = nullptr;
+    EGLint n = 0;
+    if (!e->ChooseConfig(e->dpy, cfg_attrs, &cfg, 1, &n) || n < 1) {
+        MLR_LOGW(kTag, "OpenGL probe: no desktop GL config (EGL error 0x%x)", e->GetError());
+        return;
+    }
+    e->BindAPI(EGL_OPENGL_API);
+    const EGLint pb_attrs[] = {EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE};
+    EGLSurface pb = e->CreatePbufferSurface(e->dpy, cfg, pb_attrs);
+    for (const bool core : {true, false}) {
+        const EGLint core_attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 1,
+                                     EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
+        const EGLint compat_attrs[] = {EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT,
+                                       EGL_NONE};
+        EGLContext ctx = e->CreateContext(e->dpy, cfg, nullptr, core ? core_attrs : compat_attrs);
+        if (!ctx) {
+            MLR_LOGW(kTag, "OpenGL probe: no %s context (EGL error 0x%x)", core ? "4.1 core" : "compatibility",
+                     e->GetError());
+            continue;
+        }
+        if (e->MakeCurrent(e->dpy, pb, pb, ctx)) {
+            auto str = [&](GLenum what) {
+                const uint8_t* s = e->GetString(what);
+                return s ? reinterpret_cast<const char*>(s) : "?";
+            };
+            MLR_LOGI(kTag, "OpenGL probe (%s): %s | %s | %s | GLSL %s", core ? "4.1 core" : "compatibility",
+                     str(GL_VENDOR), str(GL_RENDERER), str(GL_VERSION), str(GL_SHADING_LANGUAGE_VERSION));
+            e->MakeCurrent(e->dpy, nullptr, nullptr, nullptr);
+        } else {
+            MLR_LOGW(kTag, "OpenGL probe: %s context not made current (EGL error 0x%x)",
+                     core ? "4.1 core" : "compatibility", e->GetError());
+        }
+        e->DestroyContext(e->dpy, ctx);
+    }
+    if (pb) e->DestroySurface(e->dpy, pb);
+    e->ReleaseThread();
 }
 
 namespace {

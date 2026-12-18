@@ -8,11 +8,14 @@
 // OpenGL for Mac games: the host's GL (Mesa through EGL) behind CGL and the AppKit OpenGL classes, frames presented
 // through the window's Vulkan swapchain like a Metal game's.
 //
-// For now only in the Linux build (the Steam compatibility tool). The Android app builds this but Android has no
-// desktop GL, so a game there gets no OpenGL. An Android port needs one (Mesa's Zink, say) and changes egl_library and
-// init_egl (the library and its display) and the frame path: make_presenter takes the swapchain images as dma-bufs,
-// which VkContext::init leaves off on Android.
+// Linux: the system's GL. Android has no desktop GL of its own: the APK carries Mesa's Zink (libEGL_mesa.so, OpenGL over
+// the Vulkan driver the runtime loaded; tools/zink builds it), and frames reach the screen as dma-buf swapchain images
+// where the driver can export them (VkContext::dma_buf_export).
 namespace machlator::gfx::gl {
+
+// MACHLATOR_GL_PROBE=1: makes a 4.1 core and a compatibility context once and logs what the GL says it is, for a
+// first check without an OpenGL game. On the calling thread.
+void probe_opengl();
 
 // Registers OpenGL.framework's CGL functions and the AppKit OpenGL classes. EGL's display is made with the first
 // context: a game that never draws with OpenGL pays at most for loading libEGL.

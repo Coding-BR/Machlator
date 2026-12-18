@@ -598,6 +598,11 @@ class MainActivity : Activity() {
                 "Blending off: a draw whose alpha is 0 still shows.",
                 "Смешивание выключено: отрисовка с альфой 0 всё равно видна.",
                 "Змішування вимкнено: малювання з альфою 0 однаково видно."))),
+        "OpenGL" to listOf(
+            RuntimeSwitch("MACHLATOR_GL_PROBE", "1", tr(
+                "A few seconds after the start, makes an OpenGL context through Zink once and logs what it is (works with any game, also one without OpenGL).",
+                "Через несколько секунд после запуска один раз создаёт контекст OpenGL через Zink и пишет в лог, что получилось (работает с любой игрой, даже без OpenGL).",
+                "Через кілька секунд після запуску один раз створює контекст OpenGL через Zink і пише в лог, що вийшло (працює з будь-якою грою, навіть без OpenGL)."))),
         tr("Crashes", "Падения", "Падіння") to listOf(
             RuntimeSwitch("MACHLATOR_TRACE_SIGNALS", "1", tr(
                 "Logs every fault the game's own handlers take (for games whose crash handler hangs).",

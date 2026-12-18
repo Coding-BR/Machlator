@@ -1124,8 +1124,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (!vk11.shaderDrawParameters) {
         MLR_LOGE(kTag, "shaderDrawParameters unsupported: vertex shaders reading [[base_vertex]] / [[base_instance]] will fail");
     }
-#ifndef __ANDROID__
-    // An OpenGL game's frames (graphics/gl) come from the host's GL as dma-buf images shared with this device.
+    // An OpenGL game's frames (graphics/gl) come from the host's GL as dma-buf images shared with this device: on
+    // Linux the system's GL, on Android the APK's Mesa (Zink on the same driver, e.g. Turnip). Only where the driver
+    // offers all three extensions; otherwise OpenGL frames cannot be shown (logged).
     {
         static constexpr const char* kShare[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
                                                  VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
@@ -1140,7 +1141,6 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         }
         MLR_LOGI(kTag, "dma-buf export (OpenGL frames): %s", has_dmabuf_export_ ? "on" : "off (an extension is missing)");
     }
-#endif
     if (game_vulkan_) {
         // Before the chain is linked: the 1.1 / 1.2 / 1.3 structures are replaced whole, their links put back below.
         widen_for_game_vulkan(feat2.features, vk11, vk12, vk13, avail_set, enable_feat2.features, en11, en12, en13,
