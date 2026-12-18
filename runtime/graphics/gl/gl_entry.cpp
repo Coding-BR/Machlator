@@ -110,6 +110,9 @@ void* egl_library() {
 // Zink draws through the Vulkan driver the runtime loaded (the player's choice, e.g. Turnip), not the system's
 // libvulkan.so: Machlator's patch to zink_screen.c reads these two addresses at eglInitialize.
 void hand_vulkan_to_zink() {
+    // EGL's surfaceless platform takes Zink without a DRM device (an app has none) only when asked for it by name
+    // (tools/zink/patch_zink.py).
+    setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1);
     char gipa[32], gdpa[32];
     if (!vkGetInstanceProcAddr || !vkGetDeviceProcAddr) {
         MLR_LOGW(kTag, "Zink: the runtime's Vulkan is not loaded yet: Zink takes the system's driver");

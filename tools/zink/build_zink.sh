@@ -44,7 +44,7 @@ cd "$WORKDIR"
 SRC=$(basename "$TARBALL" .tar.xz)
 [ -d "$SRC" ] || tar xf "$TARBALL"
 cd "$SRC"
-python3 -I "$HERE/patch_zink.py" src/gallium/drivers/zink/zink_screen.c
+python3 -I "$HERE/patch_zink.py" .
 [ -d subprojects/libdrm-2.4.133 ] || meson subprojects download libdrm
 rm -rf build
 meson setup build --cross-file "$WORKDIR/android-arm64.ini" --wrap-mode=nodownload \
