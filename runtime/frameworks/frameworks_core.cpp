@@ -2217,11 +2217,13 @@ NSRect nsscreen_frame(objc::ObjcObject*, objc::SEL) {
     return {0.0, 0.0, static_cast<double>(g_display.width), static_cast<double>(g_display.height)};
 }
 
+#ifndef __ANDROID__  // Android: -frame is the screen's (register_framework_shims)
 NSRect nswindow_frame(objc::ObjcObject* w, objc::SEL) {
     double width = 0.0, height = 0.0;
     if (ui_window_asked_size(w, &width, &height)) return NSRect{0.0, 0.0, width, height};
     return nsscreen_frame(nullptr, nullptr);
 }
+#endif
 double nsscreen_backingScaleFactor(objc::ObjcObject*, objc::SEL) {
     return g_display.scale_factor;
 }
@@ -4037,8 +4039,10 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 #include "frameworks_controls.inl"
 
 void note_shown_resize() {
+#ifndef __ANDROID__
     g_shown_resize_pending.store(true, std::memory_order_release);
     wake_main_run_loop();
+#endif
 }
 
 void register_framework_shims(loader::SymbolResolver& resolver) {
@@ -4527,8 +4531,16 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         std::lock_guard lock(AppKitState::mtx());
         return AppKitState::windows()[w].content_view;
     }));
+#ifdef __ANDROID__
+    // On Android a window keeps answering the screen's size, and no windowDidResize: follows (note_shown_resize):
+    // every game there runs at the launcher's resolution, and its Unreal, Unity and Civ VI windows asked for a saved
+    // size are not told a resize they never had.
+    objc::register_method(g_cls_nswindow, "frame", reinterpret_cast<objc::IMP>(&nsscreen_frame));
+    objc::register_method(g_cls_nswindow, "contentLayoutRect", reinterpret_cast<objc::IMP>(&nsscreen_frame));
+#else
     objc::register_method(g_cls_nswindow, "frame", reinterpret_cast<objc::IMP>(&nswindow_frame));
     objc::register_method(g_cls_nswindow, "contentLayoutRect", reinterpret_cast<objc::IMP>(&nswindow_frame));
+#endif
     objc::register_method(g_cls_nswindow, "convertRectToBacking:", reinterpret_cast<objc::IMP>(&nsrect_to_backing));
     objc::register_method(g_cls_nswindow, "convertRectFromBacking:", reinterpret_cast<objc::IMP>(&nsrect_from_backing));
     objc::register_method(g_cls_nswindow, "convertPointFromScreen:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint pt) -> NSPoint { return pt; }));
