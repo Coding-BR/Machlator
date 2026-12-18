@@ -96,10 +96,12 @@ bool parse_args(int argc, char** argv, Options& o) {
     return !o.target.empty();
 }
 
-// The .app bundle the target names: the bundle itself, a file inside it, or the only .app in a folder.
+// The app bundle the target names: the bundle itself, a file inside it, the only .app in a folder, or a folder that is
+// a bundle without the .app name (Contents/Info.plist).
 std::string find_bundle(const std::string& target) {
     std::error_code ec;
-    fs::path p = fs::absolute(target, ec);
+    fs::path p = fs::absolute(target, ec).lexically_normal();
+    if (!p.has_filename()) p = p.parent_path();  // "dir/" -> "dir"
     for (fs::path q = p; !q.empty() && q != q.root_path(); q = q.parent_path()) {
         if (q.extension() == ".app" && fs::is_directory(q, ec)) return q.string();
     }
@@ -111,7 +113,12 @@ std::string find_bundle(const std::string& target) {
                 found = e.path().string();
             }
         }
-        return found;
+        if (!found.empty()) return found;
+    }
+    // Without a .app: a folder with Contents/Info.plist. Steam installs some games' bundle as the game folder itself
+    // (Dome Keeper).
+    for (fs::path q = p; !q.empty() && q != q.root_path(); q = q.parent_path()) {
+        if (fs::is_regular_file(q / "Contents" / "Info.plist", ec)) return q.string();
     }
     return {};
 }
@@ -253,7 +260,7 @@ int main(int argc, char** argv) {
 
     const std::string bundle = find_bundle(opt.target);
     if (bundle.empty()) {
-        std::fprintf(stderr, "machlator: no .app bundle found at %s\n", opt.target.c_str());
+        std::fprintf(stderr, "machlator: no app bundle found at %s\n", opt.target.c_str());
         return 1;
     }
     const BundleInfo info = read_bundle_info(bundle);
