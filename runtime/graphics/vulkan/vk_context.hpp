@@ -271,6 +271,10 @@ public:
     // vkQueueBindSparse on the graphics queue (takes queue_mutex()). Ordered before the command buffers submitted after
     // it on that queue (Turnip on KGSL: an aux command in the GPU's queue). Sorts `binds` by resource.
     bool bind_sparse_buffers(std::vector<SparseBufferBind>& binds);
+    // The number of the command buffer being submitted (the Metal layer's), so a bind's place among them is known.
+    void note_submit(uint64_t seq) { submit_mark_.store(seq, std::memory_order_relaxed); }
+    // After a lost device: the binds queued since command buffer `finished`, the last one the GPU is known to have ended.
+    void log_recent_binds(uint64_t finished);
 
     // Device memory sub-allocation (GpuAllocator, docs/runtime-audit.md M1 + M3): buffers and images that no placer
     // took get a range of a shared block instead of a vkAllocateMemory of their own, and dedicated memory is freed on
@@ -600,6 +604,18 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue graphics_queue_ = VK_NULL_HANDLE;
     std::mutex queue_mtx_;
+    struct BindNote {
+        uint64_t after = 0;  // queued after this command buffer
+        int64_t ns = 0;
+        uint32_t buffers = 0, images = 0, bound = 0, unbound = 0;
+        uint64_t bytes = 0;
+    };
+    std::atomic<uint64_t> submit_mark_{0};
+    std::mutex bind_notes_mtx_;
+    std::vector<BindNote> bind_notes_;  // ring
+    uint64_t bind_note_count_ = 0;
+    VkFence bind_idle_fence_ = VK_NULL_HANDLE;  // MACHLATOR_SPARSE_SYNC=1 (queue_mtx_)
+    std::atomic<uint64_t> bind_idle_waits_{0}, bind_idle_ns_{0}, bind_idle_late_{0};
     uint32_t graphics_qf_ = 0;
     VkCommandPool command_pool_ = VK_NULL_HANDLE;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;

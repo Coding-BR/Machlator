@@ -1497,6 +1497,7 @@ void dump_unfinished_submits(size_t count) {
 
 void dump_recent_submits() {
     dump_unfinished_submits(6);
+    if (g_vk) g_vk->log_recent_binds(g_finished_ok_seq.load(std::memory_order_acquire));
     std::lock_guard lock(g_trace_mtx);
     const uint64_t n = std::min<uint64_t>(g_recent_submit_seq, 4);
     MLR_LOGE("MLR_MTL", "Last %llu submitted command buffers before the failure (oldest first):",

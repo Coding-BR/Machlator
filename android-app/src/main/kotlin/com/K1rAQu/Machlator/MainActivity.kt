@@ -610,7 +610,11 @@ class MainActivity : Activity() {
             RuntimeSwitch("MACHLATOR_SPARSE_HEAPS", "1", tr(
                 "Experimental: the game's placement heaps get memory only where it puts its buffers and textures or first writes (textures laid over each other share it, as on a Mac), not their whole size at once (sparse binding; Turnip). Meant for games that reserve far more than they use (Assassin's Creed Shadows); what only the GPU writes elsewhere in a heap is lost.",
                 "Экспериментально: кучи размещения игры получают память только там, где игра кладёт свои буферы и текстуры или впервые пишет (наложенные друг на друга текстуры делят её, как на Mac), а не сразу на весь размер (sparse; Turnip). Для игр, которые резервируют гораздо больше, чем используют (Assassin's Creed Shadows); то, что пишет в другие места кучи только видеокарта, теряется.",
-                "Експериментально: купи розміщення гри отримують пам'ять лише там, де гра кладе свої буфери й текстури або вперше пише (накладені одна на одну текстури ділять її, як на Mac), а не одразу на весь розмір (sparse; Turnip). Для ігор, які резервують набагато більше, ніж використовують (Assassin's Creed Shadows); те, що пише в інші місця купи лише відеокарта, втрачається."))),
+                "Експериментально: купи розміщення гри отримують пам'ять лише там, де гра кладе свої буфери й текстури або вперше пише (накладені одна на одну текстури ділять її, як на Mac), а не одразу на весь розмір (sparse; Turnip). Для ігор, які резервують набагато більше, ніж використовують (Assassin's Creed Shadows); те, що пише в інші місця купи лише відеокарта, втрачається.")),
+            RuntimeSwitch("MACHLATOR_SPARSE_SYNC", "1", tr(
+                "Only with MACHLATOR_SPARSE_HEAPS: every change of the game's memory waits until the graphics chip has finished its work. Slower; a test for games that end with a hung graphics chip.",
+                "Только вместе с MACHLATOR_SPARSE_HEAPS: каждое изменение памяти игры ждёт, пока видеокарта закончит свою работу. Медленнее; проверка для игр, которые вылетают из-за зависания видеокарты.",
+                "Лише разом з MACHLATOR_SPARSE_HEAPS: кожна зміна пам'яті гри чекає, поки відеокарта закінчить свою роботу. Повільніше; перевірка для ігор, які вилітають через зависання відеокарти."))),
         "OpenGL" to listOf(
             RuntimeSwitch("MACHLATOR_GL_PROBE", "1", tr(
                 "A few seconds after the start, makes an OpenGL context through Zink once and logs what it is (works with any game, also one without OpenGL).",

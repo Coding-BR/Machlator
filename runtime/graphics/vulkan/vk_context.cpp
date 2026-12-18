@@ -2628,6 +2628,56 @@ void VkContext::unmap_block_at(VkDeviceMemory mem, VkDeviceSize size) {
     mem_heaps_mapped_.fetch_sub(size, std::memory_order_relaxed);
 }
 
+namespace {
+// MACHLATOR_SPARSE_SYNC=1: a bind waits until the GPU has finished everything queued before it. The kernel driver (KGSL)
+// changes the page tables as soon as the earlier command buffers were handed to the GPU, while it still runs them. To
+// tell whether a lost GPU without a page fault comes from that (Assassin's Creed Shadows, 0.4.87 and 0.4.91).
+bool bind_waits_for_idle() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_SPARSE_SYNC");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+constexpr size_t kBindNotes = 4096;
+}  // namespace
+
+void VkContext::log_recent_binds(uint64_t finished) {
+    if (!sparse_heaps_) return;
+    std::lock_guard lk(bind_notes_mtx_);
+    const int64_t now = steady_ns();
+    const uint64_t have = std::min<uint64_t>(bind_note_count_, kBindNotes);
+    uint64_t calls = 0, bound = 0, unbound = 0, bytes = 0, images = 0;
+    std::vector<const BindNote*> first;
+    for (uint64_t i = bind_note_count_ - have; i < bind_note_count_; ++i) {
+        const BindNote& n = bind_notes_[i % kBindNotes];
+        if (n.after <= finished) continue;
+        ++calls;
+        bound += n.bound;
+        unbound += n.unbound;
+        images += n.images;
+        bytes += n.bytes;
+        if (first.size() < 12) first.push_back(&n);
+    }
+    MLR_LOGE(kTag, "Sparse binds queued after the command buffer the GPU did not finish (#%llu) or a later one: %llu calls, "
+             "%llu ranges bound, %llu unbound, %llu images, %.1f MiB (run: %llu calls%s)",
+             static_cast<unsigned long long>(finished + 1), static_cast<unsigned long long>(calls),
+             static_cast<unsigned long long>(bound), static_cast<unsigned long long>(unbound),
+             static_cast<unsigned long long>(images), static_cast<double>(bytes) / (1024.0 * 1024.0),
+             static_cast<unsigned long long>(bind_note_count_),
+             bind_waits_for_idle() ? "; every bind waited for the GPU" : "");
+    for (const BindNote* n : first) {
+        MLR_LOGE(kTag, "  %.1f ms ago, after #%llu: %u buffers, %u images, %u ranges bound, %u unbound, %llu KiB",
+                 static_cast<double>(now - n->ns) / 1e6, static_cast<unsigned long long>(n->after), n->buffers, n->images,
+                 n->bound, n->unbound, static_cast<unsigned long long>(n->bytes / 1024));
+    }
+    if (bind_waits_for_idle()) {
+        MLR_LOGE(kTag, "  MACHLATOR_SPARSE_SYNC=1: %llu waits, %.0f ms in all, %llu gave up after 250 ms",
+                 static_cast<unsigned long long>(bind_idle_waits_.load()), static_cast<double>(bind_idle_ns_.load()) / 1e6,
+                 static_cast<unsigned long long>(bind_idle_late_.load()));
+    }
+}
+
 bool VkContext::bind_sparse_buffers(std::vector<SparseBufferBind>& binds) {
     if (binds.empty()) return true;
     if (!sparse_heaps_ || device_ == VK_NULL_HANDLE) return false;
@@ -2667,6 +2717,46 @@ bool VkContext::bind_sparse_buffers(std::vector<SparseBufferBind>& binds) {
     VkResult r;
     {
         std::lock_guard q(queue_mtx_);
+        if (bind_waits_for_idle()) {
+            // Not vkQueueWaitIdle: the queue may wait for something the calling thread would signal, so it gives up.
+            if (bind_idle_fence_ == VK_NULL_HANDLE) {
+                VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                if (vkCreateFence(device_, &fci, nullptr, &bind_idle_fence_) != VK_SUCCESS) bind_idle_fence_ = VK_NULL_HANDLE;
+            }
+            if (bind_idle_fence_ != VK_NULL_HANDLE &&
+                vkQueueSubmit(graphics_queue_, 0, nullptr, bind_idle_fence_) == VK_SUCCESS) {
+                const int64_t t0 = steady_ns();
+                const VkResult w = vkWaitForFences(device_, 1, &bind_idle_fence_, VK_TRUE, 250'000'000ull);
+                bind_idle_ns_.fetch_add(static_cast<uint64_t>(steady_ns() - t0), std::memory_order_relaxed);
+                if (w == VK_SUCCESS) {
+                    vkResetFences(device_, 1, &bind_idle_fence_);
+                } else {
+                    bind_idle_fence_ = VK_NULL_HANDLE;  // still in use by the queue: left to it, the next bind makes another
+                    bind_idle_late_.fetch_add(1, std::memory_order_relaxed);
+                }
+                const uint64_t n = bind_idle_waits_.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n == 1 || n % 5000 == 0) {
+                    MLR_LOGI(kTag, "Sparse binds wait for the GPU (MACHLATOR_SPARSE_SYNC=1): %llu waits, %.0f ms in all, "
+                             "%llu gave up after 250 ms", static_cast<unsigned long long>(n),
+                             static_cast<double>(bind_idle_ns_.load()) / 1e6,
+                             static_cast<unsigned long long>(bind_idle_late_.load()));
+                }
+            }
+        }
+        {
+            BindNote note;
+            note.after = submit_mark_.load(std::memory_order_relaxed);
+            note.ns = steady_ns();
+            note.buffers = static_cast<uint32_t>(infos.size());
+            note.images = static_cast<uint32_t>(iinfos.size());
+            for (const VkSparseMemoryBind& b : mb) {
+                ++(b.memory != VK_NULL_HANDLE ? note.bound : note.unbound);
+                note.bytes += b.size;
+            }
+            std::lock_guard lk(bind_notes_mtx_);
+            if (bind_notes_.empty()) bind_notes_.resize(kBindNotes);
+            bind_notes_[bind_note_count_++ % kBindNotes] = note;
+        }
         r = vkQueueBindSparse(graphics_queue_, 1, &bsi, VK_NULL_HANDLE);
     }
     if (r != VK_SUCCESS) {
