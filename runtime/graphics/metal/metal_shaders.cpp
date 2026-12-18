@@ -1930,9 +1930,12 @@ void dump_audited_shader(const MetallibFunction& fn, const std::vector<uint32_t>
 }
 
 // Logs one line per shader whose translation warned (the tag names it) and dumps it. Called where the lowering ran.
+// Only with MACHLATOR_SHADER_AUDIT: the dump folder is set on every Android run, and a cold cache would otherwise put a
+// summary line and three files per warned shader on the phone (hundreds in one start of a big game). The collected
+// warnings are taken either way, so the next translation on this thread starts empty.
 void report_translation_warnings(const MetallibFunction& fn, const std::vector<uint32_t>& spirv) {
     std::vector<std::string> warnings = air_warnings_take();
-    if (warnings.empty()) return;
+    if (warnings.empty() || !shader_audit_enabled()) return;
     const std::string tag = std::string(shader_stage_tag(fn.stage)) + ":" + shader_hash_hex(fn, 6);
     std::string joined;
     for (const std::string& w : warnings) {
