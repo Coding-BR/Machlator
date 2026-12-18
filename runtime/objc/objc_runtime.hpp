@@ -119,6 +119,10 @@ void retain_object(ObjcObject* obj);
 // under the same lock before the memory goes), then try_retain_object there.
 bool try_retain_object(ObjcObject* obj);
 void release_object(ObjcObject* obj);
+// What objc_release does with the object (objc_runtime.cpp rt_objc_release): an NSAutoreleasePool is drained, as
+// -release does, before its object goes; anything else is release_object. For CFRelease of an Objective-C object,
+// which on macOS sends it -release.
+void release_as_objc_release(ObjcObject* obj);
 // A __weak variable of the host's own (objc_storeWeak / objc_loadWeakRetained): `slot` starts as nullptr, stays at one
 // address while it holds an object, and is set back to nullptr before its memory goes.
 void* weak_store(void** slot, void* value);

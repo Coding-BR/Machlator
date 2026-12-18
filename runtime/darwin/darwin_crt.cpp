@@ -272,6 +272,10 @@ void darwin_dispatch_after(uint64_t, void*, void*);
 void darwin_dispatch_after_f(uint64_t, void*, void*, void (*)(void*));
 void* darwin_dispatch_queue_create(const char*, void*);
 extern uint64_t darwin_dispatch_source_type_timer[4];
+extern uint64_t darwin_dispatch_source_type_other[11][4];
+extern const char* const darwin_dispatch_source_type_other_names[11];
+uintptr_t darwin_dispatch_source_get_handle(void*);
+unsigned long darwin_dispatch_source_get_mask(void*);
 void* darwin_dispatch_source_create(const void*, uintptr_t, unsigned long, void*);
 void darwin_dispatch_source_set_timer(void*, uint64_t, uint64_t, uint64_t);
 void darwin_dispatch_source_set_event_handler(void*, void*);
@@ -2364,8 +2368,15 @@ void register_darwin_symbols(
     }
     reg("_dispatch_after", &darwin_dispatch_after);
     reg("_dispatch_after_f", &darwin_dispatch_after_f);
-    // Timer sources (darwin_dispatch.cpp; Unity's player makes a 1 s timer). Other source types answer NULL.
+    // Timer sources (darwin_dispatch.cpp; Unity's player makes a 1 s timer). The other types are kept and never fire.
     reg("__dispatch_source_type_timer", darwin_dispatch_source_type_timer);
+    for (int i = 0; i < 11; ++i) {
+        static std::string names[11];
+        names[i] = std::string("__dispatch_source_type_") + darwin_dispatch_source_type_other_names[i];
+        reg(names[i].c_str(), darwin_dispatch_source_type_other[i]);
+    }
+    reg("_dispatch_source_get_handle", &darwin_dispatch_source_get_handle);
+    reg("_dispatch_source_get_mask", &darwin_dispatch_source_get_mask);
     reg("_dispatch_source_create", &darwin_dispatch_source_create);
     reg("_dispatch_source_set_timer", &darwin_dispatch_source_set_timer);
     reg("_dispatch_source_set_event_handler", &darwin_dispatch_source_set_event_handler);

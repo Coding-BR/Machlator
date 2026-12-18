@@ -1000,6 +1000,7 @@ private:
     bool call_llvm_ctpop(const AirInst& inst, const std::string& cname);
     bool call_simd_is_first(const AirInst& inst, const std::string& cname);
     bool call_llvm_abs(const AirInst& inst, const std::string& cname);
+    bool call_llvm_usat(const AirInst& inst, const std::string& cname);
     bool call_popcount(const AirInst& inst, const std::string& cname);
     void lower_bit_op(const AirInst& inst, const std::string& cname, bool reverse);
     bool call_llvm_bitreverse(const AirInst& inst, const std::string& cname);
@@ -1013,6 +1014,7 @@ private:
     bool call_funnel_shift(const AirInst& inst, const std::string& cname);
     bool call_store_coherent(const AirInst& inst, const std::string& cname);
     bool call_load_coherent(const AirInst& inst, const std::string& cname);
+    bool call_render_command(const AirInst& inst, const std::string& cname);
     bool call_simd_shuffle(const AirInst& inst, const std::string& cname);
     void lower_call(const AirInst& inst);
     void declare_subgroup_and_demote();

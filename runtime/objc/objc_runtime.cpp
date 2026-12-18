@@ -2410,6 +2410,8 @@ void rt_objc_end_catch() { __cxa_end_catch(); }
 
 }  // namespace
 
+void release_as_objc_release(ObjcObject* obj) { rt_objc_release(obj); }
+
 void load_raw_method_list(ObjcClass* target, uint64_t base_methods_addr) {
     if (!target || !base_methods_addr) return;
     const auto* mlist = reinterpret_cast<const RawObjcMethodList*>(base_methods_addr);
@@ -2798,6 +2800,10 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_class_addMethod", &rt_class_addMethod);
     reg("_objc_alloc", &rt_objc_alloc);
     reg("_objc_alloc_init", &rt_objc_alloc_init);
+    // objc4's objc_allocWithZone ([cls allocWithZone:nil]; the zone is ignored on macOS too) and objc_opt_self ([obj
+    // self], which is the object itself). Swift code of Assassin's Creed Shadows imports both (2026-12-18).
+    reg("_objc_allocWithZone", &rt_objc_alloc);
+    reg("_objc_opt_self", +[](void* obj) -> void* { return obj; });
     // objc4's objc_opt_new: [cls new] (first seen: Stray 1.5 makes its objects with it; unresolved, they were nil and
     // the application never got a delegate).
     reg("_objc_opt_new", +[](ObjcClass* cls) -> void* { return cls ? ns_new(cls, nullptr) : nullptr; });

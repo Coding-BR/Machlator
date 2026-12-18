@@ -144,6 +144,8 @@
     X(vkCmdDrawIndexed)                           \
     X(vkCmdDrawIndexedIndirect)                   \
     X(vkCmdDrawIndirect)                          \
+    X(vkCmdDrawIndirectCount)                     \
+    X(vkCmdDrawIndexedIndirectCount)              \
     X(vkCmdFillBuffer)                            \
     X(vkCmdUpdateBuffer)                          \
     X(vkCmdPipelineBarrier)                       \

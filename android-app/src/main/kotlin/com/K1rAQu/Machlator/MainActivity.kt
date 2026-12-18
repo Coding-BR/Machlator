@@ -2063,6 +2063,23 @@ class MainActivity : Activity() {
                 "спрятано. ВКЛЮЧЕНО — порядок, который Unity берёт для GPU Apple, без сортировки; только для сравнения.",
                 "Для звичайної гри залиште ВИМКНЕНИМ: спершу малюється близьке, і GPU не витрачає сили на те, що за ним " +
                 "сховане. УВІМКНЕНО — порядок, який Unity бере для GPU Apple, без сортування; лише для порівняння."))
+        flagToggle(ab, MachlatorJni.EXP_HEAP_TEXTURES, tr("Textures in the game's heap memory",
+            "Текстуры в памяти пулов игры", "Текстури в пам'яті пулів гри"),
+            tr("Saves memory in games that keep textures in their own memory pools (Metal placement heaps): such a " +
+                "texture is put inside the pool, where the game placed it, as on a Mac, instead of getting extra memory " +
+                "next to the pool. Up to about half a gigabyte less in Assassin's Creed Shadows. These textures lose " +
+                "the GPU's compression, so the game may run a little slower. If you see squares of garbage or wrong " +
+                "textures, turn it off. The log line \"Placement heap textures in heap memory\" shows how much it saved.",
+                "Экономит память в играх, которые держат текстуры в собственных пулах памяти (Metal placement heaps): " +
+                "такая текстура кладётся внутрь пула, туда, куда её поставила игра, как на Mac, а не получает " +
+                "отдельную память рядом с пулом. В Assassin's Creed Shadows это до полугигабайта. Эти текстуры теряют " +
+                "сжатие GPU, поэтому игра может работать чуть медленнее. Если видны квадраты мусора или неправильные " +
+                "текстуры, выключите. Сколько сэкономлено, видно в логе в строке \"Placement heap textures in heap memory\".",
+                "Заощаджує пам'ять в іграх, які тримають текстури у власних пулах пам'яті (Metal placement heaps): " +
+                "така текстура кладеться всередину пулу, туди, куди її поставила гра, як на Mac, а не отримує окрему " +
+                "пам'ять поруч із пулом. В Assassin's Creed Shadows це до пів гігабайта. Ці текстури втрачають стиснення " +
+                "GPU, тому гра може працювати трохи повільніше. Якщо видно квадрати сміття або неправильні текстури, " +
+                "вимкніть. Скільки заощаджено, видно в лозі в рядку \"Placement heap textures in heap memory\"."))
         flagToggle(ab, MachlatorJni.EXP_GAME_MOLTENVK, tr("Vulkan games through their MoltenVK",
             "Игры на Vulkan через их MoltenVK", "Ігри на Vulkan через їхній MoltenVK"),
             tr("Leave OFF for normal play: a Mac game written for Vulkan (with MoltenVK in it) then draws straight with the " +

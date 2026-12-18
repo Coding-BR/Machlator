@@ -72,6 +72,8 @@
 
 extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
+extern "C" void darwin_dispatch_async_f(void* queue, void* context, void (*fn)(void*));
+extern "C" void* darwin_dispatch_get_global_queue(long identifier, unsigned long flags);
 extern "C" void darwin_os_unfair_lock_lock_with_flags(uint32_t* lock, uint32_t options);
 extern "C" uint64_t darwin_mach_absolute_time();
 extern "C" uint64_t darwin_dispatch_main_queue_blocks_run();
@@ -2199,6 +2201,15 @@ CfUuidBytes compat_cf_uuid_get_bytes(void* uuid) {
     if (uuid) std::memcpy(r.b, static_cast<CfUuidObj*>(uuid)->bytes, 16);
     return r;
 }
+// "68753A44-4D6F-1226-9C60-0050E4C00067", upper case as CoreFoundation writes it (Assassin's Creed Shadows, 2026-12-18).
+void* compat_cf_uuid_create_string(void*, void* uuid) {
+    if (!uuid) return nullptr;
+    const uint8_t* b = static_cast<CfUuidObj*>(uuid)->bytes;
+    char text[37];
+    std::snprintf(text, sizeof(text), "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", b[0], b[1],
+                  b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    return cf_make_string(text);
+}
 
 // =====================================================================================================================
 // Foundation / AppKit functions
@@ -3578,6 +3589,19 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // a "Copy" function: the caller releases
         return url;
     });
+    // The bundle's own folder (Assassin's Creed Shadows asks it of the main bundle at its start, 2026-12-18): a plugin
+    // bundle's .bundle folder, otherwise the game's .app.
+    reg("CoreFoundation", "_CFBundleCopyBundleURL", +[](void* bundle) -> void* {
+        std::string dir;
+        {
+            std::lock_guard lock(g_plugin_mtx);
+            if (PluginBundle* p = plugin_of(bundle)) dir = p->path;
+        }
+        if (dir.empty()) dir = bundle_dir();
+        void* url = path_to_url(cf_make_string(dir));
+        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // a "Copy" function: the caller releases
+        return url;
+    });
     reg("CoreFoundation", "_CFPreferencesGetAppBooleanValue", +[](void* key, void*, uint8_t* exists) -> uint8_t {
         void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
         void* v = (ud && key) ? msg(ud, "objectForKey:", key) : nullptr;
@@ -4596,6 +4620,86 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFLocaleGetValue", &compat_cf_locale_get_value);
     reg(cf, "_CFUUIDCreate", &compat_cf_uuid_create);
     reg(cf, "_CFUUIDGetUUIDBytes", &compat_cf_uuid_get_bytes);
+    reg(cf, "_CFUUIDCreateString", &compat_cf_uuid_create_string);
+    // Garbage collection's leftover: returns its argument (unresolved, it returned NULL in place of the object).
+    reg(cf, "_CFMakeCollectable", +[](void* obj) -> void* { return obj; });
+    // A double field of an input event: 0.0 (no field of ours carries one). Unresolved, d0 kept whatever it held.
+    reg("CoreGraphics", "_CGEventGetDoubleValueField", +[](void*, uint32_t) -> double { return 0.0; });
+    reg(sys, "_vm_read_overwrite", &compat_mach_vm_read_overwrite);
+
+    // --- Network.framework path monitor (Assassin's Creed Shadows' NetworkPathMonitor, 2026-12-18) -------------------
+    // The monitor is an object (ARC code retains and releases it); started, it calls its handler once on its queue with a
+    // path that is "satisfied" (the phone's own connection decides whether a request then gets through) and not
+    // expensive. Unresolved, the game got NULL and the handler was never called.
+    {
+        struct NwMonitor : objc::ObjcObject {
+            void* handler;  // a copied block, void (^)(nw_path_t)
+            void* queue;
+            bool cancelled;
+        };
+        static objc::ObjcObject* s_path = nullptr;
+        static std::mutex s_nw_mtx;
+        reg("Network", "_nw_path_monitor_create", +[]() -> void* {
+            auto* m = static_cast<NwMonitor*>(objc::alloc_object(g_cls_opaque, sizeof(NwMonitor)));
+            m->handler = m->queue = nullptr;
+            m->cancelled = false;
+            objc::set_object_dtor(m, +[](objc::ObjcObject* o) {
+                auto* mon = static_cast<NwMonitor*>(o);
+                if (mon->handler) darwin_Block_release(mon->handler);
+                mon->handler = nullptr;
+            });
+            MLR_LOGI(kTag, "nw_path_monitor_create -> %p (its handler is told: satisfied, not expensive)", static_cast<void*>(m));
+            return m;
+        });
+        reg("Network", "_nw_path_monitor_prohibit_interface_type", +[](void*, int) {});
+        reg("Network", "_nw_path_monitor_set_queue", +[](void* m, void* q) {
+            if (m) static_cast<NwMonitor*>(m)->queue = q;
+        });
+        reg("Network", "_nw_path_monitor_set_update_handler", +[](void* m, void* block) {
+            if (!m) return;
+            std::lock_guard lock(s_nw_mtx);
+            auto* mon = static_cast<NwMonitor*>(m);
+            if (mon->handler) darwin_Block_release(mon->handler);
+            mon->handler = block ? darwin_Block_copy(block) : nullptr;
+        });
+        reg("Network", "_nw_path_monitor_start", +[](void* m) {
+            if (!m) return;
+            auto* mon = static_cast<NwMonitor*>(m);
+            {
+                std::lock_guard lock(s_nw_mtx);
+                if (!s_path) {
+                    s_path = objc::alloc_object(g_cls_opaque, sizeof(objc::ObjcObject));
+                    objc::retain_object(s_path);  // kept for good: every handler call gets the same path
+                }
+            }
+            objc::retain_object(mon);  // until the handler has run
+            darwin_dispatch_async_f(mon->queue ? mon->queue : darwin_dispatch_get_global_queue(0, 0), mon, +[](void* ctx) {
+                auto* mon = static_cast<NwMonitor*>(ctx);
+                void* block = nullptr;
+                {
+                    std::lock_guard lock(s_nw_mtx);
+                    if (!mon->cancelled && mon->handler) block = darwin_Block_copy(mon->handler);
+                }
+                if (block) {
+                    using Invoke = void (*)(void*, void*);
+                    reinterpret_cast<Invoke>(*reinterpret_cast<void**>(static_cast<uint8_t*>(block) + 16))(block, s_path);
+                    darwin_Block_release(block);
+                }
+                objc::release_object(mon);
+            });
+        });
+        reg("Network", "_nw_path_monitor_cancel", +[](void* m) {
+            if (!m) return;
+            std::lock_guard lock(s_nw_mtx);
+            auto* mon = static_cast<NwMonitor*>(m);
+            mon->cancelled = true;
+            if (mon->handler) darwin_Block_release(mon->handler);
+            mon->handler = nullptr;
+        });
+        reg("Network", "_nw_path_get_status", +[](void*) -> int { return 1; });  // nw_path_status_satisfied
+        reg("Network", "_nw_path_is_expensive", +[](void*) -> bool { return false; });
+        reg("Network", "_nw_path_is_constrained", +[](void*) -> bool { return false; });
+    }
 
     // --- Foundation / AppKit ----------------------------------------------------------------------------------------
     const char* fnd = "Foundation";

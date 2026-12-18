@@ -1619,6 +1619,17 @@ void dstr_ctor_sub(DarwinString* self, const DarwinString* other, size_t pos, si
     self->assign_bytes(other->data() + pos, std::min(n, osz - pos));
 }
 DarwinString d_to_string_d(double v) { return darwin_to_string_fmt("%f", v); }
+// std::filesystem::temp_directory_path: a path, which is one string in Apple's layout, returned through x8 like the
+// to_string results. TMPDIR (the runner sets one inside the game's data), as libc++ reads it; the error_code is left as
+// the caller made it (success). Assassin's Creed Shadows imports it (2026-12-18).
+DarwinString d_temp_directory_path(void* /*error_code*/) {
+    const char* dir = std::getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/data/local/tmp";
+    DarwinString out;
+    out.init_empty();
+    out.assign_bytes(dir, std::strlen(dir));
+    return out;
+}
 char g_placeholder_1 = 0;  // std::placeholders::_1: an empty object, only its address is used
 
 
@@ -2533,6 +2544,13 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
         &dstr_insert_iter_char);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_", &ThisReturning<&dstr_ctor_copy>::call);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_mmRKS4_", &ThisReturning<&dstr_ctor_sub>::call);
+    // The base-object forms (C2 / D2) of the same constructors and destructor: basic_string has no virtual base, so they
+    // are the complete-object ones. Assassin's Creed Shadows calls C2 of the substring constructor (2026-12-18: it was
+    // unresolved, the string stayed unset and the next strlen faulted on 0).
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_", &ThisReturning<&dstr_ctor_copy>::call);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_mmRKS4_", &ThisReturning<&dstr_ctor_sub>::call);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED2Ev", &ThisReturning<&dstr_dtor>::call);
+    reg("__ZNSt3__14__fs10filesystem21__temp_directory_pathEPNS_10error_codeE", &d_temp_directory_path);
     reg("__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv",
         +[](const void*) { std::__throw_length_error("basic_string"); });
     reg("__ZNKSt3__121__basic_string_commonILb1EE20__throw_out_of_rangeEv",  // IL2CPP's GameAssembly.dylib

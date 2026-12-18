@@ -687,6 +687,14 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         return static_cast<long>(objc::retain_count(static_cast<const objc::ObjcObject*>(obj)));
     });
     reg_cf("_CFDataCreate", &cf_data_create);
+    // Mutable data (Assassin's Creed Shadows reads a file into one, 2026-12-18): the same object as CFData, it grows.
+    reg_cf("_CFDataCreateMutable", +[](void* alloc, long) -> void* { return cf_data_create(alloc, nullptr, 0); });
+    reg_cf("_CFDataAppendBytes", +[](CFMutableData* d, const uint8_t* bytes, long len) {
+        if (d && bytes && len > 0) d->bytes.insert(d->bytes.end(), bytes, bytes + len);
+    });
+    reg_cf("_CFDataGetMutableBytePtr", +[](CFMutableData* d) -> uint8_t* {
+        return d && !d->bytes.empty() ? d->bytes.data() : nullptr;
+    });
     reg_cf("_CFDataGetBytePtr", &cf_data_get_ptr);
     reg_cf("_CFDataGetLength", &cf_data_get_len);
     reg_cf("_CFDataGetTypeID", &cf_data_type_id);
@@ -963,6 +971,31 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
             if (moved) *moved = 0;
             return -4304;  // kCCUnimplemented
         }));
+    // The incremental form, refused the same way: no cryptor is made, so Update / Final / Release get NULL. Unresolved
+    // until 0.4.63 (stubs returning 0 = kCCSuccess with the out pointer left as it was; Assassin's Creed Shadows).
+    // CCCryptorCreateWithMode has 12 arguments: the last four (tweakLength, numRounds, options, cryptorRef) are on the
+    // stack, packed by their size on Darwin (cryptorRef at sp+16) and in 8-byte slots here: the out pointer is not
+    // written (it would be read from the wrong place); the caller is told to give up.
+    resolver.register_host_symbol("_CCCryptorCreateWithMode", reinterpret_cast<void*>(
+        +[](uint32_t, uint32_t, uint32_t, uint32_t, const void*, const void*, size_t, const void*) -> int32_t {
+            return -4304;
+        }));
+    resolver.register_host_symbol("_CCCryptorCreate", reinterpret_cast<void*>(
+        +[](uint32_t, uint32_t, uint32_t, const void*, size_t, const void*, void** cryptor) -> int32_t {
+            if (cryptor) *cryptor = nullptr;
+            return -4304;
+        }));
+    resolver.register_host_symbol("_CCCryptorUpdate", reinterpret_cast<void*>(
+        +[](void*, const void*, size_t, void*, size_t, size_t* moved) -> int32_t {
+            if (moved) *moved = 0;
+            return -4301;  // kCCParamError: no cryptor
+        }));
+    resolver.register_host_symbol("_CCCryptorFinal", reinterpret_cast<void*>(
+        +[](void*, void*, size_t, size_t* moved) -> int32_t {
+            if (moved) *moved = 0;
+            return -4301;
+        }));
+    resolver.register_host_symbol("_CCCryptorRelease", reinterpret_cast<void*>(+[](void*) -> int32_t { return 0; }));
 
     auto reg_sec = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("Security", name, reinterpret_cast<void*>(ptr));

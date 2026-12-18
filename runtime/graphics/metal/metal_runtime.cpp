@@ -508,6 +508,11 @@ void set_debug_options(const MetalDebugOptions& opts) {
     heapmem::g_alias.store(opts.heap_placement && opts.heap_aliasing, std::memory_order_relaxed);
     heapmem::g_small_chunks.store(opts.heap_placement && opts.heap_small_blocks, std::memory_order_relaxed);
     texmem::g_on.store(opts.texture_pool, std::memory_order_relaxed);
+    heapmem::g_tex_place.store(opts.placement_heap_textures, std::memory_order_relaxed);
+    if (opts.placement_heap_textures) {
+        MLR_LOGI(kTag, "Placement heap textures: in the heap's memory at the game's offsets, uncompressed (Debug switch "
+                 "\"Textures in the game's heap memory\")");
+    }
     g_linear_alias.store(opts.linear_alias, std::memory_order_relaxed);
     g_force_shader_quirks.store(opts.force_shader_quirks, std::memory_order_relaxed);
     set_translator_ab(opts.translator_ab);
@@ -842,6 +847,9 @@ namespace {
 
 // Asynchronous compiles, argument descriptors, counters, CALayer properties: metal_runtime_device_extra.inl
 #include "metal_runtime_device_extra.inl"
+
+// Indirect command buffers (render commands written by shaders): metal_runtime_icb.inl
+#include "metal_runtime_icb.inl"
 
 // MetalFX classes, storage self-test, pipeline cache per driver: metal_runtime_setup_support.inl
 #include "metal_runtime_setup_support.inl"

@@ -715,6 +715,20 @@ bool AirLowering::plan_control_flow() {
                 need_dummy_exit = true;
                 m = mod.num_bbs;  // sentinel for dummy_exit_lbl
             }
+            // A loop left to two places (the body's exit and the latch's exit go to different blocks) has no form in
+            // block order: m is the first of them, and a branch to the other leaves the loop, or from the continue
+            // block its continue construct, not via the merge (spirv-val: "exits the continue headed by ..., but not
+            // via a structured exit"). The structurizer gives it one merge. Found in Ubisoft's Anvil compute shaders
+            // (Assassin's Creed Shadows 2026-12-18, MPHPartialSWClearCull*_cs): Turnip crashed compiling the invalid
+            // module (SIGSEGV in vkCreateComputePipelines).
+            for (uint32_t b = v; b <= cont && b < mod.num_bbs && !shared_merge_conflict; ++b) {
+                for (uint32_t s : succs[b]) {
+                    if (s > cont && s != m) {
+                        shared_merge_conflict = true;
+                        break;
+                    }
+                }
+            }
             if (merge_claimed[m]) shared_merge_conflict = true;
             merge_claimed[m] = 1;
             loop_hdr_merge_cont[v].first = m;

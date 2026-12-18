@@ -91,6 +91,7 @@ struct Placed {
     bool returned = false;  // makeAliasable gave the range back
     Desc desc;
     bool fixed = false;     // at the game's offset in a placement heap: no free list, overlaps are the game's plan
+    bool tex = false;       // ... a texture (g_tex_place)
 };
 struct Stats {
     uint64_t heaps = 0;                                         // automatic heaps alive
@@ -105,6 +106,13 @@ struct Stats {
     // block allocation / mapping failed; device addresses not at block base + offset.
     uint64_t pheaps = 0, pblocks = 0, pblock_bytes = 0, plive = 0, pplaced = 0;
     uint64_t pfb_tex = 0, pfb_align = 0, pfb_end = 0, pfb_alloc = 0, pbda_bad = 0;
+    // Textures at the game's offsets (g_tex_place): alive / bytes alive / run; kept their own memory instead because
+    // the image is larger than what heapTextureSizeAndAlign told the game, its alignment does not allow the offset,
+    // the heap has no block of a memory type the image can use yet, or compression cannot be turned off.
+    uint64_t tlive = 0, tlive_bytes = 0, tplaced = 0;
+    uint64_t tfb_size = 0, tfb_align = 0, tfb_noblock = 0, tfb_nocc = 0;
+    // heapTextureSizeAndAlign answers made larger than the plain texel size (the image's real size, g_tex_place).
+    uint64_t tsize_grown = 0, tsize_grown_bytes = 0;
 };
 
 std::atomic<bool> g_on{false};     // MetalDebugOptions::heap_placement (marker machlator_heap_placement)
@@ -123,6 +131,12 @@ thread_local bool t_stale_ok = false;
 thread_local bool t_fixed = false;
 thread_local uint64_t t_fixed_off = 0;
 std::atomic<bool> g_placement_heaps{true};  // placement heaps honoured (off: every resource its own memory, as before)
+// Launcher Debug "Textures in the game's heap memory" (MetalDebugOptions::placement_heap_textures, 2026-12-18): a
+// placement heap's texture is bound at the game's offset in the heap's block, uncompressed, as on a Mac, instead of
+// memory of its own next to the heap (Assassin's Creed Shadows: ~0.55 GiB of such textures on a phone out of memory).
+std::atomic<bool> g_tex_place{false};
+// The size heapTextureSizeAndAlign told the game for the texture being made at t_fixed_off (heap_new_tex_off).
+thread_local uint64_t t_fixed_tex_size = 0;
 struct FixedScope {
     explicit FixedScope(uint64_t off) {
         t_fixed = true;
@@ -234,7 +248,12 @@ void unplace_locked(Placed& p) {
     Block& b = *p.block;
     if (p.heap->res) --p.heap->res;
     if (p.fixed) {
-        if (g_st.plive) --g_st.plive;
+        if (p.tex) {
+            if (g_st.tlive) --g_st.tlive;
+            g_st.tlive_bytes -= std::min<uint64_t>(g_st.tlive_bytes, p.size);
+        } else if (g_st.plive) {
+            --g_st.plive;
+        }
         if (b.bound) --b.bound;
         drop_block_if_idle(*p.heap, p.block);
         p.block = nullptr;
@@ -270,10 +289,77 @@ void unplace_locked(Placed& p) {
 // is bound at that offset of one block per memory type that spans the heap: the buffers of a heap share memory as on a
 // Mac. Not zeroed (Metal does not clear heap memory, and zeroing would wipe what the overlapping buffers hold).
 // Textures keep memory of their own: an image over memory other data was written to would read through stale
-// compression metadata on Adreno.
+// compression metadata on Adreno. With g_tex_place (launcher Debug switch) a texture made at the game's offset is
+// bound there too, made uncompressed (vk::t_image_uncompressed), when its image fits what the game was told
+// (heapTextureSizeAndAlign) and the heap already has a block of a memory type it can use.
 void add_span_locked(const Heap& h, uint64_t handle, VkDeviceSize off, VkDeviceSize size, char kind, const Desc& d);
+bool place_fixed_tex_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRequest& r,
+                            vk::MemoryPlacement& out) {
+    Heap& h = *hp;
+    const VkDeviceSize off = t_fixed_off;
+    const VkDeviceSize align = std::max<VkDeviceSize>(1, r.req.alignment);
+    auto log_fb = [&](const char* why) {
+        static uint32_t s_n = 0;
+        if (s_n++ < 16) {
+            MLR_LOGW(kTag, "Placement heap %u (%.1f MiB): texture of %llu B (game told %llu B) at +0x%llx keeps its "
+                     "own memory (%s, alignment %llu)", h.id, static_cast<double>(h.declared) / (1024.0 * 1024.0),
+                     static_cast<unsigned long long>(r.req.size), static_cast<unsigned long long>(t_fixed_tex_size),
+                     static_cast<unsigned long long>(off), why, static_cast<unsigned long long>(align));
+        }
+    };
+    if (!g_vk->can_disable_image_compression()) {
+        ++g_st.tfb_nocc;
+        log_fb("the driver cannot turn its compression off");
+        return false;
+    }
+    if (off % align != 0) {
+        ++g_st.tfb_align;
+        log_fb("offset not at the image's alignment");
+        return false;
+    }
+    if (t_fixed_tex_size == 0 || r.req.size > t_fixed_tex_size) {
+        ++g_st.tfb_size;
+        log_fb("image larger than the game's reservation");
+        return false;
+    }
+    Block* blk = nullptr;
+    for (auto& b : h.blocks) {
+        if (r.req.memoryTypeBits & (1u << b->type)) {
+            blk = b.get();
+            break;
+        }
+    }
+    if (!blk || off + r.req.size > blk->size) {
+        ++g_st.tfb_noblock;
+        log_fb(!blk ? "no heap block of a memory type the image can use yet" : "past the heap's end");
+        return false;
+    }
+    ++blk->bound;
+    t_over_alias = true;  // not cleared: Metal does not clear heap memory either
+    t_last_handle = 0;
+    auto [it, inserted] = g_placed.try_emplace(r.handle);
+    if (!inserted) unplace_locked(it->second);
+    Placed p;
+    p.heap = hp;
+    p.block = blk;
+    p.off = off;
+    p.size = r.req.size;
+    p.fixed = true;
+    p.tex = true;
+    it->second = std::move(p);
+    ++h.res;
+    ++g_st.tlive;
+    g_st.tlive_bytes += r.req.size;
+    ++g_st.tplaced;
+    g_any.store(true, std::memory_order_relaxed);
+    out.memory = blk->mem;
+    out.offset = off;
+    out.mapped = nullptr;
+    return true;
+}
 bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out) {
     Heap& h = *hp;
+    if (!r.is_buffer && t_fixed && g_tex_place.load(std::memory_order_relaxed)) return place_fixed_tex_locked(hp, r, out);
     if (!r.is_buffer || !t_fixed) {
         ++g_st.pfb_tex;
         return false;
@@ -490,6 +576,22 @@ void note_tex_span(const void* heap, uint64_t handle, uint64_t off, uint64_t siz
     if (hit == g_heaps.end() || !hit->second->placement) return;
     ++g_ov.textures;
     add_span_locked(*hit->second, handle, off, size, 'T', d);
+}
+
+// A texture bound at the game's offset in its placement heap's block (g_tex_place): counted inside the heap, not as
+// memory of its own next to it.
+bool is_fixed_tex(uint64_t handle) {
+    if (!handle || !g_any.load(std::memory_order_relaxed)) return false;
+    std::lock_guard lk(g_mtx);
+    auto it = g_placed.find(handle);
+    return it != g_placed.end() && it->second.fixed && it->second.tex;
+}
+
+// heapTextureSizeAndAlign answer grown to the image's real size (g_tex_place): counted for the log.
+void note_tex_size_grown(uint64_t by) {
+    std::lock_guard lk(g_mtx);
+    ++g_st.tsize_grown;
+    g_st.tsize_grown_bytes += by;
 }
 
 // -[MTLBuffer heapOffset] of a buffer placed at the game's offset (0 otherwise).
@@ -812,8 +914,89 @@ void log_per_heap() {
     flush(true);
 }
 
+// "Placement heap use" line (2026-12-18, Assassin's Creed Shadows: its placement heaps hold 3.9 GiB from their creation,
+// two of 608 MiB, and the phone runs out of memory): how much of each heap the game's own plan covers, the union of
+// the live buffers and textures it placed at its offsets, the buffers over half the heap or more left out (each such
+// one spans the heap). What lies outside that union is memory the heap holds and no placed resource names; with a
+// whole-heap buffer the game may still reach it through that buffer, so the figure is a lower bound of what is used.
+// It says how much backing only the used parts of a heap (sparse binding) could save.
+void log_heap_use_locked() {
+    struct Use {
+        uint32_t id = 0;
+        VkDeviceSize declared = 0, used = 0;
+        uint32_t bufs = 0, texs = 0, whole = 0;
+    };
+    std::vector<Use> uses;
+    for (const auto& [ptr, hp] : g_heaps) {
+        if (!hp || !hp->placement) continue;
+        Use u;
+        u.id = hp->id;
+        u.declared = hp->declared;
+        auto sit = g_spans.find(hp->id);
+        if (sit != g_spans.end()) {
+            std::vector<std::pair<VkDeviceSize, VkDeviceSize>> r;
+            r.reserve(sit->second.spans.size());
+            for (const auto& [handle, s] : sit->second.spans) {
+                if (s.whole) {
+                    ++u.whole;
+                    continue;
+                }
+                (s.kind == 'T' ? u.texs : u.bufs)++;
+                r.emplace_back(s.off, std::min<VkDeviceSize>(s.end, hp->declared));
+            }
+            std::sort(r.begin(), r.end());
+            VkDeviceSize cb = 0, ce = 0;
+            bool open = false;
+            for (const auto& [b, e] : r) {
+                if (e <= b) continue;
+                if (open && b <= ce) {
+                    ce = std::max(ce, e);
+                    continue;
+                }
+                if (open) u.used += ce - cb;
+                cb = b;
+                ce = e;
+                open = true;
+            }
+            if (open) u.used += ce - cb;
+        }
+        uses.push_back(u);
+    }
+    if (uses.empty()) return;
+    std::sort(uses.begin(), uses.end(), [](const Use& a, const Use& b) { return a.declared > b.declared; });
+    auto mib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
+    VkDeviceSize all_decl = 0, all_used = 0;
+    for (const Use& u : uses) {
+        all_decl += u.declared;
+        all_used += u.used;
+    }
+    std::string line;
+    char b[200];
+    std::snprintf(b, sizeof(b), "Placement heap use: %zu heaps, %.1f MiB declared, %.1f MiB (%.0f %%) covered by "
+                  "resources at the game's offsets (whole-heap buffers left out)", uses.size(), mib(all_decl),
+                  mib(all_used), all_decl ? 100.0 * static_cast<double>(all_used) / static_cast<double>(all_decl) : 0.0);
+    line = b;
+    size_t shown = 0;
+    for (const Use& u : uses) {
+        if (shown++ == 16) {
+            line += " | ...";
+            break;
+        }
+        std::snprintf(b, sizeof(b), " | heap %u %.1f MiB: %.1f MiB (%.0f %%), %u buffers %u textures, %u whole-heap",
+                      u.id, mib(u.declared), mib(u.used),
+                      u.declared ? 100.0 * static_cast<double>(u.used) / static_cast<double>(u.declared) : 0.0, u.bufs,
+                      u.texs, u.whole);
+        line += b;
+    }
+    MLR_LOGI(kTag, "%s", line.c_str());
+}
+
 // "Heap memory" line, every ~10 s next to "Heaps (M4)".
 void log_stats(double secs) {
+    {
+        std::lock_guard lk(g_mtx);
+        log_heap_use_locked();
+    }
     Stats s;
     OverlapStats ov;
     {
@@ -839,6 +1022,16 @@ void log_stats(double secs) {
                  static_cast<unsigned long long>(s.pfb_tex), static_cast<unsigned long long>(s.pfb_align),
                  static_cast<unsigned long long>(s.pfb_end), static_cast<unsigned long long>(s.pfb_alloc),
                  static_cast<unsigned long long>(s.pbda_bad));
+    }
+    if (g_tex_place.load(std::memory_order_relaxed) && (s.pheaps || s.tplaced)) {
+        MLR_LOGI(kTag, "Placement heap textures in heap memory (Debug switch): alive %llu, %.1f MiB (run %llu) | own "
+                 "memory instead: %llu larger than the game's reservation, %llu offset off alignment, %llu no block of "
+                 "their memory type, %llu compression cannot be turned off | heapTextureSizeAndAlign answers grown to "
+                 "the image's size: %llu (+%.1f MiB)",
+                 static_cast<unsigned long long>(s.tlive), mib(s.tlive_bytes), static_cast<unsigned long long>(s.tplaced),
+                 static_cast<unsigned long long>(s.tfb_size), static_cast<unsigned long long>(s.tfb_align),
+                 static_cast<unsigned long long>(s.tfb_noblock), static_cast<unsigned long long>(s.tfb_nocc),
+                 static_cast<unsigned long long>(s.tsize_grown), mib(s.tsize_grown_bytes));
     }
     if (s.placed == 0 && s.fb_heap == 0 && s.blocks == 0) return;
     const std::string errors = s.errors ? " | ERRORS " + std::to_string(s.errors) + " (see the first ones above)" : "";

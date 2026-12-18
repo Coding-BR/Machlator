@@ -229,8 +229,20 @@ void register_classes(objc::ObjcClass* nsobj) {
     // Inline constants ([[id(n)]] data members): the game writes them through the returned pointer.
     objc::register_method(g_cls, "constantDataAtIndex:",
         reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, uint64_t i) -> void* { return slot_of(e, i, "constant data"); }));
-    // Nested argument buffers and indirect command buffers: not met yet (Resident Evil Village encodes flat
-    // descriptor sets); logged with the game's call site when a game uses them.
+    // An indirect command buffer member (command_buffer, 8 bytes): its gpuResourceID, the address shaders write its
+    // commands at (metal_runtime_icb.inl).
+    objc::register_method(g_cls, "setIndirectCommandBuffer:atIndex:",
+        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, void* icb, uint64_t i) {
+            put64(e, i, resource_id(icb), "indirect command buffer");
+        }));
+    objc::register_method(g_cls, "setIndirectCommandBuffers:withRange:",
+        reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, void* const* icbs, NSRange r) {
+            for (uint64_t k = 0; k < r.length; ++k) {
+                put64(e, r.location + k, resource_id(icbs ? icbs[k] : nullptr), "indirect command buffer");
+            }
+        }));
+    // Nested argument buffers: not met yet (Resident Evil Village encodes flat descriptor sets); logged with the
+    // game's call site when a game uses them.
     objc::register_method(g_cls, "newArgumentEncoderForBufferAtIndex:",
         reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL, uint64_t i) -> void* {
             MLR_LOGW(kTag, "MTLArgumentEncoder (%s): newArgumentEncoderForBufferAtIndex:%llu (nested argument buffer) "
@@ -238,7 +250,7 @@ void register_classes(objc::ObjcClass* nsobj) {
                      static_cast<unsigned long long>(i), __builtin_return_address(0));
             return nullptr;
         }));
-    for (const char* sel : {"setIndirectCommandBuffer:atIndex:", "setRenderPipelineState:atIndex:",
+    for (const char* sel : {"setRenderPipelineState:atIndex:",
                             "setComputePipelineState:atIndex:", "setAccelerationStructure:atIndex:",
                             "setVisibleFunctionTable:atIndex:", "setIntersectionFunctionTable:atIndex:"}) {
         objc::register_method(g_cls, sel, reinterpret_cast<IMP>(+[](Encoder* e, objc::SEL s, void* v, uint64_t i) {

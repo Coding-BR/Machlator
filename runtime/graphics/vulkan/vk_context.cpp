@@ -54,6 +54,11 @@ bool create_xcb_surface(VkInstance instance, ANativeWindow* window, VkSurfaceKHR
 
 // GpuAllocator's reserve thread: its vkAllocateMemory / vkFreeMemory are background work (VkContext::note_alloc_call).
 thread_local bool t_background_alloc = false;
+}  // namespace
+
+thread_local bool t_image_uncompressed = false;  // vk_context.hpp
+
+namespace {
 
 // Bytes a sub-allocated resource holds in its block (GpuAllocator rounds every range up to its granule).
 VkDeviceSize pooled_bytes(VkDeviceSize req_size) {
@@ -640,6 +645,24 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     feat2.pNext = &vk11;
     vkGetPhysicalDeviceFeatures2(physical_device_, &feat2);
+    {
+        // Sparse resources (2026-12-18): whether a Metal heap could be backed only where the game uses it (the
+        // "Placement heap use" lines say how much that would save). Logged only; nothing is enabled.
+        VkPhysicalDeviceProperties sp_props{};
+        vkGetPhysicalDeviceProperties(physical_device_, &sp_props);
+        uint32_t n_qf = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &n_qf, nullptr);
+        std::vector<VkQueueFamilyProperties> sp_qfs(n_qf);
+        vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &n_qf, sp_qfs.data());
+        const bool qf_sparse = graphics_qf_ < n_qf && (sp_qfs[graphics_qf_].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
+        const VkPhysicalDeviceSparseProperties& spp = sp_props.sparseProperties;
+        MLR_LOGI(kTag, "Sparse resources: sparseBinding=%u sparseResidencyBuffer=%u sparseResidencyImage2D=%u "
+                 "sparseResidencyAliased=%u | graphics queue binds sparse=%u | residencyNonResidentStrict=%u "
+                 "residencyStandard2DBlockShape=%u residencyAlignedMipSize=%u | logged only, not used",
+                 feat2.features.sparseBinding, feat2.features.sparseResidencyBuffer,
+                 feat2.features.sparseResidencyImage2D, feat2.features.sparseResidencyAliased, qf_sparse ? 1u : 0u,
+                 spp.residencyNonResidentStrict, spp.residencyStandard2DBlockShape, spp.residencyAlignedMipSize);
+    }
 
     has_dynamic_rendering_ = (vk13.dynamicRendering == VK_TRUE);
     has_bda_ = (vk12.bufferDeviceAddress == VK_TRUE);
@@ -820,6 +843,10 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     en12.scalarBlockLayout = vk12.scalarBlockLayout;
     en12.samplerMirrorClampToEdge = vk12.samplerMirrorClampToEdge;
     has_mirror_clamp_ = vk12.samplerMirrorClampToEdge == VK_TRUE;
+    // Executions of Metal indirect command buffers draw as many commands as the GPU found in their range
+    // (metal_runtime_icb.inl); without it they draw the whole buffer, the unused entries zero.
+    en12.drawIndirectCount = vk12.drawIndirectCount;
+    has_draw_indirect_count_ = vk12.drawIndirectCount == VK_TRUE;
     en12.descriptorIndexing = vk12.descriptorIndexing;
     en12.timelineSemaphore = vk12.timelineSemaphore;
     en12.shaderFloat16 = vk12.shaderFloat16;
@@ -2679,7 +2706,12 @@ bool VkContext::create_image(
     // while every level built from it by sampling level 0 and writing the next through a storage view stayed zero
     // (0.4.35 log 232155). The driver compresses R32Float storage images (UBWC); this takes that out for such chains.
     VkImageCompressionControlEXT icc{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT};
-    if (has_img_compression_query_ && (usage & VK_IMAGE_USAGE_STORAGE_BIT) && ici.mipLevels > 1) {
+    // t_image_uncompressed: see vk_context.hpp (a placement heap's texture at the game's offset).
+    if (has_img_compression_query_ && t_image_uncompressed) {
+        icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        icc.pNext = ici.pNext;
+        ici.pNext = &icc;
+    } else if (has_img_compression_query_ && (usage & VK_IMAGE_USAGE_STORAGE_BIT) && ici.mipLevels > 1) {
         icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
         icc.pNext = ici.pNext;
         ici.pNext = &icc;
@@ -2895,6 +2927,34 @@ bool VkContext::create_linear_alias_image(const VkAllocatedBuffer& buf, VkDevice
     out_img.mip_levels = 1;
     out_img.array_layers = 1;
     out_img.current_layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    return true;
+}
+
+bool VkContext::uncompressed_image_requirements(VkImageType type, VkFormat format, VkExtent3D extent, uint32_t mips,
+                                                uint32_t layers, VkSampleCountFlagBits samples,
+                                                VkImageUsageFlags usage, VkImageCreateFlags flags,
+                                                VkMemoryRequirements& out) {
+    if (device_ == VK_NULL_HANDLE || format == VK_FORMAT_UNDEFINED) return false;
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.flags = flags;
+    ici.imageType = type;
+    ici.format = format;
+    ici.extent = {std::max(1u, extent.width), std::max(1u, extent.height), std::max(1u, extent.depth)};
+    ici.mipLevels = std::max(1u, mips);
+    ici.arrayLayers = type == VK_IMAGE_TYPE_3D ? 1u : std::max(1u, layers);
+    ici.samples = samples;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageCompressionControlEXT icc{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT};
+    if (has_img_compression_query_) {
+        icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+        ici.pNext = &icc;
+    }
+    VkImage img = VK_NULL_HANDLE;
+    if (vkCreateImage(device_, &ici, nullptr, &img) != VK_SUCCESS) return false;
+    vkGetImageMemoryRequirements(device_, img, &out);
+    vkDestroyImage(device_, img, nullptr);
     return true;
 }
 

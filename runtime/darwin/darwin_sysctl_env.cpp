@@ -206,7 +206,7 @@ int write_sysctl_val(void* oldp, size_t* oldlenp, T val) {
 // FakeGPUVRAM test overrides for exactly that): a smaller number is how its consumption is brought down.
 std::atomic<uint64_t> g_reported_mem_bytes{0};
 
-uint64_t get_safe_memsize_bytes() {
+uint64_t memsize_answer_bytes() {
     if (const uint64_t forced = g_reported_mem_bytes.load(std::memory_order_relaxed)) return forced;
     struct sysinfo si{};
     if (sysinfo(&si) == 0) {
@@ -214,6 +214,20 @@ uint64_t get_safe_memsize_bytes() {
         return static_cast<uint64_t>(si.totalram) * si.mem_unit;
     }
     return 8ULL * 1024 * 1024 * 1024;
+}
+
+// The machine's memory as every way of asking answers it (sysctlbyname hw.memsize, sysctl {CTL_HW, HW_MEMSIZE},
+// sysconf). The launcher sets the override before the log file exists, so the first answer is logged here, whichever
+// way the game asked (Assassin's Creed Shadows asks by number only: up to 0.4.67 its logs never showed the value).
+uint64_t get_safe_memsize_bytes() {
+    const uint64_t bytes = memsize_answer_bytes();
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+        MLR_LOGI(kTag, "hw.memsize -> %llu MiB (%s)", static_cast<unsigned long long>(bytes >> 20),
+                 g_reported_mem_bytes.load(std::memory_order_relaxed) ? "the launcher's \"memory for the game\" setting"
+                                                                       : "the device's own RAM");
+    }
+    return bytes;
 }
 
 }  // namespace
@@ -256,15 +270,7 @@ extern "C" int darwin_sysctlbyname(
         return write_sysctl_val<int32_t>(oldp, oldlenp, cpu_count_answer(name));
     }
     if (k == "hw.memsize") {
-        // The launcher sets the override before the log file exists, so the answer is logged here, once.
-        const uint64_t bytes = get_safe_memsize_bytes();
-        static std::atomic<bool> s_logged{false};
-        if (!s_logged.exchange(true, std::memory_order_relaxed)) {
-            MLR_LOGI(kTag, "hw.memsize -> %llu MiB (%s)", static_cast<unsigned long long>(bytes >> 20),
-                     g_reported_mem_bytes.load(std::memory_order_relaxed) ? "the launcher's \"memory for the game\" setting"
-                                                                           : "the device's own RAM");
-        }
-        return write_sysctl_val<uint64_t>(oldp, oldlenp, bytes);
+        return write_sysctl_val<uint64_t>(oldp, oldlenp, get_safe_memsize_bytes());  // logged there, once
     }
     if (k == "hw.tbfrequency") {
         // Ticks per second of mach_absolute_time(). Ours counts nanoseconds and mach_timebase_info() reports 1/1
@@ -424,6 +430,15 @@ extern "C" int darwin_sysctl(
         }
         if (name[1] == kHwPagesize) return write_sysctl_val<int32_t>(oldp, oldlenp, getpagesize());
         if (name[1] == kHwMemsize) return write_sysctl_val<uint64_t>(oldp, oldlenp, get_safe_memsize_bytes());
+        // HW_CACHELINE (16), HW_L1ICACHESIZE (17), HW_L1DCACHESIZE (18), HW_L2CACHESIZE (20): the same figures as the
+        // names hw.cachelinesize / hw.l1?cachesize / hw.l2cachesize, as a 32-bit int when the caller's buffer holds one
+        // (as xnu answers), else 64-bit. Assassin's Creed Shadows asks HW_L1DCACHESIZE at its start (2026-12-18).
+        // HW_CPU_FREQ (15) stays unanswered: an Apple silicon Mac has no such value either (ENOENT).
+        if (namelen == 2 && (name[1] == 16 || name[1] == 17 || name[1] == 18 || name[1] == 20)) {
+            const int64_t v = name[1] == 16 ? 64 : name[1] == 20 ? 4 * 1024 * 1024 : 64 * 1024;
+            if (oldp && *oldlenp == sizeof(int32_t)) return write_sysctl_val<int32_t>(oldp, oldlenp, static_cast<int32_t>(v));
+            return write_sysctl_val<int64_t>(oldp, oldlenp, v);
+        }
     }
     MLR_LOGW(kTag, "Unhandled sysctl MIB [%d, %d] (len=%u)", name[0], name[1], namelen);
     *darwin_errno_ptr() = kDarwinENOENT;

@@ -1323,8 +1323,14 @@ bool cf_dict_get_value_if_present(void* dict_raw, const void* key, const void** 
     return true;
 }
 
+// CFRelease of an Objective-C object sends it -release on macOS (toll-free bridging), so an NSAutoreleasePool released
+// this way is drained. Until 0.4.73 the pool object was just freed: its pool stayed open on the thread and everything
+// autoreleased in it waited for good. Found with Assassin's Creed Shadows, whose Metal backend closes its pools with
+// CFRelease(pool) (scope helper at game vm 0x10002f9f8): 0.4.72 log 16:39, ~170 objects a frame (render pass
+// descriptors, render / compute encoders, command buffers) never released, 5.7 million live objects and 7.5 GB swapped
+// after 5 minutes, then the low memory killer.
 void cf_release(void* obj) {
-    objc::release_object(static_cast<objc::ObjcObject*>(obj));
+    objc::release_as_objc_release(static_cast<objc::ObjcObject*>(obj));
 }
 
 // --- NSString / NSData / NSArray / NSProcessInfo / NSApplication / NSScreen / NSWindow ObjC IMPs ---
@@ -6911,6 +6917,14 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }
     reg_cf_new_str("AVFAudio", "_AVAudioEngineConfigurationChangeNotification", "AVAudioEngineConfigurationChangeNotification");
     reg_cf_new_str("Metal", "_MTLCommandBufferEncoderInfoErrorKey", "MTLCommandBufferEncoderInfoErrorKey");
+    // Error domains a game compares an NSError's domain with (Stray, 0.4.58: its command buffer handler read the weak
+    // import _MTLCommandBufferErrorDomain, left null, and crashed at address 0 on the first GPU error). The runtime's
+    // own NSErrors carry the same text (make_ns_error), so -isEqualToString: matches.
+    reg_cf_new_str("Metal", "_MTLCommandBufferErrorDomain", "MTLCommandBufferErrorDomain");
+    reg_cf_new_str("Metal", "_MTLLibraryErrorDomain", "MTLLibraryErrorDomain");
+    reg_cf_new_str("Metal", "_MTLBinaryArchiveDomain", "MTLBinaryArchiveDomain");
+    reg_cf_new_str("Metal", "_MTLDynamicLibraryDomain", "MTLDynamicLibraryDomain");
+    reg_cf_new_str("Metal", "_MTLCaptureErrorDomain", "MTLCaptureErrorDomain");
     reg_cf_new_str("Metal", "_MTLCounterErrorDomain", "MTLCounterErrorDomain");
     reg_cf_new_str("Metal", "_MTLIOErrorDomain", "MTLIOErrorDomain");
     reg_cf_new_str("Metal", "_MTLLogStateErrorDomain", "MTLLogStateErrorDomain");

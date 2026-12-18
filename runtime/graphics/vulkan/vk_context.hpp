@@ -90,6 +90,18 @@ struct MemoryPlaceRequest {
     bool prefers_dedicated = false;   // VkMemoryDedicatedRequirements of an image (a hint)
     bool requires_dedicated = false;  // ... (placing it is not allowed)
 };
+// Set by the caller around create_image (this thread only): the image is made with VK_IMAGE_COMPRESSION_DISABLED_EXT
+// where the device has VK_EXT_image_compression_control (VkContext::can_disable_image_compression). For an image bound
+// over memory other resources write too (a Metal placement heap's texture placed at the game's offset): Adreno's
+// compression keeps metadata of its own, which such writes would leave stale.
+extern thread_local bool t_image_uncompressed;
+struct UncompressedImageScope {
+    bool prev;
+    explicit UncompressedImageScope(bool on) : prev(t_image_uncompressed) { t_image_uncompressed = on; }
+    ~UncompressedImageScope() { t_image_uncompressed = prev; }
+    UncompressedImageScope(const UncompressedImageScope&) = delete;
+    UncompressedImageScope& operator=(const UncompressedImageScope&) = delete;
+};
 struct MemoryPlacer {
     bool (*place)(void* ctx, const MemoryPlaceRequest& r, MemoryPlacement& out) = nullptr;
     void (*cancel)(void* ctx, uint64_t handle) = nullptr;
@@ -137,6 +149,8 @@ public:
     bool present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_result = nullptr);
     // VK_EXT_filter_cubic is on: samplers may use VK_FILTER_CUBIC_EXT with formats that have the feature bit.
     bool has_filter_cubic() const { return has_filter_cubic_; }
+    // Vulkan 1.2 drawIndirectCount is on and vkCmdDraw(Indexed)IndirectCount resolved (Metal indirect command buffers).
+    bool has_draw_indirect_count() const { return has_draw_indirect_count_ && vkCmdDrawIndirectCount && vkCmdDrawIndexedIndirectCount; }
     // VK_GOOGLE_display_timing is on: presents carry ids and a "Display timing" line reports their times on screen.
     bool has_display_timing() const { return has_display_timing_; }
     // The swapchain's refresh cycle (vkGetRefreshCycleDurationGOOGLE), ns; 0 = unknown.
@@ -437,6 +451,14 @@ public:
     PFN_vkGetShaderModuleIdentifierEXT get_module_identifier() const { return get_module_identifier_; }
     // VK_EXT_image_compression_control enabled for its query only (nullptr = unavailable).
     PFN_vkGetImageSubresourceLayout2EXT get_image_layout2() const { return has_img_compression_query_ ? get_image_layout2_ : nullptr; }
+    // VK_EXT_image_compression_control is on: t_image_uncompressed can take an image's compression out.
+    bool can_disable_image_compression() const { return has_img_compression_query_; }
+    // Memory requirements of an uncompressed optimal-tiling image as create_image would make it under
+    // t_image_uncompressed (a throw-away image is created and destroyed; no memory is allocated). False when the
+    // device cannot make it.
+    bool uncompressed_image_requirements(VkImageType type, VkFormat format, VkExtent3D extent, uint32_t mips,
+                                         uint32_t layers, VkSampleCountFlagBits samples, VkImageUsageFlags usage,
+                                         VkImageCreateFlags flags, VkMemoryRequirements& out);
     // VK_AMD_buffer_marker enabled: vkCmdWriteBufferMarkerAMD, allowed inside a render pass (null when not enabled).
     PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker() const { return write_buffer_marker_; }
     // The driver the runtime was developed against (Mesa Turnip). Used only to leave its shaders exactly as they
@@ -569,6 +591,7 @@ private:
     float max_sampler_aniso_ = 1.0f;
     bool update_unused_while_pending_ = false;
     bool has_mirror_clamp_ = false;
+    bool has_draw_indirect_count_ = false;
     bool has_headless_ = false;
     bool has_swapchain_colorspace_ = false;  // VK_EXT_swapchain_colorspace (instance): HDR / wide-gamut color spaces
     bool surface_formats_logged_ = false;    // every format / color space of the surface, logged at the first swapchain

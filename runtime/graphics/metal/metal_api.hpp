@@ -165,6 +165,11 @@ struct MetalDebugOptions {
     bool heap_placement = false;
     bool heap_aliasing = false;
     bool heap_small_blocks = false;  // 16 MiB heap blocks instead of 32 (the low-memory default, docs/memory-8gb.md)
+    // Launcher Debug "Textures in the game's heap memory" (2026-12-18, EXP 0x20): a placement heap's texture is bound
+    // at the game's offset in the heap's own memory, uncompressed, as on a Mac, instead of memory of its own next to
+    // the heap; heapTextureSizeAndAlign then tells the game the image's real size. Saves that memory (Assassin's
+    // Creed Shadows ~0.55 GiB); textures the game overlaps with other data lose Adreno's compression.
+    bool placement_heap_textures = false;
     // Texture memory pool (docs/optimization-audit-5.md P10): textures up to 4 MiB the game streams in (no
     // RenderTarget / ShaderWrite usage, not from an MTLHeap) share 32 MiB memory blocks instead of one
     // vkAllocateMemory each; a freed range is zeroed on the GPU before reuse. false = the marker file

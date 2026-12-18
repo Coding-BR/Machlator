@@ -376,7 +376,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 // its own next to the heap's block (heapmem::place_fixed_locked): -[MTLDevice currentAllocatedSize]
                 // counts it with the heap, as on a Mac (heap_use::g_outside). A texture buffer's backing lies in the block.
                 const bool outside = h->type == 1 && heapmem::g_placement_heaps.load(std::memory_order_relaxed) &&
-                                     !t->tbuf_backing;
+                                     !t->tbuf_backing && !heapmem::is_fixed_tex(heapmem::handle_of(t->vk_img.image));
                 heap_use::add(h, &h->used_size, t, t->vk_img.alloc_bytes, outside);
                 stage0::heap_resource(h, t, t->vk_img.alloc_bytes);
                 heapmem::Desc d;
@@ -409,12 +409,28 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                  static_cast<unsigned long long>(d->depth),
                                  static_cast<unsigned long long>(d->mipmap_level_count),
                                  static_cast<unsigned long long>(d->usage), static_cast<unsigned long long>(off),
-                                 tbuf ? " (texture buffer: at the game's offset)" : " (memory of its own)");
+                                 tbuf ? " (texture buffer: at the game's offset)"
+                                 : heapmem::g_tex_place.load(std::memory_order_relaxed)
+                                     ? " (at the game's offset if it fits, uncompressed: Debug switch)"
+                                     : " (memory of its own)");
                     }
                 }
             }
             if (!tbuf) {
-                void* nt = heap_new_tex(h, nullptr, td);
+                // Debug switch "Textures in the game's heap memory": the image goes at the game's offset in the
+                // heap's block, uncompressed, if it fits what the game was told (heapmem::place_fixed_tex_locked).
+                const bool in_heap = heapmem::g_tex_place.load(std::memory_order_relaxed) &&
+                                     heapmem::g_placement_heaps.load(std::memory_order_relaxed) && d;
+                void* nt = nullptr;
+                if (in_heap) {
+                    heapmem::FixedScope at(off);
+                    heapmem::t_fixed_tex_size = heap_tex_size_and_align(d, false).size;
+                    vk::UncompressedImageScope uncompressed(true);
+                    nt = heap_new_tex(h, nullptr, td);
+                    heapmem::t_fixed_tex_size = 0;
+                } else {
+                    nt = heap_new_tex(h, nullptr, td);
+                }
                 // Overlap audit (0.4.48): its range in the game's plan, the size heapTextureSizeAndAlign told the game.
                 if (nt && d) {
                     const auto* tex = static_cast<const MlrMTLTexture*>(nt);
@@ -427,9 +443,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                     hd.mips = static_cast<uint32_t>(d->mipmap_level_count);
                     hd.layers = static_cast<uint32_t>(d->texture_type == 7 ? d->depth : d->array_length);
                     heapmem::note_tex_span(h, heapmem::handle_of(tex->vk_img.image), off,
-                                           dev_heap_tex_size_and_align(nullptr, nullptr,
-                                                                       const_cast<MlrMTLTextureDescriptor*>(d)).size,
-                                           hd);
+                                           heap_tex_size_and_align(d, false).size, hd);
                 }
                 if (nt) static_cast<MlrMTLTexture*>(nt)->heap_offset = off;
                 return nt;
@@ -4449,6 +4463,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     }
 
     devextra::register_classes(resolver, nsobj);
+    icb::register_classes(resolver, nsobj);
 
     // Autorelease is honoured for the Metal classes: their host code holds what it stores (functions, drawables,
     // events, encoders) and releases resources through the deferred queue, so an autoreleased instance can die

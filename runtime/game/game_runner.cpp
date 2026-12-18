@@ -1730,6 +1730,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     mdo.args_ring_delay = m.args_ring_delay;
     // Launcher Debug "Draw bounds check" (Adreno 830 DEVICE_LOST hunt): logged by the Metal layer when it turns on.
     mdo.draw_bounds_check = (cfg.ab_flags & RunnerConfig::kExpDrawBounds) != 0;
+    mdo.placement_heap_textures = (cfg.ab_flags & RunnerConfig::kExpHeapTextures) != 0;
     mdo.slot_quarantine = m.slot_quarantine;
     // 0.1.76 launcher Debug switch of the texture garbage hunt (Lies of P / Stray).
     if (cfg.ab_flags & RunnerConfig::kExpBarriersAll) mdo.sync_test_sites |= 15u;  // rpbegin, rpend, dispatch, blit
@@ -2302,6 +2303,7 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
     if (profile) profile->patch_image(gi);
     strengthen_acquire_loads(main_img);
     objc::register_macho_objc_metadata(*main_img);
+    run_classes_hooks(*main_img);
     if (profile) profile->image_ready(gi);
     return main_img;
 }
@@ -2520,6 +2522,7 @@ int run_game(const RunnerConfig& cfg) {
         profile_image(cfg, img);
         strengthen_acquire_loads(&img);
         objc::register_macho_objc_metadata(img);
+        run_classes_hooks(img);
         MLR_LOGI(kTag, "ObjC metadata of %s registered", img.parsed.path.c_str());
     });
     // The Mac's en0 address for a Mac App Store game's receipt check (game setting; empty = no en0).

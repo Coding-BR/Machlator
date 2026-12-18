@@ -657,6 +657,15 @@ uint32_t AirLowering::static_local_root(uint32_t vid, int depth) {
             if (in.first >= 0 && static_local_root(static_cast<uint32_t>(in.first), depth + 1) != ~0u) r = ~1u;
         }
     } else if ((di.rec_code == 29 || di.rec_code == 5 /* SELECT */) && di.args.size() >= 2) {
+        // A local pointer or null (a bounds-checked read, lower_select): the local's own root.
+        for (int k = 0; k < 2; ++k) {
+            const uint32_t o = di.args[1 - k];
+            if (o < mod.values.size() && mod.values[o].kind == AirValue::Const &&
+                (mod.values[o].is_null || mod.values[o].is_undef)) {
+                const uint32_t lr = static_local_root(di.args[k], depth + 1);
+                if (lr != ~0u) return finish(lr);
+            }
+        }
         for (int k = 0; k < 2; ++k) {
             if (static_local_root(di.args[k], depth + 1) != ~0u) r = ~1u;
         }

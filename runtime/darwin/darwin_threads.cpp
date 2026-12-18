@@ -990,6 +990,9 @@ std::atomic<uint8_t*> g_handle_base{nullptr};
 std::atomic<size_t> g_handle_used{0};  // handles carved out so far
 std::mutex g_handle_mtx;               // states, the map, the free list
 std::unordered_map<pthread_t, GuestThread*>* g_handle_by_host = new std::unordered_map<pthread_t, GuestThread*>;
+// Host pthread_t values handed to the game as they are, because every handle was in use (g_handle_mtx).
+std::unordered_map<pthread_t, bool>* g_raw_hosts = new std::unordered_map<pthread_t, bool>;
+std::atomic<uint32_t> g_not_thread_logs{0};
 std::vector<GuestThread*>* g_released = new std::vector<GuestThread*>;  // FIFO (oldest first)
 size_t g_released_head = 0;
 thread_local GuestThread* t_self = nullptr;
@@ -1107,7 +1110,10 @@ pthread_t guest_pthread_self() {
             h = it->second;
         } else {
             h = new_handle_locked();
-            if (!h) return me;
+            if (!h) {
+                (*g_raw_hosts)[me] = true;
+                return me;
+            }
             h->host.store(me, std::memory_order_release);
             (*g_handle_by_host)[me] = h;
         }
@@ -1116,9 +1122,22 @@ pthread_t guest_pthread_self() {
     return reinterpret_cast<pthread_t>(h);
 }
 
+// A value that is neither a handle nor a host thread the game was given answers 0 ("gone"): Bionic aborts the process on
+// a pthread_t it does not know ("invalid pthread_t ... passed to pthread_gettid_np"), where macOS answers ESRCH /
+// MACH_PORT_NULL. Assassin's Creed Shadows (2026-12-18) checks a thread of its own with pthread_mach_thread_np while
+// that field still holds 0xffffffff, its "no thread yet", and expects 0 back.
 pthread_t guest_to_host(pthread_t t) {
-    GuestThread* h = as_handle(t);
-    return h ? h->host.load(std::memory_order_acquire) : t;
+    if (GuestThread* h = as_handle(t)) return h->host.load(std::memory_order_acquire);
+    if (t == 0 || pthread_equal(t, pthread_self())) return t;
+    {
+        std::lock_guard lock(g_handle_mtx);
+        if (g_handle_by_host->count(t) != 0 || g_raw_hosts->count(t) != 0) return t;
+    }
+    if (g_not_thread_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGW("MLR_THR", "pthread_t %p from the game is no thread it was given: answered as a thread that is gone "
+                 "(first 8 logged)", reinterpret_cast<void*>(t));
+    }
+    return 0;
 }
 
 pthread_t guest_of_host(pthread_t host) {
@@ -1128,7 +1147,10 @@ pthread_t guest_of_host(pthread_t host) {
     auto it = g_handle_by_host->find(host);
     if (it != g_handle_by_host->end()) return reinterpret_cast<pthread_t>(it->second);
     GuestThread* h = new_handle_locked();  // the thread takes it over on its first pthread_self
-    if (!h) return host;
+    if (!h) {
+        (*g_raw_hosts)[host] = true;
+        return host;
+    }
     h->host.store(host, std::memory_order_release);
     (*g_handle_by_host)[host] = h;
     return reinterpret_cast<pthread_t>(h);
@@ -1221,9 +1243,11 @@ extern "C" int darwin_pthread_create(
         }
         return rc_out;
     }
-    if (handle) {
+    {
         std::lock_guard lock(g_handle_mtx);
-        if (handle->state == kRunning) {
+        if (!handle) {
+            (*g_raw_hosts)[host_thread] = true;
+        } else if (handle->state == kRunning) {
             handle->host.store(host_thread, std::memory_order_release);
             (*g_handle_by_host)[host_thread] = handle;
         }
