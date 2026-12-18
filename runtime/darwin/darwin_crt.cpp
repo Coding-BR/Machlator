@@ -1640,6 +1640,8 @@ void register_darwin_symbols(
     reg("__DefaultRuneLocale", &g_default_rune_locale);
     reg("__FE_DFL_ENV", &g_fe_dfl_env);
     reg("_mach_task_self_", &g_mach_task_self);
+    // Function wrapper alongside the global variable (dlsym("mach_task_self") from JNA/OSHI).
+    reg("_mach_task_self", +[]() -> uint32_t { return g_mach_task_self; });
     // Host and task statistics (darwin_mach_host.cpp): Unreal Engine's memory figures.
     reg("_mach_host_self", &darwin_mach_host_self);
     reg("_host_statistics", &darwin_host_statistics);
