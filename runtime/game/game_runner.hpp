@@ -181,6 +181,13 @@ struct RunnerConfig {
 // main() result, or 1 when it could not be started.
 int run_game(const RunnerConfig& cfg);
 
+// The runtime's crash report for a fatal signal (registers, guest call chain, memory at the registers, file IO,
+// pipelines in flight), written to the log. `follow_up` is the sentence the report ends with - the guest's crash
+// handler still runs after it (MACHLATOR_TRACE_SIGNALS=1) or did not return (the watchdog); nullptr = the runtime's
+// own handler, whose signal goes on to the system's. Async-signal-safe; `info_raw`/`uctx_raw` are the siginfo_t* /
+// ucontext_t* the handler got.
+void report_fault(int sig, void* info_raw, void* uctx_raw, const char* follow_up);
+
 // The overlay's "HDR output" switch while the game runs (RunnerConfig::hdr_output is the value at start). On: an HDR10
 // swapchain when the phone can show it and the game asks for HDR (the game may only ask after it is told the screen's
 // EDR headroom again, e.g. in its own HDR menu); off: NSScreen EDR 1.0, the swapchain goes back to SDR and a PQ frame

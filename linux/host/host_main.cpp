@@ -303,6 +303,12 @@ int main(int argc, char** argv) {
         const unsigned long long v = std::strtoull(mb, nullptr, 10);
         if (v > 0) darwin_set_reported_memory(static_cast<uint64_t>(v) << 20);
     }
+    // The launcher's Debug tab is the Android app's; on Linux the same diagnostics are reachable from the environment:
+    // GPU profiling, driver shader statistics, and the present brightness probe, which copies an 8x8 grid of the
+    // swapchain image back and logs its luma (min/avg/max, black frames, "presented without being rendered") every
+    // 10 s. Added for a macOS game whose picture stays black while presents and draws are reported (No Man's Sky,
+    // mac-experiment/recon/03-boot-log.md): the probe tells a black *content* from a broken *display* path.
+    if (const char* pd = std::getenv("MACHLATOR_PERF_DIAG")) cfg.perf_diagnostics = (pd[0] != '\0' && pd[0] != '0');
 
     std::fprintf(stderr, "machlator: %s (%s) %ux%u, data %s, log %s\n", bundle.c_str(), id.c_str(), cfg.width,
                  cfg.height, data_dir.c_str(), log_file.c_str());

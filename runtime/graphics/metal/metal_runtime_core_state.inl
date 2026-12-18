@@ -423,6 +423,37 @@ void inflight_end(InflightPipeline* s) {
 std::atomic<uint64_t> g_total_draw_count{0};
 std::atomic<uint64_t> g_swap_draw_count{0};
 std::atomic<uint64_t> g_swap_pass_count{0};       // render passes into a drawable (flash_probe frame context)
+// MACHLATOR_NO_DEPTH=1 (diagnostic, 2026-12-17): every draw runs with the depth test and depth writes off, so a
+// black frame can be told from one whose fragments the depth test rejects. Read once, at the runtime's start.
+// A switch counts only when it has a value: an empty environment variable (`MACHLATOR_X=`) is how a wrapper passes an
+// unset one, and getenv answers that with "" rather than nullptr (a magenta drawable from an unset MACHLATOR_SWAP_CLEAR
+// is how this lesson was learned).
+bool env_flag(const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v && std::strcmp(v, "0") != 0;
+}
+const bool g_no_depth = env_flag("MACHLATOR_NO_DEPTH");
+const bool g_no_blend = env_flag("MACHLATOR_NO_BLEND");
+// MACHLATOR_SWAP_CLEAR=magenta (diagnostic, 2026-12-17): the swapchain pass's clear is forced magenta. Read once,
+// not per attachment - it is read for every colour attachment of every swapchain pass otherwise.
+const bool g_swap_clear_magenta = env_flag("MACHLATOR_SWAP_CLEAR");
+// Depth state of the swapchain draws since the last 10 s report: (compare function & 7) * 2 + write. A game whose
+// picture never appears while its draws do is usually a compare function its geometry cannot pass (and the log's first
+// five draws only ever showed the fullscreen ones, which run with the test off).
+std::atomic<uint64_t> g_swap_depth_state[16];
+void log_swap_depth_state(double secs) {
+    static const char* const kCmp[8] = {"never", "less", "equal", "lessEq", "greater", "notEq", "greaterEq", "always"};
+    std::string s;
+    for (int i = 0; i < 16; ++i) {
+        const uint64_t n = g_swap_depth_state[i].exchange(0, std::memory_order_relaxed);
+        if (!n) continue;
+        char b[64];
+        std::snprintf(b, sizeof(b), "%s%s/write=%d: %llu", s.empty() ? "" : " | ", kCmp[i >> 1], i & 1,
+                      static_cast<unsigned long long>(n));
+        s += b;
+    }
+    if (!s.empty()) MLR_LOGI(kTag, "Swapchain draws' depth state %.1fs: %s", secs, s.c_str());
+}
 // Compute dispatches recorded so far (flash_probe frame context): counted per thread (kHotDispatches).
 uint64_t total_dispatch_count() { return hot_sum(kHotDispatches); }
 std::atomic<uint32_t> g_fps_x10{0};
@@ -435,6 +466,9 @@ std::atomic<uint64_t> g_upload_log_count{0};
 std::atomic<uint64_t> g_rp_log_count{0};
 
 MetalDebugOptions g_debug_opts;
+
+// The shader dump folder (metal_shaders.hpp): read by the shader audit, which writes the AIR and SPIR-V of a shader that
+// translated with warnings there, so the shader a wrong picture belongs to can be read off the device.
 
 
 
