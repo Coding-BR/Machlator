@@ -56,6 +56,7 @@
 #include "../darwin/guest_pthread.hpp"
 #include "../darwin/darwin_commoncrypto.hpp"
 #include "../darwin/darwin_crt.hpp"
+#include "../darwin/freed_memory.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "carbon_keylayout.hpp"
 #include "code_signature.hpp"
@@ -1239,14 +1240,14 @@ void* zone_valloc(DarwinMallocZone*, size_t n) {
     void* p = nullptr;
     return posix_memalign(&p, static_cast<size_t>(getpagesize()), n) == 0 ? p : nullptr;
 }
-void zone_free(DarwinMallocZone*, void* p) { std::free(p); }
-void* zone_realloc(DarwinMallocZone*, void* p, size_t n) { return std::realloc(p, n); }
+void zone_free(DarwinMallocZone*, void* p) { darwin::free_keeping_readable(p); }
+void* zone_realloc(DarwinMallocZone*, void* p, size_t n) { return darwin::realloc_keeping_readable(p, n); }
 void zone_destroy(DarwinMallocZone*) {}
 void* zone_memalign(DarwinMallocZone*, size_t align, size_t n) {
     void* p = nullptr;
     return posix_memalign(&p, std::max<size_t>(align, sizeof(void*)), n) == 0 ? p : nullptr;
 }
-void zone_free_definite(DarwinMallocZone*, void* p, size_t) { std::free(p); }
+void zone_free_definite(DarwinMallocZone*, void* p, size_t) { darwin::free_keeping_readable(p); }
 size_t zone_pressure_relief(DarwinMallocZone*, size_t) { return 0; }
 DarwinMallocZone* new_zone(const char* name) {
     auto* z = new DarwinMallocZone{};

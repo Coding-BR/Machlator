@@ -673,6 +673,7 @@ bool dev_supports_family(MlrMTLDevice*, objc::SEL, int64_t family) {
 
 extern "C" uint64_t darwin_reported_memory_override();  // darwin_sysctl_env.cpp: launcher's "memory the game sees"
 extern "C" void darwin_large_malloc_stats(uint64_t* count, uint64_t* bytes);  // darwin_crt.cpp: zero-filled mallocs
+extern "C" void darwin_freed_memory_stats(uint64_t* mapped_frees, uint64_t* kept, uint64_t* refused);  // freed_memory.cpp
 extern "C" void darwin_log_memory_owners();  // darwin_memory.cpp: "Memory by owner" line from /proc/self/smaps
 
 uint64_t dev_max_working_set(MlrMTLDevice*, objc::SEL) {

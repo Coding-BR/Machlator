@@ -2,6 +2,7 @@
 #include "darwin_abi.hpp"
 #include "darwin_libsystem_ext.hpp"
 #include "darwin_tsd.hpp"
+#include "freed_memory.hpp"
 #include "guest_pthread.hpp"
 #include "sd_reads.hpp"
 #include "thread_policy.hpp"
@@ -1644,8 +1645,8 @@ void register_darwin_symbols(
     reg("_madvise", &darwin_madvise);
     reg("_malloc", &darwin_malloc);
     reg("_calloc", &std::calloc);
-    reg("_realloc", &std::realloc);
-    reg("_free", &std::free);
+    reg("_realloc", &realloc_keeping_readable);
+    reg("_free", &free_keeping_readable);
     reg("_posix_memalign", &posix_memalign);
     reg("_aligned_alloc", &darwin_aligned_alloc);
     reg("_memset_pattern16", &darwin_memset_pattern16);

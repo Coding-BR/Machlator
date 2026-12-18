@@ -63,6 +63,7 @@ def main() -> int:
         ROOT / "runtime" / "darwin" / "darwin_sysctl_env.cpp",
         ROOT / "runtime" / "darwin" / "darwin_crt.cpp",
         ROOT / "runtime" / "darwin" / "darwin_tsd.cpp",
+        ROOT / "runtime" / "darwin" / "freed_memory.cpp",
         # The Darwin layer links against the rest of the runtime it calls (signals, futex sync, ObjC objects of
         # dispatch, libc++ bridge, frameworks, audio).
         ROOT / "runtime" / "darwin" / "darwin_signals.cpp",
