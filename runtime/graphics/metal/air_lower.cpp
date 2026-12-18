@@ -303,6 +303,7 @@ bool AirLowering::begin() {
         if (!stage_in_link(mod, *linked, out_error, linked_uses)) return false;
     }
     canonical_calls(mod);
+    promote_const_buffer_allocas(mod, fn.name);
     hoist_uniform_constant_loads(mod, fn.name);
     spv.add_capability(kSpvCapShader);
     spv.add_capability(kSpvCapInt64);
