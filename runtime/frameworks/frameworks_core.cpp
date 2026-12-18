@@ -4965,6 +4965,58 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // mouseDown: / mouseMoved: / ... are where SDL's mouse input comes from; SDLView implements only a few of them).
     objc::register_method(g_cls_nsview, "setNextResponder:", reinterpret_cast<objc::IMP>(&set_next_responder));
     objc::register_method(g_cls_nswindow, "setNextResponder:", reinterpret_cast<objc::IMP>(&set_next_responder));
+    // NSBlockOperation: +blockOperationWithBlock:, -start, -main, -cancel, -isFinished, -isExecuting, -isCancelled.
+    // Copies the block (which often lives on the caller's stack) and releases it on completion or deallocation.
+    {
+        struct BlockOp : objc::ObjcObject {
+            void* block;
+            bool finished;
+            bool cancelled;
+        };
+        static void (*const block_op_dtor)(objc::ObjcObject*) = +[](objc::ObjcObject* raw) {
+            auto* o = static_cast<BlockOp*>(raw);
+            if (o && o->block) {
+                darwin_Block_release(o->block);
+                o->block = nullptr;
+            }
+        };
+        objc::ObjcClass* bo = objc::register_class("NSBlockOperation", objc::lookup_class("NSObject"), sizeof(BlockOp));
+        objc::register_class_method(bo, "blockOperationWithBlock:",
+                                    reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, void* blk) -> void* {
+            auto* o = static_cast<BlockOp*>(objc::alloc_object(c, sizeof(BlockOp)));
+            o->block = blk ? darwin_Block_copy(blk) : nullptr;
+            o->finished = false;
+            o->cancelled = false;
+            objc::set_object_dtor(o, block_op_dtor);
+            return o;
+        }));
+        static void (*const start_op)(void*) = +[](void* self) {
+            auto* o = static_cast<BlockOp*>(self);
+            if (!o || o->finished) return;
+            void* b = o->block;
+            o->block = nullptr;
+            if (b && !o->cancelled) {
+                struct Lit { void* isa; int32_t flags; int32_t reserved; void (*invoke)(void*); void* desc; };
+                static_cast<Lit*>(b)->invoke(b);
+            }
+            if (b) darwin_Block_release(b);
+            o->finished = true;
+        };
+        objc::register_method(bo, "start", reinterpret_cast<objc::IMP>(+[](BlockOp* self, objc::SEL) { start_op(self); }));
+        objc::register_method(bo, "main", reinterpret_cast<objc::IMP>(+[](BlockOp* self, objc::SEL) { start_op(self); }));
+        objc::register_method(bo, "cancel", reinterpret_cast<objc::IMP>(+[](BlockOp* self, objc::SEL) {
+            if (self) self->cancelled = true;
+        }));
+        objc::register_method(bo, "isFinished", reinterpret_cast<objc::IMP>(+[](BlockOp* self, objc::SEL) -> bool {
+            return self && self->finished;
+        }));
+        objc::register_method(bo, "isExecuting", reinterpret_cast<objc::IMP>(+[](BlockOp*, objc::SEL) -> bool {
+            return false;
+        }));
+        objc::register_method(bo, "isCancelled", reinterpret_cast<objc::IMP>(+[](BlockOp* self, objc::SEL) -> bool {
+            return self && self->cancelled;
+        }));
+    }
     objc::register_method(g_cls_nswindow, "nextResponder", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> void* {
         return w ? explicit_next_responder(w) : nullptr;
     }));
