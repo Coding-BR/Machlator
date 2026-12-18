@@ -410,6 +410,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                  static_cast<unsigned long long>(d->mipmap_level_count),
                                  static_cast<unsigned long long>(d->usage), static_cast<unsigned long long>(off),
                                  tbuf ? " (texture buffer: at the game's offset)"
+                                 : g_vk && g_vk->sparse_heaps()
+                                     ? " (in the sparse heap's memory: runtime switch)"
                                  : heapmem::tex_place_on()
                                      ? " (at the game's offset if it fits, uncompressed: Debug switch)"
                                      : " (memory of its own)");
@@ -421,8 +423,15 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 // heap's block, uncompressed, if it fits what the game was told (heapmem::place_fixed_tex_locked).
                 const bool in_heap = heapmem::tex_place_on() &&
                                      heapmem::g_placement_heaps.load(std::memory_order_relaxed) && d;
+                // Sparse placement heaps (runtime switch): a sparse-binding image over the heap's chunks at the game's
+                // offset (heapmem::place_sparse), sharing memory with what lies there; compression stays.
+                const bool sparse_heap = g_vk && g_vk->sparse_heaps() &&
+                                         heapmem::g_placement_heaps.load(std::memory_order_relaxed) && d;
                 void* nt = nullptr;
-                if (in_heap) {
+                if (sparse_heap) {
+                    heapmem::FixedScope at(off);
+                    nt = heap_new_tex(h, nullptr, td);
+                } else if (in_heap) {
                     heapmem::FixedScope at(off);
                     heapmem::t_fixed_tex_size = heap_tex_size_and_align(d, false).size;
                     vk::UncompressedImageScope uncompressed(true);

@@ -248,15 +248,17 @@ public:
     bool map_block_at(VkDeviceMemory mem, VkDeviceSize size, void* addr);
     // Undoes map_block_at: the range becomes inaccessible anonymous memory, still reserved (the caller unmaps it).
     void unmap_block_at(VkDeviceMemory mem, VkDeviceSize size);
-    // One range of a sparse buffer bound to `memory` (VK_NULL_HANDLE: unbound) at memory_offset.
+    // One range of a sparse buffer, or of a sparse-binding image's opaque memory (`image` set, `buffer` null), bound to
+    // `memory` (VK_NULL_HANDLE: unbound) at memory_offset.
     struct SparseBufferBind {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceSize resource_offset = 0, size = 0;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkDeviceSize memory_offset = 0;
+        VkImage image = VK_NULL_HANDLE;
     };
     // vkQueueBindSparse on the graphics queue (takes queue_mutex()). Ordered before the command buffers submitted after
-    // it on that queue (Turnip on KGSL: an aux command in the GPU's queue). Sorts `binds` by buffer.
+    // it on that queue (Turnip on KGSL: an aux command in the GPU's queue). Sorts `binds` by resource.
     bool bind_sparse_buffers(std::vector<SparseBufferBind>& binds);
 
     // Device memory sub-allocation (GpuAllocator, docs/runtime-audit.md M1 + M3): buffers and images that no placer

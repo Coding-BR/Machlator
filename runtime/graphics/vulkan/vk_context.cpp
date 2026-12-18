@@ -2627,17 +2627,29 @@ void VkContext::unmap_block_at(VkDeviceMemory mem, VkDeviceSize size) {
 bool VkContext::bind_sparse_buffers(std::vector<SparseBufferBind>& binds) {
     if (binds.empty()) return true;
     if (!sparse_heaps_ || device_ == VK_NULL_HANDLE) return false;
+    // Buffers first, then images; each resource's ranges together.
     std::stable_sort(binds.begin(), binds.end(), [](const SparseBufferBind& a, const SparseBufferBind& b) {
-        return reinterpret_cast<uintptr_t>(a.buffer) < reinterpret_cast<uintptr_t>(b.buffer);
+        const bool ai = a.image != VK_NULL_HANDLE, bi = b.image != VK_NULL_HANDLE;
+        if (ai != bi) return bi;
+        return ai ? reinterpret_cast<uintptr_t>(a.image) < reinterpret_cast<uintptr_t>(b.image)
+                  : reinterpret_cast<uintptr_t>(a.buffer) < reinterpret_cast<uintptr_t>(b.buffer);
     });
     std::vector<VkSparseMemoryBind> mb(binds.size());
     std::vector<VkSparseBufferMemoryBindInfo> infos;
+    std::vector<VkSparseImageOpaqueMemoryBindInfo> iinfos;
     for (size_t i = 0; i < binds.size(); ++i) {
         mb[i].resourceOffset = binds[i].resource_offset;
         mb[i].size = binds[i].size;
         mb[i].memory = binds[i].memory;
         mb[i].memoryOffset = binds[i].memory_offset;
         mb[i].flags = 0;
+        if (binds[i].image != VK_NULL_HANDLE) {
+            if (iinfos.empty() || iinfos.back().image != binds[i].image) {
+                iinfos.push_back(VkSparseImageOpaqueMemoryBindInfo{binds[i].image, 0, &mb[i]});
+            }
+            ++iinfos.back().bindCount;
+            continue;
+        }
         if (infos.empty() || infos.back().buffer != binds[i].buffer) {
             infos.push_back(VkSparseBufferMemoryBindInfo{binds[i].buffer, 0, &mb[i]});
         }
@@ -2646,6 +2658,8 @@ bool VkContext::bind_sparse_buffers(std::vector<SparseBufferBind>& binds) {
     VkBindSparseInfo bsi{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
     bsi.bufferBindCount = static_cast<uint32_t>(infos.size());
     bsi.pBufferBinds = infos.data();
+    bsi.imageOpaqueBindCount = static_cast<uint32_t>(iinfos.size());
+    bsi.pImageOpaqueBinds = iinfos.data();
     VkResult r;
     {
         std::lock_guard q(queue_mtx_);
@@ -2654,8 +2668,8 @@ bool VkContext::bind_sparse_buffers(std::vector<SparseBufferBind>& binds) {
     if (r != VK_SUCCESS) {
         static std::atomic<uint32_t> s_n{0};
         if (s_n.fetch_add(1, std::memory_order_relaxed) < 8) {
-            MLR_LOGE(kTag, "vkQueueBindSparse of %zu ranges in %zu buffers failed: %s (%d)", binds.size(), infos.size(),
-                     result_name(r), static_cast<int>(r));
+            MLR_LOGE(kTag, "vkQueueBindSparse of %zu ranges in %zu buffers and %zu images failed: %s (%d)",
+                     binds.size(), infos.size(), iinfos.size(), result_name(r), static_cast<int>(r));
         }
         return false;
     }
@@ -2951,7 +2965,20 @@ bool VkContext::create_image(
         }
     }
 
-    if (VkResult r = vkCreateImage(device_, &ici, nullptr, &out_img.image); r != VK_SUCCESS) {
+    // A sparse placement heap's texture (MemoryPlacer::sparse): a sparse-binding image the placer binds to the memory
+    // it backs the heap with, sharing it with the heap's other resources there as on a Mac.
+    bool sparse = sparse_heaps_ && placer && placer->place && placer->sparse && placer->sparse(placer->ctx);
+    constexpr VkImageCreateFlags kSparseImg = VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+    if (sparse) {
+        ici.flags |= kSparseImg;
+        if (vkCreateImage(device_, &ici, nullptr, &out_img.image) != VK_SUCCESS) {
+            out_img.image = VK_NULL_HANDLE;
+            ici.flags &= ~kSparseImg;
+            sparse = false;
+        }
+    }
+    if (VkResult r = out_img.image != VK_NULL_HANDLE ? VK_SUCCESS : vkCreateImage(device_, &ici, nullptr, &out_img.image);
+        r != VK_SUCCESS) {
         static int warn = 0;
         if (warn++ < 20) {
             MLR_LOGW(kTag, "vkCreateImage failed (%d): fmt=%d %ux%ux%u mips=%u layers=%u usage=0x%x flags=0x%x",
@@ -2967,8 +2994,34 @@ bool VkContext::create_image(
     if (mem_type == UINT32_MAX) mem_type = find_memory_type(req.memoryTypeBits, 0);
 
     out_img.suballoc = 0;
+    bool placed = false;  // in the placer's memory (a MTLHeap's block)
+    if (sparse) {
+        MemoryPlaceRequest pr;
+        pr.handle = reinterpret_cast<uint64_t>(out_img.image);
+        pr.req = req;
+        pr.mem_type = mem_type;
+        pr.sparse = true;
+        MemoryPlacement pl;
+        if (mem_type != UINT32_MAX && placer->place(placer->ctx, pr, pl) && pl.sparse) {
+            placed = true;
+            out_img.memory = VK_NULL_HANDLE;  // the placer's
+            out_img.alloc_bytes = req.size;
+        } else {
+            // Not placed: a sparse image takes no vkBindImageMemory, so it is made again as a plain one.
+            vkDestroyImage(device_, out_img.image, nullptr);
+            out_img.image = VK_NULL_HANDLE;
+            ici.flags &= ~kSparseImg;
+            if (vkCreateImage(device_, &ici, nullptr, &out_img.image) != VK_SUCCESS) {
+                out_img.image = VK_NULL_HANDLE;
+                return false;
+            }
+            vkGetImageMemoryRequirements(device_, out_img.image, &req);
+            mem_type = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (mem_type == UINT32_MAX) mem_type = find_memory_type(req.memoryTypeBits, 0);
+        }
+    }
     bool prefers_dedicated = false, requires_dedicated = false;
-    if (((placer && placer->place) || allocator_) && mem_type != UINT32_MAX && vkGetImageMemoryRequirements2) {
+    if (!placed && ((placer && placer->place) || allocator_) && mem_type != UINT32_MAX && vkGetImageMemoryRequirements2) {
         VkMemoryDedicatedRequirements dr{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
         VkMemoryRequirements2 r2{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
         r2.pNext = &dr;
@@ -2979,8 +3032,7 @@ bool VkContext::create_image(
         requires_dedicated = dr.requiresDedicatedAllocation == VK_TRUE;
     }
 
-    bool placed = false;  // in the placer's memory (a MTLHeap's block)
-    if (placer && placer->place && mem_type != UINT32_MAX) {
+    if (!placed && placer && placer->place && mem_type != UINT32_MAX) {
         MemoryPlaceRequest pr;
         pr.handle = reinterpret_cast<uint64_t>(out_img.image);
         pr.req = req;

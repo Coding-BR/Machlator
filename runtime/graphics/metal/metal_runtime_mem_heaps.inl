@@ -84,6 +84,7 @@ struct Block {
     struct SparseBuf {
         VkBuffer buf = VK_NULL_HANDLE;
         VkDeviceSize off = 0, size = 0;
+        VkImage img = VK_NULL_HANDLE;  // a sparse-binding texture (buf null): opaque binds
     };
     std::unordered_map<uint64_t, SparseBuf> sbufs;
 };
@@ -111,6 +112,7 @@ struct Placed {
     Desc desc;
     bool fixed = false;     // at the game's offset in a placement heap: no free list, overlaps are the game's plan
     bool tex = false;       // ... a texture (g_tex_place)
+    bool sparse_img = false;  // ... a texture in a sparse heap's chunks
 };
 struct Stats {
     uint64_t heaps = 0;                                         // automatic heaps alive
@@ -142,6 +144,8 @@ struct Stats {
     uint64_t sfault_chunks = 0, sfault_fail = 0;
     // ... buffers over half the heap or more (they back nothing themselves), and chunks backed for the other buffers.
     uint64_t sspan = 0, sbuf_chunks = 0;
+    // ... textures bound to the chunks: alive / run / bytes alive (their memory requirement), chunks backed for them.
+    uint64_t stex = 0, stex_placed = 0, stex_bytes = 0, stex_chunks = 0;
 };
 
 std::atomic<bool> g_on{false};     // MetalDebugOptions::heap_placement (marker machlator_heap_placement)
@@ -358,6 +362,9 @@ void unplace_locked(Placed& p) {
         if (p.tex) {
             if (g_st.tlive) --g_st.tlive;
             g_st.tlive_bytes -= std::min<uint64_t>(g_st.tlive_bytes, p.size);
+        } else if (b.sparse && p.sparse_img) {
+            if (g_st.stex) --g_st.stex;
+            g_st.stex_bytes -= std::min<uint64_t>(g_st.stex_bytes, p.size);
         } else if (b.sparse) {
             if (g_st.sbuffers) --g_st.sbuffers;
         } else if (g_st.plive) {
@@ -583,12 +590,13 @@ constexpr VkDeviceSize kSparseChunkDev = 64 * 1024;
 using SparseBinds = std::vector<vk::VkContext::SparseBufferBind>;
 
 // The part of a buffer at [boff, boff + bsz) of the block that lies in chunk c, if the chunk is backed.
-void add_chunk_bind(const Block& blk, size_t c, VkBuffer buf, VkDeviceSize boff, VkDeviceSize bsz, SparseBinds& binds) {
+void add_chunk_bind(const Block& blk, size_t c, VkBuffer buf, VkDeviceSize boff, VkDeviceSize bsz, SparseBinds& binds,
+                    VkImage img = VK_NULL_HANDLE) {
     if (blk.chunks[c] == VK_NULL_HANDLE) return;
     const VkDeviceSize cb = static_cast<VkDeviceSize>(c) * blk.chunk, ce = cb + blk.chunk;
     const VkDeviceSize s = std::max(boff, cb), e = std::min(boff + bsz, ce);
     if (e <= s) return;
-    binds.push_back(vk::VkContext::SparseBufferBind{buf, s - boff, e - s, blk.chunks[c], s - cb});
+    binds.push_back(vk::VkContext::SparseBufferBind{buf, s - boff, e - s, blk.chunks[c], s - cb, img});
 }
 
 // Backs chunk c of a sparse block (g_mtx held): allocated, mapped in place into the reservation (a host type; what the
@@ -617,7 +625,7 @@ bool commit_chunk_locked(Block& blk, size_t c, SparseBinds& binds) {
     blk.committed += blk.chunk;
     ++g_st.schunks;
     g_st.scommitted += blk.chunk;
-    for (const auto& [handle, sb] : blk.sbufs) add_chunk_bind(blk, c, sb.buf, sb.off, sb.size, binds);
+    for (const auto& [handle, sb] : blk.sbufs) add_chunk_bind(blk, c, sb.buf, sb.off, sb.size, binds, sb.img);
     return true;
 }
 
@@ -793,27 +801,35 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
         t_over_alias = false;
         t_last_handle = 0;
         auto hit = g_heaps.find(ctx);
-        if (hit == g_heaps.end() || !hit->second->sparse || !t_fixed || !r.is_buffer) {
+        if (hit == g_heaps.end() || !hit->second->sparse || !t_fixed) {
             ++g_st.sfb_other;
             return false;
         }
         const std::shared_ptr<Heap> hp = hit->second;
         Heap& h = *hp;
-        const VkDeviceSize off = t_fixed_off;
+        const bool img = !r.is_buffer;
         const VkDeviceSize rsize = std::max<VkDeviceSize>(1, r.req.size);
         const VkDeviceSize align = std::max<VkDeviceSize>(1, r.req.alignment);
+        // A texture's bytes are opaque (its tiled layout is the driver's, not Metal's): it goes at the game's offset
+        // rounded down to its alignment, sharing memory with what lies there as on a Mac.
+        const VkDeviceSize off = img ? t_fixed_off / align * align : t_fixed_off;
         const bool host = (g_vk->memory_type_flags(r.mem_type) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
         const VkDeviceSize chunk = round_up(host ? kSparseChunkHost : kSparseChunkDev, g_vk->placed_map_alignment());
         const VkDeviceSize bsize = round_up(h.declared + (1ULL << 20), chunk);  // slack for a rounded-up last buffer
         auto log_fb = [&](const char* why) {
             static uint32_t s_n = 0;
             if (s_n++ < 12) {
-                MLR_LOGW(kTag, "Sparse placement heap %u (%.1f MiB): buffer of %llu B at +0x%llx keeps its own memory "
+                MLR_LOGW(kTag, "Sparse placement heap %u (%.1f MiB): %s of %llu B at +0x%llx keeps its own memory "
                          "(%s, alignment %llu)", h.id, static_cast<double>(h.declared) / (1024.0 * 1024.0),
-                         static_cast<unsigned long long>(rsize), static_cast<unsigned long long>(off), why,
-                         static_cast<unsigned long long>(align));
+                         img ? "texture" : "buffer", static_cast<unsigned long long>(rsize),
+                         static_cast<unsigned long long>(off), why, static_cast<unsigned long long>(align));
             }
         };
+        if (img && (chunk % align != 0)) {
+            ++g_st.sfb_align;
+            log_fb("texture alignment larger than a chunk");
+            return false;
+        }
         if (off % align != 0) {
             ++g_st.sfb_align;
             log_fb("offset not at the sparse buffer's alignment");
@@ -879,7 +895,8 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
         }
         // A buffer over half the heap or more allocates nothing; any other one backs the chunks it covers (and the live
         // buffers over those get them too, whether or not this one is placed in the end).
-        const bool spanning = rsize >= h.declared / 2;
+        // A texture always backs its range: without sparse residency every byte of it must be bound.
+        const bool spanning = !img && rsize >= h.declared / 2;
         const size_t c0 = static_cast<size_t>(off / chunk);
         const size_t c1 = std::min(static_cast<size_t>((off + rsize - 1) / chunk), blk->chunks.size() - 1);
         bool failed = false;
@@ -893,14 +910,15 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
                 }
                 ++fresh;
             }
-            g_st.sbuf_chunks += fresh;
+            (img ? g_st.stex_chunks : g_st.sbuf_chunks) += fresh;
         }
         {
-            static uint32_t s_n = 0;
-            if (s_n++ < 40) {
-                MLR_LOGI(kTag, "Sparse placement heap %u (%.1f MiB): buffer of %.2f MiB at +0x%llx%s, %zu chunks of "
+            static uint32_t s_nb = 0, s_nt = 0;
+            if ((img ? s_nt++ : s_nb++) < 24) {
+                MLR_LOGI(kTag, "Sparse placement heap %u (%.1f MiB): %s of %.2f MiB at +0x%llx%s, %zu chunks of "
                          "%llu KiB backed for it", h.id, static_cast<double>(h.declared) / (1024.0 * 1024.0),
-                         static_cast<double>(rsize) / (1024.0 * 1024.0), static_cast<unsigned long long>(off),
+                         img ? "texture" : "buffer", static_cast<double>(rsize) / (1024.0 * 1024.0),
+                         static_cast<unsigned long long>(off),
                          spanning ? " (over half the heap: backs nothing)" : "", fresh,
                          static_cast<unsigned long long>(chunk / 1024));
             }
@@ -909,9 +927,10 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
             ++g_st.sfb_alloc;
             log_fb("a chunk could not be allocated or mapped");
         } else {
-            const VkBuffer nbuf = reinterpret_cast<VkBuffer>(r.handle);
+            const VkBuffer nbuf = img ? VK_NULL_HANDLE : reinterpret_cast<VkBuffer>(r.handle);
+            const VkImage nimg = img ? reinterpret_cast<VkImage>(r.handle) : VK_NULL_HANDLE;
             if (spanning) ++g_st.sspan;
-            for (size_t c = c0; c <= c1; ++c) add_chunk_bind(*blk, c, nbuf, off, rsize, binds);
+            for (size_t c = c0; c <= c1; ++c) add_chunk_bind(*blk, c, nbuf, off, rsize, binds, nimg);
             ++blk->bound;
             auto [it, inserted] = g_placed.try_emplace(r.handle);
             if (!inserted) unplace_locked(it->second);
@@ -921,17 +940,25 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
             p.off = off;
             p.size = rsize;
             p.fixed = true;
+            p.sparse_img = img;
             it->second = std::move(p);
-            blk->sbufs[r.handle] = Block::SparseBuf{nbuf, off, rsize};
-            add_span_locked(h, r.handle, off, rsize, 'B', Desc{});  // overlap audit (0.4.48)
+            blk->sbufs[r.handle] = Block::SparseBuf{nbuf, off, rsize, nimg};
+            // Overlap audit (0.4.48); a texture's span comes from note_tex_span with the size the game was told.
+            if (!img) add_span_locked(h, r.handle, off, rsize, 'B', Desc{});
             ++h.res;
-            ++g_st.sbuffers;
-            ++g_st.splaced;
+            if (img) {
+                ++g_st.stex;
+                ++g_st.stex_placed;
+                g_st.stex_bytes += rsize;
+            } else {
+                ++g_st.sbuffers;
+                ++g_st.splaced;
+            }
             g_any.store(true, std::memory_order_relaxed);
             out.memory = VK_NULL_HANDLE;
             out.offset = 0;
             out.sparse = true;
-            out.mapped = blk->mapped ? static_cast<uint8_t*>(blk->mapped) + off : nullptr;
+            out.mapped = blk->mapped && !img ? static_cast<uint8_t*>(blk->mapped) + off : nullptr;
             placed = true;
             t_sparse_placed = true;
         }
@@ -1631,7 +1658,8 @@ void log_stats(double secs) {
     }
     if (s.sblocks || s.splaced || s.sfb_align || s.sfb_end || s.sfb_alloc || s.sfb_other) {
         MLR_LOGI(kTag, "Sparse placement heaps (runtime switch) %.1fs: %llu blocks, %.1f MiB declared, %.1f MiB backed in "
-                 "%llu chunks (%.0f %%): %llu for placed buffers, %llu at the CPU's first touch (%llu could not be "
+                 "%llu chunks (%.0f %%): %llu for placed buffers, %llu for textures (alive %llu, %.1f MiB, run %llu), "
+                 "%llu at the CPU's first touch (%llu could not be "
                  "made; %llu touches on anonymous pages, %llu of them after %d s without an answer; %llu reads into "
                  "them) | sparse buffers alive %llu (run %llu, %llu over half a heap) | binds: %llu calls, %llu ranges, "
                  "%llu failed | own memory instead: %llu offset off alignment, %llu past the end, %llu chunk "
@@ -1639,7 +1667,9 @@ void log_stats(double secs) {
                  secs, static_cast<unsigned long long>(s.sblocks), mib(s.sdeclared), mib(s.scommitted),
                  static_cast<unsigned long long>(s.schunks),
                  s.sdeclared ? 100.0 * static_cast<double>(s.scommitted) / static_cast<double>(s.sdeclared) : 0.0,
-                 static_cast<unsigned long long>(s.sbuf_chunks), static_cast<unsigned long long>(s.sfault_chunks),
+                 static_cast<unsigned long long>(s.sbuf_chunks), static_cast<unsigned long long>(s.stex_chunks),
+                 static_cast<unsigned long long>(s.stex), mib(s.stex_bytes),
+                 static_cast<unsigned long long>(s.stex_placed), static_cast<unsigned long long>(s.sfault_chunks),
                  static_cast<unsigned long long>(s.sfault_fail),
                  static_cast<unsigned long long>(g_sfault_anon.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_sfault_timeout.load(std::memory_order_relaxed)), kFaultWaitSec,
