@@ -563,6 +563,88 @@ class MainActivity : Activity() {
     /** The game's folder: the library entry's (another folder = add the game again in the library). */
     private fun gameRootPath(): String = game.dataRoot.trim()
 
+    /** A runtime switch the debug variables window offers: the line it puts in the variables field, and what it does. */
+    private class RuntimeSwitch(val name: String, val value: String, val hint: String)
+
+    private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = listOf(
+        tr("Saves", "Сохранения", "Збереження") to listOf(
+            RuntimeSwitch("MACHLATOR_CLOUD_SAVES", "download", tr(
+                "Steam mode: the game's Steam Cloud saves are downloaded before it starts. A phone copy that is replaced is kept in steam-cloud-backup in the game's data folder. Nothing is uploaded.",
+                "Режим Steam: сохранения игры из Steam Cloud скачиваются перед запуском. Заменённая копия с телефона сохраняется в steam-cloud-backup в папке данных игры. Ничего не выгружается.",
+                "Режим Steam: збереження гри зі Steam Cloud завантажуються перед запуском. Замінена копія з телефона зберігається в steam-cloud-backup у теці даних гри. Нічого не вивантажується."))),
+        tr("Shaders", "Шейдеры", "Шейдери") to listOf(
+            RuntimeSwitch("MACHLATOR_SHADER_AUDIT", "1", tr(
+                "The shader translator's warnings in the log, and each such shader's AIR and SPIR-V in the dump folder.",
+                "Предупреждения переводчика шейдеров в лог, а AIR и SPIR-V каждого такого шейдера — в папку дампов.",
+                "Попередження перекладача шейдерів у лог, а AIR і SPIR-V кожного такого шейдера — до теки дампів.")),
+            RuntimeSwitch("MACHLATOR_AIR_STATIC_INIT_TRACE", "1", tr(
+                "Logs the shaders' static initializers the translator evaluates.",
+                "Пишет в лог статические инициализаторы шейдеров, которые вычисляет переводчик.",
+                "Пише в лог статичні ініціалізатори шейдерів, які обчислює перекладач."))),
+        tr("Picture checks", "Проверка картинки", "Перевірка картинки") to listOf(
+            RuntimeSwitch("MACHLATOR_BINDLESS_FALLBACK", "magenta", tr(
+                "Textures the game samples but never gave show magenta instead of black.",
+                "Текстуры, которые игра читает, но не передала, видны пурпурными, а не чёрными.",
+                "Текстури, які гра читає, але не передала, видно пурпуровими, а не чорними.")),
+            RuntimeSwitch("MACHLATOR_SWAP_CLEAR", "1", tr(
+                "The screen's pass is cleared magenta: what the game never draws over stays magenta.",
+                "Проход вывода на экран очищается пурпурным: всё, что игра не нарисовала, остаётся пурпурным.",
+                "Прохід виводу на екран очищається пурпуровим: усе, що гра не намалювала, лишається пурпуровим.")),
+            RuntimeSwitch("MACHLATOR_NO_DEPTH", "1", tr(
+                "Depth test off for the screen's draws: tells whether a black picture is lost to the depth test.",
+                "Тест глубины выключен для отрисовки на экран: показывает, не теряется ли картинка на тесте глубины.",
+                "Тест глибини вимкнено для малювання на екран: показує, чи не губиться картинка на тесті глибини.")),
+            RuntimeSwitch("MACHLATOR_NO_BLEND", "1", tr(
+                "Blending off: a draw whose alpha is 0 still shows.",
+                "Смешивание выключено: отрисовка с альфой 0 всё равно видна.",
+                "Змішування вимкнено: малювання з альфою 0 однаково видно."))),
+        tr("Crashes", "Падения", "Падіння") to listOf(
+            RuntimeSwitch("MACHLATOR_TRACE_SIGNALS", "1", tr(
+                "Logs every fault the game's own handlers take (for games whose crash handler hangs).",
+                "Пишет в лог каждый сбой, который ловят обработчики самой игры (для игр, у которых зависает свой обработчик падений).",
+                "Пише в лог кожен збій, який ловлять обробники самої гри (для ігор, у яких зависає власний обробник падінь)."))),
+    )
+
+    /** The variables field's lines with [name] set to [value] (or removed when null), other lines as they are. */
+    private fun withEnvVar(text: String, name: String, value: String?): String {
+        val lines = text.lines().filter { line ->
+            val l = line.trim().removePrefix("export ").trim()
+            !(l.startsWith("$name=") || l.startsWith("$name ="))
+        }.filter { it.isNotBlank() }.toMutableList()
+        if (value != null) lines += "$name=$value"
+        return lines.joinToString("\n")
+    }
+
+    private fun runtimeSwitchesLabel(): String {
+        val set = LogStorage.parseEnvVars(envVarsText()).map { it.substringBefore('=') }.toSet()
+        val on = runtimeSwitches().flatMap { it.second }.filter { it.name in set }.map { it.name.removePrefix("MACHLATOR_") }
+        return if (on.isEmpty()) tr("Runtime switches: none", "Переключатели рантайма: нет", "Перемикачі рантайму: немає")
+        else tr("Runtime switches: ", "Переключатели рантайма: ", "Перемикачі рантайму: ") + on.joinToString(", ")
+    }
+
+    /** The runtime's switches as check boxes: each one is a line of the variables field. A tick counts at once. */
+    private fun chooseRuntimeSwitchesDialog(label: TextView) {
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val set = LogStorage.parseEnvVars(envVarsText()).associate { it.substringBefore('=') to it.substringAfter('=') }
+        runtimeSwitches().forEachIndexed { i, (title, switches) ->
+            list.addView(ui.label(title, Ui.ACCENT, top = if (i == 0) 0 else 14))
+            for (s in switches) {
+                list.addView(ui.check("${s.name}=${s.value}", s.hint, set[s.name] == s.value) { on ->
+                    envVarsField.setText(withEnvVar(envVarsField.text.toString(), s.name, if (on) s.value else null))
+                    label.text = runtimeSwitchesLabel()
+                    savePrefs()
+                }, ui.full(View(this), 0))
+            }
+        }
+        val box = ui.panel()
+        box.addView(ui.header("", tr("Runtime switches", "Переключатели рантайма", "Перемикачі рантайму")))
+        box.addView(ScrollView(this).apply { addView(list) },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        val dialog = ui.dialog(this, box)
+        box.addView(ui.primary(tr("Done", "Готово", "Готово")) { dialog.dismiss() }, ui.full(View(this), 12))
+        dialog.show()
+    }
+
     /** The TU_DEBUG flags as check boxes in a window of their own. A tick counts at once; the button only closes. */
     private fun chooseTuDebugDialog() {
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1898,6 +1980,31 @@ class MainActivity : Activity() {
             "очікуванням між ними. «Авто» вмикає це лише для Turnip на Adreno 830; «Увімк» — на будь-якому драйвері, " +
             "зокрема Qualcomm. Трохи повільніше."), Ui.DIM, 11f))
         diag.addView(ui.label(tr("Environment variables", "Переменные окружения", "Змінні оточення"), top = 14))
+        val switchesValue = TextView(this).apply {
+            setTextColor(Ui.ACCENT2)
+            textSize = 13f
+            typeface = Ui.MEDIUM
+        }
+        val switchesField = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            background = RoundDrawable(Ui.BG_DEEP, Ui.LINE, dp(1).toFloat(), dp(12).toFloat())
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            addView(switchesValue, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(TextView(this@MainActivity).apply {
+                text = "▾"
+                setTextColor(Ui.MUTED)
+                textSize = 15f
+                setPadding(dp(10), 0, 0, 0)
+            })
+            ui.tappable(this, 12f)
+            ui.once(this) { chooseRuntimeSwitchesDialog(switchesValue) }
+        }
+        diag.addView(switchesField, ui.full(View(this), 6))
+        diag.addView(ui.body(tr("Tap to choose the runtime's switches; each one is a line of the field below. Other variables are typed there.",
+            "Нажмите, чтобы выбрать переключатели рантайма; каждый — строка в поле ниже. Другие переменные вписываются туда.",
+            "Натисніть, щоб вибрати перемикачі рантайму; кожен — рядок у полі нижче. Інші змінні вписуються туди."), Ui.DIM, 11f))
         envVarsField = ui.input(prefs().getString(LogStorage.KEY_ENV_VARS, "") ?: "").apply {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -1906,9 +2013,10 @@ class MainActivity : Activity() {
             maxLines = 8
             gravity = Gravity.TOP or Gravity.START
             hint = "MACHLATOR_SHADER_AUDIT=1"
-            setOnFocusChangeListener { _, focused -> if (!focused) savePrefs() }
+            setOnFocusChangeListener { _, focused -> if (!focused) { savePrefs(); switchesValue.text = runtimeSwitchesLabel() } }
         }
         diag.addView(envVarsField)
+        switchesValue.text = runtimeSwitchesLabel()
         diag.addView(ui.body(tr("One NAME=value a line, set for this game's process at its start, after the ones of its " +
             "launch script. For the runtime's own diagnostic switches (MACHLATOR_...) and the driver's. Only in debug " +
             "mode; every value goes into the log.",

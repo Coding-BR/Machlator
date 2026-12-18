@@ -30,6 +30,7 @@ void steam_cloud_before_start(const std::string&) {}
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "frameworks_core.hpp"
 #include "steam_bridge.hpp"
 
 namespace machlator::frameworks {
@@ -289,13 +290,60 @@ bool below_root(const std::string& s, std::string& out) {
     return out.empty() || safe_rel(out);
 }
 
+bool exists_folded(const fs::path& home, const std::string& rel);
+
+// A Unity game's saves without a rule for macOS (Saleblazers, 0.4.77: its developer gave the cloud only the Windows
+// folder, so Steam's Mac client would not bring them down either): Unity keeps them on Windows in
+// %LocalLow%/<company>/<product>/... and on macOS in Application Support/<bundle id>/... (or <company>/<product> in older
+// Unity versions); the folder the game already has in the home decides, the bundle id's when it has neither.
+bool unity_fallback(const std::string& root, const std::string& from, const fs::path& home, const std::string& bundle_id,
+                    std::string& mac) {
+    if (!same(root, "WinAppDataLocalLow")) return false;
+    std::vector<std::string> parts;
+    for (const auto& p : fs::path(from)) parts.push_back(p.string());
+    if (parts.size() < 2) return false;
+    std::string rest;
+    for (size_t i = 2; i < parts.size(); ++i) rest += "/" + parts[i];
+    const std::string by_company = "Library/Application Support/" + parts[0] + "/" + parts[1];
+    const std::string by_id = bundle_id.empty() ? std::string() : "Library/Application Support/" + bundle_id;
+    if (!by_id.empty() && exists_folded(home, by_id)) mac = by_id + rest;
+    else if (exists_folded(home, by_company)) mac = by_company + rest;
+    else if (!by_id.empty()) mac = by_id + rest;
+    else return false;
+    return true;
+}
+
 // The rules for macOS (savefiles with a MacOS rootoverride into the home), as Steam's Mac client reads them; the same
-// reading as the Linux build's cloud_rules (linux/host/host_cloud.cpp).
-std::vector<Mapping> mac_mappings(const Kv& ufs, uint32_t account) {
+// reading as the Linux build's cloud_rules (linux/host/host_cloud.cpp). A Unity game's Windows saves without one go
+// where its Mac build keeps them (unity_fallback).
+std::vector<Mapping> mac_mappings(const Kv& ufs, uint32_t account, const fs::path& home, const std::string& bundle_id) {
     std::vector<Mapping> out;
     const Kv* files = ufs.get("savefiles");
     const Kv* overs = ufs.get("rootoverrides");
-    if (!files || !overs) return out;
+    // The rules as they came, for the log: what the game's developer gave the cloud.
+    if (files) {
+        for (const Kv& r : files->kids) {
+            std::string platforms;
+            if (const Kv* only = r.get("platforms")) {
+                for (const Kv& k : only->kids) platforms += (platforms.empty() ? "" : ",") + k.text;
+            }
+            MLR_LOGI(kTag, "Steam Cloud: the game's rule %s: root %s, path '%s', pattern '%s'%s%s%s", r.name.c_str(),
+                     r.str("root").c_str(), r.str("path").c_str(), r.str("pattern").c_str(),
+                     r.str("recursive") == "1" ? ", with subfolders" : "", platforms.empty() ? "" : ", only ",
+                     platforms.c_str());
+        }
+    }
+    if (overs) {
+        for (const Kv& o : overs->kids) {
+            MLR_LOGI(kTag, "Steam Cloud: the game's root override %s: %s on %s (%s) -> %s, add '%s'%s", o.name.c_str(),
+                     o.str("root").c_str(), o.str("os").c_str(), o.str("oscompare").c_str(),
+                     o.str("useinstead").c_str(), o.str("addpath").c_str(),
+                     o.get("pathtransforms") ? ", with path transforms" : "");
+        }
+    }
+    if (!files) return out;
+    static const Kv no_overrides;
+    if (!overs) overs = &no_overrides;
     const std::string acc = std::to_string(account);
     const std::string steam64 = std::to_string(76561197960265728ull + account);
     auto tokens = [&](std::string s) {
@@ -313,8 +361,34 @@ std::vector<Mapping> mac_mappings(const Kv& ufs, uint32_t account) {
         for (const Kv& o : overs->kids) {
             if (same(o.str("os"), "MacOS") && o.str("oscompare") != "!=" && same(o.str("root"), root.c_str())) over = &o;
         }
+        // A rule for a Mac folder itself (root MacAppSupport and the like: the Mac build's own saves) goes there as is.
+        if (const char* own = mac_root(root)) {
+            std::string from;
+            if (!below_root(tokens(rule.str("path")), from)) continue;
+            std::string pattern = rule.str("pattern");
+            if (pattern.empty() || pattern == "*.*") pattern = "*";
+            const std::string mac = (fs::path(own) / from).lexically_normal().generic_string();
+            out.push_back({"%" + root + "%" + (from.empty() ? "" : from + "/"), mac == "." ? std::string() : mac,
+                           pattern, rule.str("recursive") == "1"});
+            MLR_LOGI(kTag, "Steam Cloud rule: %s%s -> ~/%s%s", out.back().prefix.c_str(), pattern.c_str(),
+                     out.back().mac.c_str(), out.back().recursive ? " (with subfolders)" : "");
+            continue;
+        }
         const char* to_root = over ? mac_root(over->str("useinstead")) : nullptr;
-        if (!to_root) continue;
+        if (!to_root) {
+            std::string from, mac;
+            if (over || !below_root(tokens(rule.str("path")), from) ||
+                !unity_fallback(root, from, home, bundle_id, mac)) {
+                continue;
+            }
+            std::string pattern = rule.str("pattern");
+            if (pattern.empty() || pattern == "*.*") pattern = "*";
+            out.push_back({"%" + root + "%" + (from.empty() ? "" : from + "/"), mac, pattern, rule.str("recursive") == "1"});
+            MLR_LOGI(kTag, "Steam Cloud rule: %s%s -> ~/%s%s (no rule for macOS: where the game's Unity keeps them there)",
+                     out.back().prefix.c_str(), pattern.c_str(), mac.c_str(),
+                     out.back().recursive ? " (with subfolders)" : "");
+            continue;
+        }
         std::string mac_path = slashes(rule.str("path"));
         bool unknown = false;
         if (const Kv* tr = over->get("pathtransforms")) {
@@ -350,6 +424,13 @@ bool matches(const Mapping& m, const std::string& tail) {
     if (!m.recursive && tail.find('/') != std::string::npos) return false;
     const std::string name = tail.substr(tail.rfind('/') + 1);
     return fnmatch(m.pattern.c_str(), name.c_str(), FNM_CASEFOLD | FNM_NOESCAPE) == 0;
+}
+
+fs::path resolve(const fs::path& home, const std::string& rel);
+
+bool exists_folded(const fs::path& home, const std::string& rel) {
+    std::error_code ec;
+    return fs::is_directory(resolve(home, rel), ec);
 }
 
 // The path of `rel` in `home`, each part spelled as a file or folder already there spells it, case aside.
@@ -693,7 +774,7 @@ void download(const std::string& data_dir) {
     if (!read_rules(data_dir, ufs)) return;
     Client steam;
     if (!steam.connect()) return;
-    const std::vector<Mapping> maps = mac_mappings(ufs, steam.account());
+    const std::vector<Mapping> maps = mac_mappings(ufs, steam.account(), home, app_bundle_id());
     if (maps.empty()) {
         MLR_LOGI(kTag, "Steam Cloud: the game's rules place no file in the Mac home: saves not downloaded");
         return;
