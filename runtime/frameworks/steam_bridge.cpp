@@ -796,6 +796,16 @@ bool steam_bridge_enabled() {
     return d && *d;
 }
 
+bool steam_bridge_client(SteamClientCalls& out) {
+    if (g_lib_dir.empty()) return false;
+    load_client();
+    if (!p_create_interface || !p_get_callback || !p_free_callback || !p_get_call_result) return false;
+    out = {p_create_interface, p_get_callback, p_free_callback, p_get_call_result};
+    return true;
+}
+
+void steam_bridge_restore_signals(const char* where) { restore_signals(where); }
+
 bool steam_bridge_mach_msg(void* msg, int option, uint32_t send_size, uint32_t rcv_size, uint32_t rcv_name, int* rc) {
     if (g_lib_dir.empty() || !msg) return false;
     auto* h = static_cast<uint8_t*>(msg);

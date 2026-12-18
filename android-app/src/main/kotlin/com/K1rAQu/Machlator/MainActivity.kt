@@ -2592,6 +2592,11 @@ class MainActivity : Activity() {
         // pipelines are compiled, not on this page), then the game starts with Valve's client or, if the player chooses,
         // offline. Only a Steam install shows the switch, so only one starts with Steam (a stored "on" of another game is kept).
         val steamApp = if (steamMode && !psoWarmupOnly && canUseSteamMode()) steamAppId() else 0
+        // Steam Cloud saves downloaded before the start (debug variable MACHLATOR_CLOUD_SAVES=download): the runtime
+        // needs the game's save rules, which the launcher's own Steam session reads meanwhile.
+        if (steamApp > 0 && dbg && "MACHLATOR_CLOUD_SAVES=download" in LogStorage.parseEnvVars(envVarsText())) {
+            SteamStore.writeCloudRules(this, steamApp, dataDir)
+        }
         startGameNow(psoWarmupOnly, gameRoot, exe, driver, mesa, dbg, logFile, dataDir, steamApp)
     }
 

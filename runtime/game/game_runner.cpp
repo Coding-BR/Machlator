@@ -62,6 +62,7 @@
 #include "../frameworks/frameworks_core.hpp"
 #include "../frameworks/frameworks_ext.hpp"
 #include "../frameworks/host_net.hpp"
+#include "../frameworks/steam_cloud.hpp"
 #include "../graphics/metal/metal_api.hpp"
 #include "../graphics/metal/metal_runtime_particles.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
@@ -2610,6 +2611,8 @@ int run_game(const RunnerConfig& cfg) {
     // offline fallbacks of the same names above.
     frameworks::register_host_net_shims(resolver);
     if (warm_up_pso_library(cfg, engine ? engine->shader_libraries(paths.bundle_dir) : std::vector<std::string>{})) return 0;
+    // Steam Cloud saves into the home before the game reads them (MACHLATOR_CLOUD_SAVES=download, Steam mode only).
+    frameworks::steam_cloud_before_start(cfg.data_dir);
     if (!markers.no_shader_pretranslate) {
         // After the warm-up (which needs the cores) and in parallel with the game's start: every shader of the shader
         // caches the profile names goes into the SPIR-V cache, once per cache variant.
