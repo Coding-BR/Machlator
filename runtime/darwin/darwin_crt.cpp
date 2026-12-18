@@ -1580,6 +1580,8 @@ extern "C" void darwin_large_malloc_stats(uint64_t* count, uint64_t* bytes) {
     if (bytes) *bytes = g_large_malloc_bytes.load(std::memory_order_relaxed);
 }
 
+extern "C" void __unw_add_dynamic_fde(uintptr_t fde);  // LLVM libunwind, linked into the runtime
+extern "C" void __unw_remove_dynamic_fde(uintptr_t fde);
 extern "C" uint32_t darwin_mach_host_self();                                               // darwin_mach_host.cpp
 extern "C" int darwin_host_statistics(uint32_t host, int flavor, uint32_t* info, uint32_t* count);
 extern "C" int darwin_task_info(uint32_t task, int flavor, uint32_t* info, uint32_t* count);
@@ -2624,9 +2626,19 @@ void register_darwin_symbols(
     reg("_setpgid", errno_synced<&::setpgid, Fails::kMinusOne>);
     reg("_getloadavg", +[](double* loads, int n) -> int { return ::getloadavg(loads, n); });
     // Unwinding (a guest frame is described by the frame descriptions the loader registered for its image):
-    // _Unwind_Context is only passed back to _Unwind_GetIP, both the host's.
+    // _Unwind_Context and _Unwind_Exception only pass between these, all the host's (LLVM libunwind, as on a Mac).
     reg("__Unwind_Backtrace", &_Unwind_Backtrace);
     reg("__Unwind_GetIP", &_Unwind_GetIP);
+    // What a JIT raising its errors through the unwinder imports (LuaJIT: Balatro's Lua.framework).
+    reg("__Unwind_RaiseException", &_Unwind_RaiseException);
+    reg("__Unwind_DeleteException", &_Unwind_DeleteException);
+    reg("__Unwind_GetCFA", &_Unwind_GetCFA);
+    reg("__Unwind_SetGR", &_Unwind_SetGR);
+    reg("__Unwind_SetIP", &_Unwind_SetIP);
+    // The JIT's own frames: on a Mac __register_frame takes one frame description, as __unw_add_dynamic_fde does.
+    reg("___register_frame", +[](const void* fde) { __unw_add_dynamic_fde(reinterpret_cast<uintptr_t>(fde)); });
+    reg("___deregister_frame", +[](const void* fde) { __unw_remove_dynamic_fde(reinterpret_cast<uintptr_t>(fde)); });
+    reg("___clear_cache", +[](char* begin, char* end) { __builtin___clear_cache(begin, end); });
     reg("_backtrace_symbols", &darwin_backtrace_symbols);
 }
 

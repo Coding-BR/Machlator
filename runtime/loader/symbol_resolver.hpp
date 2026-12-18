@@ -49,6 +49,8 @@ public:
     SymbolResolver& operator=(const SymbolResolver&) = delete;
 
     void register_host_symbol(const std::string& name, void* addr);
+    // What resolve() finds in the tables, without its fallback for a missing name (nullptr then, nothing logged).
+    void* find(const std::string& lib_name, const std::string& sym_name) const;
     void register_host_library_symbol(const std::string& lib_basename, const std::string& name, void* addr);
     // True when symbols were registered for that library name (host shims of a system framework such as "Metal",
     // or a loaded image's exports): the runtime provides at least part of it.
