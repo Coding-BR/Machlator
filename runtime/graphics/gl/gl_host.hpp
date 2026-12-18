@@ -39,6 +39,7 @@ constexpr EGLint EGL_WIDTH = 0x3057;
 constexpr EGLint EGL_EXTENSIONS = 0x3055;
 constexpr EGLint EGL_VERSION = 0x3054;
 constexpr EGLint EGL_VENDOR = 0x3053;
+constexpr EGLint EGL_CLIENT_APIS = 0x308D;
 constexpr EGLenum EGL_OPENGL_API = 0x30A2;
 constexpr EGLint EGL_CONTEXT_MAJOR_VERSION = 0x3098;
 constexpr EGLint EGL_CONTEXT_MINOR_VERSION = 0x30FB;

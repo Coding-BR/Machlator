@@ -7,6 +7,8 @@
    an Android app has none of (0.4.81: "DRI2: failed to create screen"). With MESA_LOADER_DRIVER_OVERRIDE=zink it now
    falls back to Zink without DRM, as it does for swrast with LIBGL_ALWAYS_SOFTWARE (which would make Zink pick a CPU
    Vulkan device).
+3. src/egl/main/eglcurrent.h: Mesa built for Android leaves desktop OpenGL out of EGL (no EGL_OPENGL_BIT config,
+   eglBindAPI(EGL_OPENGL_API) refused; 0.4.82: "no desktop GL config"). Mac games use desktop OpenGL, so it is let in.
 """
 import sys
 from pathlib import Path
@@ -68,3 +70,8 @@ patch("src/egl/drivers/dri2/platform_surfaceless.c", "Machlator:",
       """   /* Machlator: Zink without a DRM device (Android apps have no render node). */
    if (!driver_loaded && (disp->Options.ForceSoftware || disp->Options.Zink)) {
       _eglLog(_EGL_DEBUG, "Falling back to surfaceless swrast / zink without DRM.");""")
+
+patch("src/egl/main/eglcurrent.h", "Machlator:",
+      """#if HAVE_OPENGL && !DETECT_OS_ANDROID
+   /* OpenGL is not a valid/supported API on Android */""",
+      """#if HAVE_OPENGL /* Machlator: desktop OpenGL on Android too (Mac games through Zink) */""")

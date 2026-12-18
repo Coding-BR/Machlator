@@ -327,7 +327,9 @@ void probe_opengl() {
     EGLConfig cfg = nullptr;
     EGLint n = 0;
     if (!e->ChooseConfig(e->dpy, cfg_attrs, &cfg, 1, &n) || n < 1) {
-        MLR_LOGW(kTag, "OpenGL probe: no desktop GL config (EGL error 0x%x)", e->GetError());
+        const char* apis = e->QueryString(e->dpy, EGL_CLIENT_APIS);
+        MLR_LOGW(kTag, "OpenGL probe: no desktop GL config (EGL error 0x%x; EGL's APIs: %s)", e->GetError(),
+                 apis ? apis : "?");
         return;
     }
     e->BindAPI(EGL_OPENGL_API);
