@@ -1,6 +1,7 @@
 // Machlator on Linux: runs a macOS arm64 game bundle as a Steam game would run, in an X11 window.
 //
 //   machlator [--data DIR] [--log FILE] [--width W --height H] <Game.app | folder with a .app | executable> [args...]
+//   machlator --cloud-sync-exit --data DIR [NAME=VALUE...]   (the Steam Cloud sync after a game, host_cloud.hpp)
 //
 // Started by the Steam compatibility tool (linux/steam/machlator-tool) for games whose macOS depot Steam downloaded,
 // or by hand. It is the Linux counterpart of android-app/src/main/cpp/jni_bridge.cpp: it finds the bundle, makes the
@@ -183,8 +184,9 @@ bool read_display_hdr() {
 std::atomic<int> g_quit_signals{0};
 
 void on_quit_signal(int) {
-    // Steam's Stop (SIGTERM through the reaper) and Ctrl+C: the game is asked to quit like Cmd+Q would. A second
-    // signal, or a game that has not quit 10 s after the first, ends the process.
+    // Steam's Stop (SIGINT, then SIGTERM a second later and SIGKILL about a second after that) and Ctrl+C: the game is
+    // asked to quit like Cmd+Q would. A second signal, or a game that has not quit 10 s after the first, ends the
+    // process.
     if (g_quit_signals.fetch_add(1) == 0) {
         machlator::linux_host::cloud_quit_requested();
         machlator::frameworks::request_app_quit();
@@ -237,6 +239,9 @@ void on_quit_signal(int) {
 
 int main(int argc, char** argv) {
     std::set_terminate(&on_terminate);
+    if (argc > 1 && std::strcmp(argv[1], "--cloud-sync-exit") == 0) {
+        return machlator::linux_host::cloud_sync_exit(argc, argv);
+    }
     Options opt;
     if (!parse_args(argc, argv, opt)) {
         usage();
