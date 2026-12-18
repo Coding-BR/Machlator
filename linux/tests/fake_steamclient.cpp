@@ -4,9 +4,12 @@
 // (names compared without case, the first spelling kept), each listed with its file's time. $FAKE_CLOUD_DIR/calls
 // logs the Cloud service's upload calls.
 // FAKE_MODE: no_user, read_fail, damaged, cloud_off, enum_fail, short_page, dotdot (a name leaving its folder), busy,
-// get_fail, corrupt, corrupt_second (the second download), refuse_first (the first file upload), kill_after_commit.
+// get_fail, corrupt, corrupt_second (the second download), refuse_first (the first file upload), kill_after_commit,
+// stop_in_put (Steam's Stop as a file's upload is answered), stop_in_wait (an upload never answered, Steam's Stop while
+// it is awaited), complete_lost (no answer to a batch's completion).
 // FAKE_ACCOUNT: the signed-in account (1). FAKE_FREE: the cloud's free bytes.
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -176,11 +179,14 @@ std::string handle(const std::string& method, const Msg& in, int32_t& result) {
         std::string names;
         for (const std::string& n : in.s.count(3) ? in.s.at(3) : std::vector<std::string>()) names += " " + n;
         note("begin" + names);
-        if (mode() == "busy") {
+        // One open batch per cloud, as Steam keeps it (another begin is refused with 108 until it is completed).
+        if (mode() == "busy" || fs::exists(path("batch"))) {
             result = 108;
             return "";
         }
-        return num(1, 77);
+        const uint64_t batch = 1000 + static_cast<uint64_t>(getpid());
+        std::ofstream(path("batch")) << batch;
+        return num(1, batch);
     }
     if (method == "Cloud.ClientBeginFileUpload#1") {
         note("file " + in.t(6) + " platforms " + std::to_string(in.u(7)) + " time " + std::to_string(in.u(5)));
@@ -223,6 +229,8 @@ std::string handle(const std::string& method, const Msg& in, int32_t& result) {
     }
     if (method == "Cloud.CompleteAppUploadBatchBlocking#1") {
         note("complete " + std::to_string(in.u(3)));
+        if (read_all(path("batch")) != std::to_string(in.u(2))) result = 9;  // no such batch open, as Steam answers
+        else fs::remove(path("batch"));
         return "";
     }
     result = 9;
@@ -236,6 +244,10 @@ struct Pending {
 std::map<uint64_t, Pending> g_calls;
 uint64_t g_next = 1;
 uint64_t um_send(void*, const char* method, const void* body, uint32_t size, uint64_t) {
+    if (mode() == "complete_lost" && std::strcmp(method, "Cloud.CompleteAppUploadBatchBlocking#1") == 0) {
+        note("complete lost");
+        return 0;
+    }
     Pending p;
     p.answer = handle(method, parse(std::string(static_cast<const char*>(body), size)), p.result);
     g_calls[g_next] = p;
@@ -347,8 +359,15 @@ extern "C" bool Steam_GetAPICallResult(int32_t, uint64_t call, void* out, int si
         static int gets = 0;
         if ((mode() == "corrupt" || (mode() == "corrupt_second" && ++gets == 2)) && !r.answer.empty()) r.answer[0] ^= 1;
     } else if (r.url.rfind(put, 0) == 0 && r.method == 4) {
+        if (mode() == "stop_in_wait") {
+            static bool stopped = false;
+            if (!stopped) raise(SIGUSR1);  // cloud_driver.cpp
+            stopped = true;
+            return false;
+        }
         const auto up = g_uploads.find(r.url.substr(std::strlen("http://fake")));
         r.status = up == g_uploads.end() ? 404 : 201;
+        if (mode() == "stop_in_put") raise(SIGUSR1);  // Steam's Stop during the upload (cloud_driver.cpp)
         if (up != g_uploads.end()) up->second.data = r.body;
     } else {
         r.status = 400;

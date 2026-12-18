@@ -3,7 +3,9 @@
 // it skips every rule with a macOS root override ("ResolvePath failed"), at launch and at exit. The game's process does
 // it instead, through the signed-in Steam client's own service calls (ISteamUnifiedMessages: Cloud.EnumerateUserFiles,
 // the upload batch calls) and its HTTP client (ISteamHTTP: the files' downloads and uploads), as the Steam client does
-// for its own sync. Online only; offline, saves stay here and are synced at the next online start.
+// for its own sync. Online only; offline, saves stay here and are synced at the next online start. A game Steam
+// stopped (Exit Game) is killed two seconds later, too soon for an upload: its saves go up at the next start, unless
+// the host's helper syncs after the game (MACHLATOR_CLOUD_HELPER, start_helper).
 //
 // For each file, three hashes decide: here (L), in the cloud (C), and the one both sides last had (B, the base, kept in
 // cloud.autocloud). The side that changed since B wins; a file changed on both sides (or made on both without a base)
@@ -18,13 +20,18 @@
 #include <strings.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -39,6 +46,8 @@
 #include <utility>
 #include <vector>
 
+extern char** environ;
+
 namespace machlator::linux_host {
 namespace cloud_detail {
 namespace {
@@ -46,6 +55,8 @@ namespace {
 constexpr const char* kState = "cloud.autocloud";
 constexpr const char* kStaging = "windows-cloud-staging";
 constexpr const char* kConflicts = "windows-cloud-conflicts";
+constexpr const char* kBatch = "cloud.autocloud-batch";  // the upload batch open now, closed at the next sync if left
+constexpr const char* kLock = "cloud.autocloud-lock";
 constexpr uint64_t kMaxFile = 1ull << 30;
 constexpr int kStallSeconds = 60;  // a transfer with no byte moving for this long fails (Steam's HTTP client)
 
@@ -55,13 +66,11 @@ int64_t now_ns() {
     return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 }
 constexpr int64_t kSecond = 1000000000;
-std::atomic<int64_t> g_quit_ns{0};  // when Steam's Stop came; 0 before
-// What a sync may take after Steam's Stop: the process ends 10 s after it (host_main.cpp), and a second is left for
-// the exit. No limit before.
-int64_t quit_limit() {
-    const int64_t quit = g_quit_ns.load();
-    return quit ? quit + 9 * kSecond : INT64_MAX;
-}
+int64_t in(int64_t seconds) { return now_ns() + seconds * kSecond; }
+// Set at Steam's Stop. Steam asks a game to quit with SIGINT, sends SIGTERM a second later (a second signal ends the
+// process, host_main.cpp) and kills it about a second after that: no upload is begun after the Stop, and the waits of
+// one under way end at once, so the second left goes to closing its batch.
+std::atomic<bool> g_quit{false};
 
 // MACHLATOR_SYNC_RESOLVE from the launch options: which copy a file changed on both sides keeps, "remote" (the
 // cloud's, also when unset) or "local" (this device's). The other copy is kept in windows-cloud-conflicts/.
@@ -342,15 +351,16 @@ public:
         return fn<bool, uint64_t*, uint64_t*>(rs_, 20)(rs_, &total, &free) && total > 0 && free <= total;
     }
 
-    // A Cloud service method: its EResult (1: OK, with the answer in `out`; 0: no answer by `deadline`).
-    int call(const char* method, const Pb& body, Fields& out, int64_t deadline) {
+    // A Cloud service method: its EResult (1: OK, with the answer in `out`; 0: no answer by `deadline`, or by Steam's
+    // Stop unless `past_stop`).
+    int call(const char* method, const Pb& body, Fields& out, int64_t deadline, bool past_stop = false) {
         const uint64_t h = fn<uint64_t, const char*, const void*, uint32_t, uint64_t>(um_, 0)(
             um_, method, body.b.data(), static_cast<uint32_t>(body.b.size()), ++context_);
         if (!h) return 0;
         uint32_t size = 0;
         int32_t result = 0;
         while (!fn<bool, uint64_t, uint32_t*, int32_t*>(um_, 1)(um_, h, &size, &result)) {
-            if (!wait(deadline)) {
+            if (!wait(deadline, past_stop)) {
                 fn<bool, uint64_t>(um_, 3)(um_, h);
                 say("%s: no answer from Steam", method);
                 return 0;
@@ -365,8 +375,8 @@ public:
         return result;
     }
 
-    // An HTTP request through Steam: true with the status and body when it was answered by `deadline`. It fails by
-    // itself after kStallSeconds without a byte moving.
+    // An HTTP request through Steam: true with the status and body when it was answered by `deadline` and before
+    // Steam's Stop. It fails by itself after kStallSeconds without a byte moving.
     bool http(int method, const std::string& url, const std::vector<Header>& headers, const std::string* body,
               int& status, std::string& out, int64_t deadline) {
         const uint32_t h = fn<uint32_t, int, const char*>(http_, 0)(http_, method, url.c_str());
@@ -391,7 +401,7 @@ public:
         uint8_t done[24] = {};
         bool failed = false;
         while (answered && !get_result_(pipe_, call, done, sizeof(done), 2101, &failed)) {
-            answered = wait(deadline);
+            answered = wait(deadline, false);
         }
         if (answered && !failed && done[12]) {
             std::memcpy(&status, done + 16, 4);
@@ -411,11 +421,12 @@ private:
     static R (*fn(void* obj, int slot))(void*, A...) {
         return reinterpret_cast<R (*)(void*, A...)>((*static_cast<void***>(obj))[slot]);
     }
-    // The pipe's callbacks taken (none is for this code), then a short sleep; false once `deadline` passed.
-    bool wait(int64_t deadline) {
+    // The pipe's callbacks taken (none is for this code), then a short sleep; false once `deadline` passed, or at
+    // Steam's Stop unless `past_stop`.
+    bool wait(int64_t deadline, bool past_stop) {
         alignas(8) uint8_t msg[32];  // CallbackMsg_t
         while (next_callback_(pipe_, msg)) free_callback_(pipe_);
-        if (now_ns() >= deadline) return false;
+        if (now_ns() >= deadline || (!past_stop && g_quit.load())) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         return true;
     }
@@ -571,6 +582,7 @@ public:
     // Signed in, rules read, both sides listed: false (logged) when any of it could not be had in full.
     bool prepare(const fs::path& client) {
         if (!svc_.connect()) return false;
+        close_left_batch();
         std::vector<CloudRule> rules;
         if (!cloud_rules(client, appid_, std::to_string(svc_.account()), rules) || rules.empty()) {
             say("the game has no Steam Cloud rules for macOS: nothing synced");
@@ -620,10 +632,30 @@ public:
     void run(State& st);
 
 private:
+    // A batch this device left open (the process killed during an upload) blocks the game's uploads on every device:
+    // completed as failed, which keeps the files committed in it.
+    void close_left_batch() {
+        std::string raw, why;
+        if (!read_whole(fs::path(data_) / kBatch, raw, why)) return;
+        const int r = complete(std::strtoull(raw.c_str(), nullptr, 10), false);
+        if (r == 1) say("an upload cut short here was closed");
+        else if (r == 9) say("an upload cut short here was not open any more");
+        else say("an upload cut short here could not be closed (EResult %d): tried again at the next sync", r);
+    }
+    // The batch completed (`ok`: all its files went up), also after Steam's Stop. Its record is removed once Steam
+    // closed it (1) or has no such batch open (9), and kept otherwise for the next sync to close it.
+    int complete(uint64_t batch, bool ok) {
+        Fields done;
+        const int r = svc_.call("Cloud.CompleteAppUploadBatchBlocking#1",
+                                Pb().num(1, appid_).num(2, batch).num(3, ok ? 1 : 2), done, in(60), true);
+        if (r == 1 || r == 9) {
+            std::error_code ec;
+            fs::remove(fs::path(data_) / kBatch, ec);
+        }
+        return r;
+    }
     bool list_cloud();
     bool list_home();
-    // `seconds` from now, or sooner after Steam's Stop (quit_limit).
-    static int64_t deadline(int64_t seconds) { return std::min(now_ns() + seconds * kSecond, quit_limit()); }
     bool download(const std::vector<std::string>& keys, std::map<std::string, fs::path>& staged);
     void upload(const std::vector<std::string>& keys, State& st);
     bool keep_conflict(const Local& l, std::string& kept);
@@ -646,7 +678,7 @@ bool Sync::list_cloud() {
     for (;;) {
         Fields out;
         const int r = svc_.call("Cloud.EnumerateUserFiles#1", Pb().num(1, appid_).num(2, 1).num(3, 500).num(4, seen),
-                                out, deadline(60));
+                                out, in(60));
         if (r != 1) {
             say("the game's Steam Cloud files could not be listed (EResult %d): nothing synced", r);
             return false;
@@ -749,7 +781,7 @@ bool Sync::download(const std::vector<std::string>& keys, std::map<std::string, 
         const Remote& c = cloud_.at(key);
         std::string body;
         int status = 0;
-        if (c.size > 0 && (!svc_.http(kGet, c.url, {}, nullptr, status, body, deadline(600 + int64_t(c.size >> 13))) ||
+        if (c.size > 0 && (!svc_.http(kGet, c.url, {}, nullptr, status, body, in(600 + int64_t(c.size >> 13))) ||
                            status != 200)) {
             say("%s could not be downloaded (HTTP %d)", c.name.c_str(), status);
             return false;
@@ -849,11 +881,10 @@ void Sync::upload(const std::vector<std::string>& keys, State& st) {
             left_ += outs.size();
             continue;
         }
-        // Not begun without the time for it after Steam's Stop: a batch left open blocks the game's uploads for a
-        // minute, on every device.
-        const int64_t need = (5 + static_cast<int64_t>(bytes >> 20)) * kSecond;
-        if (now_ns() + need > quit_limit()) {
-            say("no time left to upload %s: uploaded at the next sync", group.c_str());
+        // Not begun after Steam's Stop: the process is killed before it ends, and a batch left open blocks the
+        // game's uploads on every device until it is completed.
+        if (g_quit.load()) {
+            say("the game was asked to stop: %s is uploaded at the next start", group.c_str());
             left_ += outs.size();
             continue;
         }
@@ -861,24 +892,40 @@ void Sync::upload(const std::vector<std::string>& keys, State& st) {
         begin.num(1, appid_).str(2, host);
         for (const Out& o : outs) begin.str(3, o.name);
         Fields b;
-        const int r = svc_.call("Cloud.BeginAppUploadBatch#1", begin, b, deadline(60));
+        // Not given up at Steam's Stop: a batch begun without its id known could not be closed. 108: another upload
+        // of the game's cloud is open (one left open by a killed process stays so for about half an hour, unless the
+        // device that began it completes it).
+        const int r = svc_.call("Cloud.BeginAppUploadBatch#1", begin, b, in(60), true);
         if (r != 1) {
-            // 108: another upload of the game's cloud is open (or was left open less than a minute ago).
             say("the upload of %s could not begin (EResult %d): uploaded at the next sync", group.c_str(), r);
             left_ += outs.size() + waiting;
             return;
         }
         const uint64_t batch = b.num(1);
+        // The record is written before any file is sent; a batch whose record cannot be written is closed at once.
+        const std::string open = (fs::path(data_) / kBatch).string(), id = std::to_string(batch) + "\n";
+        if (!write_file(open, std::vector<uint8_t>(id.begin(), id.end()))) {
+            say("%s could not be written: nothing uploaded", open.c_str());
+            complete(batch, false);
+            left_ += outs.size() + waiting;
+            return;
+        }
         bool all = true;
-        for (const Out& o : outs) {
+        size_t i = 0;
+        // Steam's Stop ends the upload of the file under way (its waits end): the second left goes to closing the
+        // batch, with that file and the ones after it left for the next start.
+        for (; i < outs.size() && !g_quit.load(); ++i) {
+            const Out& o = outs[i];
             std::array<uint8_t, 20> raw{};
-            for (size_t i = 0; i < 20; ++i) raw[i] = static_cast<uint8_t>(std::stoi(o.sha.substr(i * 2, 2), nullptr, 16));
+            for (size_t k = 0; k < 20; ++k) {
+                raw[k] = static_cast<uint8_t>(std::stoi(o.sha.substr(k * 2, 2), nullptr, 16));
+            }
             const std::string sha(raw.begin(), raw.end());
             Fields f;
             int rr = svc_.call("Cloud.ClientBeginFileUpload#1",
                                Pb().num(1, appid_).num(2, o.data.size()).num(3, o.data.size()).str(4, sha).num(5, o.time)
                                    .str(6, o.name).num(7, o.platforms).num(10, 0).num(13, batch),
-                               f, deadline(60));
+                               f, in(60));
             if (rr != 1) {
                 say("%s could not be uploaded (EResult %d)", o.name.c_str(), rr);
                 all = false;
@@ -908,18 +955,17 @@ void Sync::upload(const std::vector<std::string>& keys, State& st) {
                 int status = 0;
                 std::string reply;
                 sent = svc_.http(static_cast<int>(blk.num(4, kPut)), url, headers, &body, status, reply,
-                                 deadline(600 + static_cast<int64_t>(body.size() >> 13))) &&
+                                 in(600 + static_cast<int64_t>(body.size() >> 13))) &&
                        status >= 200 && status < 300;
                 if (!sent) {
                     say("%s could not be uploaded (HTTP %d)", o.name.c_str(), status);
                     break;
                 }
             }
-            // Committed and completed even after Steam's Stop: a batch left open blocks the game's uploads.
+            if (g_quit.load()) break;
             Fields c;
             const int cr = svc_.call("Cloud.ClientCommitFileUpload#1",
-                                     Pb().num(1, sent).num(2, appid_).str(3, sha).str(4, o.name), c,
-                                     now_ns() + 60 * kSecond);
+                                     Pb().num(1, sent).num(2, appid_).str(3, sha).str(4, o.name), c, in(60), true);
             if (sent && cr == 1 && c.num(1)) {
                 st.set(o.key, o.sha);
                 ++done_up_;
@@ -928,9 +974,14 @@ void Sync::upload(const std::vector<std::string>& keys, State& st) {
                 ++left_;  // at the next sync; the files after it are still sent
             }
         }
-        Fields done;
-        svc_.call("Cloud.CompleteAppUploadBatchBlocking#1", Pb().num(1, appid_).num(2, batch).num(3, all ? 1 : 2), done,
-                  now_ns() + 60 * kSecond);
+        if (i < outs.size()) {
+            all = false;
+            left_ += outs.size() - i;
+        }
+        if (const int c = complete(batch, all); c != 1 && c != 9) {  // its record kept: no batch is begun over it
+            left_ += waiting;
+            return;
+        }
     }
 }
 
@@ -1056,20 +1107,112 @@ void sync(const std::string& data_dir, When when) {
     if (!save_state(path, st)) say("%s could not be written", path.c_str());
 }
 
+// --- the exit sync outside the game: the host's helper ---------------------------------------------------------------
+
+// Held by the game for its whole life (the kernel lets go when its process ends, however it ends) and by a sync after
+// it: the exit sync reads the saves once the game is done with them, and one sync of a data folder runs at a time. Not
+// inherited by the programs the game starts.
+bool g_locked = false;
+// False when it was not had by `until` (INT64_MAX: until it is free, or a stop signal); true when held (g_locked), or
+// when it cannot be opened (synced without it, and without a helper).
+bool hold_lock(const std::string& data_dir, int64_t until) {
+    const std::string path = (fs::path(data_dir) / kLock).string();
+    std::error_code ec;
+    fs::create_directories(data_dir, ec);
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        say("%s could not be opened (%s)", path.c_str(), std::strerror(errno));
+        return true;
+    }
+    for (;;) {
+        // A signal ends a blocking wait (EINTR, no SA_RESTART): the stop is looked at again.
+        if (::flock(fd, until == INT64_MAX ? LOCK_EX : LOCK_EX | LOCK_NB) == 0) return g_locked = true;
+        if ((errno != EWOULDBLOCK && errno != EINTR) || g_quit.load() || now_ns() >= until) break;
+        if (until != INT64_MAX) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ::close(fd);
+    return false;
+}
+
+// What the exit sync needs from the game's environment, given to it on its command line (a helper that starts it as
+// a service, as systemd-run does, passes it no environment).
+constexpr const char* kHelperEnv[] = {"SteamAppId", "STEAM_COMPAT_CLIENT_INSTALL_PATH", "MACHLATOR_STEAM_LIBDIR",
+                                      "MACHLATOR_SYNC_RESOLVE"};
+bool g_helper = false;  // started
+
+// MACHLATOR_CLOUD_HELPER, set by the system: one program (not split into words; empty: off) that starts a command
+// outside the game's processes, which Steam's Exit Game kills about two seconds after asking them to quit. After the
+// start sync of a folder that syncs two-way, with the folder's lock held, it is run as
+//   <helper> <this machlator> --cloud-sync-exit --data <data folder> [NAME=VALUE...]
+// and that sync waits for the game to end, however it ends, then uploads what the game's own exit sync did not (after
+// Exit Game, or a crash). The contract with the helper:
+// - the arguments may change between versions: it passes them all on, unchanged and in order;
+// - it starts the command as the same user, with the game's view of the files and of the running Steam client; the
+//   environment and working folder need not be kept (what the sync needs is on its command line), so
+//   `systemd-run --user --collect --expand-environment=no -- "$@"` (systemd 254 or later) is enough;
+// - it returns promptly: it is waited for up to 10 s, then killed, and its exit status only changes what is logged;
+// - nothing breaks if the command runs more than once or never (one sync of a data folder runs at a time; what is not
+//   uploaded goes up at the next start), and SIGTERM stops it safely;
+// - a start of the game waits up to a minute for it, then starts without syncing.
+void start_helper(const std::string& data_dir) {
+    const char* helper = std::getenv("MACHLATOR_CLOUD_HELPER");
+    if (!helper || !*helper || !g_locked) return;
+    std::error_code ec;
+    const fs::path self = fs::read_symlink("/proc/self/exe", ec);
+    std::vector<std::string> args{helper, self.string(), "--cloud-sync-exit", "--data", data_dir};
+    for (const char* name : kHelperEnv) {
+        if (const char* v = std::getenv(name)) args.push_back(std::string(name) + "=" + v);
+    }
+    std::vector<char*> argv;
+    for (std::string& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    pid_t pid = 0;
+    int status = -1;
+    if (!ec && ::posix_spawnp(&pid, helper, nullptr, nullptr, argv.data(), environ) == 0) {
+        const int64_t until = in(10);
+        pid_t done;
+        while ((done = ::waitpid(pid, &status, WNOHANG)) == 0 && now_ns() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (done == 0) {  // a helper that runs the sync itself would hold the game back
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &status, 0);
+            status = -1;
+        } else if (done < 0) {
+            status = -1;
+        }
+    }
+    if (status == 0) {
+        g_helper = true;
+        say("the saves are synced again after the game by %s (its log: %s/logs/cloud-helper.txt)", helper,
+            data_dir.c_str());
+    } else {
+        say("%s did not start the sync after the game: after Steam's Stop, the saves go up at the next start", helper);
+    }
+}
+
 }  // namespace
 
 bool autocloud_start(const std::string& data_dir, const std::function<void()>& archive_pull) {
-    if (synced_two_way(data_dir)) {
+    const bool two_way = synced_two_way(data_dir);
+    if (!two_way && cloud_saves_mode() != "sync") return false;
+    // A sync after the game's last session (its helper) may still be under way.
+    if (!hold_lock(data_dir, in(60))) {
+        if (!g_quit.load()) say("the saves are still being synced after the game's last session: not synced now");
+        return true;
+    }
+    if (two_way) {
         if (cloud_saves_mode() == "import") {
             say("MACHLATOR_CLOUD_SAVES=import is not used: the game's saves sync two-way with its Steam Cloud");
         }
         sync(data_dir, When::kStart);
+        start_helper(data_dir);
         return true;
     }
     const char* client = std::getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH");
     const char* app = std::getenv("SteamAppId");
     const uint32_t appid = app ? static_cast<uint32_t>(std::strtoul(app, nullptr, 10)) : 0;
-    if (!client || !*client || !appid || cloud_saves_mode() != "sync") return false;
+    if (!client || !*client || !appid) return false;
     // The home's archive first: the saves another device kept there are in the home before it is compared.
     archive_pull();
     Sync s(data_dir, appid, When::kEnter);
@@ -1088,13 +1231,17 @@ bool autocloud_start(const std::string& data_dir, const std::function<void()>& a
     s.log_unmapped();
     s.run(st);
     if (!save_state(path, st)) say("%s could not be written", path.c_str());
+    start_helper(data_dir);
     return true;
 }
 
 bool autocloud_finish(const std::string& data_dir) {
     if (!synced_two_way(data_dir)) return false;
-    if (now_ns() >= quit_limit()) {
-        say("no time left after Steam's Stop: nothing synced until the next start");
+    if (g_quit.load()) {
+        say("the game was asked to stop: its saves are uploaded %s", g_helper ? "after it, by the helper" :
+            "at the next start");
+    } else if (!g_locked && !hold_lock(data_dir, now_ns())) {  // not had at the start
+        say("the saves are still being synced after the game's last session: synced at the next start");
     } else {
         sync(data_dir, When::kExit);
     }
@@ -1103,9 +1250,49 @@ bool autocloud_finish(const std::string& data_dir) {
 
 }  // namespace cloud_detail
 
-void cloud_quit_requested() {
-    int64_t none = 0;
-    cloud_detail::g_quit_ns.compare_exchange_strong(none, cloud_detail::now_ns());
+void cloud_quit_requested() { cloud_detail::g_quit.store(true); }
+
+int cloud_sync_exit(int argc, char** argv) {
+    using namespace cloud_detail;
+    std::string data;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--data" && i + 1 < argc) {
+            data = argv[++i];
+            continue;
+        }
+        for (const char* name : kHelperEnv) {
+            const size_t n = std::strlen(name);
+            if (a.compare(0, n, name) == 0 && a.size() > n && a[n] == '=') setenv(name, a.c_str() + n + 1, 1);
+        }
+    }
+    if (data.empty()) return 2;
+    // Its own log in the data folder (a service's output goes elsewhere), started again once past a megabyte.
+    const std::string log = data + "/logs/cloud-helper.txt";
+    std::error_code ec;
+    fs::create_directories(data + "/logs", ec);
+    const int trunc = fs::file_size(log, ec) > (1u << 20) ? O_TRUNC : 0;
+    const int fd = ::open(log.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | trunc, 0644);
+    if (fd >= 0) {
+        ::dup2(fd, 2);
+        ::close(fd);
+    }
+    // Stopped (the session ending, the device shutting down): an upload under way closes its batch.
+    struct sigaction sa {};
+    sa.sa_handler = [](int) { cloud_quit_requested(); };
+    sigemptyset(&sa.sa_mask);
+    for (int sig : {SIGTERM, SIGINT, SIGHUP}) ::sigaction(sig, &sa, nullptr);
+    char stamp[32];
+    const std::time_t now = std::time(nullptr);
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
+    say("%s: the sync after the game of %s waits for it to end", stamp, data.c_str());
+    // A stop that came before the wait began is looked at once the lock is had.
+    if (!hold_lock(data, INT64_MAX) || !g_locked || g_quit.load()) {
+        say("stopped before the game ended, or %s cannot be locked: its saves are synced at the next start", kLock);
+        return 1;
+    }
+    if (synced_two_way(data)) sync(data, When::kExit);
+    return 0;
 }
 
 }  // namespace machlator::linux_host
