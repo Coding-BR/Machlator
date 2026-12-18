@@ -821,7 +821,8 @@ MTLSizeAndAlign heap_tex_size_and_align(const MlrMTLTextureDescriptor* d, bool c
     const bool cube = type == 5 || type == 6;
     uint32_t layers = static_cast<uint32_t>(std::max<uint64_t>(1, d->array_length));
     if (cube) layers *= 6;
-    const uint32_t mips = static_cast<uint32_t>(std::clamp<uint64_t>(d->mipmap_level_count, 1, 16));
+    const uint32_t skip = texture_mip_skip(d);  // levels the image goes without (the texture size limit)
+    const uint32_t mips = static_cast<uint32_t>(std::clamp<uint64_t>(d->mipmap_level_count - skip, 1, 16));
     const uint64_t s = std::max<uint64_t>(1, d->sample_count);
     const VkSampleCountFlagBits samples = s >= 8 ? VK_SAMPLE_COUNT_8_BIT : s >= 4 ? VK_SAMPLE_COUNT_4_BIT
                                         : s >= 2 ? VK_SAMPLE_COUNT_2_BIT : VK_SAMPLE_COUNT_1_BIT;
@@ -830,8 +831,8 @@ MTLSizeAndAlign heap_tex_size_and_align(const MlrMTLTextureDescriptor* d, bool c
         usage |= vk_format_is_depth(fmt) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
     const VkImageCreateFlags flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
-    const VkExtent3D ext{static_cast<uint32_t>(std::max<uint64_t>(1, d->width)),
-                         static_cast<uint32_t>(std::max<uint64_t>(1, d->height)),
+    const VkExtent3D ext{static_cast<uint32_t>(std::max<uint64_t>(1, d->width >> skip)),
+                         static_cast<uint32_t>(std::max<uint64_t>(1, d->height >> skip)),
                          is_3d ? static_cast<uint32_t>(std::max<uint64_t>(1, d->depth)) : 1u};
     const VkImageType it = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     VkMemoryRequirements req{};
@@ -864,7 +865,7 @@ MTLSizeAndAlign heap_tex_texel_size_and_align(const MlrMTLTextureDescriptor* d) 
     const uint64_t samples = std::max<uint64_t>(1, d->sample_count);
     const uint32_t mips = static_cast<uint32_t>(std::clamp<uint64_t>(d->mipmap_level_count, 1, 16));
     uint64_t total = 0;
-    for (uint32_t m = 0; m < mips; ++m) {
+    for (uint32_t m = texture_mip_skip(d); m < mips; ++m) {
         const uint64_t w = std::max<uint64_t>(1, d->width >> m);
         const uint64_t h = std::max<uint64_t>(1, d->height >> m);
         const uint64_t dz = is_3d ? std::max<uint64_t>(1, d->depth >> m) : 1;

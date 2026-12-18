@@ -603,6 +603,10 @@ class MainActivity : Activity() {
                 "Every ~30 s logs how much of the game's placement heaps holds data (which parts could stay without memory). Costs a short pause each time.",
                 "Примерно раз в 30 с пишет в лог, какая часть куч размещения игры заполнена данными (какие части могли бы обойтись без памяти). Каждый раз даёт короткую паузу.",
                 "Приблизно раз на 30 с пише в лог, яка частина куп розміщення гри заповнена даними (які частини могли б обійтися без пам'яті). Щоразу дає коротку паузу.")),
+            RuntimeSwitch("MACHLATOR_TEXTURE_MAX", "256", tr(
+                "Textures without their largest detail levels: no more than 256 texels a side (write 512 or 1024 for less loss). For games whose textures do not fit the phone's memory: surfaces close by are blurrier.",
+                "Текстуры без самых крупных уровней детализации: не больше 256 точек по стороне (можно вписать 512 или 1024 — потеря меньше). Для игр, чьи текстуры не помещаются в память телефона: поверхности вблизи более размытые.",
+                "Текстури без найбільших рівнів деталізації: не більше 256 точок по стороні (можна вписати 512 або 1024 — втрата менша). Для ігор, чиї текстури не вміщуються в пам'ять телефону: поверхні зблизька більш розмиті.")),
             RuntimeSwitch("MACHLATOR_SPARSE_HEAPS", "1", tr(
                 "Experimental: the game's placement heaps get memory only where it puts its buffers and textures or first writes (textures laid over each other share it, as on a Mac), not their whole size at once (sparse binding; Turnip). Meant for games that reserve far more than they use (Assassin's Creed Shadows); what only the GPU writes elsewhere in a heap is lost.",
                 "Экспериментально: кучи размещения игры получают память только там, где игра кладёт свои буферы и текстуры или впервые пишет (наложенные друг на друга текстуры делят её, как на Mac), а не сразу на весь размер (sparse; Turnip). Для игр, которые резервируют гораздо больше, чем используют (Assassin's Creed Shadows); то, что пишет в другие места кучи только видеокарта, теряется.",

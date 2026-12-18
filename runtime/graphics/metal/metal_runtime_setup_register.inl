@@ -1306,6 +1306,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             t->vk_img.image == VK_NULL_HANDLE || region.size.width == 0 || region.size.height == 0) {
             return;
         }
+        if (!tex_level_there(t, level)) {  // a level the image goes without (texture_mip_skip)
+            g_stat_tex_cap_uploads.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         tex_hist::note(t->vk_img.image, t->view_base_mip + static_cast<uint32_t>(level), tex_hist::kReplace);
         if (cube_trace::on(t)) {
             cube_trace::cover(reinterpret_cast<const void*>(t->vk_img.image), cube_trace::layer_of(t, slice),
@@ -2511,6 +2515,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             ssize.width == 0 || ssize.height == 0) {
             return;
         }
+        if (!tex_level_there(dst, dlevel)) {  // a level the image goes without (texture_mip_skip)
+            g_stat_tex_cap_uploads.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         // A region past the destination level is invalid in Metal and undefined in Vulkan (the copy may write past
         // the image into whatever shares its memory). 0.1.78 met it in UE4's buffer route of RHICopyTexture (virtual
         // texture tiles of Lies of P and Stray: 544x544 at 5576,5576 of a 5712x5712 pool). Only the part inside the
@@ -2797,6 +2805,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
             return;
         }
+        if (!tex_level_there(src, slevel)) {  // a level the image goes without (texture_mip_skip): nothing to read
+            g_stat_tex_cap_holes.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         // 1x1 readbacks too: UE4 reads each capture's average brightness back from a 1x1 2D target
         // (ComputeSingleAverageBrightnessFromCubemap), and that number scales the whole capture.
         if ((cube_trace::on(src) || (ssize.width == 1 && ssize.height == 1)) &&
@@ -2959,6 +2971,32 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                          dst && dst->vk_img.image != VK_NULL_HANDLE ? 1 : 0, dst && dst->tbuf_vk ? 1 : 0);
             }
             return;
+        }
+        if (src->mip_skip || dst->mip_skip) {
+            // Levels one of the two images goes without (texture_mip_skip). With the same limit for both, a level is in
+            // both or in neither; one that only the destination has stays as it was (counted, the first ones logged).
+            const uint64_t n = std::max<uint64_t>(1, level_cnt);
+            const uint64_t sdrop = src->mip_skip > slevel ? src->mip_skip - slevel : 0;
+            const uint64_t ddrop = dst->mip_skip > dlevel ? dst->mip_skip - dlevel : 0;
+            const uint64_t drop = std::min(n, std::max(sdrop, ddrop));
+            if (drop) g_stat_tex_cap_copies.fetch_add(drop, std::memory_order_relaxed);
+            if (sdrop > ddrop && ddrop < n) {
+                const uint64_t h = g_stat_tex_cap_holes.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (h <= 12) {
+                    MLR_LOGW(kTag, "Texture size limit: copy of level %llu of %s %llux%llu (%llu levels) into level %llu of "
+                             "%s %llux%llu (%llu levels): the source goes without it, the destination does not",
+                             static_cast<unsigned long long>(slevel), mtl_pixel_format_name(src->mtl_pixel_format),
+                             static_cast<unsigned long long>(src->width), static_cast<unsigned long long>(src->height),
+                             static_cast<unsigned long long>(src->mipmap_level_count),
+                             static_cast<unsigned long long>(dlevel), mtl_pixel_format_name(dst->mtl_pixel_format),
+                             static_cast<unsigned long long>(dst->width), static_cast<unsigned long long>(dst->height),
+                             static_cast<unsigned long long>(dst->mipmap_level_count));
+                }
+            }
+            if (drop >= n) return;
+            slevel += drop - src->mip_skip;
+            dlevel += drop - dst->mip_skip;
+            level_cnt = n - drop;
         }
         // Frame generation: which frame the drawable holds (also when copied into through a view of its image).
         if (dst->fg_drawable) {
@@ -3280,8 +3318,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                              static_cast<int>(dst->vk_img.format));
                 }
             }
-            blit_tex_to_tex(be, kTcWhole, src, 0, sl, {0, 0, 0}, {0, 0, 0}, dst, 0, dl, {0, 0, 0}, sc,
-                            std::min(sn - sl, dn - dl));
+            // sl / dl are levels of the images: the game's numbering has the left-out ones before them.
+            blit_tex_to_tex(be, kTcWhole, src, 0, sl + src->mip_skip, {0, 0, 0}, {0, 0, 0}, dst, 0, dl + dst->mip_skip,
+                            {0, 0, 0}, sc, std::min(sn - sl, dn - dl));
         }));
     // Mip chain by successive linear blits (each level from the previous one), like Metal's box filter.
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "generateMipmapsForTexture:",

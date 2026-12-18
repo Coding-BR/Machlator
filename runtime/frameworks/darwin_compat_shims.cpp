@@ -74,6 +74,8 @@ extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
 extern "C" void darwin_dispatch_async_f(void* queue, void* context, void (*fn)(void*));
 extern "C" void* darwin_dispatch_get_global_queue(long identifier, unsigned long flags);
+extern "C" void darwin_note_vm_allocate(void* p, size_t len, const void* caller);  // darwin_memory.cpp
+extern "C" void darwin_note_vm_deallocate(void* p, size_t len);
 extern "C" void darwin_os_unfair_lock_lock_with_flags(uint32_t* lock, uint32_t options);
 extern "C" uint64_t darwin_mach_absolute_time();
 extern "C" uint64_t darwin_dispatch_main_queue_blocks_run();
@@ -1137,7 +1139,7 @@ size_t round_page(uint64_t size) {
     const uint64_t pg = static_cast<uint64_t>(getpagesize());
     return static_cast<size_t>((size + pg - 1) & ~(pg - 1));
 }
-int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask) {
+int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask, const void* caller) {
     if (!addr || size == 0) return kKernInvalidArgument;
     const size_t len = round_page(size);
     if (!(flags & kVmFlagsAnywhere)) {
@@ -1154,6 +1156,7 @@ int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask) {
             ::munmap(p, len);
             return kKernNoSpace;
         }
+        darwin_note_vm_allocate(p, len, caller);
         return kKernSuccess;
     }
     const uint64_t pg = static_cast<uint64_t>(getpagesize());
@@ -1170,16 +1173,21 @@ int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask) {
         start = aligned;
     }
     *addr = start;
+    darwin_note_vm_allocate(reinterpret_cast<void*>(start), len, caller);
     return kKernSuccess;
 }
-int compat_mach_vm_allocate(uint32_t, uint64_t* addr, uint64_t size, int flags) { return vm_alloc(addr, size, flags, 0); }
+int compat_mach_vm_allocate(uint32_t, uint64_t* addr, uint64_t size, int flags) {
+    return vm_alloc(addr, size, flags, 0, __builtin_return_address(0));
+}
 int compat_mach_vm_deallocate(uint32_t, uint64_t addr, uint64_t size) {
     if (size == 0) return kKernSuccess;
     if (addr < (uint64_t{1} << 32)) {
         UE4_ONCE("mach_vm_deallocate below 4 GiB", "refused (KERN_INVALID_ADDRESS): ART's heap lives there");
         return kKernInvalidArgument;
     }
-    return ::munmap(reinterpret_cast<void*>(addr), round_page(size)) == 0 ? kKernSuccess : kKernInvalidArgument;
+    if (::munmap(reinterpret_cast<void*>(addr), round_page(size)) != 0) return kKernInvalidArgument;
+    darwin_note_vm_deallocate(reinterpret_cast<void*>(addr), round_page(size));
+    return kKernSuccess;
 }
 // mach_vm_map(task, *addr, size, mask, flags, object, offset, copy, cur_prot, max_prot, inheritance)
 int compat_mach_vm_map(uint32_t, uint64_t* addr, uint64_t size, uint64_t mask, int flags, uint32_t object, uint64_t,
@@ -1189,7 +1197,7 @@ int compat_mach_vm_map(uint32_t, uint64_t* addr, uint64_t size, uint64_t mask, i
                  static_cast<unsigned long long>(size), caller_text(__builtin_return_address(0)).c_str());
         return kKernFailure;
     }
-    const int rc = vm_alloc(addr, size, flags, mask);
+    const int rc = vm_alloc(addr, size, flags, mask, __builtin_return_address(0));
     if (rc == kKernSuccess && (cur_prot & 7) != 3) {
         ::mprotect(reinterpret_cast<void*>(*addr), round_page(size), cur_prot & 7);
     }

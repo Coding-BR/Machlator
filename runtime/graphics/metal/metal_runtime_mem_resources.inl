@@ -40,6 +40,7 @@ struct DeferredRelease {
     ImageOwner owner{};
     uint32_t slot = UINT32_MAX;
     uint32_t rbuf_slot = 0;  // read-only view slot of a released buffer (rbuf_slot_of), 0 = none
+    std::vector<std::pair<VkDeviceMemory, VkDeviceSize>> chunks;  // sparse heap memory (heapmem::give_back_chunks)
     std::vector<VkPipeline> pipelines;  // of a released render / compute PSO (its variants included)
 };
 std::mutex g_release_mtx;  // guards everything below
@@ -409,6 +410,16 @@ bool take(VkImage image3d, vk::VkAllocatedImage& shadow, std::vector<VkImageView
 // (g_init_mtx). Several threads may run it at once.
 void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return;
+    {
+        // Sparse heaps: memory whose textures are gone, unbound now, freed once the GPU is past that.
+        DeferredRelease d;
+        heapmem::give_back_chunks(d.chunks);
+        if (!d.chunks.empty()) {
+            d.ticket = make_retire_ticket();
+            std::lock_guard lock(g_release_mtx);
+            g_releases.push_back(std::move(d));
+        }
+    }
     std::vector<DeferredRelease> ready;
     {
         // The list is in ticket order (entries are appended as resources are released, and a ticket's present /
@@ -443,6 +454,7 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
     std::vector<uint64_t> freed_ids;
     for (DeferredRelease& d : ready) {
         for (VkPipeline p : d.pipelines) vkDestroyPipeline(dev, p, nullptr);
+        for (const auto& [mem, size] : d.chunks) g_vk->free_block(mem, size, false);
         if (!d.pipelines.empty()) g_stat_pipelines_retired.fetch_add(d.pipelines.size(), std::memory_order_relaxed);
         if (d.slot != UINT32_MAX) {
             reset_bindless_slot(d.slot);
@@ -1548,6 +1560,43 @@ thread_local uint64_t t_tbuf_backing_bpr = 0;  // bytesPerRow of a 2D texture ov
 // GPU writes never reached the buffer). Where the device cannot, the reason is logged and it keeps an image of its own.
 std::atomic<bool> g_linear_alias{true};
 
+// The texture size limit (launcher runtime switch MACHLATOR_TEXTURE_MAX=256 / 512 / 1024; 2026-12-19, for games whose
+// textures do not fit the phone's memory): how many of its first mip levels a texture goes without, so that no side of
+// the image is longer than that. Only for textures the GPU just samples (block-compressed, 2D, with levels), as streamed
+// ones are: their levels are found by size on the screen, so the picture is the same with less detail close by. The limit
+// is the same for every such texture, so a game that copies the levels of a texture into a larger one (streaming) finds
+// each level it copies in both or in neither. A texture whose levels do not reach down to the limit keeps all of them.
+uint32_t texture_max_side() {
+    static const uint32_t side = [] {
+        const char* v = std::getenv("MACHLATOR_TEXTURE_MAX");
+        const long n = v ? std::strtol(v, nullptr, 10) : 0;
+        if (n <= 0) return 0u;
+        const uint32_t s = static_cast<uint32_t>(std::clamp<long>(n, 64, 16384));
+        MLR_LOGI(kTag, "Texture size limit: block-compressed textures with levels are made at most %u texels a side "
+                 "(MACHLATOR_TEXTURE_MAX)", s);
+        return s;
+    }();
+    return side;
+}
+uint32_t texture_mip_skip(const MlrMTLTextureDescriptor* d) {
+    const uint32_t side = texture_max_side();
+    if (!side || !d || (d->texture_type != 2 && d->texture_type != 3) || d->sample_count > 1 || t_tbuf_backing) return 0;
+    if (!(d->usage & 0x1) || (d->usage & ~0x11ULL) || d->mipmap_level_count < 2) return 0;  // ShaderRead [| PixelFormatView]
+    const uint64_t longest = std::max(d->width, d->height);
+    uint32_t skip = 0;
+    while ((longest >> skip) > side) ++skip;
+    if (skip == 0 || skip >= d->mipmap_level_count || ((d->width | d->height) & ((1ULL << skip) - 1))) return 0;
+    uint32_t blk_bytes = 4, blk_dim = 1;
+    vk_format_block_info(mtl_pixel_format_to_vk(d->pixel_format), blk_bytes, blk_dim);
+    return blk_dim > 1 ? skip : 0;
+}
+// The game's level `level` of `t` as the image's, relative to the view; false: the image goes without it.
+bool tex_level_there(const MlrMTLTexture* t, uint64_t& level) {
+    if (level < t->mip_skip) return false;
+    level -= t->mip_skip;
+    return true;
+}
+
 void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* desc) {
     auto* tex = static_cast<MlrMTLTexture*>(objc::alloc_object(g_cls_texture, sizeof(MlrMTLTexture)));
     tex->device = dev;
@@ -1671,6 +1720,17 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
             bar_aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
         }
         uint32_t layers = static_cast<uint32_t>(tex->array_length);
+        tex->mip_skip = texture_mip_skip(desc);
+        if (tex->mip_skip) {
+            uint32_t bb = 4, bd = 1;
+            vk_format_block_info(vk_fmt, bb, bd);
+            uint64_t bytes = 0;
+            for (uint32_t m = 0; m < tex->mip_skip; ++m) {
+                bytes += ((tex->width >> m) + bd - 1) / bd * (((tex->height >> m) + bd - 1) / bd) * bb * layers;
+            }
+            g_stat_tex_cap.fetch_add(1, std::memory_order_relaxed);
+            g_stat_tex_cap_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        }
         // MTLTextureType: 5 = Cube (arrayLength 1), 6 = CubeArray (arrayLength = cube count), 7 = 3D.
         const bool cube_type = tex->texture_type == 5 || tex->texture_type == 6;
         const bool is_cube = cube_type && tex->width == tex->height;
@@ -1821,9 +1881,9 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
         }
         const auto create = [&] {
             return g_vk->create_image(
-                static_cast<uint32_t>(tex->width),
-                static_cast<uint32_t>(tex->height),
-                static_cast<uint32_t>(tex->mipmap_level_count),
+                static_cast<uint32_t>(tex->width >> tex->mip_skip),
+                static_cast<uint32_t>(tex->height >> tex->mip_skip),
+                static_cast<uint32_t>(tex->mipmap_level_count - tex->mip_skip),
                 layers,
                 vk_fmt,
                 u,
@@ -1985,16 +2045,19 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
 
 // A view's size is that of its first mip (Metal), not of the parent image.
 uint64_t tex_width(MlrMTLTexture* t, objc::SEL) {
+    if (t && t->mip_skip && t->vk_img.width) return static_cast<uint64_t>(t->vk_img.width) << t->mip_skip;
     return t ? std::max<uint64_t>(1, (t->vk_img.width ? t->vk_img.width : t->width) >> t->view_base_mip) : 0;
 }
 uint64_t tex_height(MlrMTLTexture* t, objc::SEL) {
+    if (t && t->mip_skip && t->vk_img.height) return static_cast<uint64_t>(t->vk_img.height) << t->mip_skip;
     return t ? std::max<uint64_t>(1, (t->vk_img.height ? t->vk_img.height : t->height) >> t->view_base_mip) : 0;
 }
 uint64_t tex_depth(MlrMTLTexture* t, objc::SEL) {
     if (!t) return 1;
     return t->vk_img.depth > 1 ? std::max<uint64_t>(1, t->vk_img.depth >> t->view_base_mip) : t->depth;
 }
-// Mip levels / image layers a texture spans: a view's own range, else the whole image.
+// Mip levels / image layers a texture spans: a view's own range, else the whole image (the image's levels, without the
+// ones mip_skip leaves out).
 uint32_t tex_level_span(const MlrMTLTexture* t) {
     if (t->view_levels) return t->view_levels;
     const uint32_t n = t->vk_img.image != VK_NULL_HANDLE ? t->vk_img.mip_levels : static_cast<uint32_t>(t->mipmap_level_count);
@@ -2006,7 +2069,7 @@ uint32_t tex_layer_span(const MlrMTLTexture* t) {
     return std::max(1u, t->vk_img.image != VK_NULL_HANDLE ? t->vk_img.array_layers : static_cast<uint32_t>(t->array_length));
 }
 uint64_t tex_mipmap_level_count(MlrMTLTexture* t, objc::SEL) {
-    return t ? (t->view_levels ? t->view_levels : t->mipmap_level_count) : 1;
+    return t ? (t->view_levels ? t->view_levels + t->mip_skip : t->mipmap_level_count) : 1;
 }
 uint64_t tex_array_length(MlrMTLTexture* t, objc::SEL) {
     if (!t) return 1;
@@ -2097,6 +2160,7 @@ MlrMTLBuffer* tex_cpu_shadow_wanted(MlrMTLTexture* t) {
 // it could not be made.
 bool tex_read_back(MlrMTLTexture* t, void* out, uint64_t bpr, const MTLRegion& r, uint64_t level, uint64_t slice) {
     if (!t || !out || t->vk_img.image == VK_NULL_HANDLE || t->is_swapchain_image || t->sample_count > 1) return false;
+    if (level < t->mip_skip) return false;  // the image goes without this level (texture_mip_skip)
     uint32_t bb = 4, bd = 1;
     vk_format_block_info(t->vk_img.format, bb, bd);
     if (bb == 0 || bd == 0 || r.size.width == 0 || r.size.height == 0) return false;
@@ -2147,7 +2211,7 @@ void tex_get_bytes_image(MlrMTLTexture* t, void* out, uint64_t bpr, MTLRegion r,
         std::lock_guard lock(g_cpu_shadow_mtx);
         sh = t ? t->cpu_shadow : nullptr;
     }
-    if (!sh && t && out && level == 0 && slice == 0) {
+    if (!sh && t && out && level == 0 && slice == 0 && t->mip_skip == 0) {
         // The first getBytes: of this texture: its CPU copy is made now and filled with the whole level as the GPU
         // has it (after everything committed so far); blit copies into the texture keep it current from here on.
         if (MlrMTLBuffer* made = tex_cpu_shadow(t)) {
@@ -2222,6 +2286,13 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
     }
     v->gpu_id = alloc_texture_id();
     objc::set_object_dtor(v, &mtl_texture_dtor);
+    if (t && t->mip_skip && levels.length) {
+        // The game's range as the image's; a range of left-out levels alone shows the image's first one.
+        const uint64_t first = levels.location, end = levels.location + levels.length, skip = t->mip_skip;
+        v->mip_skip = static_cast<uint32_t>(first < skip ? skip - first : 0);
+        levels.location = first > skip ? first - skip : 0;
+        levels.length = end > std::max(first, skip) ? end - std::max(first, skip) : 1;
+    }
     if (t && t->vk_img.image != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {
         VkFormat vk_fmt = mtl_pixel_format_to_vk(v->mtl_pixel_format);
         bool is_depth = vk_format_is_depth(vk_fmt);

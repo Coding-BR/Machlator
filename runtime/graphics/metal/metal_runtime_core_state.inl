@@ -253,6 +253,10 @@ enum TexCopyStat : size_t {
     kTcCount
 };
 std::atomic<uint64_t> g_stat_tex_copy[kTcCount]{};
+// Texture size limit (texture_mip_skip), run: textures made without their largest levels, the texels left out; uploads and
+// copies into such levels left out; copies that wanted a left-out level for a texture that has it (a hole in the picture).
+std::atomic<uint64_t> g_stat_tex_cap{0}, g_stat_tex_cap_bytes{0}, g_stat_tex_cap_uploads{0}, g_stat_tex_cap_copies{0},
+    g_stat_tex_cap_holes{0};
 // Texture -> texture copies by size ("Texture copy sizes" line): pixels of one level and slice copied in all, and the
 // copies by area (under 16 K pixels, under 147 K, under 461 K, larger).
 std::atomic<uint64_t> g_stat_tex_copy_px{0};

@@ -256,6 +256,9 @@ public:
     bool map_block_at(VkDeviceMemory mem, VkDeviceSize size, void* addr);
     // Undoes map_block_at: the range becomes inaccessible anonymous memory, still reserved (the caller unmaps it).
     void unmap_block_at(VkDeviceMemory mem, VkDeviceSize size);
+    // unmap_block_at() leaves the address range reserved (VK_MEMORY_UNMAP_RESERVE_BIT_EXT): without it another mapping
+    // could land inside the caller's reservation, so nothing may be unmapped while the reservation is in use.
+    bool unmap_keeps_reservation() const { return unmap_reserve_; }
     // One range of a sparse buffer, or of a sparse-binding image's opaque memory (`image` set, `buffer` null), bound to
     // `memory` (VK_NULL_HANDLE: unbound) at memory_offset.
     struct SparseBufferBind {

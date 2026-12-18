@@ -82,6 +82,14 @@ struct Block {
     // bytes are copied into the chunk's memory when that comes. view_slot: its entry in g_views.
     std::unique_ptr<std::atomic<uint8_t>[]> anon;
     int view_slot = -1;
+    // Per chunk: how many live resources the game placed over it (the buffers over half the heap left out), and what
+    // else used its memory since it was backed (kChunk*). What textures alone used goes back when the last one is gone
+    // (chunk_idle_locked).
+    std::vector<uint32_t> refs;
+    std::vector<uint8_t> used;
+    // The first chunk a shader got through a buffer over half the heap (bound at an offset there). How far it reads or
+    // writes from there is not known, so nothing from this chunk on is given back.
+    size_t shader_from = SIZE_MAX;
     struct SparseBuf {
         VkBuffer buf = VK_NULL_HANDLE;
         VkDeviceSize off = 0, size = 0;
@@ -114,6 +122,7 @@ struct Placed {
     bool fixed = false;     // at the game's offset in a placement heap: no free list, overlaps are the game's plan
     bool tex = false;       // ... a texture (g_tex_place)
     bool sparse_img = false;  // ... a texture in a sparse heap's chunks
+    bool counted = false;     // ... counted in its chunks' Block::refs (not a buffer over half the heap)
 };
 struct Stats {
     uint64_t heaps = 0;                                         // automatic heaps alive
@@ -150,6 +159,8 @@ struct Stats {
     uint64_t sblit_chunks = 0, sbound_chunks = 0, sgpu_fail = 0;
     // ... textures bound to the chunks: alive / run / bytes alive (their memory requirement), chunks backed for them.
     uint64_t stex = 0, stex_placed = 0, stex_bytes = 0, stex_chunks = 0;
+    // ... chunks given back because the textures over them are gone (run), and their bytes.
+    uint64_t sgiven = 0, sgiven_bytes = 0;
 };
 
 std::atomic<bool> g_on{false};     // MetalDebugOptions::heap_placement (marker machlator_heap_placement)
@@ -358,10 +369,56 @@ void drop_block_if_idle(Heap& h, Block* b) {
     if (b->bound == 0 && (h.dead || b->overflow)) free_block(h, b);
 }
 
+// What used a sparse chunk's memory besides textures (Block::used).
+enum : uint8_t {
+    kChunkBuf = 1,  // a buffer was placed over it: the game may go on reading its bytes through a buffer over the heap
+    kChunkCpu = 2,  // the CPU touched it before anything was placed there
+    kChunkGpu = 4,  // the GPU copied into it or a shader got it through a buffer over half the heap (back_range)
+};
+// Chunks of a sparse heap the game's textures were the only users of, with none left over them (2026-12-19, Assassin's
+// Creed Shadows streams its textures through hundreds of small heaps: 2749 MiB backed, 1657 MiB under live resources).
+// They are unbound and their memory freed by give_back_chunks() once they were idle for kChunkIdleMs: the next texture
+// at that place usually comes at once. Only in GPU-only heaps (MTLStorageModePrivate): the CPU writes nothing there
+// unseen. A texture's bytes mean nothing to anyone but the texture, so nothing is lost with them.
+struct IdleChunk {
+    std::shared_ptr<Heap> heap;
+    Block* block = nullptr;
+    size_t chunk = 0;
+    std::chrono::steady_clock::time_point since;
+};
+constexpr int64_t kChunkIdleMs = 1000;
+std::deque<IdleChunk> g_idle_chunks;         // oldest first (g_mtx)
+std::atomic<size_t> g_idle_chunk_count{0};   // its size, read without the lock
+bool chunk_idle_locked(const Heap& h, const Block& b, size_t c) {
+    return h.storage == 2 && c < b.refs.size() && c < b.shader_from && b.refs[c] == 0 && b.used[c] == 0 &&
+           b.chunks[c] != VK_NULL_HANDLE;
+}
+// MACHLATOR_SPARSE_KEEP=1: chunks stay until their heap is gone, as up to 0.4.90 (to compare when a picture is wrong).
+bool keep_chunks() {
+    static const bool keep = [] {
+        const char* v = std::getenv("MACHLATOR_SPARSE_KEEP");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return keep;
+}
+
 void unplace_locked(Placed& p) {
     if (!p.block) return;
     Block& b = *p.block;
     if (p.heap->res) --p.heap->res;
+    if (p.counted && b.sparse && b.chunk) {
+        const size_t c0 = static_cast<size_t>(p.off / b.chunk);
+        const size_t c1 = std::min(static_cast<size_t>((p.off + p.size - 1) / b.chunk), b.refs.size() - 1);
+        const auto now = std::chrono::steady_clock::now();
+        for (size_t c = c0; c <= c1; ++c) {
+            if (b.refs[c]) --b.refs[c];
+            if (!p.heap->dead && chunk_idle_locked(*p.heap, b, c) && !keep_chunks()) {
+                g_idle_chunks.push_back(IdleChunk{p.heap, p.block, c, now});
+            }
+        }
+        g_idle_chunk_count.store(g_idle_chunks.size(), std::memory_order_relaxed);
+        p.counted = false;
+    }
     if (p.fixed) {
         if (p.tex) {
             if (g_st.tlive) --g_st.tlive;
@@ -586,8 +643,9 @@ bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRe
 //   (on_memory_fault, the fault worker); read() into it gets its chunks first (on_memory_prepare);
 // - copies and fills into a spanning buffer back their range, a spanning buffer bound to a shader the chunk at its offset
 //   (back_range); what a shader writes elsewhere, where nothing is placed, is still dropped (reads give zero);
-// - chunks stay until the heap is gone and its last buffer with it (a buffer's death gives nothing back yet);
-// - textures keep memory of their own (tex_place_on is off), as before 0.4.73's Debug switch.
+// - a chunk only textures used is given back when the last of them is gone (chunk_idle_locked); any other stays until
+//   the heap is gone and its last buffer with it: the game may still use those bytes through a spanning buffer;
+// - textures are sparse-binding images over the same chunks (since 0.4.85).
 // The binds go on the graphics queue in submission order, before the command buffers that use the buffer.
 constexpr VkDeviceSize kSparseChunkHost = 256 * 1024;  // host-visible: one placed map (one kernel mapping) each
 constexpr VkDeviceSize kSparseChunkDev = 64 * 1024;
@@ -627,6 +685,7 @@ bool commit_chunk_locked(Block& blk, size_t c, SparseBinds& binds) {
     if (saved) std::memcpy(at, saved.get(), blk.chunk);
     if (blk.anon) blk.anon[c].store(0, std::memory_order_release);
     blk.chunks[c] = m;
+    blk.used[c] = 0;
     blk.committed += blk.chunk;
     ++g_st.schunks;
     g_st.scommitted += blk.chunk;
@@ -673,6 +732,7 @@ bool sparse_fault_commit(uintptr_t a) {
         } else if (!had) {
             ++g_st.sfault_chunks;
         }
+        if (ok) blk->used[c] |= kChunkCpu;
         if (!binds.empty()) {
             ++g_st.sbind_calls;
             g_st.sbind_ranges += binds.size();
@@ -869,6 +929,8 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
             nb->size = bsize;
             nb->chunk = chunk;
             nb->chunks.assign(static_cast<size_t>(bsize / chunk), VK_NULL_HANDLE);
+            nb->refs.assign(nb->chunks.size(), 0);
+            nb->used.assign(nb->chunks.size(), 0);
             static uint64_t s_alias = 0;  // above every device address; 2^40 bytes apart
             nb->alias_base = (1ULL << 62) + ((++s_alias & 0x1fffffULL) << 40);
             if (host) {
@@ -958,6 +1020,13 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
             p.size = rsize;
             p.fixed = true;
             p.sparse_img = img;
+            p.counted = !spanning;
+            if (!spanning) {
+                for (size_t c = c0; c <= c1; ++c) {
+                    ++blk->refs[c];
+                    if (!img) blk->used[c] |= kChunkBuf;
+                }
+            }
             it->second = std::move(p);
             blk->sbufs[r.handle] = Block::SparseBuf{nbuf, off, rsize, nimg};
             // Overlap audit (0.4.48); a texture's span comes from note_tex_span with the size the game was told.
@@ -1007,6 +1076,10 @@ void back_range(uint64_t handle, VkDeviceSize off, VkDeviceSize size, bool blit)
         const VkDeviceSize b = it->second.off + off, e = b + std::min(size, it->second.size - off);
         c0 = static_cast<size_t>(b / blk->chunk);
         c1 = std::min(static_cast<size_t>((e - 1) / blk->chunk), blk->chunks.size() - 1);
+        if (!it->second.counted) {  // through a spanning buffer: the chunk holds more than textures from here on
+            for (size_t c = c0; c <= c1; ++c) blk->used[c] |= kChunkGpu;
+            if (!blit) blk->shader_from = std::min(blk->shader_from, c0);
+        }
         for (size_t c = c0; c <= c1; ++c) {
             if (blk->chunks[c] == VK_NULL_HANDLE) return true;
         }
@@ -1031,6 +1104,7 @@ void back_range(uint64_t handle, VkDeviceSize off, VkDeviceSize size, bool blit)
                 }
                 break;
             }
+            blk->used[c] |= kChunkGpu;  // commit_chunk_locked cleared it
             ++(blit ? g_st.sblit_chunks : g_st.sbound_chunks);
         }
         if (!binds.empty()) {
@@ -1355,6 +1429,57 @@ void give_back(Placed& p) {
     if (!p.block) return;
     std::lock_guard lk(g_mtx);
     unplace_locked(p);
+}
+
+// The chunks whose last texture went kChunkIdleMs ago (IdleChunk), at most kMax of them a call: taken out of every live
+// buffer over them and out of the CPU's view. `out`: their memory (each Block::chunk bytes, the second value), which the
+// caller frees once the GPU is past the unbinds (vk::VkContext::free_block). Called by reap_released_resources.
+void give_back_chunks(std::vector<std::pair<VkDeviceMemory, VkDeviceSize>>& out) {
+    if (g_idle_chunk_count.load(std::memory_order_relaxed) == 0 || !g_vk || !g_vk->unmap_keeps_reservation()) return;
+    constexpr size_t kMax = 64;
+    const auto due = std::chrono::steady_clock::now() - std::chrono::milliseconds(kChunkIdleMs);
+    {
+        std::lock_guard lk(g_mtx);
+        if (g_idle_chunks.empty() || g_idle_chunks.front().since > due) return;
+    }
+    SparseBinds binds;
+    std::lock_guard bl(g_bind_mtx);
+    {
+        std::lock_guard lk(g_mtx);
+        while (!g_idle_chunks.empty() && out.size() < kMax && g_idle_chunks.front().since <= due) {
+            const IdleChunk it = std::move(g_idle_chunks.front());
+            g_idle_chunks.pop_front();
+            Block* blk = nullptr;
+            for (const auto& b : it.heap->blocks) {
+                if (b.get() == it.block) blk = b.get();
+            }
+            if (!blk || !chunk_idle_locked(*it.heap, *blk, it.chunk)) continue;  // gone, in use again, or given back
+            const VkDeviceSize cb = static_cast<VkDeviceSize>(it.chunk) * blk->chunk, ce = cb + blk->chunk;
+            for (const auto& [handle, sb] : blk->sbufs) {
+                const VkDeviceSize s = std::max(sb.off, cb), e = std::min(sb.off + sb.size, ce);
+                if (e <= s) continue;
+                binds.push_back(vk::VkContext::SparseBufferBind{sb.buf, s - sb.off, e - s, VK_NULL_HANDLE, 0, sb.img});
+            }
+            const VkDeviceMemory m = blk->chunks[it.chunk];
+            if (blk->mapped) g_vk->unmap_block_at(m, blk->chunk);
+            blk->chunks[it.chunk] = VK_NULL_HANDLE;
+            blk->committed -= std::min(blk->committed, blk->chunk);
+            if (g_st.schunks) --g_st.schunks;
+            g_st.scommitted -= std::min<uint64_t>(g_st.scommitted, blk->chunk);
+            ++g_st.sgiven;
+            g_st.sgiven_bytes += blk->chunk;
+            out.emplace_back(m, blk->chunk);
+        }
+        g_idle_chunk_count.store(g_idle_chunks.size(), std::memory_order_relaxed);
+        if (!binds.empty()) {
+            ++g_st.sbind_calls;
+            g_st.sbind_ranges += binds.size();
+        }
+    }
+    if (!binds.empty() && !g_vk->bind_sparse_buffers(binds)) {
+        std::lock_guard lk(g_mtx);
+        ++g_st.sbind_fail;
+    }
 }
 
 // After a heap resource was created: what it is (the aliasing log). Logs a placement over live aliasable resources.
@@ -1702,11 +1827,64 @@ void scan_heap_pages() {
              full_blocks, empty_blocks, mib(biggest), mib(biggest_touched), gpu_only_n, mib(gpu_only), mib(outside));
 }
 
+// "Sparse heap memory by use": the backed chunks of the sparse heaps by what holds them, the GPU-only heaps and the ones
+// the CPU sees apart: under live resources; none live, but a buffer was placed there / the CPU wrote there / the GPU used
+// it through a buffer over the heap (kept: the game may still use the bytes); left by textures (about to be given back).
+void log_sparse_use_locked() {
+    struct Use {
+        VkDeviceSize live = 0, buf = 0, cpu = 0, gpu = 0, tex = 0;
+        uint32_t heaps = 0;
+        std::map<VkDeviceSize, VkDeviceSize> by_heap;  // memory no live resource covers -> the heap's declared size
+    } use[2];  // 0 Private, 1 the rest
+    for (const auto& [ptr, hp] : g_heaps) {
+        if (!hp || !hp->sparse) continue;
+        Use& u = use[hp->storage == 2 ? 0 : 1];
+        ++u.heaps;
+        VkDeviceSize idle = 0;
+        for (const auto& b : hp->blocks) {
+            if (!b->sparse) continue;
+            for (size_t c = 0; c < b->chunks.size(); ++c) {
+                if (b->chunks[c] == VK_NULL_HANDLE) continue;
+                if (b->refs[c]) {
+                    u.live += b->chunk;
+                    continue;
+                }
+                idle += b->chunk;
+                (b->used[c] & kChunkCpu ? u.cpu : b->used[c] & kChunkBuf ? u.buf : b->used[c] & kChunkGpu || c >= b->shader_from
+                     ? u.gpu : u.tex) += b->chunk;
+            }
+        }
+        if (idle) u.by_heap[idle] = hp->declared;
+    }
+    auto mib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
+    for (int i = 0; i < 2; ++i) {
+        const Use& u = use[i];
+        if (!u.heaps) continue;
+        std::string top;
+        int n = 0;
+        for (auto it = u.by_heap.rbegin(); it != u.by_heap.rend() && n < 8; ++it, ++n) {
+            char b[64];
+            std::snprintf(b, sizeof(b), "%s%.1f of %.0f", n ? ", " : "", mib(it->first), mib(it->second));
+            top += b;
+        }
+        MLR_LOGI(kTag, "Sparse heap memory by use, MiB (%s, %u heaps): under live resources %.1f | nothing live over it: "
+                 "written by the CPU %.1f, left by buffers %.1f, used through buffers over the heap %.1f, left by textures "
+                 "%.1f | heaps with the most of it: %s", i ? "heaps the CPU sees" : "GPU-only heaps", u.heaps, mib(u.live),
+                 mib(u.cpu), mib(u.buf), mib(u.gpu), mib(u.tex), top.empty() ? "-" : top.c_str());
+    }
+    if (g_st.sblocks) {
+        MLR_LOGI(kTag, "Sparse heap memory given back after its textures (run): %llu chunks, %.1f MiB; waiting %zu%s",
+                 static_cast<unsigned long long>(g_st.sgiven), mib(g_st.sgiven_bytes), g_idle_chunks.size(),
+                 keep_chunks() ? " (switched off: MACHLATOR_SPARSE_KEEP=1)" : "");
+    }
+}
+
 // "Heap memory" line, every ~10 s next to "Heaps (M4)".
 void log_stats(double secs) {
     {
         std::lock_guard lk(g_mtx);
         log_heap_use_locked();
+        log_sparse_use_locked();
     }
     scan_heap_pages();
     Stats s;

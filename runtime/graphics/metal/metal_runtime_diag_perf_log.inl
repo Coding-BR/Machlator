@@ -686,6 +686,15 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
              secs, tc[kTcRegion], tc[kTcSurfaces], tc[kTcWhole], tc[kTcShifted], tc[kTcLevels], tc[kTcLevelPairs],
              tc[kTcViews], tc[kTcSizeMismatch], tc[kTcBlit], tc[kTcSkipped], tc[kTcUploadViews], tc[kTcUploadMip0],
              tc[kTcUploadMipN]);
+    if (texture_max_side()) {
+        MLR_LOGI(kTag, "Texture size limit %u (run): %llu textures without their largest levels (%.1f MiB of texels left "
+                 "out), %llu uploads and %llu copies of such levels left out, %llu copies whose source level was missing",
+                 texture_max_side(), static_cast<unsigned long long>(g_stat_tex_cap.load(std::memory_order_relaxed)),
+                 static_cast<double>(g_stat_tex_cap_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
+                 static_cast<unsigned long long>(g_stat_tex_cap_uploads.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_tex_cap_copies.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_tex_cap_holes.load(std::memory_order_relaxed)));
+    }
 
     // CPU read-backs of GPU copies (0.2.15, host_read_*): getBytes: of texture CPU copies, how many found the last copy
     // How large the texture copies are: a copy of a whole screen-sized target costs like a pass, a small one next to
