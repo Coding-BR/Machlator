@@ -1,3 +1,4 @@
+#include "../vela/vela_fsr4.hpp"
 #include "vk_context.hpp"
 
 #include <fcntl.h>
@@ -1117,7 +1118,22 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
     dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
 
-    if (vkCreateDevice(physical_device_, &dci, nullptr, &device_) != VK_SUCCESS) {
+    // Vela FSR 4 (MLR_VELA_FSR4=1): its provider adds the extensions / features it needs to this create info.
+    namespace vela = ::machlator::gfx::vela;
+    const VkDeviceCreateInfo* dci_used = vela::prepare_device(instance_, physical_device_, &dci, VK_API_VERSION_1_3);
+    VkResult dev_rc = vkCreateDevice(physical_device_, dci_used, nullptr, &device_);
+    if (dci_used != &dci) {
+        if (dev_rc == VK_SUCCESS) {
+            vela::device_ready() = true;
+        } else {
+            MLR_LOGW(kTag, "vkCreateDevice with Vela FSR 4's requirements failed (%d): created without them", dev_rc);
+            vela::restore_source();
+            dev_rc = vkCreateDevice(physical_device_, &dci, nullptr, &device_);
+        }
+        vela::release_device();
+    }
+    if (!vela::device_prep().note.empty()) MLR_LOGI(kTag, "%s", vela::device_prep().note.c_str());
+    if (dev_rc != VK_SUCCESS) {
         MLR_LOGE(kTag, "vkCreateDevice failed");
         return false;
     }

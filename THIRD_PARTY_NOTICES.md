@@ -35,6 +35,7 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
 | AMD FidelityFX Super Resolution 1 (EASU, RCAS) | MIT | `runtime/graphics/metal/shaders/mtlfx_rcas.comp`, `fsr1_easu.frag`, `fsr1_rcas.frag` | yes, as SPIR-V inside `libmachlator.so` |
 | Qualcomm Snapdragon Game Super Resolution 1 and 2 | BSD-3-Clause | `runtime/graphics/metal/shaders/sgsr1.frag`, `sgsr2_convert.comp`, `sgsr2_upscale.comp` | yes, as SPIR-V inside `libmachlator.so` |
 | AMD FidelityFX Super Resolution 3.1: upscaler, frame interpolation, optical flow (FidelityFX SDK 1.1.4) | MIT | `runtime/third_party/fsr3/` | yes, as SPIR-V inside `libmachlator.so` |
+| AMD FidelityFX API headers (`ffx_api.h`, `ffx_api_types.h`, `ffx_upscale.h`) | MIT | `runtime/third_party/ffx_api/` (licence in `LICENSE.md` there) | no: headers only, to call Vela's FSR 4 provider, which is loaded at run time and is not part of this repository |
 | Kotlin standard library | Apache-2.0 | dexed from the Kotlin compiler distribution | yes, in `classes.dex` |
 | Libraries of the launcher's Steam client: JavaSteam and what it needs at run time (see below) | MIT, BSD, Apache-2.0 | downloaded from Maven Central by `tools/steam_libs.py`; not in the repository | yes, in `classes.dex`; zstd-jni also as `libzstd-jni-*.so` |
 | LLVM libc++ / libc++abi (Android NDK) | Apache-2.0 WITH LLVM-exception | statically linked | yes, in every `.so` |

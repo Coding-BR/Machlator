@@ -49,6 +49,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <linux/futex.h>
+#include "../vela/vela_fsr4.hpp"
 
 #include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
