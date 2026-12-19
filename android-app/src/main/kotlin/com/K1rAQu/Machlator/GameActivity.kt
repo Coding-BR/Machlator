@@ -1020,13 +1020,23 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         hud.pipe2.visibility = android.view.View.VISIBLE
     }
 
+    private val liteState = IntArray(3)  // nativeGetFsr4Lite
+
     /**
-     * Full-HUD FSR 4 row, every 0.5 s, while FSR 4 is the chosen MetalFX upscaler: "FSR4 <path> <µs> мкс" while the
-     * network runs (path dot = OpSDot, plain = unpacked products; "calibrating" while both are measured), or why FSR 3.1
+     * Full-HUD FSR 4 row, every 0.5 s. With FSR 4 Lite chosen: MtlfxUpscaler.liteLine. With FSR 4: "FSR4 <path> <µs> мкс"
+     * while the network runs (path dot = OpSDot, plain = unpacked products; "calibrating" while both are measured), or why FSR 3.1
      * runs alone.
      */
     private fun updateFsr4Row(full: Boolean) {
         val fsr4Text = hud.fsr4
+        if (full && MtlfxUpscaler.isLite(live.upscalerInUse())) {
+            val text = MachlatorJni.nativeGetFsr4Lite(liteState)
+            fsr4Text.text = "FSR4 Lite: " + MtlfxUpscaler.liteLine(liteState[0], liteState[1], liteState[2], text,
+                live.upscalerInUse() == MtlfxUpscaler.FSR4_LITE_NPU)
+            fsr4Text.setTextColor(if (liteState[0] == MtlfxUpscaler.LITE_FAILED) Ui.WARN else Ui.MUTED)
+            fsr4Text.visibility = android.view.View.VISIBLE
+            return
+        }
         if (!full || live.upscalerInUse() != MtlfxUpscaler.FSR4) {
             fsr4Text.visibility = android.view.View.GONE
             return
@@ -1716,6 +1726,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetMtlfxUpscaler(live.upscalerInUse())
         // The spatial upscaler (a game that runs no MetalFX upscaler): the surface already has the screen's size for it.
         MachlatorJni.nativeSetPresentUpscaler(spatialUpscalerInUse(), live.spatialSharpness)
+        // FSR 4 Lite's way to the NPU: Qualcomm's files, if the player downloaded them (Components).
+        MachlatorJni.nativeSetNpuFiles(if (Components.npuInstalled(this)) Components.npuDir(this).path else "")
         // FSR 4's network: the installed package (read and checked by the runtime now: MLR_FSR4 lines) and the speed test.
         MachlatorJni.nativeSetFsr4(Components.fsr4Package(this).takeIf { it.isFile }?.absolutePath ?: "", live.fsr4BenchmarkInUse())
         MachlatorJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)

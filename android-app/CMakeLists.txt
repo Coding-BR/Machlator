@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(machlator LANGUAGES CXX)
+project(machlator LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -75,6 +75,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/graphics/vulkan/mali_counters.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/perf_hint.cpp"
     "${RUNTIME_DIR}/graphics/framegen/lsfg_host.cpp"
+    "${RUNTIME_DIR}/graphics/fsr4lite/fsr4lite_host.cpp"
     "${RUNTIME_DIR}/graphics/nn/nn_vk.cpp"
     "${RUNTIME_DIR}/graphics/mvk/mvk_direct.cpp"
     "${RUNTIME_DIR}/graphics/mvk/set_fold.cpp"
@@ -210,6 +211,19 @@ target_include_directories(mlr_lsfg PRIVATE
 target_compile_options(mlr_lsfg PRIVATE -fexceptions -frtti -fvisibility=hidden -w -DNDEBUG -DVK_NO_PROTOTYPES=1
     -DVK_USE_PLATFORM_ANDROID_KHR -include "${RUNTIME_DIR}/third_party/lsfg/lsfg_log_redirect.h")
 target_link_libraries(mlr_lsfg PRIVATE log)
+
+# FSR 4 Lite, a library of its own as well (runtime/third_party/README.md): WinNative's engine (GPL-3.0) around AMD's FSR
+# 4.1.2 INT8 shaders (MIT). graphics/fsr4lite/fsr4lite_host.cpp opens it with dlopen when the player chose it. Qualcomm's
+# NPU libraries are not part of it: it opens those the player downloaded, or the phone's own.
+add_library(mlr_fsr4lite SHARED
+    "${RUNTIME_DIR}/third_party/fsr4lite/fsr412_lite.c"
+    "${RUNTIME_DIR}/third_party/fsr4lite/fsr4_qnn.c"
+    "${RUNTIME_DIR}/third_party/fsr4lite/fsr4lite_bridge.c"
+)
+set_target_properties(mlr_fsr4lite PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+target_include_directories(mlr_fsr4lite PRIVATE "${RUNTIME_DIR}/third_party/fsr4lite")
+target_compile_options(mlr_fsr4lite PRIVATE -fvisibility=hidden -w -DNDEBUG)
+target_link_libraries(mlr_fsr4lite PRIVATE android dl log m)
 
 # The Steam host (SteamHostService.kt, process ":steam"): signs Valve's Android Steam client - downloaded by the player
 # from Valve's server, never in the APK - in with the launcher's session. Android side only: no runtime code, no game.

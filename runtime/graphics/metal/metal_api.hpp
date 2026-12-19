@@ -439,8 +439,11 @@ std::string game_fg_status_text();
 // What runs the game's MetalFX temporal upscaler (its "MetalFX" resolution scaling): 2 = AMD FSR 3.1
 // (runtime/third_party/fsr3, shaders/fsr3_*.spv.inc), the default and what any other value means; 1 = Snapdragon Game
 // Super Resolution 2 (shaders/sgsr2_*.comp); 3 = FSR 4: FSR 3.1 followed by the port's INT8 network (graphics/nn/nn_vk.hpp;
-// FSR 3.1 alone when it cannot run). Launcher / in-game panel, any thread, before or while the game runs; the next encode
-// switches and starts the new implementation's history afresh.
+// FSR 3.1 alone when it cannot run); 5 = FSR 4 Lite, AMD's FSR 4.1.2 INT8 network (graphics/fsr4lite/fsr4lite_host.hpp);
+// 6 = the same with the network on the phone's NPU, for which the player downloaded Qualcomm's files (on the GPU until the
+// NPU is ready or when it cannot). FSR 3.1 runs while FSR 4 Lite is being built and where it cannot run. Launcher / in-game
+// panel, any thread, before or while the game runs; the next encode switches and starts the new implementation's history
+// afresh.
 void set_mtlfx_upscaler(uint32_t impl);
 struct MtlfxUpscaleState {
     uint32_t chosen = 0;     // set_mtlfx_upscaler
@@ -451,6 +454,18 @@ struct MtlfxUpscaleState {
     uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;  // its frame -> output size
 };
 void get_mtlfx_upscale_state(MtlfxUpscaleState& out);
+// FSR 4 Lite at the last temporal encode.
+constexpr uint32_t kLiteOff = 0;       // not chosen
+constexpr uint32_t kLiteGpu = 1;       // runs on the GPU; text = what the NPU does, if it was asked for
+constexpr uint32_t kLiteNpu = 2;       // its network runs on the NPU
+constexpr uint32_t kLiteBuilding = 3;  // being built, FSR 3.1 meanwhile
+constexpr uint32_t kLiteFailed = 4;    // cannot run, FSR 3.1 instead; text = why
+struct Fsr4LiteState {
+    uint32_t state = kLiteOff;
+    uint32_t gpu_us = 0, npu_us = 0;  // 0 = not measured yet
+    std::string text;
+};
+void get_fsr4_lite_state(Fsr4LiteState& out);
 // Called on the encoding thread at every encode of a MetalFX temporal scaler, before our implementation runs:
 // tex_w / tex_h = its color input texture (the largest frame the scaler takes), content_w / content_h = the frame drawn
 // in it this time (inputContentWidth / Height), out_w / out_h = the output. The runner fills the game's FSR 3 frame

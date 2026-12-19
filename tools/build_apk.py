@@ -53,7 +53,7 @@ TARGET = "--target=aarch64-linux-android34"
 ARCH_FLAGS = ["-march=armv8.2-a+lse+rcpc"]
 CMAKE_LISTS = APP_DIR / "CMakeLists.txt"
 RES_DIR = APP_DIR / "src" / "main" / "res"
-# Licence texts shipped inside the APK (assets/licenses/): the APK carries GPL-3.0 code (libmlr_lsfg.so) and
+# Licence texts shipped inside the APK (assets/licenses/): the APK carries GPL-3.0 code (libmlr_lsfg.so, libmlr_fsr4lite.so) and
 # MIT / BSD / zlib / Apache-2.0 code whose notices must travel with the binary. (source in the repo, name in the APK)
 LICENSE_FILES = [
     (ROOT / "LICENSE", "LICENSE.txt"),
@@ -61,6 +61,7 @@ LICENSE_FILES = [
     (ROOT / "runtime" / "third_party" / "lsfg" / "LICENSE", "GPL-3.0.txt"),
     (ROOT / "runtime" / "third_party" / "dxbc" / "LICENSE.md", "DXVK-zlib.txt"),
     (ROOT / "runtime" / "third_party" / "fsr3" / "LICENSE.txt", "AMD-FidelityFX-MIT.txt"),
+    (ROOT / "runtime" / "third_party" / "fsr4lite" / "AMD-FidelityFX-SDK-MIT.txt", "AMD-FidelityFX-SDK-MIT.txt"),
 ]
 
 # The calls of libmachlator.so that pass the heap check first (runtime/core/heap_guard.cpp, off unless the launcher's
@@ -288,6 +289,20 @@ def build_lsfg(out: Path, version_name: str) -> None:
         "mlr_lsfg",
     )
     link_and_strip(objs, ["-static-libstdc++", "-llog", "-Wl,--no-undefined"], "libmlr_lsfg.so", version_name, out)
+
+
+def build_fsr4lite(out: Path, version_name: str) -> None:
+    """Compiles and links libmlr_fsr4lite.so from the add_library(mlr_fsr4lite ...) list of android-app/CMakeLists.txt."""
+    folder = ROOT / "runtime" / "third_party" / "fsr4lite"
+    # The data files are in the objects through .incbin, which the compiler's dependency list does not name: their hash
+    # in the command line does.
+    data = hashlib.sha256(b"".join(p.read_bytes() for p in sorted((folder / "data").iterdir()))).hexdigest()[:16]
+    objs = compile_units(cmake_sources("mlr_fsr4lite"), [
+        "-x", "c", "-std=gnu11", "-O2", *ARCH_FLAGS, "-fPIC", "-fvisibility=hidden", "-w", "-DNDEBUG",
+        "-gline-tables-only", "-fno-omit-frame-pointer", f"-DMLR_FSR4LITE_DATA=0x{data}ULL", f"-I{folder}",
+    ], {}, "mlr_fsr4lite")
+    link_and_strip(objs, ["-nostdlib++", "-landroid", "-ldl", "-llog", "-lm", "-Wl,--no-undefined"], "libmlr_fsr4lite.so",
+                   version_name, out)
 
 
 def manifest_package() -> str:
@@ -541,10 +556,12 @@ def main() -> int:
         print(f"\nCore-only check passed: {len(core_sources)} core sources compile and link with -Wl,--no-undefined "
               f"and no game profile ({len(cmake_sources('machlator', 'target_sources', 'PRIVATE'))} profile sources left out).")
         return 0
+    build_fsr4lite(WORK / "lib" / "arm64-v8a" / "libmlr_fsr4lite.so", version_name)
     if args.native_only:
         print(f"\nNative-only build passed: {len(core_sources)} core + {len(profile_sources)} profile sources.")
         return 0
 
+    # (libmlr_fsr4lite.so, FSR 4 Lite, was built above: like 1c a library of its own, opened when the player chose it.)
     # 1b. libmlr_vkhook.so: custom Vulkan driver hook (vk_driver_hook.cpp). Linked -z global so that
     # the private libvulkan copy binds android_load_sphal_library / android_dlopen_ext to it; no libc++.
     hook_out = WORK / "lib" / "arm64-v8a" / "libmlr_vkhook.so"

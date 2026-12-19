@@ -1208,10 +1208,10 @@ class MainActivity : Activity() {
                     "FSR 3.1 and SGSR 2 comes here once the game runs MetalFX: turn it on in the game's graphics settings " +
                     "if it has it.",
                     "В файлах игры есть апскейлер MetalFX, но игра пока не замечена за его использованием. Выбор между " +
-                        "FSR 3.1 и SGSR 2 появится здесь, когда игра запустит MetalFX: включите его в её настройках " +
+                        "FSR 3.1, SGSR 2 и FSR 4 Lite появится здесь, когда игра запустит MetalFX: включите его в её настройках " +
                         "графики, если он там есть.",
-                    "У файлах гри є апскейлер MetalFX, але гра поки не помічена за його використанням. Вибір між FSR 3.1 і " +
-                        "SGSR 2 з'явиться тут, коли гра запустить MetalFX: увімкніть його в її налаштуваннях графіки, " +
+                    "У файлах гри є апскейлер MetalFX, але гра поки не помічена за його використанням. Вибір між FSR 3.1, " +
+                        "SGSR 2 і FSR 4 Lite з'явиться тут, коли гра запустить MetalFX: увімкніть його в її налаштуваннях графіки, " +
                         "якщо він там є.")
             else tr("The game has no MetalFX upscaler: the choice of its implementation is not needed.",
                 "У игры нет апскейлера MetalFX: выбор его реализации не нужен.",
@@ -1222,33 +1222,65 @@ class MainActivity : Activity() {
         mfxBox.addView(ui.label(tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)", "Апскейлер MetalFX (гри)"), top = 8))
         // FSR 4 and its speed test are in the Debug tab (0.2.26); here FSR 4 shows as the FSR 3.1 it builds on, with a note.
         val mfxChoices = MtlfxUpscaler.choices(debugMode = false)
-        fun mfxIndex() = mfxChoices.indexOf(MtlfxUpscaler.inUse(live.mtlfxUpscaler, debugMode = false)).coerceAtLeast(0)
+        fun mfxIndex() = MtlfxUpscaler.indexIn(mfxChoices, MtlfxUpscaler.inUse(live.mtlfxUpscaler, debugMode = false))
         val (mfxSeg, setMfx) = ui.segmented(mfxChoices.map { MtlfxUpscaler.label(it) }, mfxIndex(), Ui.ACCENT2) { i ->
-            live.mtlfxUpscaler = mfxChoices[i]
+            // Tapped again, FSR 4 Lite keeps its switch for the NPU.
+            if (i != mfxIndex()) live.mtlfxUpscaler = mfxChoices[i]
             live.save(this)
             liveSync.forEach { it() }
+        }
+        val npuBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun paintNpu() {
+            npuBox.removeAllViews()
+            if (!MtlfxUpscaler.isLite(live.mtlfxUpscaler)) return
+            if (!Components.npuInstalled(this)) {
+                npuBox.addView(ui.body(
+                    if (Components.npuArch() == null) tr("FSR 4 Lite runs on the GPU: this phone's chip has no NPU it can use.",
+                        "FSR 4 Lite работает на видеоядре: NPU этого процессора ему не подходит.",
+                        "FSR 4 Lite працює на відеоядрі: NPU цього процесора йому не підходить.")
+                    else tr("FSR 4 Lite runs on the GPU. It can also use the phone's NPU: download its files on the Components tab.",
+                        "FSR 4 Lite работает на видеоядре. Может работать и на NPU телефона: скачайте файлы на вкладке «Компоненты».",
+                        "FSR 4 Lite працює на відеоядрі. Може працювати й на NPU телефона: завантажте файли на вкладці «Компоненти»."),
+                    Ui.MUTED, 11.5f))
+                return
+            }
+            npuBox.addView(ui.toggle(tr("FSR 4 Lite on the NPU", "FSR 4 Lite на NPU", "FSR 4 Lite на NPU"),
+                tr("Frees the GPU of part of the work; the picture comes one frame later. While the NPU is not ready the GPU " +
+                    "does it.",
+                    "Снимает с видеоядра часть работы; картинка выходит на кадр позже. Пока NPU не готов, работает видеоядро.",
+                    "Знімає з відеоядра частину роботи; картинка виходить на кадр пізніше. Поки NPU не готовий, працює відеоядро."),
+                live.mtlfxUpscaler == MtlfxUpscaler.FSR4_LITE_NPU) { on ->
+                live.mtlfxUpscaler = if (on) MtlfxUpscaler.FSR4_LITE_NPU else MtlfxUpscaler.FSR4_LITE
+                live.save(this)
+            }.first)
         }
         val fsr4Note = ui.body(tr("FSR 4 is on (Debug tab): FSR 3.1 plus the network.",
             "Включён FSR 4 (вкладка «Отладка»): FSR 3.1 плюс сеть.",
             "Увімкнено FSR 4 (вкладка «Налагодження»): FSR 3.1 плюс мережа."), Ui.MUTED, 11f)
         fun paintMfx() {
             setMfx(mfxIndex())
+            paintNpu()
             fsr4Note.visibility = if (live.upscalerInUse() == MtlfxUpscaler.FSR4) View.VISIBLE else View.GONE
         }
         liveSync += { paintMfx() }
         mfxBox.addView(mfxSeg, ui.full(mfxSeg, 8))
         mfxBox.addView(fsr4Note)
+        mfxBox.addView(npuBox)
         paintMfx()
         mfxBox.addView(ui.body(
             tr("When MetalFX is the upscaler chosen in the game's graphics menu. FSR 3.1: AMD FidelityFX Super Resolution " +
                 "3.1, the higher quality and the heavier one, with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 " +
-                "(Qualcomm), built for phone GPUs, lighter, no sharpening. Also switchable in the game.",
+                "(Qualcomm), built for phone GPUs, lighter, no sharpening. FSR 4 Lite: AMD's FSR 4 neural network in its light " +
+                "version, the steadiest picture and the most work of the three; for recent Snapdragon chips. Also switchable " +
+                "in the game.",
                 "Когда в графическом меню игры выбран апскейлер MetalFX. FSR 3.1 — AMD FidelityFX Super Resolution 3.1: " +
                 "качественнее и тяжелее, с резкостью. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm): сделан для " +
-                "GPU телефонов, легче, без резкости. Переключается и в игре.",
+                "GPU телефонов, легче, без резкости. FSR 4 Lite — облегчённая нейросеть AMD FSR 4: самая устойчивая " +
+                "картинка и больше всего работы из трёх; для новых Snapdragon. Переключается и в игре.",
                 "Коли в графічному меню гри вибрано апскейлер MetalFX. FSR 3.1 — AMD FidelityFX Super Resolution 3.1: " +
                 "якісніший і важчий, із різкістю. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm): зроблений для " +
-                "GPU телефонів, легший, без різкості. Перемикається і в грі."),
+                "GPU телефонів, легший, без різкості. FSR 4 Lite — полегшена нейромережа AMD FSR 4: найстійкіша " +
+                "картинка й найбільше роботи з трьох; для нових Snapdragon. Перемикається і в грі."),
             Ui.DIM, 11f,
         ))
         val oldIni = File(dataDir(), "config_overrides/user.ini")

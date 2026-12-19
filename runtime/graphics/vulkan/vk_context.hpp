@@ -509,6 +509,11 @@ public:
     // whether the hardware does the signed packed form in one instruction (VK 1.3 properties).
     bool supports_int_dot() const { return has_int_dot_; }
     bool int_dot_accelerated() const { return int_dot_accel_; }
+    // What FSR 4 Lite uses where it is there (graphics/fsr4lite): 16-bit floats in shaders, quads in compute shaders
+    // (VK_KHR_compute_shader_derivatives), Android's shared buffers as Vulkan memory (the NPU writes into them).
+    bool supports_float16() const { return has_float16_; }
+    bool supports_compute_derivatives() const { return has_cs_derivatives_; }
+    bool supports_android_buffers() const { return has_android_buffers_; }
     // VK_EXT_shader_module_identifier enabled (with cache control): a pipeline stage can name its module by the
     // identifier the driver gave it, so a pipeline-cache hit needs no SPIR-V (metal_runtime_pso_library.inl).
     bool supports_module_identifiers() const { return has_module_ids_; }
@@ -696,6 +701,9 @@ private:
     bool has_cache_control_ = false;
     bool has_int_dot_ = false;
     bool int_dot_accel_ = false;
+    bool has_float16_ = false;
+    bool has_cs_derivatives_ = false;
+    bool has_android_buffers_ = false;
     bool module_ids_requested_ = true;
     bool has_module_ids_ = false;
     bool ubo_cbuffers_requested_ = true;

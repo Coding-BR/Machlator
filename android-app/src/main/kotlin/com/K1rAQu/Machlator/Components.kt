@@ -132,6 +132,88 @@ object Components {
             .show()
     }
 
+    /** Qualcomm's QNN runtime for FSR 4 Lite on the NPU, downloaded by the player ([NpuFiles]). */
+    fun npuDir(ctx: Context): File = File(ctx.filesDir, "qnn")
+    fun npuArch(): String? = NpuFiles.archOf(SocNames.model)
+    fun npuInstalled(ctx: Context): Boolean = NpuFiles.installed(npuDir(ctx), npuArch())
+
+    /** Says what will be downloaded, from where and under which licence, and does it on a yes; [then] on the UI thread. */
+    fun downloadNpu(activity: Activity, then: () -> Unit) {
+        val arch = npuArch() ?: return
+        val down = sizeText(NpuFiles.downloadBytes(arch))
+        val disk = sizeText(NpuFiles.diskBytes(arch))
+        AlertDialog.Builder(activity)
+            .setTitle(tr("Download the NPU files?", "Скачать файлы для NPU?", "Завантажити файли для NPU?"))
+            .setMessage(tr("Qualcomm's QNN runtime ${NpuFiles.VERSION}: $down to download, $disk in the app's storage.\n\n" +
+                "It is Qualcomm's own software, not part of this app. It comes from Maven Central (repo1.maven.org), where " +
+                "Qualcomm publishes it, under the ${NpuFiles.LICENSE_NAME}. By downloading it you accept that licence; its " +
+                "text is on the page of the package and is saved with the files.",
+                "QNN runtime ${NpuFiles.VERSION} от Qualcomm: скачать $down, в памяти приложения займёт $disk.\n\n" +
+                    "Это программа Qualcomm, в приложение она не входит. Скачивается с Maven Central (repo1.maven.org), где её " +
+                    "публикует сама Qualcomm, на условиях ${NpuFiles.LICENSE_NAME}. Скачивая, вы принимаете эту лицензию; её " +
+                    "текст есть на странице пакета и сохранится вместе с файлами.",
+                "QNN runtime ${NpuFiles.VERSION} від Qualcomm: завантажити $down, у пам'яті застосунку займе $disk.\n\n" +
+                    "Це програма Qualcomm, до застосунку вона не входить. Завантажується з Maven Central (repo1.maven.org), де " +
+                    "її публікує сама Qualcomm, на умовах ${NpuFiles.LICENSE_NAME}. Завантажуючи, ви приймаєте цю ліцензію; її " +
+                    "текст є на сторінці пакета і збережеться разом із файлами."))
+            .setPositiveButton(tr("Accept and download", "Принять и скачать", "Прийняти й завантажити")) { _, _ -> fetchNpu(activity, arch, then) }
+            .setNeutralButton(tr("Page of the package", "Страница пакета", "Сторінка пакета")) { _, _ ->
+                runCatching { activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(NpuFiles.PAGE))) }
+            }
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .show()
+    }
+
+    private fun fetchNpu(activity: Activity, arch: String, then: () -> Unit) {
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val title = tr("Downloading the NPU files", "Скачиваю файлы для NPU", "Завантажую файли для NPU")
+        val dialog = AlertDialog.Builder(activity).setTitle(title).setMessage("0 %").setCancelable(false)
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати")) { _, _ -> cancelled.set(true) }
+            .show()
+        val dir = npuDir(activity)
+        Thread({
+            var shown = -1
+            val result = runCatching {
+                NpuFiles.install(dir, arch, NpuFiles.Http(), { cancelled.get() || activity.isDestroyed }) { share ->
+                    val percent = (share * 100).toInt()
+                    if (percent != shown) {
+                        shown = percent
+                        activity.runOnUiThread { if (dialog.isShowing) dialog.setMessage("$percent %") }
+                    }
+                }
+            }
+            result.onFailure { android.util.Log.w("MLR_NPU", "QNN runtime: $it") }
+            activity.runOnUiThread {
+                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                if (dialog.isShowing) dialog.dismiss()
+                result.onSuccess {
+                    Toast.makeText(activity, tr("The NPU files are installed", "Файлы для NPU установлены", "Файли для NPU встановлено"), Toast.LENGTH_LONG).show()
+                }.onFailure { e ->
+                    if (!cancelled.get()) AlertDialog.Builder(activity)
+                        .setTitle(tr("Could not download", "Не удалось скачать", "Не вдалося завантажити"))
+                        .setMessage(e.message ?: e.javaClass.simpleName)
+                        .setPositiveButton("OK", null)
+                        .show()
+                }
+                then()
+            }
+        }, "mlr-npu-files").start()
+    }
+
+    fun confirmDeleteNpu(activity: Activity, then: () -> Unit) {
+        AlertDialog.Builder(activity)
+            .setTitle(tr("Delete the NPU files?", "Удалить файлы для NPU?", "Видалити файли для NPU?"))
+            .setMessage(tr("FSR 4 Lite will run on the GPU. The files can be downloaded again.",
+                "FSR 4 Lite будет работать на видеоядре. Файлы можно скачать снова.",
+                "FSR 4 Lite працюватиме на відеоядрі. Файли можна завантажити знову."))
+            .setPositiveButton(tr("Delete", "Удалить", "Видалити")) { _, _ ->
+                npuDir(activity).deleteRecursively()
+                then()
+            }
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .show()
+    }
+
     /**
      * The FSR 4 network package (.mlrnn: weights in the format of runtime/graphics/nn/nn_vk.hpp) the player installed,
      * copied into the app's data. No weights ship with the app.

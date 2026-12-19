@@ -82,8 +82,9 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
   phone from Valve's servers (never shipped in the APK).
 - **Saves.** Export and import a game's saves as a `.zip`, and browse them in the system **Files** app (the
   "Machlator" location; read-only while a game is running).
-- **Upscaling and frame generation.** The game's own MetalFX upscaler runs as **AMD FSR 3.1** (the default) or
-  **Snapdragon GSR 2**; output upscaling (FSR 1 or Snapdragon GSR 1) for games without it, and a render-resolution
+- **Upscaling and frame generation.** The game's own MetalFX upscaler runs as **AMD FSR 3.1** (the default),
+  **Snapdragon GSR 2** or **AMD FSR 4 Lite** (on the GPU, or partly on the NPU of recent Snapdragon chips once you have
+  downloaded Qualcomm's files on the Components page); output upscaling (FSR 1 or Snapdragon GSR 1) for games without it, and a render-resolution
   setting; **LSFG** frame generation using the shaders from *your own* `Lossless.dll` (Lossless Scaling). FSR 4 is
   experimental (Debug tab).
 - **Per-game settings.** Graphics, upscaler, FPS limit, CPU cores, memory budget and controls are kept per game.

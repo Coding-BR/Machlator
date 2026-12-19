@@ -923,6 +923,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     en12.descriptorIndexing = vk12.descriptorIndexing;
     en12.timelineSemaphore = vk12.timelineSemaphore;
     en12.shaderFloat16 = vk12.shaderFloat16;
+    has_float16_ = vk12.shaderFloat16 == VK_TRUE;
     en12.shaderInt8 = vk12.shaderInt8;
     en12.storageBuffer8BitAccess = vk12.storageBuffer8BitAccess;
     en12.uniformAndStorageBuffer8BitAccess = vk12.uniformAndStorageBuffer8BitAccess;
@@ -1218,6 +1219,38 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
                                             : has_memory_fd_  ? "linear images, no dma-buf export on this driver"
                                                               : "linear images through the CPU, no memory export on this driver");
     }
+#if defined(__ANDROID__)
+    // FSR 4 Lite (graphics/fsr4lite). The KHR extension took over NVIDIA's structure and its number.
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesNV en_csd{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_NV};
+    {
+        constexpr const char* kCsdKhr = "VK_KHR_compute_shader_derivatives";
+        if (avail_set.count(kCsdKhr)) {
+            VkPhysicalDeviceComputeShaderDerivativesFeaturesNV have{en_csd.sType};
+            VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            q.pNext = &have;
+            vkGetPhysicalDeviceFeatures2(physical_device_, &q);
+            if (have.computeDerivativeGroupLinear) {
+                en_csd.computeDerivativeGroupLinear = VK_TRUE;
+                *enable_tail = &en_csd;
+                enable_tail = &en_csd.pNext;
+                dev_exts.push_back(kCsdKhr);
+                has_cs_derivatives_ = true;
+            }
+        }
+        constexpr const char* kAhb = "VK_ANDROID_external_memory_android_hardware_buffer";
+        if (avail_set.count(kAhb) && avail_set.count(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) {
+            for (const char* e : {kAhb, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME}) {
+                if (std::none_of(dev_exts.begin(), dev_exts.end(), [e](const char* x) { return std::strcmp(x, e) == 0; })) {
+                    dev_exts.push_back(e);
+                }
+            }
+            has_android_buffers_ = true;
+        }
+        MLR_LOGI(kTag, "FSR 4 Lite: float16=%u int dot=%u compute derivatives=%u Android buffers=%u", has_float16_ ? 1u : 0u,
+                 has_int_dot_ ? 1u : 0u, has_cs_derivatives_ ? 1u : 0u, has_android_buffers_ ? 1u : 0u);
+    }
+#endif
     // Sparse placement heaps: sparse buffers that alias each other's memory, and placed memory maps.
     MlrMapPlacedFeatures en_mp{kStypeMapPlacedFeatures, nullptr, VK_FALSE, VK_FALSE, VK_FALSE};
     if (sparse_heaps_) {

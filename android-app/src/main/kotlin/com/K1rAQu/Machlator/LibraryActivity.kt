@@ -1506,6 +1506,34 @@ class LibraryActivity : Activity() {
             Ui.DIM, 12f))
         col.addView(fg, ui.panelLp())
 
+        val npu = ui.panel()
+        npu.addView(ui.header("", tr("NPU for FSR 4 Lite", "NPU для FSR 4 Lite", "NPU для FSR 4 Lite"), "QNN"))
+        val npuArch = Components.npuArch()
+        val npuThere = Components.npuInstalled(this)
+        npu.addView(componentRow("Qualcomm QNN " + NpuFiles.VERSION,
+            when {
+                npuArch == null -> tr("Not for this phone: ", "Не для этого телефона: ", "Не для цього телефона: ") + SocNames.display()
+                npuThere -> tr("Installed · ", "Установлен · ", "Встановлено · ") + sizeText(NpuFiles.diskBytes(npuArch)) + " · Hexagon v$npuArch"
+                else -> tr("Not installed: FSR 4 Lite runs on the GPU", "Не установлен — FSR 4 Lite работает на видеоядре",
+                    "Не встановлено — FSR 4 Lite працює на відеоядрі")
+            },
+            null,
+            if (npuThere) ({ Components.confirmDeleteNpu(this) { showComponents() } }) else null))
+        if (npuArch != null && !npuThere) npu.addView(ui.ghost(
+            tr("Download", "Скачать", "Завантажити") + " · " + sizeText(NpuFiles.downloadBytes(npuArch))) {
+            Components.downloadNpu(this) { showComponents() }
+        }, ui.full(View(this), 14))
+        npu.addView(ui.body(tr("FSR 4 Lite is an upscaler for games that use MetalFX. With these files its neural network runs on " +
+            "the phone's NPU instead of the GPU; turn that on on the game's Graphics page or in the game. The files are " +
+            "Qualcomm's and are not part of the app. For the Snapdragon 8 Gen 2 and newer chips of the 8 series.",
+            "FSR 4 Lite — апскейлер для игр с MetalFX. С этими файлами его нейросеть работает на NPU телефона, а не на " +
+                "видеоядре; включается на странице «Графика» игры или в самой игре. Файлы принадлежат Qualcomm, в приложение " +
+                "они не входят. Для Snapdragon 8 Gen 2 и более новых восьмой серии.",
+            "FSR 4 Lite — апскейлер для ігор із MetalFX. З цими файлами його нейромережа працює на NPU телефона, а не на " +
+            "відеоядрі; вмикається на сторінці «Графіка» гри або в самій грі. Файли належать Qualcomm, до застосунку вони не " +
+            "входять. Для Snapdragon 8 Gen 2 і новіших восьмої серії."), Ui.DIM, 12f))
+        col.addView(npu, ui.panelLp())
+
         if (ui.landscape) ui.twoColumns(col, 2, contentWidth())
     }
 

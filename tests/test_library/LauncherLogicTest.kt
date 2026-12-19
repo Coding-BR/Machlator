@@ -8,6 +8,7 @@
 import com.K1rAQu.Machlator.AppRelease
 import com.K1rAQu.Machlator.LaunchScript
 import com.K1rAQu.Machlator.LibraryIds
+import com.K1rAQu.Machlator.NpuFiles
 import com.K1rAQu.Machlator.StoreInstalls
 import com.K1rAQu.Machlator.RunningGameNotice
 
@@ -306,7 +307,48 @@ fun appReleaseTests() {
     check("notes: cut at a word with an ellipsis", long.length <= 281 && long.endsWith("…") && !long.contains("wor…"))
 }
 
+// --- the files for the NPU ---------------------------------------------------------------------------------------------
+
+/** An archive with the parts' names at the parts' places; the contents are not Qualcomm's, so the check must refuse them. */
+private fun npuFilesTests() {
+    eq("npu: the owner's kind of phone", NpuFiles.archOf("SM8735"), "75")
+    eq("npu: 8 Gen 2, 8 Elite, 8 Elite Gen 5", listOf("SM8550", "SM8750-AC", "SM8850").map { NpuFiles.archOf(it) }, listOf("73", "79", "81"))
+    eq("npu: no other chip", listOf("", "MT6991", "SM8475", "SM7675", "s5e9945").map { NpuFiles.archOf(it) }, listOf(null, null, null, null, null))
+    for (arch in listOf("73", "75", "79", "81")) {
+        val p = NpuFiles.parts(arch)
+        eq("npu v$arch: seven files", p.size, 7)
+        val sorted = p.sortedBy { it.offset }
+        check("npu v$arch: no two overlap in the archive", sorted.zipWithNext().all { (a, b) -> a.offset + 30 + a.entry.length + a.packed <= b.offset })
+        check("npu v$arch: the skel goes to adsp, the libraries to lib", p.all { it.target.startsWith("adsp/") == it.name.endsWith("Skel.so") && (it.name.endsWith(".so") || '/' !in it.target) })
+    }
+    val root = java.io.File(System.getProperty("java.io.tmpdir"), "mlr_npu_${System.nanoTime()}")
+    val dir = java.io.File(root, "qnn")
+    dir.mkdirs()
+    java.io.File(dir, "old").writeText("kept")
+    fun answer(name: String, body: ByteArray): java.io.InputStream {
+        val packed = java.io.ByteArrayOutputStream()
+        java.util.zip.DeflaterOutputStream(packed, java.util.zip.Deflater(9, true)).use { it.write(body) }
+        val head = ByteArray(30)
+        head[0] = 'P'.code.toByte(); head[1] = 'K'.code.toByte(); head[2] = 3; head[3] = 4; head[8] = 8
+        head[26] = name.length.toByte(); head[28] = 5
+        // Followed by the next entry, as in the archive: the reader must stop at the end of its own.
+        return (head + name.toByteArray() + ByteArray(5) + packed.toByteArray() + ByteArray(300) { 7 }).inputStream()
+    }
+    fun attempt(source: NpuFiles.Source, cancelled: () -> Boolean = { false }) =
+        runCatching { NpuFiles.install(dir, "75", source, cancelled) {} }.exceptionOrNull()?.message ?: "done"
+    val first = NpuFiles.parts("75")[0]
+    eq("npu: wrong contents are refused", attempt({ _, _ -> answer(first.entry, ByteArray(5000)) }), "${first.name}: damaged on the way")
+    eq("npu: another file in its place", attempt({ _, _ -> answer("x", ByteArray(5000)) }), "${first.name}: not where it was")
+    eq("npu: something that is no archive", attempt({ _, _ -> ByteArray(9000).inputStream() }), "${first.name}: not where it was")
+    eq("npu: the connection ends early", attempt({ _, _ -> ByteArray(9).inputStream() }), "the answer ends too early")
+    eq("npu: cancelled", attempt({ _, _ -> answer(first.entry, ByteArray(5000)) }, { true }), "cancelled")
+    check("npu: after a failure the old folder is as it was", java.io.File(dir, "old").readText() == "kept" && root.list()!!.toList() == listOf("qnn"))
+    check("npu: and does not count as installed", !NpuFiles.installed(dir, "75") && !NpuFiles.installed(dir, null))
+    root.deleteRecursively()
+}
+
 fun main() {
+    npuFilesTests()
     launchOptionsTests()
     launchScriptTests()
     storeInstallsTests()
