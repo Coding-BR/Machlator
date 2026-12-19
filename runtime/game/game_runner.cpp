@@ -2245,6 +2245,17 @@ void log_unresolved_summary() {
     MLR_LOGI(kTag, "Unresolved imports so far: %u | %s", g_unres_total, s.c_str());
 }
 
+// Apple's name constants of notifications (NSString* / CFStringRef variables): the text is the symbol's own name. As nil it
+// asks the notification centre for EVERY notification, and the observer runs for things it was never meant for.
+bool is_notification_name(const std::string& sym) {
+    if (sym.size() < 16 || sym.compare(sym.size() - 12, 12, "Notification") != 0) return false;
+    for (const char* prefix : {"_NS", "_GC", "_AV", "_UI", "_MT", "_CA", "_CN", "_EK", "_MP", "_WK", "_k"}) {
+        const size_t n = std::strlen(prefix);
+        if (sym.compare(0, n, prefix) == 0 && std::isupper(static_cast<unsigned char>(sym[n]))) return true;
+    }
+    return false;
+}
+
 void log_unresolved_imports(loader::SymbolResolver& resolver, TrampolinePool& trampolines, bool placeholder_classes) {
     resolver.set_unresolved_handler([&trampolines, placeholder_classes](const std::string& lib, const std::string& sym,
                                                                         loader::ImportUse use) -> void* {
@@ -2274,6 +2285,19 @@ void log_unresolved_imports(loader::SymbolResolver& resolver, TrampolinePool& tr
             // UnityPlayer.dylib (0.1.80 log 224030) had AVCaptureSessionPreset*, AVAudioTimePitchAlgorithm*,
             // CGSizeZero, __dispatch_source_type_timer ... bound to stub addresses, and objc_retain of the first one
             // in a static initializer faulted.
+            if (use != loader::ImportUse::kCall && is_notification_name(sym)) {
+                static std::mutex s_names_mtx;
+                static std::unordered_map<std::string, void**> s_names;
+                std::lock_guard lock(s_names_mtx);
+                void**& slot = s_names[sym];
+                if (!slot) {
+                    slot = static_cast<void**>(std::calloc(1, 64));
+                    *slot = frameworks::framework_string_constant(strdup(sym.c_str() + 1));
+                    MLR_LOGW(kTag, "UNRESOLVED import (data) [%s] %s: reads as its own name", lib.c_str(), sym.c_str());
+                    count_unresolved(lib, true);
+                }
+                return slot;
+            }
             if (use == loader::ImportUse::kAddress) {
                 if (void* slot = trampolines.allocate_data_slot(lib, sym)) {
                     if (first) {

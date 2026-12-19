@@ -95,6 +95,11 @@ bool present_unlocked_requested();  // the last set_present_unlocked value (the 
 // (the launcher gives the surface the screen's own size while one is chosen). `sharpness` 0..1. Any thread, any time;
 // read at every present.
 void set_present_upscaler(uint32_t mode, float sharpness);
+
+// The game's picture over the whole surface, whatever its own shape is ("full screen" in the launcher and the in-game
+// panel). Off: scaled to fit, centred, black at the sides. A game that takes the new screen size draws in that shape and
+// nothing is stretched; one that stays at its 16:9 fills the screen a little wider. Any thread, from the next frame on.
+void set_fill_screen(bool on);
 // What the last present really did: the game's frame, the size it has on the screen and what enlarged it (0 bilinear or
 // nothing, 1 FSR 1, 2 SGSR 1). All 0 before the first one. `scene_*`: the size the game draws its 3D scene at, where that can
 // be told (a game that calls Vulkan itself), else 0.

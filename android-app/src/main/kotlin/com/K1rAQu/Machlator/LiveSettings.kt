@@ -448,13 +448,21 @@ class LiveSettings {
         val FRAME_GEN_VALUES = listOf(0, 2, 3)
         val FRAME_GEN_LABELS get() = listOf(tr("Off", "Выкл", "Вимк"), "×2", "×3")
         val FG_FLOW_VALUES = listOf(25, 50, 75, 100)
-        const val ASPECT_16_9 = 0
-        const val ASPECT_SCREEN = 1
-        const val ASPECT_21_9 = 2
-        const val ASPECT_16_10 = 3
-        const val ASPECT_4_3 = 4
-        /** The choices in the order shown (index = aspectMode). */
-        val ASPECT_LABELS get() = listOf("16:9", tr("Screen", "Экран", "Екран"), "21:9", "16:10", "4:3")
+        const val ASPECT_16_9 = ScreenShape.RATIO_16_9
+        const val ASPECT_SCREEN = ScreenShape.SCREEN
+        const val ASPECT_21_9 = ScreenShape.RATIO_21_9
+        const val ASPECT_16_10 = ScreenShape.RATIO_16_10
+        const val ASPECT_4_3 = ScreenShape.RATIO_4_3
+        /** The launcher's choices, in the order of ScreenShape.ORDER. */
+        val ASPECT_LABELS get() = ScreenShape.ORDER.map { aspectLabel(it) }
+
+        fun aspectLabel(mode: Int): String = when (mode) {
+            ASPECT_SCREEN -> tr("Screen", "Экран", "Екран")
+            ASPECT_21_9 -> "21:9"
+            ASPECT_16_10 -> "16:10"
+            ASPECT_4_3 -> "4:3"
+            else -> "16:9"
+        }
 
         /** Width / height of [mode]; [screen] is the device's own (long side / short side). */
         fun aspectRatio(mode: Int, screen: Double): Double = when (mode) {

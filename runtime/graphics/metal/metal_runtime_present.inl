@@ -551,7 +551,10 @@ void record_composite_into(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, uint32_t
     }
     const uint32_t sw = std::max(1u, src->vk_img.width), sh = std::max(1u, src->vk_img.height);
     uint32_t dw = ext.width, dh = ext.height;
-    if (static_cast<uint64_t>(sw) * ext.height <= static_cast<uint64_t>(sh) * ext.width) {
+    const bool fill = g_fill_screen.load(std::memory_order_relaxed);
+    if (fill) {
+        // the whole surface
+    } else if (static_cast<uint64_t>(sw) * ext.height <= static_cast<uint64_t>(sh) * ext.width) {
         dw = std::max(1u, static_cast<uint32_t>(static_cast<uint64_t>(sw) * ext.height / sh));
     } else {
         dh = std::max(1u, static_cast<uint32_t>(static_cast<uint64_t>(sh) * ext.width / sw));
@@ -566,11 +569,12 @@ void record_composite_into(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, uint32_t
     {
         static uint64_t s_last = 0;
         const uint64_t key = (static_cast<uint64_t>(sw) << 48) ^ (static_cast<uint64_t>(sh) << 32) ^
-                             (static_cast<uint64_t>(ext.width) << 16) ^ ext.height;
+                             (static_cast<uint64_t>(ext.width) << 16) ^ ext.height ^ (fill ? uint64_t{1} << 15 : 0);
         if (key != s_last) {
             s_last = key;
-            MLR_LOGI(kTag, "Present composite: drawable %ux%u -> %ux%u at (%d,%d) in swapchain %ux%u", sw, sh, dw, dh,
-                     ox, oy, ext.width, ext.height);
+            frameworks::note_picture_size(sw, sh);
+            MLR_LOGI(kTag, "Present composite: drawable %ux%u -> %ux%u at (%d,%d) in swapchain %ux%u%s", sw, sh, dw, dh,
+                     ox, oy, ext.width, ext.height, fill ? " (full screen asked for)" : "");
         }
     }
     present_up::g_shown_frame.store(static_cast<uint64_t>(sw) << 32 | sh, std::memory_order_relaxed);

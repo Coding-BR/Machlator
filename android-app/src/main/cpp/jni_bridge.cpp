@@ -1000,7 +1000,14 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetReportedMemoryMb(JNIEnv* /*env*/
     darwin_set_reported_memory(mb > 0 ? static_cast<uint64_t>(mb) << 20 : 0);
 }
 
-// The screen the game sees gets another size while it runs (in-game "widescreen" switch).
+// Full screen: the game's picture covers the whole surface, whatever its shape (gfx::metal::set_fill_screen); before or
+// while the game runs.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFillScreen(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
+    machlator::gfx::metal::set_fill_screen(on == JNI_TRUE);
+}
+
+// The screen the game sees gets another size while it runs (in-game "full screen" switch).
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetDisplaySize(JNIEnv* /*env*/, jclass /*clazz*/, jint width,
                                                               jint height) {

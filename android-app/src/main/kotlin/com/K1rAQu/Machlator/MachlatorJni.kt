@@ -461,6 +461,11 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetDisplaySize(width: Int, height: Int)
 
+    // The game's picture fills the whole surface even when its shape is another one (full screen in a game that does not
+    // follow the screen's size); false = fitted, with bars. May be called before the game starts.
+    @JvmStatic
+    external fun nativeSetFillScreen(on: Boolean)
+
     // Frame rate limit of the game: 0 = off, otherwise frames per second (5..240). May be called before the game starts.
     @JvmStatic
     external fun nativeSetFpsLimit(fps: Int)

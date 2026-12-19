@@ -147,12 +147,17 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var gameHeight = 1080
 
     /** SurfaceView that keeps the given aspect ratio inside the space its parent offers. */
-    private class AspectSurfaceView(ctx: Context, private var aw: Int, private var ah: Int) : SurfaceView(ctx) {
-        /** A new aspect ratio (the game's screen changed its size): the view is measured again. */
-        fun setAspect(w: Int, h: Int) {
-            if (w == aw && h == ah) return
+    private class AspectSurfaceView(ctx: Context, private var aw: Int, private var ah: Int, private var fill: Boolean) :
+        SurfaceView(ctx) {
+        /**
+         * A new aspect ratio (the game's screen changed its size): the view is measured again. [fills]: all the space there
+         * is, whatever the ratio (beside a camera cutout it is not quite the screen's).
+         */
+        fun setAspect(w: Int, h: Int, fills: Boolean) {
+            if (w == aw && h == ah && fills == fill) return
             aw = w
             ah = h
+            fill = fills
             requestLayout()
         }
 
@@ -171,7 +176,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
             // The render width is rounded to a multiple of 8, so a picture of the screen's own shape misses it by a few
             // pixels: up to 1 % is filled instead of leaving a thin bar.
-            if (w - vw <= w / 100 && h - vh <= h / 100) {
+            if (fill || (w - vw <= w / 100 && h - vh <= h / 100)) {
                 vw = w
                 vh = h
             }
@@ -1145,7 +1150,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // the height stays what the launcher chose, the width follows.
         baseGameWidth = gameWidth
         if (!psoWarmupOnly && live.aspectMode != LiveSettings.ASPECT_16_9) setAspectSize(live.aspectMode)
-        surfaceView = AspectSurfaceView(this, gameWidth, gameHeight)
+        surfaceView = AspectSurfaceView(this, gameWidth, gameHeight, fillsScreen(live.aspectMode))
         // The surface has the render size: the phone scales it, the game draws straight into it. With FSR 1 / SGSR 1
         // chosen (a game that runs no MetalFX upscaler) it has the screen's own size and the runtime enlarges the frame.
         applySurfaceSize()
@@ -1244,6 +1249,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             warmupRun = psoWarmupOnly,
             renderWidth = gameWidth,
             renderHeight = gameHeight,
+            launchedAspect = live.aspectMode,
             driver = intent.getStringExtra(EXTRA_VK_DRIVER_LIB) ?: "",
             gameRamMb = intent.getIntExtra(EXTRA_GAME_RAM_MB, 0),
             version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "",
@@ -1314,6 +1320,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     /** The launcher's 16:9 width for the chosen render height (gameWidth differs in another aspect mode). */
     private var baseGameWidth = 1920
 
+    /** The picture covers the whole screen, stretched when the game draws another shape. */
+    private fun fillsScreen(mode: Int): Boolean = !psoWarmupOnly && mode == LiveSettings.ASPECT_SCREEN
+
     /** Sets gameWidth for an aspect mode (LiveSettings.ASPECT_*): the height stays, the width follows the ratio. */
     private fun setAspectSize(mode: Int) {
         val b = windowManager.currentWindowMetrics.bounds
@@ -1323,13 +1332,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /**
-     * The panel's aspect choice while the game runs: the view and the surface take the new shape and the runtime
+     * The panel's "full screen" while the game runs: the view and the surface take the new shape and the runtime
      * tells the game that its screen changed size (as macOS does on a window resize). A game that does not follow
-     * keeps rendering the old size, fitted into the new surface with bars; the setting then applies at the next start.
+     * keeps rendering the old size: its picture is stretched over the whole surface, or fitted into it again when off.
      */
     private fun applyAspect(mode: Int) {
         setAspectSize(mode)
-        surfaceView.setAspect(gameWidth, gameHeight)
+        MachlatorJni.nativeSetFillScreen(fillsScreen(mode))
+        surfaceView.setAspect(gameWidth, gameHeight, fillsScreen(mode))
         overlayFacts.renderWidth = gameWidth
         applySurfaceSize()
         MachlatorJni.nativeSetDisplaySize(gameWidth, gameHeight)
@@ -1726,6 +1736,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetMtlfxUpscaler(live.upscalerInUse())
         // The spatial upscaler (a game that runs no MetalFX upscaler): the surface already has the screen's size for it.
         MachlatorJni.nativeSetPresentUpscaler(spatialUpscalerInUse(), live.spatialSharpness)
+        MachlatorJni.nativeSetFillScreen(fillsScreen(live.aspectMode))
         // FSR 4 Lite's way to the NPU: the set of Qualcomm's files in use, if the player installed any (Components).
         val npu = Components.npuPack(this)
         MachlatorJni.nativeSetNpuFiles(npu?.dir?.path ?: "", npu?.arch ?: "")

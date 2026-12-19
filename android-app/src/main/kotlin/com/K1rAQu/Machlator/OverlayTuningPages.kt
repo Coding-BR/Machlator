@@ -442,15 +442,17 @@ internal object PicturePage {
         }
     }
 
+    /** The whole screen or the launcher's ratio (user, 2026-12-19: the ratios themselves are the launcher's only). */
+    @Suppress("UNUSED_PARAMETER")
     private fun widescreen(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        h.selectRow(tr("Aspect ratio", "Соотношение сторон", "Співвідношення сторін"),
-            tr("The height stays, the width follows. Screen: the phone's or tablet's own shape, no black bars.",
-                "Высота остаётся, ширина следует соотношению. «Экран»: пропорции телефона или планшета, без чёрных полос.",
-                "Висота залишається, ширина йде за співвідношенням. «Екран»: пропорції телефона чи планшета, без чорних смуг."),
-            LiveSettings.ASPECT_LABELS, live.aspectMode, tag = h.tagOf(item)) { i ->
-            h.onAspect(i)
-            live.aspectMode = i
+        h.switchRow(tr("Full screen", "На весь экран", "На весь екран"),
+            tr("No black bars. A game that follows its screen's size shows more of the picture; one that does not is stretched.",
+                "Без чёрных полос. Игра, которая подстраивается под размер экрана, покажет больше; остальные растянутся.",
+                "Без чорних смуг. Гра, яка підлаштовується під розмір екрана, покаже більше; інші розтягнуться."),
+            live.widescreen) { on ->
+            live.aspectMode = ScreenShape.forFullScreen(on, h.facts.launchedAspect)
+            h.onAspect(live.aspectMode)
             h.save()
             // The spatial upscaler's sizes follow the new shape.
             if (OverlayModel.spatialUpscalers(h.facts)) h.rebuild()

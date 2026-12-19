@@ -996,25 +996,28 @@ class MainActivity : Activity() {
         pic.addView(resolutionBtn, ui.full(View(this), 0))
         // The screen's shape the game gets (user, 2026-12-09; up to 0.2.44 a 16:9 / widescreen switch).
         pic.addView(ui.label(tr("Aspect ratio", "Соотношение сторон", "Співвідношення сторін")))
-        val (aspectSeg, setAspect) = ui.segmented(LiveSettings.ASPECT_LABELS, live.aspectMode) { i ->
-            live.aspectMode = i
+        val (aspectSeg, setAspect) = ui.segmented(LiveSettings.ASPECT_LABELS, ScreenShape.ORDER.indexOf(live.aspectMode)) { i ->
+            live.aspectMode = ScreenShape.ORDER[i]
             resolutionBtn.text = resolutionLabel()
             savePrefs()
             refreshStatus()
         }
         pic.addView(aspectSeg)
         pic.addView(ui.body(tr("The height stays the chosen render height, the width follows the ratio. Screen: the own " +
-            "proportions of this phone or tablet, the picture fills it without bars (a real view, not a stretch). Wider means more pixels " +
-            "and more GPU load. A game that does not support a ratio shows bars or stretches it. Also switchable in the game.",
+            "proportions of this phone or tablet, the picture fills it without bars: a real wider view where the game follows, " +
+            "stretched where it keeps its own shape. Wider means more pixels and more GPU load. With another ratio a game that " +
+            "does not support it shows bars. Full screen can also be switched in the game.",
             "Высота остаётся выбранной высотой рендера, ширина следует соотношению. «Экран» — пропорции самого телефона или планшета, " +
-            "картинка на весь экран без полос (настоящий обзор, не растяжение). Шире — больше пикселей и нагрузка на " +
-            "GPU. Игра, которая не поддерживает соотношение, покажет полосы или растянет. Переключается и в игре.",
+            "картинка на весь экран без полос: если игра подстраивается — настоящий широкий обзор, если нет — растянется. " +
+            "Шире — больше пикселей и нагрузка на GPU. При другом соотношении игра, которая его не поддерживает, покажет " +
+            "полосы. «На весь экран» переключается и в игре.",
             "Висота залишається вибраною висотою рендера, ширина йде за співвідношенням. «Екран» — пропорції самого " +
-            "телефона чи планшета, картинка на весь екран без смуг (справжній огляд, не розтягування). Ширше — більше пікселів і " +
-            "навантаження на GPU. Гра, яка не підтримує співвідношення, покаже смуги або розтягне. Перемикається і в грі."),
+            "телефона чи планшета, картинка на весь екран без смуг: якщо гра підлаштовується — справжній широкий огляд, якщо ні — " +
+            "розтягнеться. Ширше — більше пікселів і навантаження на GPU. За іншого співвідношення гра, яка його не підтримує, " +
+            "покаже смуги. «На весь екран» перемикається і в грі."),
             Ui.DIM, 11f))
         liveSync += {
-            setAspect(live.aspectMode)
+            setAspect(ScreenShape.ORDER.indexOf(live.aspectMode))
             resolutionBtn.text = resolutionLabel()
         }
         val (fpsBox, fpsBar) = ui.slider(tr("FPS limit", "Лимит FPS", "Ліміт FPS"), LiveSettings.FPS_SLIDER_OFF, LiveSettings.FPS_LIMIT_MAX,
@@ -1115,7 +1118,7 @@ class MainActivity : Activity() {
         val mode = live.aspectMode
         val ww = GameActivity.renderWidth(mode, h, w, screenAspect())
         if (ww == w) return "$name · $w×$h"
-        return "$name · ${ww}×$h (${LiveSettings.ASPECT_LABELS[mode]})"
+        return "$name · ${ww}×$h (${LiveSettings.aspectLabel(mode)})"
     }
 
     private fun chooseResolutionDialog() {

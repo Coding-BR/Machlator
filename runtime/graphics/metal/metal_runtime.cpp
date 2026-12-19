@@ -273,6 +273,12 @@ void add_present_observer(void (*fn)(uint64_t frame)) {
     MLR_LOGE(kTag, "add_present_observer: every place is taken, the new one is not called");
 }
 
+void set_fill_screen(bool on) {
+    if (g_fill_screen.exchange(on, std::memory_order_relaxed) == on) return;
+    MLR_LOGI(kTag, "Picture on the screen: %s", on ? "over the whole of it, whatever shape the game draws in"
+                                                   : "the game's own shape, black at the sides");
+}
+
 void set_present_upscaler(uint32_t mode, float sharpness) {
     if (mode > 2) {
         MLR_LOGW(kTag, "set_present_upscaler: unknown mode %u: bilinear", mode);
