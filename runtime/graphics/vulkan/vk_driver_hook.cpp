@@ -252,7 +252,8 @@ void redirect_driver_heap(const DriverImage& im) {
     };
     int slots = 0, freeing = 0;
     bool odd = false;
-    for (const char* other : {"reallocarray", "__getdelim"}) {
+    const char* const kNotExpected[] = {"reallocarray", "__getdelim"};
+    for (const char* other : kNotExpected) {
         each_import_slot(im, other, [&](void**, uint32_t, int64_t) { odd = true; });
     }
     for (const Import& i : kImports) {
