@@ -2814,8 +2814,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             return;
         }
         // 1x1 readbacks too: UE4 reads each capture's average brightness back from a 1x1 2D target
-        // (ComputeSingleAverageBrightnessFromCubemap), and that number scales the whole capture.
-        if ((cube_trace::on(src) || (ssize.width == 1 && ssize.height == 1)) &&
+        // (ComputeSingleAverageBrightnessFromCubemap), and that number scales the whole capture. Not the last level of a
+        // larger texture: No Man's Sky reads each texture it bakes back level by level (747 lines in 25 s, 0.5.15).
+        if ((cube_trace::on(src) || (src->vk_img.width == 1 && src->vk_img.height == 1)) &&
             cube_trace::take_for(reinterpret_cast<const void*>(src->vk_img.image), cube_trace::kReadback,
                                  cube_trace::kReadbacksPerImage)) {
             be->cmd_buf->cube_traced.store(true, std::memory_order_relaxed);

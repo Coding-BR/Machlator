@@ -1756,6 +1756,7 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
             for (uint32_t m = 0; m < tex->mip_skip; ++m) {
                 bytes += ((tex->width >> m) + bd - 1) / bd * (((tex->height >> m) + bd - 1) / bd) * bb * layers;
             }
+            tex->mip_skip_bytes = bytes;
             g_stat_tex_cap.fetch_add(1, std::memory_order_relaxed);
             g_stat_tex_cap_bytes.fetch_add(bytes, std::memory_order_relaxed);
         }
@@ -2112,12 +2113,16 @@ uint64_t tex_pixel_format(MlrMTLTexture* t, objc::SEL) { return t ? t->mtl_pixel
 // -[MTLResource allocatedSize]: the image's VkMemoryRequirements size (a view reports its image's). Until 0.1.214 it was
 // width * height * depth * 4 whatever the format, mip levels and layers. Texture buffers report the bytes they span
 // in their buffer; an image without an allocation of its own (swapchain) the packed size of its levels.
+// A texture made without its largest levels (texture_mip_skip) answers with them, as it would be on a Mac: a game that
+// streams textures keeps its budget with these sizes. With the size of the small image its budget never filled, so it
+// brought every texture back to its full size again and again; No Man's Sky bakes its procedural textures anew each time
+// (log 0.5.15 214745: 2.9 times the 2048x4096 passes of the run without the limit, frames of 0.5-2 s while loading).
 uint64_t tex_allocated_size(MlrMTLTexture* t, objc::SEL) {
     if (!t) return 0;
     if (t->vk_img.image == VK_NULL_HANDLE) {
         return t->tbuf_bpp ? std::min<uint64_t>(t->tbuf_bytes, t->width * t->tbuf_bpp) : 0;
     }
-    if (t->vk_img.alloc_bytes) return t->vk_img.alloc_bytes;
+    if (t->vk_img.alloc_bytes) return t->vk_img.alloc_bytes + t->mip_skip_bytes;
     uint32_t blk_bytes = 4, blk_dim = 1;
     vk_format_block_info(t->vk_img.format, blk_bytes, blk_dim);
     uint64_t bytes = 0;
@@ -2126,7 +2131,7 @@ uint64_t tex_allocated_size(MlrMTLTexture* t, objc::SEL) {
         const uint64_t d = std::max(1u, t->vk_img.depth >> m);
         bytes += ((w + blk_dim - 1) / blk_dim) * ((h + blk_dim - 1) / blk_dim) * blk_bytes * d;
     }
-    return bytes * std::max(1u, t->vk_img.array_layers);
+    return bytes * std::max(1u, t->vk_img.array_layers) + t->mip_skip_bytes;
 }
 // --- CPU copies of Shared textures (getBytes:, 0.2.14) ---------------------------------------------------------------
 // A Shared / Managed MTLTexture is readable by the CPU (-getBytes:...); its Vulkan twin is an optimal-tiling image that
