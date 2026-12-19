@@ -55,6 +55,7 @@ class KeyboardMouse(
 
         private fun has(d: InputDevice, source: Int) = d.sources and source == source
 
+        // scrcpy's mouse (UHID) is a real one that Android does not call external.
         private fun isMouse(d: InputDevice, pads: List<InputDevice>): Boolean =
             (d.isExternal || d.name == "scrcpy") &&
                 PhysicalGamepad.rejectReason(d) == null && PointerSources.isPointer(d.sources) &&
@@ -343,9 +344,8 @@ class KeyboardMouse(
     private fun updateArrow() {
         // Without the capture the system shows its own pointer (for a mouse, not for a controller). A game that hid the
         // cursor draws one itself, or wants none.
-        // A captured mouse is handled by the game; only a controller needs our free-pointer overlay.
-        val on = playing && steering && !mouse.locked && !cursorHidden && padSteers &&
-            !focusHolder.hasPointerCapture() && picture.width > 0
+        val on = playing && steering && !mouse.locked && !cursorHidden && (padSteers || focusHolder.hasPointerCapture()) &&
+            picture.width > 0
         if (!on) {
             if (arrow.visibility != View.INVISIBLE) arrow.visibility = View.INVISIBLE
             return

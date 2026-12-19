@@ -274,6 +274,7 @@ ArgObj* new_argument(const air::AirParamMeta& pm) {
 void* arguments_of(MlrMTLFunction* fn) {
     if (!fn) return nullptr;
     if (void* kept = fn->reflection_arguments.load(std::memory_order_acquire)) return kept;
+    if (fn->no_reflection.load(std::memory_order_relaxed)) return nullptr;
     MetallibFunction tmp;
     const MetallibFunction* src = air_of(fn, tmp);
     std::vector<air::AirParamMeta> params;
@@ -281,6 +282,7 @@ void* arguments_of(MlrMTLFunction* fn) {
     if (!src || !air::air_function_params(*src, params, err)) {
         MLR_LOGW(kTag, "Pipeline reflection of '%s': %s (no arguments listed)", fn->meta.name.c_str(),
                  src ? err.c_str() : "its AIR is no longer held and not in the PSO library");
+        fn->no_reflection.store(true, std::memory_order_relaxed);
         return nullptr;
     }
     std::vector<objc::ObjcObject*> items;

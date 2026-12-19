@@ -1171,7 +1171,7 @@ void present_after_commit(const PendingPresent& pp) {
         ok = true;  // the result comes later, on the pacer thread
         if (pp.own_fg) own_pace::game_frame(commit_ns, 2);  // no frame wanted this time: the period goes on
         const uint64_t prev = in_flight::push(pp.submit_seq, 1);
-        if (!pp.skip_in_flight_wait) {
+        if (!pp.skip_in_flight_wait || pp.own_fg) {  // own_pace takes this wait out of what the game needs
             const int64_t gpu_wait = in_flight::wait(prev);
             plain_present_stats::note_wait(gpu_wait);
             if (pp.own_fg) own_pace::note_gpu_wait(gpu_wait);
@@ -1207,8 +1207,9 @@ void present_after_commit(const PendingPresent& pp) {
         // One game frame in flight, as for ordinary presents: this thread waits until the GPU finished the game frame
         // before (one submission per game frame carries all its presents). Until 2026-12-10 nothing held the game back
         // here and it ran ahead of the GPU (log 235401: present call to screen 33 ms with FSR, 15 ms without).
-        const uint64_t prev = in_flight::push(pp.submit_seq, 1);
-        own_pace::note_gpu_wait(pp.skip_in_flight_wait ? 0 : in_flight::wait(prev));
+        // The drawable present worker waits here too (no skip_in_flight_wait): own_pace measures the game by this wait,
+        // and hold_game below holds the worker to the pacer anyway.
+        own_pace::note_gpu_wait(in_flight::wait(in_flight::push(pp.submit_seq, 1)));
         own_pace::hold_game(beat);  // ... and one game frame in the pacer
         static std::atomic<uint64_t> s_fg_frames{0};
         const uint64_t n = s_fg_frames.fetch_add(1, std::memory_order_relaxed) + 1;

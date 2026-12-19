@@ -185,6 +185,7 @@ struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
     std::atomic<void*> vertex_attributes{nullptr}, stage_input_attributes{nullptr};
     // Its MTLArguments for pipeline reflection (metal_runtime_reflection.inl), kept the same way.
     std::atomic<void*> reflection_arguments{nullptr};
+    std::atomic<bool> no_reflection{false};  // its AIR was asked for and is not there: not read from the disk again
     // What -name and -label answer: one NSString made on the first call and kept (+1) for the function's life. Up to
     // 0.4.2 each call made a new string that nobody released (issue 28).
     std::atomic<void*> name_string{nullptr};

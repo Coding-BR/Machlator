@@ -2699,13 +2699,17 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         }
         return objc::autorelease_owed(make_nsstring(id));
     });
-    for (const char* sel : {"canonicalLocaleIdentifierFromString:", "canonicalLanguageIdentifierFromString:"}) {
-        CM(loc, sel, +[](ObjcClass*, SEL, void* str) -> void* {
-            std::string t = str ? cf_string_utf8(str) : std::string();
-            for (char& c : t) if (c == '-') c = '_';
-            return objc::autorelease_owed(make_nsstring(t));
-        });
-    }
+    CM(loc, "canonicalLocaleIdentifierFromString:", +[](ObjcClass*, SEL, void* str) -> void* {
+        std::string t = str ? cf_string_utf8(str) : std::string();
+        for (char& c : t) if (c == '-') c = '_';
+        return objc::autorelease_owed(make_nsstring(t));
+    });
+    // A language is written with "-" ("zh-Hans", "en-US"), unlike a locale.
+    CM(loc, "canonicalLanguageIdentifierFromString:", +[](ObjcClass*, SEL, void* str) -> void* {
+        std::string t = str ? cf_string_utf8(str) : std::string();
+        for (char& c : t) if (c == '_') c = '-';
+        return objc::autorelease_owed(make_nsstring(t));
+    });
     M(loc, "languageCode", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().language); });
     M(loc, "countryCode", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().country); });
     // languageIdentifier (macOS 13+): the language with its script / region parts, BCP 47 ("en-US"). Control asks it.

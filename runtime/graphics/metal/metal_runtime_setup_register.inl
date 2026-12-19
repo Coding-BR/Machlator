@@ -1084,6 +1084,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }));
 
     objc::register_method(g_cls_device, "newComputePipelineStateWithFunction:error:", reinterpret_cast<objc::IMP>(&dev_new_compute_pso));
+    objc::register_method(g_cls_device, "newComputePipelineStateWithFunction:options:reflection:error:",
+        reinterpret_cast<objc::IMP>(+[](MlrMTLDevice* dev, objc::SEL s, MlrMTLFunction* fn, uint64_t options,
+                                        void** reflection, void** err) -> void* {
+            void* pso = dev_new_compute_pso(dev, s, fn, err);
+            reflect::set_reflection(reflection, pso ? options : 0, true, fn, nullptr);
+            return pso;
+        }));
     objc::register_method(g_cls_device, "newComputePipelineStateWithDescriptor:options:reflection:error:", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::dev_new_compute_pso_desc));
     objc::register_method(g_cls_device, "newComputePipelineStateWithDescriptor:error:", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::dev_new_compute_pso_desc_simple));
     objc::register_method(g_cls_device, "newDepthStencilStateWithDescriptor:", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::dev_new_depth_stencil));
