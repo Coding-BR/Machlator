@@ -63,6 +63,7 @@
 #include "curl_shims.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "frameworks_core.hpp"
+#include "steam_input.hpp"
 #include "steam_bridge.hpp"
 #include "vsync_pacer.hpp"
 #include "../darwin/thread_placement.hpp"
@@ -3494,7 +3495,8 @@ static SteamDrmIface g_steam_drm_sentinel;
 void* compat_steam_drm_vtable_stub(void* self) {
     return self ? self : static_cast<void*>(&g_steam_drm_sentinel);
 }
-// Steam Input without Steam has no controllers. The object above answers every call with its own address, and
+// Steam Input: the launcher's pad (steam_input.cpp) for the version it knows. Another version's methods lie elsewhere,
+// so it gets an object without controllers. The object above answers every call with its own address, and
 // GetConnectedControllers() with it is a count in the billions: No Man's Sky's input manager walked that many handles.
 static void* g_steam_input_vtable[128];
 static SteamDrmIface g_steam_input_sentinel;
@@ -3510,10 +3512,25 @@ void steam_drm_init_fake_object() {
 }
 void* steam_drm_iface_for(const char* version) {
     if (!g_steam_drm_free) return nullptr;
-    return steam_input_version(version) ? static_cast<void*>(&g_steam_input_sentinel) : static_cast<void*>(&g_steam_drm_sentinel);
+    if (!steam_input_version(version)) return &g_steam_drm_sentinel;
+    void* input = steam_input_interface(version);
+    return input ? input : static_cast<void*>(&g_steam_input_sentinel);
 }
 void* compat_steam_input_iface() { return g_steam_drm_free ? (void*)&g_steam_input_sentinel : nullptr; }
-void* compat_steam_input_client_iface(void*, int32_t, int32_t, const char*) { return compat_steam_input_iface(); }
+void* compat_steam_input_iface6() { return steam_drm_iface_for("SteamInput006"); }
+void* compat_steam_input_client_iface(void*, int32_t, int32_t, const char* version) {
+    return steam_drm_iface_for(steam_input_version(version) ? version : "SteamInput");
+}
+// SteamAPI_RegisterCallback and its kin: no Steam, so no notices, except Steam Input's own.
+void compat_steam_register_callback(void* object, int id) {
+    if (g_steam_drm_free) steam_input_register_callback(object, id);
+}
+void compat_steam_unregister_callback(void* object) {
+    if (g_steam_drm_free && object) steam_input_unregister_callback(object);
+}
+void compat_steam_run_callbacks() {
+    if (g_steam_drm_free) steam_input_run_callbacks();
+}
 int32_t compat_steam_drm_handle() { return g_steam_drm_free ? 1 : 0; }
 void* compat_steam_drm_iface() { return g_steam_drm_free ? (void*)&g_steam_drm_sentinel : nullptr; }
 void* compat_steam_drm_iface1(const char* version) { return steam_drm_iface_for(version); }
@@ -5522,9 +5539,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_Init", &compat_steam_init);
     reg(st, "_SteamInternal_SteamAPI_Init", &compat_steam_internal_init);
     reg(st, "_SteamAPI_Shutdown", &compat_steam_void);
-    reg(st, "_SteamAPI_RunCallbacks", &compat_steam_void);
-    reg(st, "_SteamAPI_RegisterCallback", &compat_steam_void2);
-    reg(st, "_SteamAPI_UnregisterCallback", &compat_steam_void1);
+    reg(st, "_SteamAPI_RunCallbacks", &compat_steam_run_callbacks);
+    reg(st, "_SteamAPI_RegisterCallback", &compat_steam_register_callback);
+    reg(st, "_SteamAPI_UnregisterCallback", &compat_steam_unregister_callback);
     reg(st, "_SteamAPI_GetHSteamUser", &compat_steam_drm_handle);
     // Steamworks.NET's flat API before / around init (handles 0 = none, as the real library returns without Steam).
     reg(st, "_SteamAPI_IsSteamRunning", &compat_steam_is_running);
@@ -5567,6 +5584,11 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamUGC", &compat_steam_drm_iface);
     reg(st, "_SteamMusic", &compat_steam_drm_iface);
     reg(st, "_SteamInput", &compat_steam_input_iface);
+    reg(st, "_SteamAPI_SteamInput_v006", &compat_steam_input_iface6);
+    for (int i = 0; i < kSteamInputMethods; ++i) {
+        const SteamInputExport e = steam_input_export(i);
+        reg(st, (std::string("_SteamAPI_ISteamInput_") + e.name).c_str(), e.fn);
+    }
     // DRM-free: the flat ISteamClient accessors CSteamAPIContext.Init() resolves, one per interface. Init() stops at
     // the first one it cannot find, so the whole set is registered (the game only uses the ones it actually calls).
     reg(st, "_SteamAPI_ISteamClient_GetISteamUser", &compat_steam_drm_client_iface);

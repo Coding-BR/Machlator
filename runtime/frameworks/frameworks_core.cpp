@@ -2910,6 +2910,10 @@ PadTriggerTap g_gp_lt, g_gp_rt;
 PadButtonTaps g_hid_buttons;
 PadTriggerTap g_hid_lt, g_hid_rt;
 uint32_t g_hid_seen_seq = 0;  // main thread only
+// And for Steam Input, which the game asks by itself (polled_gamepad_state). Under g_gp_mtx.
+PadButtonTaps g_polled_buttons;
+PadTriggerTap g_polled_lt, g_polled_rt;
+bool g_pad_used = false;
 
 // One line for every button that goes down or up, 40 a minute at most; stick and trigger movement has its own few lines
 // at the start. Up to 0.3.97 the first 24 states were logged whatever they were, and a moving stick used them up.
@@ -3980,6 +3984,12 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st) {
         g_hid_buttons.feed(st.buttons);
         g_hid_lt.feed(st.lt);
         g_hid_rt.feed(st.rt);
+        g_polled_buttons.feed(st.buttons);
+        g_polled_lt.feed(st.lt);
+        g_polled_rt.feed(st.rt);
+        constexpr float kMoved = 0.3f;
+        g_pad_used = g_pad_used || st.buttons != 0 || st.lt > kMoved || st.rt > kMoved || std::fabs(st.lx) > kMoved ||
+                     std::fabs(st.ly) > kMoved || std::fabs(st.rx) > kMoved || std::fabs(st.ry) > kMoved;
     }
     g_gp_seq.fetch_add(1, std::memory_order_release);
     // The main run loop shows it to the game: as a GameController pad (pump_virtual_gamepad) and as a HID game pad
@@ -3988,6 +3998,18 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st) {
 }
 
 bool gc_gamepad_read_by_game() { return g_gc_pad_read.load(std::memory_order_acquire); }
+void note_gamepad_read_by_game() { g_gc_pad_read.store(true, std::memory_order_release); }
+
+VirtualGamepadState polled_gamepad_state(int64_t now_ns, bool& used) {
+    std::lock_guard lock(g_gp_mtx);
+    VirtualGamepadState st = g_gp_pending;
+    int64_t due_ns = 0;  // the caller comes back by itself
+    st.buttons = g_polled_buttons.shown(now_ns, due_ns);
+    st.lt = g_polled_lt.shown(st.lt, now_ns, due_ns);
+    st.rt = g_polled_rt.shown(st.rt, now_ns, due_ns);
+    used = g_pad_used;
+    return st;
+}
 
 VirtualGamepadState current_virtual_gamepad_state() {
     std::lock_guard lock(g_gp_mtx);
