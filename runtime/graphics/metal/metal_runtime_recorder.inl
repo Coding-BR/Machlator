@@ -16,7 +16,9 @@
 
 namespace recorder {
 
-constexpr uint32_t kMaxImages = 16;
+// All a surface can have (Android's BufferQueue). An encoder keeps many for itself: with the 16 allowed here at first no
+// recording began on an Adreno 825 (c2.qti.avc.encoder, logs of 2026-12-19).
+constexpr uint32_t kMaxImages = 64;
 
 struct Shot {
     uint32_t image = 0;
@@ -162,7 +164,7 @@ std::string make_target(Target& t, ANativeWindow* window, VkFormat like) {
 
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = t.surface;
-    // Three to fill while the encoder holds what it needs.
+    // Some to fill while the encoder holds what it needs (Android adds those: the swapchain has more images than asked for).
     ci.minImageCount = std::min(caps.minImageCount + 3, kMaxImages);
     if (caps.maxImageCount) ci.minImageCount = std::min(ci.minImageCount, caps.maxImageCount);
     ci.imageFormat = format->format;
@@ -181,10 +183,11 @@ std::string make_target(Target& t, ANativeWindow* window, VkFormat like) {
     const VkDevice dev = g_vk->device();
     if (vkCreateSwapchainKHR(dev, &ci, nullptr, &t.swapchain) != VK_SUCCESS) return "no swapchain on the encoder";
     vkGetSwapchainImagesKHR(dev, t.swapchain, &n, nullptr);
-    if (n == 0 || n > kMaxImages) return "the encoder has too many images";
+    if (n == 0 || n > kMaxImages) return "the encoder's surface has " + std::to_string(n) + " images";
     t.images.resize(n);
     vkGetSwapchainImagesKHR(dev, t.swapchain, &n, t.images.data());
-    t.held_max = n >= caps.minImageCount ? n - caps.minImageCount + 1 : 1;
+    // Out of the n only as many as were asked for, but one, may be outside: the rest are the encoder's own.
+    t.held_max = std::max(1u, std::min(ci.minImageCount - 1, n >= caps.minImageCount ? n - caps.minImageCount + 1 : 1));
 
     VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -199,8 +202,8 @@ std::string make_target(Target& t, ANativeWindow* window, VkFormat like) {
     for (uint32_t i = 0; i <= n; ++i) {
         if (vkCreateFence(dev, &fi, nullptr, i < n ? &t.copied[i] : &t.acquired) != VK_SUCCESS) return "out of memory";
     }
-    MLR_LOGI(kTag, "Recorder: %u encoder images %ux%u, VkFormat %d, usage 0x%x, %u at once outside the encoder", n, t.ext.width,
-             t.ext.height, static_cast<int>(format->format), ci.imageUsage, t.held_max);
+    MLR_LOGI(kTag, "Recorder: %u encoder images %ux%u (%u asked for), VkFormat %d, usage 0x%x, %u at once outside the encoder", n,
+             t.ext.width, t.ext.height, ci.minImageCount, static_cast<int>(format->format), ci.imageUsage, t.held_max);
     return "";
 }
 
