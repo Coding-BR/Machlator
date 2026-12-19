@@ -60,6 +60,14 @@ fun runtimeVarsTests() {
     eq("memory profile: phones of 8, 12, 16 GB, unknown",
         listOf(7400, 11170, 15100, 0).map { GameProfiles.savesMemoryByItself(robocop, it) }, listOf(true, true, false, false))
     eq("memory profile: Assassin's Creed Shadows", GameProfiles.savesMemoryByItself("com.ubisoft.assassinscreed.Red.mobile", 11170), true)
+    val nms = "uk.co.hellogames.nms"
+    eq("memory profile: No Man's Sky, textures of 512, heaps as they are",
+        GameProfiles.textureSideByItself(nms, 11170) to GameProfiles.sparseHeapsByItself(nms, 11170), 512 to false)
+    eq("memory profile: RoboCop, textures of 256, heaps where used",
+        GameProfiles.textureSideByItself(robocop, 11170) to GameProfiles.sparseHeapsByItself(robocop, 11170), 256 to true)
+    eq("memory profile: nothing by itself with 16 GB",
+        GameProfiles.textureSideByItself(nms, 15100) to GameProfiles.sparseHeapsByItself(robocop, 15100), 0 to false)
+    eq("memory profile: no texture limit for another game", GameProfiles.textureSideByItself("com.aspyr.civ6.steam", 7400), 0)
     eq("memory profile: no other game", GameProfiles.savesMemoryByItself("com.aspyr.civ6.steam", 7400), false)
 }
 

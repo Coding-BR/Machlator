@@ -682,6 +682,10 @@ class MainActivity : Activity() {
                 "Turns off the OpenGL errors in the log (on by default), to see whether collecting them costs speed.",
                 "Выключает запись ошибок OpenGL в лог (по умолчанию включена), чтобы проверить, не замедляет ли она игру.",
                 "Вимикає запис помилок OpenGL у лог (типово увімкнено), щоб перевірити, чи не сповільнює він гру.")),
+            RuntimeSwitch("ZINK_DEBUG", "noshobj,nobgc", tr(
+                "OpenGL games: the driver builds a new pipeline whole before the first draw with it, not from separate shaders while the game goes on. New things can appear with a short stop. For games where the graphics chip hangs while a world loads (The Witcher), to compare.",
+                "Для игр на OpenGL: драйвер собирает новый пайплайн целиком до первой отрисовки, а не рисует отдельными шейдерами, пока идёт сборка. При появлении нового возможны короткие остановки. Для сравнения в играх, где видеокарта зависает при загрузке мира (The Witcher).",
+                "Для ігор на OpenGL: драйвер збирає новий пайплайн повністю до першого малювання, а не малює окремими шейдерами, поки триває збирання. Під час появи нового можливі короткі зупинки. Для порівняння в іграх, де відеокарта зависає під час завантаження світу (The Witcher).")),
             RuntimeSwitch("MACHLATOR_GL_PROBE", "1", tr(
                 "A few seconds after the start, makes an OpenGL context through Zink once and logs what it is (works with any game, also one without OpenGL).",
                 "Через несколько секунд после запуска один раз создаёт контекст OpenGL через Zink и пишет в лог, что получилось (работает с любой игрой, даже без OpenGL).",
@@ -1141,10 +1145,10 @@ class MainActivity : Activity() {
 
     /** The longest side of a texture the game starts with: the player's choice, else what its memory profile says. */
     private fun textureMaxSide(): Int =
-        textureChoice ?: if (GameProfiles.savesMemoryByItself(game.bundleId, DEVICE_RAM_MB)) 256 else 0
+        textureChoice ?: GameProfiles.textureSideByItself(game.bundleId, DEVICE_RAM_MB)
 
     private fun sparseHeaps(): Boolean = GameProfiles.hasMemoryProfile(game.bundleId) &&
-        (sparseChoice ?: GameProfiles.savesMemoryByItself(game.bundleId, DEVICE_RAM_MB))
+        (sparseChoice ?: GameProfiles.sparseHeapsByItself(game.bundleId, DEVICE_RAM_MB))
 
     private fun addTextureQuality(panel: LinearLayout) {
         // Every game's (owner, 2026-12-19; up to 0.5.6 a debug variable): MACHLATOR_TEXTURE_MAX, taken at the next start.
