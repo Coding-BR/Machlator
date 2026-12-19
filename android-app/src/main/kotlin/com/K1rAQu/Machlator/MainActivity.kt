@@ -601,6 +601,8 @@ class MainActivity : Activity() {
     private fun gameRootPath(): String = game.dataRoot.trim()
 
     /** A runtime switch the debug variables window offers: the line it puts in the variables field, and what it does. */
+    // Every variable a player is asked to set for a test belongs in this window, so that nobody types it by hand (owner,
+    // 2026-12-19): a new MACHLATOR_* on/off variable of the runtime gets its line in runtimeSwitches() with the same change.
     private class RuntimeSwitch(val name: String, val value: String, val hint: String)
 
     private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = listOf(
@@ -656,6 +658,10 @@ class MainActivity : Activity() {
                 "Experimental: the game's placement heaps get memory only where it puts its buffers and textures or first writes (textures laid over each other share it, as on a Mac), not their whole size at once (sparse binding; Turnip). Meant for games that reserve far more than they use (Assassin's Creed Shadows); what only the GPU writes elsewhere in a heap is lost.",
                 "Экспериментально: кучи размещения игры получают память только там, где игра кладёт свои буферы и текстуры или впервые пишет (наложенные друг на друга текстуры делят её, как на Mac), а не сразу на весь размер (sparse; Turnip). Для игр, которые резервируют гораздо больше, чем используют (Assassin's Creed Shadows); то, что пишет в другие места кучи только видеокарта, теряется.",
                 "Експериментально: купи розміщення гри отримують пам'ять лише там, де гра кладе свої буфери й текстури або вперше пише (накладені одна на одну текстури ділять її, як на Mac), а не одразу на весь розмір (sparse; Turnip). Для ігор, які резервують набагато більше, ніж використовують (Assassin's Creed Shadows); те, що пише в інші місця купи лише відеокарта, втрачається.")),
+            RuntimeSwitch("MACHLATOR_SPARSE_KEEP", "1", tr(
+                "Only with MACHLATOR_SPARSE_HEAPS: memory a heap once got stays until the heap is gone, as before. Takes more memory; to compare when the picture is wrong.",
+                "Только вместе с MACHLATOR_SPARSE_HEAPS: память, которую куча однажды получила, остаётся у неё до удаления, как раньше. Занимает больше памяти; для сравнения, если картинка неправильная.",
+                "Лише разом з MACHLATOR_SPARSE_HEAPS: пам'ять, яку купа одного разу отримала, лишається в неї до видалення, як раніше. Займає більше пам'яті; для порівняння, якщо картинка неправильна.")),
             RuntimeSwitch("MACHLATOR_SPARSE_SYNC", "1", tr(
                 "Only with MACHLATOR_SPARSE_HEAPS: every change of the game's memory waits until the graphics chip has finished its work. Slower; a test for games that end with a hung graphics chip.",
                 "Только вместе с MACHLATOR_SPARSE_HEAPS: каждое изменение памяти игры ждёт, пока видеокарта закончит свою работу. Медленнее; проверка для игр, которые вылетают из-за зависания видеокарты.",
@@ -663,16 +669,32 @@ class MainActivity : Activity() {
             // This game has a switch of its own for it (memoryProfilePanel).
             .filter { it.name != RuntimeVars.SPARSE_HEAPS || !GameProfiles.hasMemoryProfile(game.bundleId) },
         tr("Processor", "Процессор", "Процесор") to listOf(
+            RuntimeSwitch("MACHLATOR_FSR4_NPU_LOG", "2", tr(
+                "FSR 4 Lite on the NPU: all messages of Qualcomm's library go to the log, not only its warnings. For when FSR 4 Lite does not start on the NPU.",
+                "FSR 4 Lite на NPU: в лог идут все сообщения библиотеки Qualcomm, а не только предупреждения. Если FSR 4 Lite на NPU не включается.",
+                "FSR 4 Lite на NPU: у лог ідуть усі повідомлення бібліотеки Qualcomm, а не лише попередження. Якщо FSR 4 Lite на NPU не вмикається.")),
             RuntimeSwitch("MACHLATOR_CLOCK_SPIN", "1", tr(
                 "A game thread that waits for the next frame by reading the clock over and over keeps a core busy, as before; without this it sleeps in short steps. To compare load and smoothness.",
                 "Поток игры, который ждёт следующего кадра, непрерывно спрашивая время, занимает ядро целиком, как раньше; без этого он спит короткими шагами. Чтобы сравнить нагрузку и плавность.",
                 "Потік гри, який чекає на наступний кадр, безперервно питаючи час, займає ядро повністю, як раніше; без цього він спить короткими кроками. Щоб порівняти навантаження й плавність."))),
         "OpenGL" to listOf(
+            RuntimeSwitch("MACHLATOR_GL_ERRORS", "0", tr(
+                "Turns off the OpenGL errors in the log (on by default), to see whether collecting them costs speed.",
+                "Выключает запись ошибок OpenGL в лог (по умолчанию включена), чтобы проверить, не замедляет ли она игру.",
+                "Вимикає запис помилок OpenGL у лог (типово увімкнено), щоб перевірити, чи не сповільнює він гру.")),
             RuntimeSwitch("MACHLATOR_GL_PROBE", "1", tr(
                 "A few seconds after the start, makes an OpenGL context through Zink once and logs what it is (works with any game, also one without OpenGL).",
                 "Через несколько секунд после запуска один раз создаёт контекст OpenGL через Zink и пишет в лог, что получилось (работает с любой игрой, даже без OpenGL).",
                 "Через кілька секунд після запуску один раз створює контекст OpenGL через Zink і пише в лог, що вийшло (працює з будь-якою грою, навіть без OpenGL)."))),
         tr("Crashes", "Падения", "Падіння") to listOf(
+            RuntimeSwitch("MACHLATOR_ADDRESS_REPORT", "1", tr(
+                "When the graphics driver fails, the log says which picture or buffer it was reading, also one already freed. Without GPU breadcrumbs, whose extra waits can hide the fault. For games that end with a lost graphics device.",
+                "При сбое видеодрайвера лог называет картинку или буфер, которые он читал, в том числе уже удалённые. Без GPU breadcrumbs: их лишние ожидания могут скрыть сбой. Для игр, которые вылетают с потерей видеокарты.",
+                "Під час збою відеодрайвера лог називає картинку або буфер, які він читав, зокрема вже видалені. Без GPU breadcrumbs: їхні зайві очікування можуть приховати збій. Для ігор, які вилітають із втратою відеокарти.")),
+            RuntimeSwitch("MACHLATOR_INDIRECT_PLAIN", "1", tr(
+                "Turnip: draws whose size the graphics chip works out itself are given to it as they are, also empty ones, as before. The empty ones are the likely cause of a hung chip; only to compare.",
+                "Turnip: отрисовки, размер которых видеокарта считает сама, передаются ей как есть, даже пустые, как раньше. Пустые — вероятная причина зависания видеокарты; только для сравнения.",
+                "Turnip: малювання, розмір яких відеокарта обчислює сама, передаються їй як є, навіть порожні, як раніше. Порожні — імовірна причина зависання відеокарти; лише для порівняння.")),
             RuntimeSwitch("MACHLATOR_TRACE_SIGNALS", "1", tr(
                 "Logs every fault the game's own handlers take (for games whose crash handler hangs).",
                 "Пишет в лог каждый сбой, который ловят обработчики самой игры (для игр, у которых зависает свой обработчик падений).",
