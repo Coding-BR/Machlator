@@ -1260,7 +1260,9 @@ VkPipeline cenc_prepare_dispatch_args(MlrMTLComputeCommandEncoder* enc, MTLSize 
         enc->cmd_buf->last_traced_pso.exchange(enc->active_pso, std::memory_order_relaxed) != enc->active_pso) {
         trace_cb(enc->cmd_buf, trace_fn_tag(enc->active_pso->fn));
     }
-    VkPipeline pipe = compute_variant(enc->active_pso, tg);
+    bool left_out = false;
+    VkPipeline pipe = compute_variant(enc->active_pso, tg, &left_out);
+    if (left_out) return VK_NULL_HANDLE;
     if (pipe == VK_NULL_HANDLE) {
         if (s_drop_warn.fetch_add(1, std::memory_order_relaxed) < 32) {
             MLR_LOGE(kTag, "Dispatch DROPPED at frame %llu: no pipeline for %s tg=%llux%llux%llu",

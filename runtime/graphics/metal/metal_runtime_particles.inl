@@ -8,13 +8,15 @@
 // is being built.
 
 VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t z,
-                                   const uint32_t* stage_in = nullptr, VkPipelineCache into = VK_NULL_HANDLE);
+                                   const uint32_t* stage_in = nullptr, VkPipelineCache into = VK_NULL_HANDLE,
+                                   bool* not_cached = nullptr);
 
 namespace particles {
 
 constexpr size_t kMaxKernels = 3000;                    // of one start; a game can have twice as many (Lies of P: 6300)
 constexpr int64_t kMaxWaitNs = 300'000'000'000;         // a start with a game waits for them no longer than that
 constexpr size_t kMaxInGame = 500;                      // of those, once the game runs: they wait in memory, 20 KiB each
+constexpr size_t kMaxInGameBytes = 12u << 20;           // or 50 KiB, of Apple's shader converter
 constexpr uint64_t kMaxPackBytes = 400ull << 20;        // about 100 KiB each
 constexpr uint64_t kMinFreeBytes = 2ull << 30;          // the disk has to have that much left
 constexpr size_t kMinCacheData = 256;                   // less is a cache without a pipeline in it (its header is 32)
@@ -35,7 +37,7 @@ uint64_t key_of(const MetallibFunction& f) {
 // What the game's function `fn` is, told from `f` while its bytes are there.
 void recognise(MlrMTLFunction* fn, const MetallibFunction& f) {
     if (f.stage != ShaderStage::Compute) return;
-    fn->kind = kernel_kind(f.bitcode.data(), f.bitcode.size());
+    fn->kind = kernel_kind(f.name, f.bitcode.data(), f.bitcode.size());
     if (fn->kind != KernelKind::None) fn->pack_key = key_of(f);
 }
 
@@ -157,7 +159,7 @@ uint64_t file_id(const std::string& path) {
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) return 0;
     // The number: which kinds of kernels are looked for. With another one a file that was done is read again.
-    const std::string id = "3 " + path.substr(path.find_last_of('/') + 1) + " " + std::to_string(st.st_size) + " " + std::to_string(st.st_mtime);
+    const std::string id = "4 " + path.substr(path.find_last_of('/') + 1) + " " + std::to_string(st.st_size) + " " + std::to_string(st.st_mtime);
     return PipelinePack::hash(id.data(), id.size());
 }
 
@@ -184,7 +186,7 @@ Known known_kernels() {
         }
         MetallibFunction fn;
         if (h.stage != static_cast<uint32_t>(ShaderStage::Compute) || !psolib_load_fn(dir, key, fn)) continue;
-        if (kernel_kind(fn.bitcode.data(), fn.bitcode.size()) == KernelKind::None) continue;
+        if (kernel_kind(fn.name, fn.bitcode.data(), fn.bitcode.size()) == KernelKind::None) continue;
         const uint64_t file_key = key_of(fn);
         out.made.insert(file_key);
         if (const auto s = sizes.find(key); s != sizes.end()) out.sizes[file_key] = s->second;
@@ -276,7 +278,7 @@ std::shared_ptr<Work> find_kernels(const std::vector<std::string>& files) {
         if (!known) known = known_kernels();
         for (MetallibFunction& f : lib.functions) {
             if (f.stage != ShaderStage::Compute) continue;
-            const KernelKind kind = kernel_kind(f.bitcode.data(), f.bitcode.size());
+            const KernelKind kind = kernel_kind(f.name, f.bitcode.data(), f.bitcode.size());
             if (kind == KernelKind::None) continue;
             const uint64_t key = psolib_fn_key_of(f);
             if (!listed.insert(key).second) continue;
@@ -348,7 +350,8 @@ bool build(Work& w, Kernel&& k) {
     // key_of().
     const bool from_library = fn->meta.bitcode.empty();
     bool ok = !from_library || (psolib_load_fn(g_debug_opts.pso_library_dir, k.key, fn->meta) &&
-                                kernel_kind(fn->meta.bitcode.data(), fn->meta.bitcode.size()) == k.kind && key_of(fn->meta) == k.key);
+                                kernel_kind(fn->meta.name, fn->meta.bitcode.data(), fn->meta.bitcode.size()) == k.kind &&
+                                key_of(fn->meta) == k.key);
     if (!ok) err = "not the kernel its name says";
     try {
         ok = ok && translate_air_to_spirv(fn->meta, fn->spirv, err, &info) && !info.fallback;
@@ -368,6 +371,7 @@ bool build(Work& w, Kernel&& k) {
     uint32_t threads = kernel_kind_threads(k.kind);
     if (!threads) threads = threadgroup_array_length(fn->spirv);
     if (!threads) threads = w.assumed;
+    if (!threads && fn->meta.name.rfind("Simulate", 0) == 0) threads = kSimulationThreads;
     if (!threads) {
         w.no_size.fetch_add(1);
         return true;
@@ -542,8 +546,12 @@ void prepare(const std::vector<std::string>& files, bool game_follows) {
         }
     }
     if (work->threads != 0) {
-        if (work->kernels.size() - work->next > kMaxInGame) {
-            work->kernels.resize(work->next + kMaxInGame);
+        size_t last = work->next, held = 0;
+        while (last < work->kernels.size() && last - work->next < kMaxInGame && held < kMaxInGameBytes) {
+            held += work->kernels[last++].meta.bitcode.size();
+        }
+        if (last < work->kernels.size()) {
+            work->kernels.resize(last);
             work->all_listed = false;
         }
         MLR_LOGI(kTag, "Particle kernels: the game starts with %u of %u built; one thread goes on with the rest", work->done, total);

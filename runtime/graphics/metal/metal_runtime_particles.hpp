@@ -75,7 +75,7 @@ enum class KernelKind : uint8_t {
     EffectStep,   // RE Engine: emits or moves the particles of one effect
 };
 // A change of what kernel_kind() answers: the function index (FunctionRecord::kind) is started anew.
-constexpr int kKernelKindVersion = 2;
+constexpr int kKernelKindVersion = 3;
 // RE Engine's kernels by their function's name.
 inline KernelKind effect_kernel_named(const std::string& name) {
     if (name == "InitializeParticleItemCS") return KernelKind::EffectStart;
@@ -96,6 +96,13 @@ inline KernelKind kernel_kind(const uint8_t* bitcode, size_t size) {
     }
     return KernelKind::None;
 }
+// With the function's name. Unreal Engine 5 can have its shaders made by Apple's Metal shader converter (RoboCop: Rogue City):
+// then no argument has a name, but the function keeps the one it had in HLSL, with its size and checksum behind it.
+inline KernelKind kernel_kind(const std::string& name, const uint8_t* bitcode, size_t size) {
+    return name.rfind("SimulateMainComputeCS", 0) == 0 ? KernelKind::Particles : kernel_kind(bitcode, size);
+}
+// The group size of an Unreal Engine simulation that tells none: the engine's constant on desktop GPUs.
+constexpr uint32_t kSimulationThreads = 64;
 inline const char* kernel_kind_name(KernelKind k) {
     switch (k) {
         case KernelKind::Sort: return "particle sorting";

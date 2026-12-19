@@ -36,6 +36,14 @@ void test_names() {
     check(kind("InstanceIdsBufferOutInViewsHZBTexture") == KernelKind::None, "so is the culling of instances");
     check(kernel_kind_threads(KernelKind::Sort) == 128 && kernel_kind_threads(KernelKind::SortKeys) == 64 &&
           kernel_kind_threads(KernelKind::IntoScene) == 64 && kernel_kind_threads(KernelKind::Particles) == 0, "their group sizes");
+    // Unreal Engine 5 through Apple's Metal shader converter: RoboCop's kernels, whose arguments have no names.
+    const std::string converted = "air.arg_unusedair.indirect_bufferstruct.top_level_global_abstruct.res_desc_heap_ab";
+    const auto named = [&converted](const char* name) { return kernel_kind(name, reinterpret_cast<const uint8_t*>(converted.data()), converted.size()); };
+    check(named("SimulateMainComputeCS_0000cce4_e73a820d") == KernelKind::Particles, "a converted simulation, by its function's name");
+    check(named("InstanceCullBuildInstanceIdBufferCS_00004b9c_ce7380d7") == KernelKind::None && named("ClearCS_00000da8_d9e4d77b") == KernelKind::None && named("") == KernelKind::None,
+          "other converted kernels are none");
+    const std::string counts = "RWInstanceCounts RWOutputFloat";
+    check(kernel_kind("Main_00001234_00000000", reinterpret_cast<const uint8_t*>(counts.data()), counts.size()) == KernelKind::Particles, "other names leave it to the AIR");
     // RE Engine, as in the AIR of Resident Evil Village.
     const std::string emitter = "air.arg_nametype_EmitterEmitterfloat4x4cbWMatrixcbTransformuint2cbRangeDivideintcbSpawnNumcbFlags";
     check(kind(emitter + "..EmitCS..") == KernelKind::EffectStep && kind("UpdateCS" + emitter) == KernelKind::EffectStep,

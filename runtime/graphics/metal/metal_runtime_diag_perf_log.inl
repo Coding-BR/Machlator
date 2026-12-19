@@ -966,7 +966,7 @@ void log_window(double secs, uint64_t frames) {
 // pipelines, and which was something else. Called for every frame, under the present statistics' lock.
 void note_frame_gap(int64_t now, int64_t prev_present, uint64_t frame) {
     struct Snap {
-        uint64_t stood, cs_ns, cs, create_ns, translate_ns, translated, skipped, built;
+        uint64_t stood, cs_ns, cs, create_ns, translate_ns, translated, skipped, built, sims;
     };
     static Snap prev{};
     constexpr auto r = std::memory_order_relaxed;
@@ -974,10 +974,12 @@ void note_frame_gap(int64_t now, int64_t prev_present, uint64_t frame) {
     const auto& s = g_pso_pool.stats;
     const Snap cur{s.stood_ns.load(r),          g_cs_dispatch_compile_ns.load(r), g_cs_dispatch_compiles.load(r),
                    g_pso_create_wait_ns.load(r), g_shader_translate_ns.load(r),    shader_translation_total(),
-                   g_gfx_skipped_draws.load(r),  s.by_pool.load(r) + s.by_caller.load(r)};
+                   g_gfx_skipped_draws.load(r),  s.by_pool.load(r) + s.by_caller.load(r),
+                   g_cs_left_out_dispatches.load(r)};
     const Snap d{cur.stood - prev.stood,               cur.cs_ns - prev.cs_ns,           cur.cs - prev.cs,
                  cur.create_ns - prev.create_ns,       cur.translate_ns - prev.translate_ns,
-                 cur.translated - prev.translated,     cur.skipped - prev.skipped,       cur.built - prev.built};
+                 cur.translated - prev.translated,     cur.skipped - prev.skipped,       cur.built - prev.built,
+                 cur.sims - prev.sims};
     prev = cur;
     if (prev_present == 0 || now - prev_present < 100'000'000) return;
     static uint64_t s_n = 0;
@@ -985,11 +987,13 @@ void note_frame_gap(int64_t now, int64_t prev_present, uint64_t frame) {
     auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
     MLR_LOGW(kTag, "Late frame #%llu: %.0f ms after the one before (frame %llu). In that time: draws stood %.0f ms for render "
              "pipelines, %llu compute pipelines built at their dispatch in %.0f ms, creating calls waited %.0f ms, %llu shaders "
-             "translated in %.0f ms (several threads together) | %llu render pipelines built, %llu draws left out",
+             "translated in %.0f ms (several threads together) | %llu render pipelines built, %llu draws and %llu particle "
+             "simulations left out",
              static_cast<unsigned long long>(s_n), ms(static_cast<uint64_t>(now - prev_present)),
              static_cast<unsigned long long>(frame), ms(d.stood), static_cast<unsigned long long>(d.cs), ms(d.cs_ns),
              ms(d.create_ns), static_cast<unsigned long long>(d.translated), ms(d.translate_ns),
-             static_cast<unsigned long long>(d.built), static_cast<unsigned long long>(d.skipped));
+             static_cast<unsigned long long>(d.built), static_cast<unsigned long long>(d.skipped),
+             static_cast<unsigned long long>(d.sims));
 }
 
 // Every ~10 s of presenting: where the frame time goes (called after a present, outside g_vk_cmd_mtx, serialised by
