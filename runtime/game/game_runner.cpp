@@ -550,7 +550,7 @@ void chain_to_previous(int sig, siginfo_t* info, void* uctx) {
 
 // The runtime's crash report for a fatal signal: the faulting thread, every general register, the guest call chain,
 // the memory at the registers, the game's file IO and the pipeline(s) in flight. Written for the runtime's own
-// handlers, and - with MACHLATOR_TRACE_SIGNALS=1 - for a fatal signal a guest handler takes
+// handlers, and for a bad memory access (every fatal signal with MACHLATOR_TRACE_SIGNALS=1) a guest handler takes
 // (runtime/darwin/darwin_signals.cpp): that handler gets no siginfo and more than one has hung instead of writing its
 // own dump (No Man's Sky 4.70 blocks in pthread_mutex_lock inside it), so this report is then all there is.
 // `follow_up`: the sentence the report ends with (caller-supplied; nullptr = the runtime's own handler).
@@ -1656,6 +1656,12 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
              cfg.height, cfg.alarm_seconds, cfg.run_loop_max_ms);
 
     setenv("HOME", home_dir.c_str(), 1);
+    // Every Mac home has these; programs write into them without making them (eON's registry, 0.5.9: no settings kept).
+    for (const char* dir : {"/Library/Preferences", "/Library/Application Support", "/Library/Caches", "/Documents"}) {
+        std::error_code ec;
+        std::filesystem::create_directories(home_dir + dir, ec);
+        if (ec) MLR_LOGW(kTag, "%s%s could not be made: %s", home_dir.c_str(), dir, ec.message().c_str());
+    }
     setenv("TMPDIR", tmp_dir.c_str(), 1);
     if (::chdir(cfg.game_root.c_str()) != 0) {
         MLR_LOGW(kTag, "chdir('%s') failed (errno=%d)", cfg.game_root.c_str(), errno);
@@ -2537,7 +2543,7 @@ void enter_exec_program(const ExecRequest& request, const RunnerConfig& cfg, Gam
 }  // namespace
 
 // The crash report of the handlers above, for a fatal signal that a guest crash handler takes
-// (MACHLATOR_TRACE_SIGNALS=1, runtime/darwin/darwin_signals.cpp). Such a handler is installed with a plain
+// (trace_guest_fault, runtime/darwin/darwin_signals.cpp). Such a handler is installed with a plain
 // handler(int): it gets no siginfo, so it cannot say where the fault was, and more than one has hung instead of
 // writing its own dump (No Man's Sky 4.70 blocks in pthread_mutex_lock inside it). Written before that handler runs;
 // async-signal-safe, like the handlers themselves.

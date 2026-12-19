@@ -292,8 +292,13 @@ void compat_exit_now(int code) {
         void* ret = fp[1];
         if (!ret) break;
         chain += (i ? " <- " : "") + caller_text(ret);
+        // The frame the game's stack starts in holds no record of a caller, only what was there (the end of The Witcher,
+        // 0.5.9: a fault here, inside the exit itself).
         auto* next = static_cast<void**>(fp[0]);
-        if (next <= fp) break;
+        if (next <= fp || (reinterpret_cast<uintptr_t>(next) & 7) != 0 ||
+            reinterpret_cast<uintptr_t>(next) - reinterpret_cast<uintptr_t>(fp) > (1u << 20)) {
+            break;
+        }
         fp = next;
     }
     MLR_LOGW(kTag, "Guest called _Exit(%d); call chain: %s", code, chain.c_str());
@@ -1840,6 +1845,7 @@ bool nsrl_run_mode_before_date(objc::ObjcObject* self, objc::SEL, void* mode, vo
     double secs = 0.0;
     if (date) {
         secs = static_cast<NSDateObj*>(date)->abs_time - cf_absolute_now();
+        objc::vouch_unkept(date);
     }
     if (self != current_run_loop()) UE4_ONCE("-[NSRunLoop runMode:beforeDate:]", "run loop of another thread");
     return run_in_mode(mode ? cf_string_utf8(mode) : kDefaultMode, secs, true) != kRunFinished;

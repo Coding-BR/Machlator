@@ -10,6 +10,8 @@
 
 #include <cerrno>
 #include <cstdarg>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -636,6 +638,49 @@ static void test_input_of_a_controller(void* window, void* vc) {
     fw::push_key(0, false);
     CHECK_TEXT(pump(), "text=a ");
 }
+// An event loop of the program's own that rests until a date (eON's), and what becomes of those dates.
+static int g_dates_freed = 0;
+static void test_wait_for_events() {
+    void* app = msg(cls("NSApplication"), "sharedApplication");
+    const auto next = [&](void* until) {
+        return msg(app, "nextEventMatchingMask:untilDate:inMode:dequeue:", ~uint64_t{0}, until, static_cast<void*>(nullptr), true);
+    };
+    const auto ms_since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
+    while (next(nullptr)) {}
+    next(msg(cls("NSDate"), "dateWithTimeIntervalSinceNow:", 0.001));  // takes the wake-up the events above left
+    auto t0 = std::chrono::steady_clock::now();
+    CHECK(next(nullptr) == nullptr && next(msg(cls("NSDate"), "distantPast")) == nullptr && ms_since(t0) < 20.0);
+    t0 = std::chrono::steady_clock::now();
+    CHECK(next(msg(cls("NSDate"), "dateWithTimeIntervalSinceNow:", 0.12)) == nullptr);  // longer than one turn of the loop
+    CHECK(ms_since(t0) >= 119.0);
+    t0 = std::chrono::steady_clock::now();
+    std::thread hand([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        fw::push_mouse_button(fw::kMouseLeft, true);
+        fw::push_mouse_button(fw::kMouseLeft, false);
+    });
+    CHECK(next(msg(cls("NSDate"), "distantFuture")) != nullptr && ms_since(t0) >= 29.0 && ms_since(t0) < 2000.0);
+    hand.join();
+    while (next(nullptr)) {}
+    void* kept = nullptr;
+    {
+        objc::AutoreleasePoolScope pool;
+        const auto date = [] {
+            void* d = msg(cls("NSDate"), "dateWithTimeIntervalSinceNow:", 0.001);
+            objc::set_object_dtor(static_cast<ObjcObject*>(d), +[](ObjcObject*) { ++g_dates_freed; });
+            return d;
+        };
+        for (int i = 0; i < 10; ++i) next(date());
+        next(kept = msg(date(), "retain"));
+        date();  // never waited for: somebody may hold it by plain pointer
+        CHECK(g_dates_freed == 0);
+    }
+    CHECK(g_dates_freed == 10);
+    msg<void>(kept, "release");
+    CHECK(g_dates_freed == 11);
+}
 // Opened by the program, as Path of Exile does in -applicationDidFinishLaunching:.
 static void test_code_storyboard() {
     const auto name_of = [](void* o) { return std::string(o ? objc::object_class(o)->name : "nil"); };
@@ -842,6 +887,7 @@ int main(int argc, char** argv) {
     test_code_storyboard();
     test_view_frames();
     test_window_queries();
+    test_wait_for_events();
     g_log.clear();
     test_forms();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

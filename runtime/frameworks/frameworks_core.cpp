@@ -358,9 +358,8 @@ void wake_main_run_loop() {
 std::atomic<int64_t> g_gp_due_ns{0};
 std::atomic<int64_t> g_hid_due_ns{0};
 
-// Waits at most cap_ms, less if an NSTimer comes due sooner; returns at once if a wake-up came since the last wait.
-void wait_main_run_loop(int64_t cap_ms) {
-    int64_t wait_ns = cap_ms * 1'000'000;
+// Waits at most wait_ns, less if an NSTimer comes due sooner; returns at once if a wake-up came since the last wait.
+void wait_main_run_loop_ns(int64_t wait_ns) {
     for (const std::atomic<int64_t>* d : {&g_gp_due_ns, &g_hid_due_ns}) {
         if (const int64_t due = d->load(std::memory_order_acquire); due != 0) {
             wait_ns = std::min(wait_ns, std::max<int64_t>(due - now_steady_ns(), 1'000'000));
@@ -382,6 +381,7 @@ void wait_main_run_loop(int64_t cap_ms) {
     }
     g_wake_flag = false;
 }
+void wait_main_run_loop(int64_t cap_ms) { wait_main_run_loop_ns(cap_ms * 1'000'000); }
 
 // CFConstantString layout emitted by Apple Clang
 struct AppleCFConstantString {
@@ -2266,23 +2266,42 @@ int ns_application_main(int argc, const char** argv) {
     return 0;
 }
 
-// The game calls this in a loop until nil (0x104eb974c) with untilDate = distantPast: never waits. The run loop
-// sources are serviced once per pump, on the first call (no event handed out since the last nil).
-void* nsapp_nextEventMatchingMask(objc::ObjcObject*, objc::SEL, uint64_t mask, void*, void*, bool dequeue) {
+// The next event for the caller. Local monitors see a dequeued event before it does; a swallowed one is skipped.
+void* next_event_past_monitors(uint64_t mask, bool dequeue) {
+    void* ev = input_next_event(mask, dequeue);
+    while (ev && dequeue) {
+        if (void* kept = apply_local_monitors(ev)) return kept;
+        ev = input_next_event(mask, dequeue);
+    }
+    return ev;
+}
+
+// Games that pump events themselves call this in a loop until nil (0x104eb974c). The run loop's sources are serviced
+// once per pump, on the first call (no event handed out since the last nil).
+// `until`: nil and +distantPast do not wait; with a later date AppKit runs the loop until an event comes or the date is
+// there. Up to 0.5.9 every call came back at once, so an event loop that rests this way (eON's: 10-50 ms a turn) spun
+// instead: a million turns a second, a whole core (The Witcher, log 2026-12-19 170941).
+void* nsapp_nextEventMatchingMask(objc::ObjcObject*, objc::SEL, uint64_t mask, void* until, void*, bool dequeue) {
     static bool s_mid_pump = false;  // main thread only
     if (!s_mid_pump) {
         quit_if_asked_on_main();
         tick_run_loop_timers();
     }
-    void* ev = input_next_event(mask, dequeue);
-    // Local monitors see a dequeued event before the caller does; a swallowed one is skipped.
-    while (ev && dequeue) {
-        void* kept = apply_local_monitors(ev);
-        if (kept) {
-            ev = kept;
-            break;
+    void* ev = next_event_past_monitors(mask, dequeue);
+    if (until) {
+        const double end = static_cast<const NSDateObj*>(until)->abs_time;
+        objc::vouch_unkept(until);  // only its time is read
+        while (!ev && !g_should_quit.load(std::memory_order_relaxed)) {
+            const double left = end - reference_date_now();
+            if (!(left > 0.0)) break;
+            // A block for the main queue ends the wait too: a game that never leaves its launch callback is here before
+            // -run has set this.
+            darwin_dispatch_set_main_queue_waker(&wake_main_run_loop);
+            wait_main_run_loop_ns(static_cast<int64_t>(std::min(left, kRunLoopMaxWaitMs / 1000.0) * 1e9) + 1);
+            quit_if_asked_on_main();
+            tick_run_loop_timers();
+            ev = next_event_past_monitors(mask, dequeue);
         }
-        ev = input_next_event(mask, dequeue);
     }
     s_mid_pump = ev != nullptr;
     return ev;
@@ -6995,7 +7014,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) {
                 auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
                 d->abs_time = reference_date_now();
-                return static_cast<objc::ObjcObject*>(objc::autorelease_object(d));
+                return objc::autorelease_owed(d);  // freed with the pool after a wait for it (vouch_unkept)
             }));
         // +distantPast / +distantFuture are constants: one object each for the whole run, holding the creation
         // reference so a balanced retain / release by the caller never frees it. They used to allocate a new object
@@ -7023,7 +7042,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, double sec) {
                 auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
                 d->abs_time = reference_date_now() + sec;
-                return static_cast<objc::ObjcObject*>(objc::autorelease_object(d));
+                return objc::autorelease_owed(d);
             }));
     }
 
