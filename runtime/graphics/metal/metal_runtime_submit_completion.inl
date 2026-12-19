@@ -811,11 +811,13 @@ void completion_thread_main() {
             g_cq.pop_front();
         }
         // Metal runs the handlers inside an autorelease pool of its own: what they autorelease dies with this
-        // iteration.
+        // iteration. Scheduled handlers already ran on scheduled_dispatch at submission time; keep the fallback here
+        // in case anything still populates pc.sync.scheduled_handlers.
         objc::AutoreleasePoolScope handler_pool;
-        if (pc.cb) pc.cb->status.store(3, std::memory_order_release);  // MTLCommandBufferStatusScheduled
-        g_stat_sched_handlers.fetch_add(pc.sync.scheduled_handlers.size(), std::memory_order_relaxed);
-        invoke_cb_handlers(pc.sync.scheduled_handlers, pc.cb);
+        if (!pc.sync.scheduled_handlers.empty()) {
+            g_stat_sched_handlers.fetch_add(pc.sync.scheduled_handlers.size(), std::memory_order_relaxed);
+            invoke_cb_handlers(pc.sync.scheduled_handlers, pc.cb);
+        }
 
         uint32_t status = pc.failed ? 5 : 4;  // MTLCommandBufferStatusError / Completed
         if (pc.failed && g_stat_gpu_errors.fetch_add(1, std::memory_order_relaxed) < 10) {
@@ -962,6 +964,59 @@ void completion_thread_main() {
     }
 }
 
+// Scheduled handlers (-[MTLCommandBuffer addScheduledHandler:]).
+// Metal fires these once the command buffer is scheduled for GPU execution (here: vkQueueSubmit returned), NOT after
+// all earlier GPU fences finish. Running them on mlr-mtl-done serialized them behind earlier heavy frames'
+// vkWaitForFences: Unity's CVDisplayLink callback blits into a CAMetalDrawable and calls [drawable present] from its
+// scheduled handler, so a 15-20 ms GPU queue delayed [drawable present] by a full frame, starved the 3-image swapchain,
+// and dropped shown FPS (Valheim 120 Hz: 80 rendered / 50 shown -> 81 rendered / 77 shown). Dispatched on a dedicated
+// thread in submission order so enqueue_completion() never re-enters g_submit_mtx / g_vk_cmd_mtx on the committing
+// thread.
+namespace scheduled_dispatch {
+struct Item {
+    MlrMTLCommandBuffer* cb = nullptr;
+    std::vector<void*> handlers;
+};
+std::mutex g_mtx;
+std::condition_variable g_cv;
+std::deque<Item> g_queue;  // guarded by g_mtx
+bool g_started = false;    // guarded by g_mtx
+
+void thread_main() {
+    pthread_setname_np(pthread_self(), "mlr-mtl-sched");
+    machlator::darwin::apply_runtime_thread_policy("present");  // docs/runtime-audit.md D4
+    for (;;) {
+        Item item;
+        {
+            std::unique_lock lk(g_mtx);
+            g_cv.wait(lk, [] { return !g_queue.empty(); });
+            item = std::move(g_queue.front());
+            g_queue.pop_front();
+        }
+        {
+            objc::AutoreleasePoolScope pool;
+            g_stat_sched_handlers.fetch_add(item.handlers.size(), std::memory_order_relaxed);
+            invoke_cb_handlers(item.handlers, item.cb);
+        }
+        if (item.cb) objc::release_object(item.cb);
+    }
+}
+
+void enqueue(MlrMTLCommandBuffer* cb, std::vector<void*> handlers) {
+    if (handlers.empty()) return;
+    if (cb) objc::retain_object(cb);
+    {
+        std::lock_guard lk(g_mtx);
+        if (!g_started) {
+            g_started = true;
+            std::thread(thread_main).detach();
+        }
+        g_queue.push_back({cb, std::move(handlers)});
+    }
+    g_cv.notify_one();
+}
+}  // namespace scheduled_dispatch
+
 // Called by cb_commit after vkQueueSubmit (fence may be VK_NULL_HANDLE when the command buffer could not be recorded:
 // it then completes immediately). Under g_submit_mtx: the completion queue's order is the submission order.
 void enqueue_completion(MlrMTLCommandBuffer* cb, VkFence fence, bool failed) MLR_REQUIRES(g_submit_mtx) {
@@ -971,6 +1026,7 @@ void enqueue_completion(MlrMTLCommandBuffer* cb, VkFence fence, bool failed) MLR
     pc.fence = fence;
     pc.cb = cb;
     objc::retain_object(cb);
+    std::vector<void*> sched_handlers;
     {
         std::lock_guard lock(g_cbsync_mtx);
         auto it = g_cbsync.find(cb);
@@ -980,6 +1036,12 @@ void enqueue_completion(MlrMTLCommandBuffer* cb, VkFence fence, bool failed) MLR
         }
         cb->sync_taken = true;  // later handlers have no entry to go into (cb_add_scheduled_handler)
     }
+    if (!pc.sync.scheduled_handlers.empty()) {
+        sched_handlers = std::move(pc.sync.scheduled_handlers);
+    }
+    // Submitted to Vulkan already (waitUntilScheduled also assumes this), so the buffer is Scheduled now; completion
+    // moves it to Completed / Error once the fence signals.
+    if (cb) cb->status.store(3, std::memory_order_release);  // MTLCommandBufferStatusScheduled
     {
         std::lock_guard lock(g_cq_mtx);
         if (!g_cq_thread_started) {
@@ -990,6 +1052,7 @@ void enqueue_completion(MlrMTLCommandBuffer* cb, VkFence fence, bool failed) MLR
         g_cq.push_back(std::move(pc));
     }
     g_cq_cv.notify_one();
+    if (!sched_handlers.empty()) scheduled_dispatch::enqueue(cb, std::move(sched_handlers));
 }
 
 void cb_add_completed_handler(MlrMTLCommandBuffer* cb, objc::SEL, void* block) {
