@@ -703,6 +703,10 @@ class MainActivity : Activity() {
                 "Turnip: draws whose size the graphics chip works out itself are given to it as they are, also empty ones, as before. The empty ones are the likely cause of a hung chip; only to compare.",
                 "Turnip: отрисовки, размер которых видеокарта считает сама, передаются ей как есть, даже пустые, как раньше. Пустые — вероятная причина зависания видеокарты; только для сравнения.",
                 "Turnip: малювання, розмір яких відеокарта обчислює сама, передаються їй як є, навіть порожні, як раніше. Порожні — імовірна причина зависання відеокарти; лише для порівняння.")),
+            RuntimeSwitch("MACHLATOR_SCHEDULED_LATE", "1", tr(
+                "A game that shows its frame right after handing it to the graphics chip waits for the chip's earlier work again, as before 0.5.17. Only to compare (Unity games, Lies of P).",
+                "Игра, которая показывает кадр сразу после отправки видеокарте, снова ждёт её предыдущую работу, как до 0.5.17. Только для сравнения (игры на Unity, Lies of P).",
+                "Гра, яка показує кадр одразу після надсилання відеокарті, знову чекає на її попередню роботу, як до 0.5.17. Лише для порівняння (ігри на Unity, Lies of P).")),
             RuntimeSwitch("MACHLATOR_TRACE_SIGNALS", "1", tr(
                 "Logs every fault the game's own handlers take (for games whose crash handler hangs).",
                 "Пишет в лог каждый сбой, который ловят обработчики самой игры (для игр, у которых зависает свой обработчик падений).",
