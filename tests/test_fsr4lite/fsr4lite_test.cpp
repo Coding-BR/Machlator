@@ -149,7 +149,11 @@ struct Opt {
     float jitter_sign = 1, gain = 1, pre_exposure = 1;
     int late_ms = 0, drop_frame = -1;
     uint32_t pad = 0;  // inputs larger than what is rendered
+    bool still = false;       // nothing moves
+    uint16_t bad_half = 0;    // in frame 4, some pixels have this in one channel: a half, 0x7c00 = infinite, 0x7e00 = not a number
+    int bad_channel = 0;
 };
+static constexpr uint32_t kBadAt[][2] = {{100, 60}, {320, 180}, {321, 180}, {500, 300}};
 struct Res { Pic last, before; double ms = 0; uint32_t npu_frames = 0; std::string npu_state; bool made = false; Pic low; };
 
 static Res run(const Opt& o) {
@@ -184,11 +188,14 @@ static Res run(const Opt& o) {
                 df[i] = 0.5f; m16[i * 2] = half(40.f); m16[i * 2 + 1] = half(-40.f);
                 continue;
             }
-            const Smp s = scene((float(x) + .5f - jx) * sx, (float(y) + .5f - jy) * sy, float(n));
+            const Smp s = scene((float(x) + .5f - jx) * sx, (float(y) + .5f - jy) * sy, o.still ? 0.f : float(n));
             for (int c = 0; c < 3; c++) { c16[i * 4 + size_t(c)] = half(s.c[c] * o.gain); r.low[(size_t(y) * o.rw + x) * 3 + size_t(c)] = s.c[c]; }
             c16[i * 4 + 3] = half(1.f);
             df[i] = o.reversed ? 1.f - s.depth : s.depth;
-            m16[i * 2] = half(s.mx / sx); m16[i * 2 + 1] = half(s.my / sy);
+            m16[i * 2] = o.still ? uint16_t(0) : half(s.mx / sx); m16[i * 2 + 1] = o.still ? uint16_t(0) : half(s.my / sy);
+        }
+        if (o.bad_half && n == 4) {
+            for (const auto& b : kBadAt) c16[(size_t(b[1]) * iw + b[0]) * 4 + size_t(o.bad_channel)] = o.bad_half;
         }
         VkCommandBuffer cb;
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
@@ -373,6 +380,39 @@ int main(int argc, char** argv) {
     std::printf("      (pre-exposure alone: %.2f dB from the plain run)\n", psnr(pe.last, base.last));
     Res au = with("automatic exposure", [](Opt& o) { o.auto_exp = true; });
     check(q(au) > good - 2.0, "automatic exposure");
+
+    // A pixel that is infinite, not a number or as bright as the format goes, for one frame: what the game draws may have them. The
+    // software driver has infinite halves, whose history soon becomes not a number and then 0. A GPU that makes them 65504 (Adreno)
+    // has them for good, and they spread (RoboCop: the bloom of a few such red pixels covered the screen). So an infinite one must
+    // not even be in the picture of its own frame.
+    for (const bool still : {true, false}) {
+        Opt c;
+        c.still = still;
+        const Res clean = run(c);
+        for (const uint16_t bad : {uint16_t(0x7bff), uint16_t(0x7c00), uint16_t(0xfc00), uint16_t(0x7e00)}) {
+            for (int ch = 0; ch < 3; ch += 2) {
+                Opt o = c;
+                o.bad_half = bad;
+                o.bad_channel = ch;
+                const Res b = run(o);
+                o.frames = 5;
+                const Res at_once = run(o);
+                float most = 0, first = 0;
+                size_t off = 0;
+                for (size_t i = 0; i < b.last.size(); i++) {
+                    most = std::max(most, std::fabs(b.last[i]));
+                    first = std::max(first, std::fabs(at_once.last[i]));
+                    off += std::fabs(b.last[i] - clean.last[i]) > .25f;
+                }
+                // What is only very bright is shown so, and may shine on for some frames.
+                const bool bright = bad == 0x7bff;
+                check(b.made && at_once.made && (bright || first < 40.f) && most < (bright ? 40.f : 3.f) && off < 200,
+                      F("%s, channel %d = 0x%04x for one frame: the brightest is %.4g in it and %.4g 7 frames later, %zu values differ",
+                        still ? "still" : "moving", ch, bad, first, most, off));
+            }
+        }
+    }
+    if (argc > 1 && !std::strcmp(argv[1], "bad")) return g_bad != 0;
 
     // The network on the NPU: one frame later, and then what the GPU gives.
     auto npu = [&](const char* name, auto&& set) { return with(name, [&](Opt& o) { o.npu = true; set(o); }); };

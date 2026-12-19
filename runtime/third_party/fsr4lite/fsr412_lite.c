@@ -195,7 +195,75 @@ static size_t l4_patch_spirv(uint32_t *w, size_t n, uint32_t uses, const L4Size 
     return o;
 }
 
-// The same for a network description of the NPU: its tensors' sizes, and the edges its first and last operation cut off and add.
+// Keeps infinite colours out of the network and of its history. Every colour goes through a logarithm on its way in (the game's
+// in 0000 and 0013, the history's in 0000, the measuring pass in 0010). An infinite one, from a game's float target that a bright
+// light has overflowed, would be infinite in the history ever after: the history is weighed against the new picture, and no weight
+// makes it finite again. The output has 64000 there then, and the game's bloom spreads that over the screen (RoboCop, red lights).
+// So what has no finite logarithm gets that of the brightest colour the network was made for, 1 in its own scale; in the measuring
+// pass the logarithm of 1. What is not a number stays in the colours: the shaders turn it into 0 themselves.
+// Returns a new shader (to be freed) and its length, or null: the shader is not as expected, or there is no memory.
+static uint32_t *l4_finite_logs(const uint32_t *w, size_t n, size_t *out_words) {
+    enum { OP_EXT_IMPORT = 11, OP_EXT_INST = 12, OP_BOOL = 20, OP_FLOAT = 22, OP_VECTOR = 23, OP_FUNCTION = 54, OP_SELECT = 169,
+           OP_LESS = 184, OP_LESS_OR_NAN = 185, GLSL_LOG = 28 };
+    uint32_t set = 0u, f = 0u, v3 = 0u, b = 0u, b3 = 0u, logs = 0u;
+    for (size_t r = 5u; r < n; r += w[r] >> 16) {
+        const uint32_t op = w[r] & 0xffffu, len = w[r] >> 16;
+        if (len == 0u || r + len > n) return NULL;
+        if (op == OP_EXT_IMPORT && !strncmp((const char *)&w[r + 2], "GLSL.std.450", (len - 2u) * 4u)) set = w[r + 1];
+        if (op == OP_FLOAT && w[r + 2] == 32u) f = w[r + 1];
+        if (op == OP_BOOL) b = w[r + 1];
+        if (op == OP_VECTOR && w[r + 3] == 3u && f && w[r + 2] == f) v3 = w[r + 1];
+        if (op == OP_VECTOR && w[r + 3] == 3u && b && w[r + 2] == b) b3 = w[r + 1];
+        if (op == OP_EXT_INST && w[r + 3] == set && w[r + 4] == GLSL_LOG) {
+            if (len != 6u || !(w[r + 1] == f ? b : w[r + 1] == v3 ? b3 : 0u)) return NULL;
+            logs++;
+        }
+    }
+    uint32_t *o = (uint32_t *)malloc((n + 24u + logs * 11u) * 4u);
+    if (!o) return NULL;
+    uint32_t id = w[3];
+    const uint32_t most = id++, big = id++, one = id++, most3 = id++, big3 = id++;
+    size_t at = 5u;
+    int constants = 0;
+    memcpy(o, w, 5u * 4u);
+#define L4_OP(op, ...) do { const uint32_t a_[] = {__VA_ARGS__}; const uint32_t c_ = (uint32_t)(sizeof a_ / 4u); \
+                            o[at] = (c_ + 1u) << 16 | (op); memcpy(&o[at + 1u], a_, sizeof a_); at += c_ + 1u; } while (0)
+    for (size_t r = 5u, len; r < n; r += len) {
+        const uint32_t op = w[r] & 0xffffu;
+        len = w[r] >> 16;
+        if (op == OP_FUNCTION && !constants && logs) {
+            const float fm = 40.0f, fb = 8.51788044f;  // the shaders' own scale: a logarithm of this is 1
+            uint32_t um, ub;
+            memcpy(&um, &fm, 4u);
+            memcpy(&ub, &fb, 4u);
+            L4_OP(43u, f, most, um);
+            L4_OP(43u, f, big, ub);
+            L4_OP(43u, f, one, 0u);
+            if (v3 && b3) {
+                L4_OP(44u, v3, most3, most, most, most);
+                L4_OP(44u, v3, big3, big, big, big);
+            }
+            constants = 1;
+        }
+        memcpy(&o[at], &w[r], len * 4u);
+        if (op == OP_EXT_INST && w[r + 3] == set && w[r + 4] == GLSL_LOG) {
+            const int vec = w[r + 1] == v3;
+            const uint32_t raw = id++, fine = id++;
+            o[at + 2u] = raw;
+            at += len;
+            L4_OP(vec ? OP_LESS_OR_NAN : OP_LESS, vec ? b3 : b, fine, raw, vec ? most3 : most);
+            L4_OP(OP_SELECT, w[r + 1], w[r + 2], fine, raw, vec ? big3 : one);
+        } else {
+            at += len;
+        }
+    }
+#undef L4_OP
+    o[3] = id;
+    *out_words = at;
+    return o;
+}
+
+// l4_patch_spirv for a network description of the NPU: its tensors' sizes, and the edges its first and last operation cut off and add.
 static int l4_patch_wpack(uint8_t *p, size_t sz, const L4Size *z) {
     const L4Size full = l4_size_of(1920u, 1080u);
     const uint32_t hs[5][2] = {{full.nh + 2u, z->nh + 2u}, {full.nh, z->nh}, {full.hh, z->hh}, {full.hh + 2u, z->hh + 2u}, {full.nh + 1u, z->nh + 1u}};
@@ -514,8 +582,13 @@ static VkPipeline l4_load_pipe(const WlVkDispatch *vk, const char *file, const c
     uint32_t *code = data ? (uint32_t *)malloc(sz) : NULL;
     if (!code) return VK_NULL_HANDLE;
     memcpy(code, data, sz);
-    const size_t words = l4_patch_spirv(code, sz / 4u, sizes, z, depth_inverted, !vk->has_compute_derivs);
-    if (!words) {
+    size_t words = l4_patch_spirv(code, sz / 4u, sizes, z, depth_inverted, !vk->has_compute_derivs);
+    uint32_t *finite = words ? l4_finite_logs(code, words, &words) : NULL;
+    if (finite) {
+        free(code);
+        code = finite;
+    }
+    if (!finite) {
         free(code);
         L4_LOGE("%s is not the shader that was expected", file);
         return VK_NULL_HANDLE;
