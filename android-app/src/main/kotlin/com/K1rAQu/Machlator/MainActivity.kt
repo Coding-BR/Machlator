@@ -603,14 +603,16 @@ class MainActivity : Activity() {
     /** A runtime switch the debug variables window offers: the line it puts in the variables field, and what it does. */
     // Every variable a player is asked to set for a test belongs in this window, so that nobody types it by hand (owner,
     // 2026-12-19): a new MACHLATOR_* on/off variable of the runtime gets its line in runtimeSwitches() with the same change.
-    private class RuntimeSwitch(val name: String, val value: String, val hint: String)
+    // What the runtime does by itself is [onByDefault]: its box is ticked, and taking the tick out writes the line that
+    // turns it off (owner, 2026-12-20: before, a tick turned such a thing off).
+    private class RuntimeSwitch(val name: String, val value: String, val hint: String, val onByDefault: Boolean = false)
 
     private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = listOf(
         tr("Saves", "Сохранения", "Збереження") to listOf(
             RuntimeSwitch("MACHLATOR_CLOUD_SAVES", "off", tr(
-                "Turns off the download of the game's Steam Cloud saves before a start with Steam (on by default).",
-                "Выключает скачивание сохранений игры из Steam Cloud перед запуском через Steam (по умолчанию включено).",
-                "Вимикає завантаження збережень гри зі Steam Cloud перед запуском через Steam (типово увімкнено)."))),
+                "On by default: the game's Steam Cloud saves are downloaded before a start with Steam. Untick to leave them alone.",
+                "По умолчанию включено: перед запуском через Steam скачиваются сохранения игры из Steam Cloud. Снимите галочку, чтобы их не трогать.",
+                "Типово увімкнено: перед запуском через Steam завантажуються збереження гри зі Steam Cloud. Зніміть позначку, щоб їх не чіпати."), onByDefault = true)),
         tr("Shaders", "Шейдеры", "Шейдери") to listOf(
             RuntimeSwitch("MACHLATOR_SHADER_AUDIT", "1", tr(
                 "The shader translator's warnings in the log, and each such shader's AIR and SPIR-V in the dump folder.",
@@ -630,9 +632,9 @@ class MainActivity : Activity() {
                 "Обчислювальні завдання гри йдуть суворо одне за одним, як раніше, навіть там, де гра дозволяє виконувати їх одночасно. Якщо картинка мерехтить або в ній шум, увімкніть для порівняння."))),
         tr("Picture checks", "Проверка картинки", "Перевірка картинки") to listOf(
             RuntimeSwitch("MACHLATOR_SPLIT_PASS", "0", tr(
-                "No Man's Sky: the map its reflections and ambient light come from is drawn whole in every frame, as the game asks. Without this, one half per frame. Turn it on to compare reflections and speed.",
-                "No Man's Sky: карта, из которой берутся отражения и рассеянный свет, рисуется целиком в каждом кадре, как просит игра. Без этого — по половине за кадр. Включите, чтобы сравнить отражения и скорость.",
-                "No Man's Sky: карта, з якої беруться відображення й розсіяне світло, малюється цілком у кожному кадрі, як просить гра. Без цього — по половині за кадр. Увімкніть, щоб порівняти відображення й швидкість.")),
+                "On by default. No Man's Sky: the map its reflections and ambient light come from is drawn by halves, one per frame, which is faster. Untick to draw it whole in every frame, as the game asks, and compare reflections and speed.",
+                "По умолчанию включено. No Man's Sky: карта, из которой берутся отражения и рассеянный свет, рисуется по половине за кадр, это быстрее. Снимите галочку, чтобы она рисовалась целиком в каждом кадре, как просит игра, и сравните отражения и скорость.",
+                "Типово увімкнено. No Man's Sky: карта, з якої беруться відображення й розсіяне світло, малюється по половині за кадр, це швидше. Зніміть позначку, щоб вона малювалася цілком у кожному кадрі, як просить гра, і порівняйте відображення й швидкість."), onByDefault = true),
             RuntimeSwitch("MACHLATOR_BINDLESS_FALLBACK", "magenta", tr(
                 "Textures the game samples but never gave show magenta instead of black.",
                 "Текстуры, которые игра читает, но не передала, видны пурпурными, а не чёрными.",
@@ -651,9 +653,9 @@ class MainActivity : Activity() {
                 "Змішування вимкнено: малювання з альфою 0 однаково видно."))),
         tr("Memory", "Память", "Пам'ять") to listOf(
             RuntimeSwitch(RuntimeVars.DRIVER_HEAP, "0", tr(
-                "Turns off our fast allocator for Turnip's small memory blocks, which is on by default and builds shaders and pipelines faster. Tick it if the game crashes, to compare. No effect on Qualcomm's driver: it always uses Android's own.",
-                "Выключает наш быстрый распределитель мелких блоков памяти для Turnip: по умолчанию он включён и ускоряет сборку шейдеров и пайплайнов. Отметьте для сравнения, если игра вылетает. На драйвер Qualcomm не влияет: он всегда берёт память у системы.",
-                "Вимикає наш швидкий розподілювач дрібних блоків пам'яті для Turnip: типово він увімкнений і пришвидшує збирання шейдерів і пайплайнів. Позначте для порівняння, якщо гра вилітає. На драйвер Qualcomm не впливає: він завжди бере пам'ять у системи.")),
+                "On by default: our fast allocator for Turnip's small memory blocks, which builds shaders and pipelines faster. Untick it if the game crashes, to compare. No effect on Qualcomm's driver: it always uses Android's own.",
+                "По умолчанию включено: наш быстрый распределитель мелких блоков памяти для Turnip, он ускоряет сборку шейдеров и пайплайнов. Снимите галочку для сравнения, если игра вылетает. На драйвер Qualcomm не влияет: он всегда берёт память у системы.",
+                "Типово увімкнено: наш швидкий розподілювач дрібних блоків пам'яті для Turnip, він пришвидшує збирання шейдерів і пайплайнів. Зніміть позначку для порівняння, якщо гра вилітає. На драйвер Qualcomm не впливає: він завжди бере пам'ять у системи."), onByDefault = true),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", tr(
                 "Every ~30 s logs how much of the game's placement heaps holds data (which parts could stay without memory). Costs a short pause each time.",
                 "Примерно раз в 30 с пишет в лог, какая часть куч размещения игры заполнена данными (какие части могли бы обойтись без памяти). Каждый раз даёт короткую паузу.",
@@ -683,9 +685,9 @@ class MainActivity : Activity() {
                 "Потік гри, який чекає на наступний кадр, безперервно питаючи час, займає ядро повністю, як раніше; без цього він спить короткими кроками. Щоб порівняти навантаження й плавність."))),
         "OpenGL" to listOf(
             RuntimeSwitch("MACHLATOR_GL_ERRORS", "0", tr(
-                "Turns off the OpenGL errors in the log (on by default), to see whether collecting them costs speed.",
-                "Выключает запись ошибок OpenGL в лог (по умолчанию включена), чтобы проверить, не замедляет ли она игру.",
-                "Вимикає запис помилок OpenGL у лог (типово увімкнено), щоб перевірити, чи не сповільнює він гру.")),
+                "On by default: OpenGL errors go to the log. Untick to see whether collecting them costs speed.",
+                "По умолчанию включено: ошибки OpenGL пишутся в лог. Снимите галочку, чтобы проверить, не замедляет ли это игру.",
+                "Типово увімкнено: помилки OpenGL пишуться в лог. Зніміть позначку, щоб перевірити, чи не сповільнює це гру."), onByDefault = true),
             RuntimeSwitch("ZINK_DEBUG", "noshobj,nobgc", tr(
                 "OpenGL games: the driver builds a new pipeline whole before the first draw with it, not from separate shaders while the game goes on. New things can appear with a short stop. For games where the graphics chip hangs while a world loads (The Witcher), to compare.",
                 "Для игр на OpenGL: драйвер собирает новый пайплайн целиком до первой отрисовки, а не рисует отдельными шейдерами, пока идёт сборка. При появлении нового возможны короткие остановки. Для сравнения в играх, где видеокарта зависает при загрузке мира (The Witcher).",
@@ -719,6 +721,7 @@ class MainActivity : Activity() {
 
     private fun runtimeSwitchesLabel(): String {
         val set = LogStorage.parseEnvVars(envVarsText()).associate { it.substringBefore('=') to it.substringAfter('=') }
+        // Changed ones only: what is on by itself is named when the player turned it off ("DRIVER_HEAP=0").
         val on = runtimeSwitches().flatMap { it.second }.filter { it.name in set }
             .map { it.name.removePrefix("MACHLATOR_") + set[it.name].let { v -> if (v == "1") "" else "=$v" } }
         return if (on.isEmpty()) tr("Runtime switches: none", "Переключатели рантайма: нет", "Перемикачі рантайму: немає")
@@ -732,8 +735,10 @@ class MainActivity : Activity() {
         runtimeSwitches().forEachIndexed { i, (title, switches) ->
             list.addView(ui.label(title, Ui.ACCENT, top = if (i == 0) 0 else 14))
             for (s in switches) {
-                list.addView(ui.check("${s.name}=${s.value}", s.hint, set[s.name] == s.value) { on ->
-                    envVarsField.setText(RuntimeVars.with(envVarsField.text.toString(), s.name, if (on) s.value else null))
+                list.addView(ui.check(if (s.onByDefault) s.name else "${s.name}=${s.value}", s.hint,
+                    RuntimeVars.ticked(set[s.name], s.value, s.onByDefault)) { on ->
+                    envVarsField.setText(RuntimeVars.with(envVarsField.text.toString(), s.name,
+                        RuntimeVars.valueFor(on, s.value, s.onByDefault)))
                     label.text = runtimeSwitchesLabel()
                     savePrefs()
                 }, ui.full(View(this), 0))

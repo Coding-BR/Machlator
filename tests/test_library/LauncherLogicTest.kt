@@ -48,6 +48,13 @@ fun runtimeVarsTests() {
     eq("vars: a line added", RuntimeVars.with("A=1", "B", "2"), "A=1\nB=2")
     eq("vars: a line replaced", RuntimeVars.with("export B = 5\n\nA=1\nBB=3", "B", "2"), "A=1\nBB=3\nB=2")
     eq("vars: a line removed", RuntimeVars.with("A=1\nB=2\n# B=3\nword", "B", null), "A=1\n# B=3\nword")
+    eq("switch: off by default, not set / set", listOf(null, "1").map { RuntimeVars.ticked(it, "1", false) }, listOf(false, true))
+    eq("switch: on by default, not set / turned off / set to on by hand",
+        listOf(null, "0", "1").map { RuntimeVars.ticked(it, "0", true) }, listOf(true, false, true))
+    eq("switch: the line of a tick and of no tick, off by default",
+        listOf(true, false).map { RuntimeVars.valueFor(it, "1", false) }, listOf("1", null))
+    eq("switch: the line of a tick and of no tick, on by default",
+        listOf(true, false).map { RuntimeVars.valueFor(it, "0", true) }, listOf(null, "0"))
     fun moved(text: String, profile: Boolean = false) = RuntimeVars.moveOut(text, profile).let { it.text to it.textureSide }
     eq("vars: the old switches leave the field",
         moved("MACHLATOR_TEXTURE_MAX=256\nMACHLATOR_SPARSE_HEAPS=1\nMACHLATOR_DRIVER_HEAP=1"), "MACHLATOR_SPARSE_HEAPS=1" to 256)

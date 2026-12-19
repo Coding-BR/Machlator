@@ -170,7 +170,7 @@ on by itself (textures of 512, 256 and 256). Set the textures and shadows in the
 close other apps before the start. 8 GB has not been tested on a real phone: the big games may still be closed there.
 
 Of the runtime switches, tick only that one to save memory, and untick it if the picture has glitches or the game hangs.
-Leave `MACHLATOR_DRIVER_HEAP` unticked: our memory allocator for Turnip is on by itself, and the tick turns it off.
+Leave `MACHLATOR_DRIVER_HEAP` ticked: it is our memory allocator for Turnip, on by default.
 `MACHLATOR_SPARSE_KEEP` and `MACHLATOR_HEAP_GUARD` take more memory.
 
 ## Logs and bug reports
