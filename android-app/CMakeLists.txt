@@ -127,6 +127,7 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/engines/unity/il2cpp_exceptions.cpp"
     "${RUNTIME_DIR}/engines/ubisoft/onlinecore_storekit.cpp"
     "${RUNTIME_DIR}/engines/java/java_vm.cpp"
+    "${RUNTIME_DIR}/engines/eon/eon_port.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_profile.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/gog_services.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_build.cpp"

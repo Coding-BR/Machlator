@@ -2307,6 +2307,12 @@ void register_darwin_symbols(
     reg("_pthread_mutexattr_destroy", &darwin_pthread_mutexattr_destroy);
     reg("_pthread_mutexattr_settype", &darwin_pthread_mutexattr_settype);
     reg("_pthread_mutexattr_setprotocol", &darwin_pthread_mutexattr_setprotocol);
+    // PTHREAD_PROCESS_PRIVATE 2 is what every mutex here is; a shared one (1) lies in memory of two processes, which
+    // an app does not have. The ceiling belongs to PRIO_PROTECT, which is not applied either.
+    reg("_pthread_mutexattr_setpshared", +[](DarwinPthreadMutexAttr* attr, int shared) -> int {
+        return attr && (shared == 1 || shared == 2) ? 0 : 22;  // EINVAL
+    });
+    reg("_pthread_mutexattr_setprioceiling", +[](DarwinPthreadMutexAttr* attr, int) -> int { return attr ? 0 : 22; });
     reg("_pthread_mutex_init", &darwin_pthread_mutex_init);
     reg("_pthread_mutex_destroy", &darwin_pthread_mutex_destroy);
     reg("_pthread_mutex_lock", &darwin_pthread_mutex_lock);

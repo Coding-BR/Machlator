@@ -687,6 +687,9 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         return static_cast<long>(objc::retain_count(static_cast<const objc::ObjcObject*>(obj)));
     });
     reg_cf("_CFDataCreate", &cf_data_create);
+    reg_cf("_CFDataCreateCopy", +[](void* alloc, CFMutableData* d) -> void* {
+        return d ? cf_data_create(alloc, cf_data_get_ptr(d), cf_data_get_len(d)) : nullptr;
+    });
     // Mutable data (Assassin's Creed Shadows reads a file into one, 2026-12-18): the same object as CFData, it grows.
     reg_cf("_CFDataCreateMutable", +[](void* alloc, long) -> void* { return cf_data_create(alloc, nullptr, 0); });
     reg_cf("_CFDataAppendBytes", +[](CFMutableData* d, const uint8_t* bytes, long len) {

@@ -266,7 +266,9 @@ extern "C" int darwin_sysctlbyname(
     // Once per name: the game polls vm.swapusage ~37 times a second.
     if (log_first_time(("sysctlbyname:" + k).c_str())) MLR_LOGI(kTag, "sysctlbyname('%s') (logged once per name)", name);
     if (k == "hw.ncpu" || k == "hw.physicalcpu" || k == "hw.physicalcpu_max" ||
-        k == "hw.logicalcpu" || k == "hw.logicalcpu_max" || k == "hw.activecpu") {
+        k == "hw.logicalcpu" || k == "hw.logicalcpu_max" || k == "hw.activecpu" ||
+        k == "machdep.cpu.core_count" || k == "machdep.cpu.thread_count" || k == "machdep.cpu.cores_per_package" ||
+        k == "machdep.cpu.logical_per_package") {
         return write_sysctl_val<int32_t>(oldp, oldlenp, cpu_count_answer(name));
     }
     if (k == "hw.memsize") {

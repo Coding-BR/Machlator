@@ -1221,6 +1221,49 @@ int compat_mach_vm_read_overwrite(uint32_t, uint64_t addr, uint64_t size, uint64
     if (outsize) *outsize = size;
     return kKernSuccess;
 }
+// mach_vm_region(task, *addr, *size, flavor, info, *count, *object): the region that holds *addr, or the first one past
+// it. Below 4 GiB is nothing on macOS (__PAGEZERO) and ART's heap here: passed over, as vm_alloc refuses it.
+int compat_mach_vm_region(uint32_t, uint64_t* addr, uint64_t* size, int flavor, void* info, uint32_t* count,
+                       uint32_t* object) {
+    // vm_region_basic_info_data_64_t, in which the offset lies at 20 (packed to 4).
+    struct BasicInfo64 {
+        int32_t protection, max_protection;
+        uint32_t inheritance, shared, reserved, offset[2];
+        int32_t behavior;
+        uint16_t user_wired_count, pad;
+    };
+    static_assert(sizeof(BasicInfo64) == 36);
+    constexpr int kBasicInfo64 = 9, kBasicInfo = 10;  // a 64-bit task gets the 64-bit record for both
+    if (!addr || !size || !info || !count || (flavor != kBasicInfo64 && flavor != kBasicInfo)) return kKernInvalidArgument;
+    if (*count < sizeof(BasicInfo64) / 4) return kKernInvalidArgument;
+    if (object) *object = 0;
+    const uint64_t asked = std::max(*addr, uint64_t{1} << 32);
+    FILE* f = std::fopen("/proc/self/maps", "re");
+    if (!f) return kKernFailure;
+    char line[512];
+    bool found = false;
+    for (bool line_start = true; !found && std::fgets(line, sizeof(line), f);) {
+        const bool first_part = line_start;
+        line_start = std::strchr(line, '\n') != nullptr;  // the rest of a long path comes as lines of its own
+        unsigned long long lo = 0, hi = 0, offset = 0;
+        char prot[5] = {};
+        if (!first_part || std::sscanf(line, "%llx-%llx %4s %llx", &lo, &hi, prot, &offset) != 4 || hi <= asked) continue;
+        BasicInfo64 out{};
+        out.protection = (prot[0] == 'r' ? 1 : 0) | (prot[1] == 'w' ? 2 : 0) | (prot[2] == 'x' ? 4 : 0);
+        out.max_protection = 7;
+        out.inheritance = 1;  // VM_INHERIT_COPY
+        out.shared = prot[3] == 's' ? 1 : 0;
+        out.offset[0] = static_cast<uint32_t>(offset);
+        out.offset[1] = static_cast<uint32_t>(offset >> 32);
+        std::memcpy(info, &out, sizeof(out));
+        *count = sizeof(out) / 4;
+        *addr = lo;
+        *size = hi - lo;
+        found = true;
+    }
+    std::fclose(f);
+    return found ? kKernSuccess : kKernInvalidAddress;
+}
 int compat_vm_allocate(uint32_t t, uint64_t* addr, uint64_t size, int flags) { return compat_mach_vm_allocate(t, addr, size, flags); }
 
 // --- malloc zones: one zone record whose functions are the process heap ---------------------------------------------------
@@ -4787,6 +4830,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_vm_allocate", &compat_vm_allocate);
     reg(sys, "_vm_deallocate", &compat_mach_vm_deallocate);
     reg(sys, "_mach_vm_map", &compat_mach_vm_map);
+    reg(sys, "_mach_vm_region", &compat_mach_vm_region);
+    reg(sys, "_vm_region_64", &compat_mach_vm_region);
     reg(sys, "_mach_make_memory_entry_64", &compat_mach_make_memory_entry_64);
     reg(sys, "_mach_vm_read_overwrite", &compat_mach_vm_read_overwrite);
     // malloc zones
@@ -4953,6 +4998,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(fnd, "_NSUnionRect", &compat_ns_union_rect);
     reg(fnd, "_NSHomeDirectory", &compat_ns_home_directory);
     reg(fnd, "_NSUserName", &compat_ns_user_name);
+    reg(fnd, "_NSFullUserName", &compat_ns_user_name);
+    reg("CoreFoundation", "_CFStringCreateCopy", +[](void*, const void* s) -> void* {
+        return s ? cf_make_string(cf_string_utf8(s)) : nullptr;
+    });
     reg(fnd, "_NSStringFromSelector", &compat_ns_string_from_selector);
     reg(fnd, "_NSSelectorFromString", &compat_ns_selector_from_string);
     reg(fnd, "_NSSetUncaughtExceptionHandler", &compat_ns_set_uncaught_exception_handler);
@@ -5148,6 +5197,23 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("Carbon", "_TISSelectInputSource", +[](void*) -> int32_t { return 0; });
     reg("Carbon", "_TISGetInputSourceProperty", &compat_tis_get_property);
     reg("Carbon", "_LMGetKbdType", &compat_lm_get_kbd_type);
+    reg("Carbon", "_LMGetKbdLast", &compat_lm_get_kbd_type);
+    // GetKeys(KeyMap): one bit for each of the 128 key codes, held now.
+    reg("Carbon", "_GetKeys", +[](uint8_t* map) {
+        if (!map) return;
+        std::memset(map, 0, 16);
+        for (uint16_t key = 0; key < 128; ++key) {
+            if (key_held(key)) map[key >> 3] |= static_cast<uint8_t>(1u << (key & 7));
+        }
+    });
+    reg("Carbon", "_GetCurrentKeyModifiers", +[]() -> uint32_t {
+        uint32_t m = 0;
+        if (key_held(55) || key_held(54)) m |= 1u << 8;   // cmdKey
+        if (key_held(56) || key_held(60)) m |= 1u << 9;   // shiftKey
+        if (key_held(58) || key_held(61)) m |= 1u << 11;  // optionKey
+        if (key_held(59) || key_held(62)) m |= 1u << 12;  // controlKey
+        return m;
+    });
     reg("Carbon", "_KBGetLayoutType", +[](int16_t) -> uint32_t { return 0x414E5349u; });  // kKeyboardANSI 'ANSI'
     reg("CoreServices", "_LSOpenCFURLRef", +[](void*, void** launched) -> int32_t {
         UE4_ONCE("LSOpenCFURLRef", "no other application can be opened from here: kLSApplicationNotFoundErr");

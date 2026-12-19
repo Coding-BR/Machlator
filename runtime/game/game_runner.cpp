@@ -2403,6 +2403,7 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
     frameworks::report_discord_stub_unknown(dyld.resolver());
     apply_cpu_compat_patches(main_img);
     gfx::mvk::patch_image(*main_img);
+    run_image_hooks(*main_img, cfg);
     profile_image(cfg, *main_img);
     GameImage gi;
     gi.image = main_img;
