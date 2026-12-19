@@ -81,7 +81,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_TU_DEBUG = "tu_debug"
         const val EXTRA_TU_AUTOTUNE = "tu_autotune_algo"
         const val EXTRA_IR3_DEBUG = "ir3_shader_debug"
-        /** The debug tab's environment variables, "NAME=value" each (LogStorage.parseEnvVars); none outside debug mode. */
+        /** The player's arguments for the game (its launch options), one each. */
+        const val EXTRA_PLAYER_ARGS = "player_args"
+        /** "NAME=value" each: the launch options' and Java options', then the debug tab's (those only in debug mode). */
         const val EXTRA_ENV_VARS = "env_vars"
         const val EXTRA_GPU_TURBO = "gpu_turbo"
         const val EXTRA_PERF_DIAG = "perf_diagnostics"
@@ -1763,7 +1765,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             GameLibrary.current?.takeIf { it.launchArgs.isNotEmpty() || it.launchEnv.isNotEmpty() || it.launchCwd.isNotEmpty() }?.let {
                 if (!psoWarmupOnly) MachlatorJni.nativeSetLaunchScript(it.launchArgs.toTypedArray(), it.launchEnv.toTypedArray(), it.launchCwd)
             }
-            // The player's own variables from the debug tab: set after the launch script's, before the graphics driver
+            if (!psoWarmupOnly) MachlatorJni.nativeSetPlayerArgs(intent.getStringArrayExtra(EXTRA_PLAYER_ARGS) ?: emptyArray())
+            // The player's own variables (launch options, debug tab): set after the launch script's, before the graphics driver
             // loads; the PSO warm-up gets them too (shader switches such as MACHLATOR_SHADER_AUDIT apply to its compiles).
             MachlatorJni.nativeSetUserEnv(intent.getStringArrayExtra(EXTRA_ENV_VARS) ?: emptyArray())
             // Started by another app of the game as it quit: the arguments it gave (a store's sign-in may replace them).

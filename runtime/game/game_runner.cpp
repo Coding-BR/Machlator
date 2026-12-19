@@ -139,6 +139,8 @@ constexpr const char* kTag = "MLR_RUN";
 std::mutex g_store_args_mtx;
 std::vector<std::string> g_store_args;  // set_store_args: for the next start only
 
+std::vector<std::string> g_player_args;  // set_player_args; guarded by g_store_args_mtx, kept for the process
+
 std::vector<std::string> take_store_args() {
     std::lock_guard lk(g_store_args_mtx);
     std::vector<std::string> out;
@@ -1658,10 +1660,10 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
             }
         }
         g_script_args = std::move(ls.args);
-        // The player's own variables from the debug settings, after the script's so they win.
+        // The player's own variables (launch options, debug settings), after the script's so they win.
         for (const auto& [k, v] : take_user_env()) {
             setenv(k.c_str(), v.c_str(), 1);
-            MLR_LOGI(kTag, "Debug variable: %s=%s", k.c_str(), v.c_str());
+            MLR_LOGI(kTag, "The player's variable: %s=%s", k.c_str(), v.c_str());
         }
     }
 
@@ -2408,8 +2410,15 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
     std::string exe_copy = exe_path;
     std::string argv0 = exe_path;
     std::vector<std::string> args = m.game_args;
+    {
+        std::lock_guard lk(g_store_args_mtx);
+        for (const std::string& a : g_player_args) {
+            MLR_LOGI(kTag, "Game argument from the launch options: %s", a.c_str());
+            args.push_back(a);
+        }
+    }
     if (exec) {
-        args = exec_arguments(exec->argv, exe_path, m.game_args);
+        args = exec_arguments(exec->argv, exe_path, args);
         argv0 = args.front();
         args.erase(args.begin());
     }
@@ -2516,6 +2525,11 @@ void set_game_end_hook(void (*hook)()) { g_game_end_hook = hook; }
 void set_store_args(std::vector<std::string> args) {
     std::lock_guard lk(g_store_args_mtx);
     g_store_args = std::move(args);
+}
+
+void set_player_args(std::vector<std::string> args) {
+    std::lock_guard lk(g_store_args_mtx);
+    g_player_args = std::move(args);
 }
 
 void set_launch_script(std::vector<std::string> args, std::vector<std::pair<std::string, std::string>> env,

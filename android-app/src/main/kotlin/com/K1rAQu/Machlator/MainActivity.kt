@@ -217,6 +217,8 @@ class MainActivity : Activity() {
     private lateinit var tuDebugValue: TextView
     private lateinit var tuDebugExtra: EditText
     private lateinit var envVarsField: EditText
+    private lateinit var launchOptionsField: EditText
+    private lateinit var javaOptionsField: EditText
     private lateinit var turboSelect: (Int) -> Unit
     private lateinit var lsfgStatusText: TextView
     private lateinit var debugBody: LinearLayout
@@ -538,6 +540,8 @@ class MainActivity : Activity() {
             .putString(LogStorage.KEY_TU_AUTOTUNE, tuAutotune)
             .putString(LogStorage.KEY_IR3_DEBUG, ir3Debug)
             .putString(LogStorage.KEY_ENV_VARS, envVarsText())
+            .putString(LogStorage.KEY_LAUNCH_OPTIONS, launchOptionsText())
+            .putString(LogStorage.KEY_JAVA_OPTIONS, javaOptionsText())
             .apply()
         val trimmedMac = macAddress.trim()
         if (isMacAddress(trimmedMac)) {
@@ -559,6 +563,22 @@ class MainActivity : Activity() {
     private fun envVarsText(): String =
         if (::envVarsField.isInitialized) envVarsField.text.toString().trim()
         else prefs().getString(LogStorage.KEY_ENV_VARS, "") ?: ""
+
+    /** The game's launch options and its Java options: the System tab's fields once they exist, the stored text until then. */
+    private fun launchOptionsText(): String =
+        if (::launchOptionsField.isInitialized) launchOptionsField.text.toString().trim()
+        else prefs().getString(LogStorage.KEY_LAUNCH_OPTIONS, "") ?: ""
+    private fun javaOptionsText(): String =
+        if (::javaOptionsField.isInitialized) javaOptionsField.text.toString().trim()
+        else prefs().getString(LogStorage.KEY_JAVA_OPTIONS, "") ?: ""
+
+    /** A game in Java: its bundle carries a Java of its own (Contents/PlugIns/<jre>/Contents/Home) or a folder of jars. */
+    private fun isJavaGame(): Boolean {
+        if (!::game.isInitialized) return false
+        val contents = File(game.appDir, "Contents")
+        return File(contents, "Java").isDirectory ||
+            File(contents, "PlugIns").listFiles()?.any { File(it, "Contents/Home").isDirectory } == true
+    }
 
     /** The game's folder: the library entry's (another folder = add the game again in the library). */
     private fun gameRootPath(): String = game.dataRoot.trim()
@@ -1880,6 +1900,38 @@ class MainActivity : Activity() {
             col.addView(discord, ui.panelLp())
         }
 
+        val launch = ui.panel(Ui.ACCENT)
+        launch.addView(ui.header("", tr("Launch options", "Параметры запуска", "Параметри запуску"), "ARGS"))
+        fun optionsField(text: String, example: String) = ui.input(text).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            isSingleLine = false
+            maxLines = 6
+            gravity = Gravity.TOP or Gravity.START
+            hint = example
+            setOnFocusChangeListener { _, focused -> if (!focused) savePrefs() }
+        }
+        launchOptionsField = optionsField(prefs().getString(LogStorage.KEY_LAUNCH_OPTIONS, "") ?: "", "-windowed")
+        launch.addView(launchOptionsField)
+        launch.addView(ui.body(tr("Given to this game when it starts, as Steam's launch options are. Put a value with spaces in " +
+            "quotes. NAME=value before %command% sets an environment variable. Which options there are depends on the game.",
+            "Передаются этой игре при запуске, как параметры запуска в Steam. Значение с пробелами возьмите в кавычки. " +
+                "ИМЯ=значение перед %command% задаёт переменную окружения. Какие параметры есть, зависит от игры.",
+            "Передаються цій грі під час запуску, як параметри запуску в Steam. Значення з пробілами візьміть у лапки. " +
+                "НАЗВА=значення перед %command% задає змінну оточення. Які параметри є, залежить від гри."), Ui.DIM, 11f))
+        if (isJavaGame()) {
+            launch.addView(ui.label(tr("Java options", "Параметры Java", "Параметри Java"), top = 14))
+            javaOptionsField = optionsField(prefs().getString(LogStorage.KEY_JAVA_OPTIONS, "") ?: "", "-Xmx2g")
+            launch.addView(javaOptionsField)
+            launch.addView(ui.body(tr("For the Java inside the game; they win over the game's own. -Xmx2g: at most 2 GB of memory " +
+                "for the game's Java part. A wrong option keeps the game from starting: clear the field then.",
+                "Для Java внутри игры; они важнее параметров самой игры. -Xmx2g — не больше 2 ГБ памяти для Java-части " +
+                    "игры. С ошибочным параметром игра не запустится: тогда очистите поле.",
+                "Для Java всередині гри; вони важливіші за параметри самої гри. -Xmx2g — не більше 2 ГБ пам'яті для " +
+                    "Java-частини гри. З помилковим параметром гра не запуститься: тоді очистіть поле."), Ui.DIM, 11f))
+        }
+        col.addView(launch, ui.panelLp())
+
         val about = ui.panel(Ui.DIM)
         about.addView(ui.header("06", tr("About", "О программе", "Про програму"), "BUILD"))
         about.addView(ui.stat(tr("Version", "Версия", "Версія"), appVersion(), Ui.TEXT))
@@ -2816,7 +2868,13 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_TU_DEBUG, if (dbg) tuDebugString() else "")
             putExtra(GameActivity.EXTRA_TU_AUTOTUNE, if (dbg && mesa) tuAutotune else "")
             putExtra(GameActivity.EXTRA_IR3_DEBUG, if (dbg && mesa) ir3Debug else "")
-            putExtra(GameActivity.EXTRA_ENV_VARS, if (dbg) LogStorage.parseEnvVars(envVarsText()).toTypedArray() else emptyArray())
+            val options = LaunchScript.launchOptions(launchOptionsText())
+            putExtra(GameActivity.EXTRA_PLAYER_ARGS, options.args.toTypedArray())
+            // The later one of two variables of the same name wins: the debug tab's.
+            val java = javaOptionsText().lines().joinToString(" ") { it.trim() }.trim()
+            val env = options.env + (if (java.isEmpty()) emptyList() else listOf("_JAVA_OPTIONS=$java")) +
+                (if (dbg) LogStorage.parseEnvVars(envVarsText()) else emptyList())
+            putExtra(GameActivity.EXTRA_ENV_VARS, env.toTypedArray())
             putExtra(GameActivity.EXTRA_GPU_TURBO, live.gpuTurbo)
             putExtra(GameActivity.EXTRA_PERF_DIAG, dbg && perfDiag)
             putExtra(GameActivity.EXTRA_GPU_BREADCRUMBS, dbg && gpuBreadcrumbs)

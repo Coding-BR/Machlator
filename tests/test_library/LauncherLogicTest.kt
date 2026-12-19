@@ -26,6 +26,19 @@ private val MACOS = "$APP/Contents/MacOS"
 
 private fun parse(text: String, script: String = "$MACOS/Launch.sh") = LaunchScript.parse(text, script)
 
+fun launchOptionsTests() {
+    fun args(text: String) = LaunchScript.launchOptions(text).args
+    eq("options: none", args("  \n "), emptyList<String>())
+    eq("options: words", args("-windowed  -w 1280\n-nosound"), listOf("-windowed", "-w", "1280", "-nosound"))
+    eq("options: quotes", args("-name \"My World\" -x='a b' \"\""), listOf("-name", "My World", "-x=a b", ""))
+    eq("options: backslashes", args("a\\ b \"c\\\"d\" 'e\\f' \"g\\h\""), listOf("a b", "c\"d", "e\\f", "g\\h"))
+    eq("options: an unclosed quote", args("-a \"b c"), listOf("-a", "b c"))
+    val steam = LaunchScript.launchOptions("A=1 B=\"x y\" wrapper %command% -novid C=2")
+    eq("options: %command% variables", steam.env, listOf("A=1", "B=x y"))
+    eq("options: %command% arguments", steam.args, listOf("-novid", "C=2"))
+    eq("options: NAME=value alone is an argument", args("C=2"), listOf("C=2"))
+}
+
 fun launchScriptTests() {
     // 1. The .NET Core bootstrap shape (backquoted dirname, uname test, export into DYLD_LIBRARY_PATH, a test on an
     //    unset variable, chmod, then the binary with $@).
@@ -294,6 +307,7 @@ fun appReleaseTests() {
 }
 
 fun main() {
+    launchOptionsTests()
     launchScriptTests()
     storeInstallsTests()
     libraryIdsTests()

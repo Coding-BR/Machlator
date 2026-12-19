@@ -482,6 +482,10 @@ object MachlatorJni {
     // Arguments the game's store gives a game it starts (Epic's sign-in code ...), for the next nativeRunGame only.
     external fun nativeSetStoreArgs(args: Array<String>)
 
+    /** The player's own arguments from the game's launch options (game::set_player_args), for the next nativeRunGame. */
+    @JvmStatic
+    external fun nativeSetPlayerArgs(args: Array<String>)
+
     /** The bundle's launch script as [LaunchScript] read it: arguments, "KEY=VALUE" variables, working folder ("" = none). */
     @JvmStatic
     external fun nativeSetLaunchScript(args: Array<String>, vars: Array<String>, cwd: String)

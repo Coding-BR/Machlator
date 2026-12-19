@@ -1030,6 +1030,19 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetStoreArgs(JNIEnv* env, jclass /*
     machlator::game::set_store_args(std::move(out));
 }
 
+// The player's own arguments from the game's launch options (game::set_player_args); before nativeRunGame.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetPlayerArgs(JNIEnv* env, jclass /*clazz*/, jobjectArray args) {
+    std::vector<std::string> out;
+    const jsize n = args ? env->GetArrayLength(args) : 0;
+    for (jsize i = 0; i < n; ++i) {
+        auto s = static_cast<jstring>(env->GetObjectArrayElement(args, i));
+        out.push_back(jstring_to_std(env, s));
+        if (s) env->DeleteLocalRef(s);
+    }
+    machlator::game::set_player_args(std::move(out));
+}
+
 // The bundle's launch script as the launcher read it (game::set_launch_script): arguments, "KEY=VALUE" variables and the
 // working folder ("" = none); before nativeRunGame.
 extern "C" JNIEXPORT void JNICALL
