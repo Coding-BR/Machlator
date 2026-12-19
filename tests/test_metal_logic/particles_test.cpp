@@ -180,12 +180,17 @@ void test_pack(const std::string& path) {
         p.open(path);
         p.begin(50);
         check(p.keep(50, s64) && p.settled(50) && p.kept(50, s64) && !p.kept(50, s128), "one the driver keeps is settled");
+        p.set_endless(60, true);
+        p.set_endless(61, true);
+        p.set_endless(61, false);
+        check(p.endless(60) && p.settled(60) && !p.endless(61) && !p.settled(61), "a build without an end, and one that ended");
         check(!p.has(50, s64) && p.read(50, s64).empty() && !p.kept(1, s64), "but has no data here");
     }
     {
         PipelinePack p;
         p.open(path);
         check(p.kept(50, s64) && p.settled(50) && p.pipelines() == 2 && p.has(1, s64), "the next run knows it");
+        check(p.endless(60) && !p.endless(61) && !p.endless(50), "and which build does not end");
     }
     check(!PipelinePack().open("/nonexistent/dir/x.pack"), "a path that cannot be made");
     // Several builders and a reader.

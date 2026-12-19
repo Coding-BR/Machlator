@@ -1494,6 +1494,7 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
         r = cpci.stage.module != VK_NULL_HANDLE ? VK_PIPELINE_COMPILE_REQUIRED : VK_ERROR_INITIALIZATION_FAILED;
     }
     if (r == VK_PIPELINE_COMPILE_REQUIRED) {
+        const particles::Watch watch(fn->pack_key, fn, "the driver's compiler", ahead ? &fn->meta : nullptr);
         r = vkCreateComputePipelines(g_vk->device(), ahead ? into : g_vk->pipeline_cache(), 1, &cpci, nullptr, &pipe);
     }
     g_hud_building_cs.fetch_sub(1, std::memory_order_relaxed);
@@ -1676,6 +1677,20 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
         g_cs_left_out_dispatches.fetch_add(1, std::memory_order_relaxed);
         return static_cast<VkPipeline>(VK_NULL_HANDLE);
     };
+    // The simulation of an effect whose pipeline the driver does not finish building (particles::Watch).
+    if (pso->fn->kind == KernelKind::Particles && pso->fn->pack_key && particles::g_pack.endless(pso->fn->pack_key)) {
+        if (!left_out) return VK_NULL_HANDLE;
+        bool first = false;
+        {
+            UniqueLock lock(g_cs_variant_mtx);
+            first = g_cs_left_out.emplace(key, steady_now_ns()).second;
+        }
+        if (first) {
+            MLR_LOGW(kTag, "The particle simulation %s is left out for good: the driver does not finish building its pipeline",
+                     fn_name_or(pso->fn, "cs"));
+        }
+        return leave_out();
+    }
     {
         UniqueLock lock(g_cs_variant_mtx);
         const auto built = [&key]() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_cs_inflight.count(key) == 0; };

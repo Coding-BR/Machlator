@@ -232,12 +232,13 @@ public:
         return it != entries_.end() && it->second.bytes != 0 && it->second.size == s;
     }
 
-    // Nothing left to do for this kernel: it is built, cannot be, or was being built both times the process ended.
+    // Nothing left to do for this kernel: it is built, cannot be, its build does not end, or it was being built both times
+    // the process ended.
     bool settled(uint64_t fn) const {
         std::lock_guard lock(mtx_);
         const auto it = entries_.find(fn);
         return it != entries_.end() &&
-               (it->second.bytes != 0 || it->second.kept || it->second.unusable || it->second.begun >= 2);
+               (it->second.bytes != 0 || it->second.kept || it->second.unusable || it->second.endless || it->second.begun >= 2);
     }
     // Built, and the driver has it in files of its own.
     bool kept(uint64_t fn, Size s) const {
@@ -266,6 +267,13 @@ public:
     // A thread starts on the kernel: a driver whose compiler takes the process down does it only twice.
     void begin(uint64_t fn) { append(kBegun, fn, {}, nullptr, 0); }
     void unusable(uint64_t fn) { append(kUnusable, fn, {}, nullptr, 0); }
+    // Its build went on without an end, or (false) it did end after all.
+    void set_endless(uint64_t fn, bool yes) { append(kEndless, fn, {yes ? 1u : 0u, 0, 0}, nullptr, 0); }
+    bool endless(uint64_t fn) const {
+        std::lock_guard lock(mtx_);
+        const auto it = entries_.find(fn);
+        return it != entries_.end() && it->second.endless;
+    }
     bool add(uint64_t fn, Size s, const std::vector<uint8_t>& data) {
         return !data.empty() && append(kPipeline, fn, s, data.data(), data.size());
     }
@@ -294,7 +302,7 @@ public:
 private:
     static constexpr uint64_t kFileMagic = 0x3130'4B43'4150'4C4DULL;  // "MLPACK01"
     static constexpr uint32_t kRecordMagic = 0x4345524B;              // "KREC"
-    enum Kind : uint32_t { kPipeline = 1, kBegun = 2, kUnusable = 3, kFileDone = 4, kKept = 5 };
+    enum Kind : uint32_t { kPipeline = 1, kBegun = 2, kUnusable = 3, kFileDone = 4, kKept = 5, kEndless = 6 };
     struct Record {
         uint32_t magic = kRecordMagic;
         uint32_t kind = 0;
@@ -311,6 +319,7 @@ private:
         uint32_t begun = 0;
         bool unusable = false;
         bool kept = false;
+        bool endless = false;
         Size size;
     };
 
@@ -332,6 +341,7 @@ private:
         Entry& e = entries_[r.key];
         if (r.kind == kBegun) ++e.begun;
         if (r.kind == kUnusable) e.unusable = true;
+        if (r.kind == kEndless) e.endless = r.size.x != 0;
         if (r.kind == kKept) {
             e.kept = true;
             e.size = r.size;
