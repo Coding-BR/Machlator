@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cfloat>
 
 #include <cctype>
 #include <ctime>
@@ -1088,13 +1089,17 @@ std::atomic<int64_t> g_window_closed_ms{0};
 // and the next message to it found no class (mac-experiment/recon/02-fault-2026-12-17.md). -close and a window made
 // invisible drop the reference again.
 std::mutex g_shown_windows_mtx;
-std::unordered_set<void*> g_shown_windows;
+std::vector<void*> g_shown_windows;  // the one ordered front last comes first
 
 void window_hold_reference(void* w) {
     if (!w) return;
     {
         std::lock_guard lock(g_shown_windows_mtx);
-        if (!g_shown_windows.insert(w).second) return;
+        const auto it = std::find(g_shown_windows.begin(), g_shown_windows.end(), w);
+        const bool held = it != g_shown_windows.end();
+        if (held) g_shown_windows.erase(it);
+        g_shown_windows.insert(g_shown_windows.begin(), w);
+        if (held) return;
     }
     objc::retain_object(static_cast<objc::ObjcObject*>(w));
 }
@@ -1103,7 +1108,7 @@ void window_drop_reference(void* w) {
     if (!w) return;
     {
         std::lock_guard lock(g_shown_windows_mtx);
-        if (g_shown_windows.erase(w) == 0) return;
+        if (std::erase(g_shown_windows, w) == 0) return;
     }
     objc::release_object(static_cast<objc::ObjcObject*>(w));
 }
@@ -4132,6 +4137,7 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 #include "frameworks_core_extra.inl"
 #include "frameworks_net.inl"
 #include "frameworks_app_extra.inl"
+#include "frameworks_plist.inl"
 #include "frameworks_foundation_more.inl"
 #include "frameworks_controls.inl"
 
@@ -4493,6 +4499,19 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(g_cls_nsapp, "keyWindow", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
             if (void* w = g_key_window.load(std::memory_order_acquire)) return w;
             return g_key_window_pending.load(std::memory_order_acquire);
+        }));
+        // The windows on screen, the frontmost first: a program that looks for its own top-level windows goes over them
+        // (eON, the wrapper of The Witcher: Enhanced Edition).
+        objc::register_method(g_cls_nsapp, "orderedWindows", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+            std::vector<void*> shown;
+            {
+                std::lock_guard lock(g_shown_windows_mtx);
+                shown = g_shown_windows;
+                for (void* w : shown) objc::retain_object(static_cast<objc::ObjcObject*>(w));
+            }
+            auto* a = static_cast<CFArrayObj*>(make_owning_array(new_array()));
+            a->items.assign(shown.begin(), shown.end());  // each with the reference taken above
+            return objc::autorelease_object(a);
         }));
         // The menu bar does not exist on Android: the menu is kept and handed back, never shown (Palworld, UE5).
         static void* s_main_menu = nullptr;
@@ -4958,6 +4977,20 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // Unity's player (UnityPlayer.dylib 2020.3.12f1; sent, implemented by none of its own classes). One window covers
     // the screen at its origin and every view covers the window, so the conversions between screen, window and view
     // coordinates are the identity; the view's next responder is its window, the view hit is the view itself.
+    for (const char* sel : {"convertRect:toView:", "convertRect:fromView:"}) {
+        objc::register_method(g_cls_nsview, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect r, void*) -> NSRect { return r; }));
+    }
+    for (const char* sel : {"convertSize:toView:", "convertSize:fromView:"}) {
+        objc::register_method(g_cls_nsview, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSSize s, void*) -> NSSize { return s; }));
+    }
+    // The limits of a window nobody set any for; the window here is the screen, so one that is set changes nothing.
+    for (const char* sel : {"minSize", "contentMinSize"}) {
+        objc::register_method(g_cls_nswindow, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> NSSize { return {0.0, 0.0}; }));
+    }
+    for (const char* sel : {"maxSize", "contentMaxSize"}) {
+        objc::register_method(g_cls_nswindow, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> NSSize { return {FLT_MAX, FLT_MAX}; }));
+    }
+    objc::register_method(g_cls_nswindow, "parentWindow", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return nullptr; }));
     objc::register_class_method(g_cls_nswindow, "setAllowsAutomaticWindowTabbing:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, bool) {}));
     objc::register_class_method(g_cls_nswindow, "frameRectForContentRect:styleMask:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, NSRect r, uint64_t) -> NSRect { return r; }));
     // Path of Exile works its window's size out with this one: the content of a window here is the whole window.

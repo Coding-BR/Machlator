@@ -251,9 +251,12 @@ Context* new_context(PixelFormat* pf, Context* share, CGLError& err) {
     }
     std::vector<EGLint> attrs;
     if (pf->core()) {
-        // What a Mac gives for any core profile: 4.1 core, forward compatible.
+        // What a Mac gives for any core profile: 4.1 core, forward compatible. Asked for with the flag of
+        // EGL_KHR_create_context: the attribute of the same meaning belongs to EGL 1.5, and Mesa refuses it
+        // (EGL_BAD_ATTRIBUTE) where its display says 1.4, as ours on Android did: no game got a core context there.
         attrs = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 1, EGL_CONTEXT_OPENGL_PROFILE_MASK,
-                 EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE, 1};
+                 EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_CONTEXT_FLAGS_KHR,
+                 EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT_KHR};
     } else {
         attrs = {EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT};
     }
