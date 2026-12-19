@@ -56,7 +56,7 @@ uint32_t AirLowering::zext_u64(uint32_t v32) {
 uint32_t AirLowering::addr_valid(uint32_t lo, uint32_t hi) {
     auto op = [&](uint32_t opcode, uint32_t type, std::initializer_list<uint32_t> args) {
         uint32_t id = spv.alloc_id();
-        std::vector<uint32_t> w{type, id};
+        Words w{type, id};
         w.insert(w.end(), args.begin(), args.end());
         spv.emit_op(opcode, w);
         return id;
@@ -71,7 +71,7 @@ uint32_t AirLowering::addr_valid(uint32_t lo, uint32_t hi) {
 uint32_t AirLowering::guard_addr(uint32_t addr_u64, uint32_t* mask_out) {
     auto op = [&](uint32_t opcode, uint32_t type, std::initializer_list<uint32_t> args) {
         uint32_t id = spv.alloc_id();
-        std::vector<uint32_t> w{type, id};
+        Words w{type, id};
         w.insert(w.end(), args.begin(), args.end());
         spv.emit_op(opcode, w);
         return id;
@@ -140,7 +140,7 @@ bool AirLowering::local_lanes32(uint32_t air_t, uint32_t n,
 uint32_t AirLowering::store_addr(uint32_t addr_u64) {
     auto op = [&](uint32_t opcode, uint32_t type, std::initializer_list<uint32_t> args) {
         uint32_t id = spv.alloc_id();
-        std::vector<uint32_t> w{type, id};
+        Words w{type, id};
         w.insert(w.end(), args.begin(), args.end());
         spv.emit_op(opcode, w);
         return id;
@@ -181,7 +181,7 @@ uint32_t AirLowering::store_addr_of(uint32_t pvi) {
     const uint32_t mask = mod.values[pvi].guard_mask;
     auto op = [&](uint32_t opcode, uint32_t type, std::initializer_list<uint32_t> args) {
         uint32_t id = spv.alloc_id();
-        std::vector<uint32_t> w{type, id};
+        Words w{type, id};
         w.insert(w.end(), args.begin(), args.end());
         spv.emit_op(opcode, w);
         return id;
@@ -309,7 +309,7 @@ uint32_t AirLowering::emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t ro
             if (words > 1) {
                 raw_t = spv.type_vector(t_u32, words);
                 raw = spv.alloc_id();
-                std::vector<uint32_t> ops{raw_t, raw};
+                Words ops{raw_t, raw};
                 ops.insert(ops.end(), w.begin(), w.end());
                 spv.emit_op(80 /* OpCompositeConstruct */, ops);
             }
@@ -394,7 +394,7 @@ uint32_t AirLowering::emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t ro
     if (words > 1) {
         raw_t = spv.type_vector(t_u32, words);
         raw = spv.alloc_id();
-        std::vector<uint32_t> ops{raw_t, raw};
+        Words ops{raw_t, raw};
         ops.insert(ops.end(), w.begin(), w.end());
         spv.emit_op(80 /* OpCompositeConstruct */, ops);
     }
@@ -455,7 +455,7 @@ void AirLowering::emit_rbuf_fn(uint32_t words) {
             v_view = comps[0];
         } else {
             v_view = spv.alloc_id();
-            std::vector<uint32_t> ops{rt, v_view};
+            Words ops{rt, v_view};
             ops.insert(ops.end(), comps.begin(), comps.end());
             spv.emit_op(80 /* OpCompositeConstruct */, ops);
         }
@@ -484,7 +484,7 @@ void AirLowering::emit_rbuf_fn(uint32_t words) {
     uint32_t v_mem = w[0];
     if (words > 1) {
         v_mem = spv.alloc_id();
-        std::vector<uint32_t> ops{rt, v_mem};
+        Words ops{rt, v_mem};
         ops.insert(ops.end(), w.begin(), w.end());
         spv.emit_op(80 /* OpCompositeConstruct */, ops);
     }
@@ -534,7 +534,7 @@ std::vector<uint32_t> AirLowering::multi_chains(const MultiLocalPtr& m) {
                 continue;
             }
             const uint32_t ac = spv.alloc_id();
-            std::vector<uint32_t> ops{pt, ac, c.root};
+            Words ops{pt, ac, c.root};
             ops.insert(ops.end(), c.idxs.begin(), c.idxs.end());
             spv.emit_op(65 /* OpAccessChain */, ops);
             out.push_back(ac);
@@ -548,7 +548,7 @@ std::vector<uint32_t> AirLowering::multi_chains(const MultiLocalPtr& m) {
             continue;
         }
         const uint32_t ac = spv.alloc_id();
-        std::vector<uint32_t> ops{pt, ac, root};
+        Words ops{pt, ac, root};
         ops.insert(ops.end(), m.idxs.begin(), m.idxs.end());
         spv.emit_op(65 /* OpAccessChain */, ops);
         out.push_back(ac);
@@ -1076,7 +1076,7 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
             p.last_field = gep_last_field;
         }
         uint32_t ac = spv.alloc_id();
-        std::vector<uint32_t> ops_ac{ptr_ty, ac, p.root};
+        Words ops_ac{ptr_ty, ac, p.root};
         ops_ac.insert(ops_ac.end(), p.idxs.begin(), p.idxs.end());
         spv.emit_op(65 /* OpAccessChain */, ops_ac);
         local_ptrs[gi.val_idx] = {ac, elem_spv_t, sc, cur_air_t};
@@ -1104,7 +1104,7 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
         mod.values[gi.val_idx].spv_id = lp.spv_ptr;
     } else {
         uint32_t ac = spv.alloc_id();
-        std::vector<uint32_t> ops_ac{ptr_ty, ac, lp.spv_ptr};
+        Words ops_ac{ptr_ty, ac, lp.spv_ptr};
         ops_ac.insert(ops_ac.end(), idxs.begin(), idxs.end());
         spv.emit_op(65 /* OpAccessChain */, ops_ac);
         local_ptrs[gi.val_idx] = {ac, elem_spv_t, sc, cur_air_t};
@@ -1203,7 +1203,7 @@ bool AirLowering::guarded_wg_store_path(uint32_t pvi, uint32_t root, const std::
         params.push_back(t_bool);
         f.fn_t = spv.type_function(t_void, params);
     }
-    std::vector<uint32_t> ops{t_void, spv.alloc_id(), f.id};
+    Words ops{t_void, spv.alloc_id(), f.id};
     ops.insert(ops.end(), args.begin(), args.end());
     ops.push_back(val);
     ops.push_back(thread_inactive);
@@ -1227,7 +1227,7 @@ void AirLowering::emit_wg_store_fns() {
         uint32_t ptr = f.root;
         if (!f.path.empty()) {
             ptr = spv.alloc_id();
-            std::vector<uint32_t> ops{spv.type_pointer(kSpvStorageWorkgroup, f.elem_t), ptr, f.root};
+            Words ops{spv.type_pointer(kSpvStorageWorkgroup, f.elem_t), ptr, f.root};
             size_t next = 0;
             for (uint32_t id : f.path) ops.push_back(id != 0 ? id : params[next++]);
             spv.emit_op(65 /* OpAccessChain */, ops);
@@ -1793,7 +1793,7 @@ void AirLowering::lower_load(const AirInst& inst) {
                 // { [8 x float3] }): undefined in Metal too, read as 0 here.
                 if (lane32 && n >= 2 && n <= 4 && local_lanes32(l_air, n, lanes)) {
                     const uint32_t lt = map_type(lane_air);
-                    std::vector<uint32_t> cc{res_t, out_id};
+                    Words cc{res_t, out_id};
                     for (const auto& [lp, lair] : lanes) {
                         if (lair == ~0u) {
                             cc.push_back(spv.const_null(lt));
@@ -1803,7 +1803,7 @@ void AirLowering::lower_load(const AirInst& inst) {
                         uint32_t sp = local_ptrs[pvi].spv_ptr;
                         if (!lp.empty()) {
                             sp = spv.alloc_id();
-                            std::vector<uint32_t> ops{spv.type_pointer(local_ptrs[pvi].storage, st), sp, local_ptrs[pvi].spv_ptr};
+                            Words ops{spv.type_pointer(local_ptrs[pvi].storage, st), sp, local_ptrs[pvi].spv_ptr};
                             for (uint32_t i : lp) ops.push_back(spv.const_u32(i));
                             spv.emit_op(65 /* OpAccessChain */, ops);
                         }
@@ -1839,7 +1839,7 @@ void AirLowering::lower_load(const AirInst& inst) {
                 // BitonicSort256CS / MergeCS swap a threadgroup { float key, uint value } as one i64): the two 32-bit
                 // scalars at byte offsets 0 and 4, packed low word first. A missing second scalar (padding) reads 0.
                 const uint32_t v2t = spv.type_vector(t_u32, 2);
-                std::vector<uint32_t> cc{v2t, spv.alloc_id()};
+                Words cc{v2t, spv.alloc_id()};
                 for (const auto& [lp, lair] : lanes) {
                     if (lair == ~0u) {
                         cc.push_back(spv.const_u32(0));
@@ -1849,7 +1849,7 @@ void AirLowering::lower_load(const AirInst& inst) {
                     uint32_t sp = local_ptrs[pvi].spv_ptr;
                     if (!lp.empty()) {
                         sp = spv.alloc_id();
-                        std::vector<uint32_t> ops{spv.type_pointer(local_ptrs[pvi].storage, st), sp, local_ptrs[pvi].spv_ptr};
+                        Words ops{spv.type_pointer(local_ptrs[pvi].storage, st), sp, local_ptrs[pvi].spv_ptr};
                         for (uint32_t i : lp) ops.push_back(spv.const_u32(i));
                         spv.emit_op(65 /* OpAccessChain */, ops);
                     }
@@ -1910,7 +1910,7 @@ void AirLowering::lower_load(const AirInst& inst) {
                                             {t_u32, idx_k, glsl_ext, 38 /* UMin */, sum,
                                              spv.const_u32(bp.last_count - 1)});
                                 ptr_k = spv.alloc_id();
-                                std::vector<uint32_t> ops{pt, ptr_k, bp.root};
+                                Words ops{pt, ptr_k, bp.root};
                                 ops.insert(ops.end(), bp.idxs.begin(), bp.idxs.end());
                                 ops.back() = idx_k;
                                 spv.emit_op(65 /* OpAccessChain */, ops);
@@ -2134,7 +2134,7 @@ void AirLowering::lower_store(const AirInst& inst) {
                     uint32_t sp = local_ptrs[pvi].spv_ptr;
                     if (!lp.empty()) {
                         sp = spv.alloc_id();
-                        std::vector<uint32_t> ops{spv.type_pointer(local_ptrs[pvi].storage, st), sp, local_ptrs[pvi].spv_ptr};
+                        Words ops{spv.type_pointer(local_ptrs[pvi].storage, st), sp, local_ptrs[pvi].spv_ptr};
                         for (uint32_t i : lp) ops.push_back(spv.const_u32(i));
                         spv.emit_op(65 /* OpAccessChain */, ops);
                     }
@@ -2178,7 +2178,7 @@ void AirLowering::lower_store(const AirInst& inst) {
                     uint32_t sp = local_ptrs[pvi].spv_ptr;
                     if (!lp.empty()) {
                         sp = spv.alloc_id();
-                        std::vector<uint32_t> ops{spv.type_pointer(local_ptrs[pvi].storage, st), sp, local_ptrs[pvi].spv_ptr};
+                        Words ops{spv.type_pointer(local_ptrs[pvi].storage, st), sp, local_ptrs[pvi].spv_ptr};
                         for (uint32_t i : lp) ops.push_back(spv.const_u32(i));
                         spv.emit_op(65 /* OpAccessChain */, ops);
                     }
@@ -2271,7 +2271,7 @@ void AirLowering::lower_store(const AirInst& inst) {
                             types_k.back() = t_u32;
                             if (guarded_wg_store_path(pvi, bp.root, path_k, types_k, {}, dst_et, bytes[k])) continue;
                             const uint32_t sp_k = spv.alloc_id();
-                            std::vector<uint32_t> ops{pt, sp_k, bp.root};
+                            Words ops{pt, sp_k, bp.root};
                             ops.insert(ops.end(), path_k.begin(), path_k.end());
                             spv.emit_op(65 /* OpAccessChain */, ops);
                             spv.emit_op(62 /* OpStore */, {sp_k, bytes[k]});
@@ -2361,7 +2361,7 @@ void AirLowering::lower_store(const AirInst& inst) {
                             types_k.back() = t_u32;
                             if (guarded_wg_store_path(pvi, bp.root, path_k, types_k, {}, dst_et, lanes[k])) continue;
                             const uint32_t sp_k = spv.alloc_id();
-                            std::vector<uint32_t> ops{pt, sp_k, bp.root};
+                            Words ops{pt, sp_k, bp.root};
                             ops.insert(ops.end(), path_k.begin(), path_k.end());
                             spv.emit_op(65 /* OpAccessChain */, ops);
                             spv.emit_op(62 /* OpStore */, {sp_k, lanes[k]});

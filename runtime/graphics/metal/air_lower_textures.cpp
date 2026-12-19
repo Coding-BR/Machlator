@@ -159,7 +159,7 @@ void AirLowering::pack_v4_result(const AirInst& inst, uint32_t c_v4f) {
     if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct &&
         !mod.types[inst.explicit_type].elems.empty()) {
         const auto& st = mod.types[inst.explicit_type];
-        std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+        Words fields{ret_st, spv.alloc_id()};
         fields.push_back(0);
         for (size_t mi = 0; mi < st.elems.size(); ++mi) {
             uint32_t m_spv = map_type(st.elems[mi]);
@@ -326,7 +326,7 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
             return true;
         }
         const uint32_t raw = int_view ? spv.alloc_id() : col;
-        std::vector<uint32_t> sop{texel_t, raw, si, coord_v};
+        Words sop{texel_t, raw, si, coord_v};
         sop.insert(sop.end(), sl.ops.begin(), sl.ops.end());
         spv.emit_op(sl.opcode, sop);
         if (int_view) spv.emit_op(124 /* OpBitcast */, {t_v4f32, col, raw});
@@ -334,7 +334,7 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
     uint32_t ret_st = map_type(inst.explicit_type);
     if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
         const auto& st = mod.types[inst.explicit_type];
-        std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+        Words fields{ret_st, spv.alloc_id()};
         for (size_t mi = 0; mi < st.elems.size(); ++mi) {
             uint32_t m_air = st.elems[mi];
             uint32_t m_spv = map_type(m_air);
@@ -442,14 +442,14 @@ bool AirLowering::call_sample_compare_depth(const AirInst& inst, const std::stri
         uint32_t uvw = spv.alloc_id();
         spv.emit_op(80 /* OpCompositeConstruct */, {t_v3f32, uvw, u0, v0, w0});
         uint32_t res = spv.alloc_id();
-        std::vector<uint32_t> dop{t_f32, res, si, uvw, get_val(inst.args[ri])};
+        Words dop{t_f32, res, si, uvw, get_val(inst.args[ri])};
         dop.insert(dop.end(), dref_lod.ops.begin(), dref_lod.ops.end());
         spv.emit_op(dref_op /* OpImageSampleDref{Implicit,Explicit}Lod */, dop);
         if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
             // { float value, <residency/extra fields> }
             const auto& st = mod.types[inst.explicit_type];
             uint32_t ret_st = map_type(inst.explicit_type);
-            std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+            Words fields{ret_st, spv.alloc_id()};
             for (size_t mi = 0; mi < st.elems.size(); ++mi) {
                 uint32_t m_spv = map_type(st.elems[mi]);
                 uint32_t m_val = spv.const_null(m_spv);
@@ -527,7 +527,7 @@ bool AirLowering::call_gather_compare_depth(const AirInst& inst, const std::stri
     const uint32_t uvw = spv.alloc_id();
     spv.emit_op(80 /* OpCompositeConstruct */, {t_v3f32, uvw, u0, v0, w0});
     const uint32_t col = spv.alloc_id();
-    std::vector<uint32_t> op{t_v4f32, col, si, uvw, get_val(inst.args[ri])};
+    Words op{t_v4f32, col, si, uvw, get_val(inst.args[ri])};
     if (!const_is_zero(inst.args[oi])) {
         const bool const_off = mod.values[inst.args[oi]].kind == AirValue::Const;
         if (!const_off) spv.add_capability(25 /* ImageGatherExtended */);
@@ -660,7 +660,7 @@ bool AirLowering::call_sample_compare_depth_cube(const AirInst& inst, const std:
     if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
         const auto& st = mod.types[inst.explicit_type];
         uint32_t ret_st = map_type(inst.explicit_type);
-        std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+        Words fields{ret_st, spv.alloc_id()};
         for (size_t mi = 0; mi < st.elems.size(); ++mi) {
             uint32_t m_spv = map_type(st.elems[mi]);
             uint32_t m_val = spv.const_null(m_spv);
@@ -774,7 +774,7 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
         return true;
     }
     const uint32_t raw = view.is_int ? spv.alloc_id() : col;
-    std::vector<uint32_t> sop{view.is_int ? view.texel_t : t_v4f32, raw, si, uvw};
+    Words sop{view.is_int ? view.texel_t : t_v4f32, raw, si, uvw};
     sop.insert(sop.end(), sl.ops.begin(), sl.ops.end());
     spv.emit_op(sl.opcode, sop);
     if (view.is_int) spv.emit_op(124 /* OpBitcast */, {t_v4f32, col, raw});
@@ -782,7 +782,7 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
         uint32_t ret_st = map_type(inst.explicit_type);
         if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
             const auto& st = mod.types[inst.explicit_type];
-            std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+            Words fields{ret_st, spv.alloc_id()};
             if (!st.elems.empty()) {
                 uint32_t m0_air = st.elems[0];
                 uint32_t m0_spv = map_type(m0_air);
@@ -862,7 +862,7 @@ bool AirLowering::call_calculate_lod(const AirInst& inst, const std::string& cna
         if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
             const auto& st = mod.types[inst.explicit_type];
             const uint32_t ret_st = map_type(inst.explicit_type);
-            std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+            Words fields{ret_st, spv.alloc_id()};
             for (size_t mi = 0; mi < st.elems.size(); ++mi) {
                 const uint32_t m_spv = map_type(st.elems[mi]);
                 uint32_t m_val = spv.const_null(m_spv);
@@ -958,7 +958,7 @@ bool AirLowering::call_calculate_lod(const AirInst& inst, const std::string& cna
             coord = cv;
         } else {
             const uint32_t elem_t = is_half ? map_type(mod.types[ct_id].elems[0]) : t_f32;
-            std::vector<uint32_t> ops{vec_t, spv.alloc_id()};
+            Words ops{vec_t, spv.alloc_id()};
             for (uint32_t k = 0; k < need; ++k) {
                 uint32_t c = spv.const_f32(0.0f);
                 if (k < src_elems) {
@@ -1010,7 +1010,7 @@ void AirLowering::set_tex_vector_result(const AirInst& inst, uint32_t c_v4f) {
         if (n >= 2 && n < 4) {
             type = map_type(rt_air);
             id = spv.alloc_id();
-            std::vector<uint32_t> ops{type, id, v4, v4};
+            Words ops{type, id, v4, v4};
             for (uint32_t i = 0; i < n; ++i) ops.push_back(i);
             spv.emit_op(79 /* OpVectorShuffle */, ops);
         } else {
@@ -1127,7 +1127,7 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
         uint32_t ret_st = map_type(inst.explicit_type);
         if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
             const auto& st = mod.types[inst.explicit_type];
-            std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+            Words fields{ret_st, spv.alloc_id()};
             if (!st.elems.empty()) {
                 uint32_t m0_air = st.elems[0];
                 uint32_t m0_spv = map_type(m0_air);
@@ -1336,7 +1336,7 @@ bool AirLowering::call_gather_texture_2d(const AirInst& inst, const std::string&
     if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct &&
         !mod.types[inst.explicit_type].elems.empty()) {
         const auto& st = mod.types[inst.explicit_type];
-        std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+        Words fields{ret_st, spv.alloc_id()};
         uint32_t m0 = map_type(st.elems[0]);
         uint32_t c0 = col;
         if (m0 != t_v4f32) {
@@ -1616,7 +1616,7 @@ bool AirLowering::call_texture_atomic64_2d(const AirInst& inst, const std::strin
         if (rk < mod.types.size() && mod.types[rk].kind == AirType::Vector) {
             const uint32_t z = spv.const_u64(0);
             res = spv.alloc_id();
-            std::vector<uint32_t> ops{rt, res, old};
+            Words ops{rt, res, old};
             for (size_t k = 1; k < mod.types[rk].count; ++k) ops.push_back(z);
             spv.emit_op(80 /* OpCompositeConstruct */, ops);
         } else if (rt != t_u64) {

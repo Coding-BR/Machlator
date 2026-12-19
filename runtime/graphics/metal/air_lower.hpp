@@ -246,18 +246,29 @@ class AirLowering {
 public:
     AirLowering(const MetallibFunction& fn, std::vector<uint32_t>& out_spirv, std::string& out_error,
                 const std::vector<const MetallibFunction*>* linked, std::vector<uint32_t>* linked_uses)
-        : fn(fn), out_spirv(out_spirv), out_error(out_error), linked(linked), linked_uses(linked_uses) {}
+        : fn(fn), out_spirv(out_spirv), out_error(out_error), linked(linked), linked_uses(linked_uses) {
+        take_memory();
+    }
     // A module built without bitcode (the MSL source compiler, msl_to_air.hpp): begin() copies it instead of
     // decoding fn.bitcode; fn supplies the name and the stage.
     AirLowering(const MetallibFunction& fn, const AirModule& prebuilt, std::vector<uint32_t>& out_spirv,
                 std::string& out_error)
         : fn(fn), out_spirv(out_spirv), out_error(out_error), linked(nullptr), linked_uses(nullptr),
-          prebuilt(&prebuilt) {}
+          prebuilt(&prebuilt) {
+        take_memory();
+    }
+    ~AirLowering() { give_memory(); }
+    AirLowering(const AirLowering&) = delete;
+    AirLowering& operator=(const AirLowering&) = delete;
 
     // Lowers the function: true with the module in out_spirv, false with the reason in out_error.
     bool run();
 
 private:
+    // The memory of the module's and the builder's long lists goes from one translation to the next (air_lower.cpp).
+    void take_memory();
+    void give_memory();
+
     // One entry of the built-in function table (kBuiltins, air_lower_builtins.cpp): `lower` returns false when
     // the call is not its function (callee name or another condition), otherwise it lowers the call.
     struct Builtin {
