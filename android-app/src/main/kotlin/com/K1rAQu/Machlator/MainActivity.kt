@@ -615,6 +615,11 @@ class MainActivity : Activity() {
                 "Only with MACHLATOR_SPARSE_HEAPS: every change of the game's memory waits until the graphics chip has finished its work. Slower; a test for games that end with a hung graphics chip.",
                 "Только вместе с MACHLATOR_SPARSE_HEAPS: каждое изменение памяти игры ждёт, пока видеокарта закончит свою работу. Медленнее; проверка для игр, которые вылетают из-за зависания видеокарты.",
                 "Лише разом з MACHLATOR_SPARSE_HEAPS: кожна зміна пам'яті гри чекає, поки відеокарта закінчить свою роботу. Повільніше; перевірка для ігор, які вилітають через зависання відеокарти."))),
+        tr("Processor", "Процессор", "Процесор") to listOf(
+            RuntimeSwitch("MACHLATOR_CLOCK_SPIN", "1", tr(
+                "A game thread that waits for the next frame by reading the clock over and over keeps a core busy, as before; without this it sleeps in short steps. To compare load and smoothness.",
+                "Поток игры, который ждёт следующего кадра, непрерывно спрашивая время, занимает ядро целиком, как раньше; без этого он спит короткими шагами. Чтобы сравнить нагрузку и плавность.",
+                "Потік гри, який чекає на наступний кадр, безперервно питаючи час, займає ядро повністю, як раніше; без цього він спить короткими кроками. Щоб порівняти навантаження й плавність."))),
         "OpenGL" to listOf(
             RuntimeSwitch("MACHLATOR_GL_PROBE", "1", tr(
                 "A few seconds after the start, makes an OpenGL context through Zink once and logs what it is (works with any game, also one without OpenGL).",

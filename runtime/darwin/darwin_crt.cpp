@@ -248,9 +248,10 @@ void darwin_os_unfair_lock_unlock(uint32_t*);
 int darwin_os_sync_wait_on_address(void*, uint64_t, size_t, uint32_t);
 int darwin_os_sync_wake_by_address_any(void*, size_t, uint32_t);
 int darwin_os_sync_wake_by_address_all(void*, size_t, uint32_t);
-uint64_t darwin_mach_absolute_time();
+uint64_t darwin_game_mach_absolute_time();
 int darwin_mach_timebase_info(DarwinMachTimebaseInfo*);
 int darwin_clock_gettime(int, DarwinTimespec*);
+int darwin_game_clock_gettime(int, DarwinTimespec*);
 int darwin_clock_getres(int, DarwinTimespec*);
 int darwin_mach_semaphore_create(uint32_t, uint32_t*, int, int);
 int darwin_mach_semaphore_destroy(uint32_t, uint32_t);
@@ -2352,12 +2353,12 @@ void register_darwin_symbols(
     reg("_os_sync_wait_on_address", &darwin_os_sync_wait_on_address);
     reg("_os_sync_wake_by_address_any", &darwin_os_sync_wake_by_address_any);
     reg("_os_sync_wake_by_address_all", &darwin_os_sync_wake_by_address_all);
-    reg("_mach_absolute_time", &darwin_mach_absolute_time);
+    reg("_mach_absolute_time", &darwin_game_mach_absolute_time);
     // Palworld (0.1.60): looked up weakly, null. The same clock in this runtime (it also runs during sleep is the only
     // difference on Darwin; the game is not running then).
-    reg("_mach_continuous_time", &darwin_mach_absolute_time);
+    reg("_mach_continuous_time", &darwin_game_mach_absolute_time);
     reg("_mach_timebase_info", &darwin_mach_timebase_info);
-    reg("_clock_gettime", &darwin_clock_gettime);
+    reg("_clock_gettime", &darwin_game_clock_gettime);
     reg("_clock_getres", &darwin_clock_getres);
     reg("_semaphore_create", &darwin_mach_semaphore_create);
     reg("_semaphore_destroy", &darwin_mach_semaphore_destroy);
