@@ -51,6 +51,23 @@ int main() {
     a.unbound(0x100000, 0x100000, M, 1, 221);  // twice: nothing
     a.unbound(0x5, 1, M, 1, 221);              // unknown: nothing
 
+    // Memory and the images in it.
+    GpuAddresses m;
+    m.memory(1, 0x4000000000, 0x1000000, 10);
+    m.image_at(1, 0x200000, 0x80000, 5, {512, 256, 1, 1, 1, 97, 0x1f}, 20);
+    m.image_at(2, 0, 0x80000, 6, {1, 2, 3, 4, 5, 6, 7}, 20);  // memory nobody told of
+    has(m.describe(0x4000200040, 30), "in live image 512x256x1 mips 1 layers 1 VkFormat 97 usage 0x1f [0x4000200000 +0x80000) at +0x40");
+    has(m.describe(0x4000280000, 30), "image", false);
+    m.image_gone(5, 40);
+    m.image_gone(5, 41);
+    m.image_gone(6, 41);
+    has(m.describe(0x4000200040, 50), "in FREED image 512x256x1");
+    has(m.describe(0x4000200040, 50), "in live memory");
+    m.memory_gone(1, 60);
+    m.memory_gone(1, 61);
+    has(m.describe(0x4000000000, 70), "in FREED memory");
+    has(m.describe(0x4000200040, 70), "in live", false);
+
     // The ring forgets the oldest.
     for (uint64_t i = 0; i < GpuAddresses::kGone; ++i) {
         a.bound(0x10000000 + i * 0x1000, 0x1000, B, 100 + i, false, 300);

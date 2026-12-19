@@ -299,9 +299,8 @@ public:
     // Launcher Debug switch (EXP 0x20000000, Adreno 830 DEVICE_LOST hunt): robustBufferAccess on. Out-of-range vertex
     // attribute fetches and descriptor buffer accesses read zeros instead of faulting; read in init().
     void set_robust_buffer_on(bool on) { robust_buffer_on_ = on; }
-    // Launcher Debug switch "GPU breadcrumbs": the driver tells the GPU address range of every object it binds and
-    // unbinds (VK_EXT_device_address_binding_report), so a fault report names images and freed memory too
-    // (gpu_addresses.hpp); read in init().
+    // Launcher Debug switch "GPU breadcrumbs", or MACHLATOR_ADDRESS_REPORT=1: notes where every memory allocation and image
+    // lies for the GPU, so a fault report names images and freed memory too (gpu_addresses.hpp); read in init().
     void set_address_report_requested(bool on) { address_report_requested_ = on; }
     bool address_report_requested() const { return address_report_requested_; }
     // The game itself calls Vulkan (it carries MoltenVK) and shares this device: mvk_direct.hpp. The device is then
@@ -614,10 +613,9 @@ private:
     void install_validation_messenger();
     bool validation_ = false;
     VkDebugUtilsMessengerEXT val_messenger_ = VK_NULL_HANDLE;
-    // Address report (set_address_report_requested): VK_EXT_debug_utils is on in the instance, the device feature too.
-    void install_address_messenger();
-    bool address_report_requested_ = false, address_utils_ = false, address_report_ = false;
-    VkDebugUtilsMessengerEXT addr_messenger_ = VK_NULL_HANDLE;
+    // Address report (set_address_report_requested).
+    void note_memory(VkDeviceMemory mem, VkDeviceSize size, uint32_t mem_type);
+    bool address_report_requested_ = false, address_report_ = false;
 
     std::string driver_label_;
 

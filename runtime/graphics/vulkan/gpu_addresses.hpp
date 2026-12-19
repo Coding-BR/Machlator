@@ -4,8 +4,9 @@
 //
 // VK_EXT_device_fault names addresses only. A buffer's address is known from vkGetBufferDeviceAddress, an image's is not,
 // so a fault in image memory (a picture written after its memory was freed, say) could not be told from a pointer a
-// shader computed wrongly. VK_EXT_device_address_binding_report (Qualcomm's driver has it) tells the address range of
-// every object when it gets one and when it loses it; VkContext passes that on to here.
+// shader computed wrongly. VkContext finds where each memory allocation begins (with a small buffer laid over it) and tells
+// here which image lies where in it. Until 0.5.12 the ranges came from VK_EXT_device_address_binding_report: in both runs
+// with it Qualcomm's driver answered a lost device without one address, in the three without it with 32 and 40.
 //
 // No Vulkan calls; tests/test_metal_logic/gpu_addresses_test.cpp runs it on the PC. Safe to call from any thread.
 
@@ -51,6 +52,48 @@ public:
             gone_[gone_next_] = r;
             gone_next_ = (gone_next_ + 1) % kGone;
         }
+    }
+    // A memory allocation that begins at `base`.
+    void memory(uint64_t mem, uint64_t base, uint64_t size, int64_t now_ms) {
+        bound(base, size, kMemory, mem, false, now_ms);
+        std::lock_guard lock(mtx_);
+        memory_[mem] = {base, size};
+    }
+    void memory_gone(uint64_t mem, int64_t now_ms) {
+        std::pair<uint64_t, uint64_t> at;
+        {
+            std::lock_guard lock(mtx_);
+            auto it = memory_.find(mem);
+            if (it == memory_.end()) return;
+            at = it->second;
+            memory_.erase(it);
+        }
+        unbound(at.first, at.second, kMemory, mem, now_ms);
+    }
+    // An image bound at `offset` of that memory; nothing when the memory's address is not known.
+    void image_at(uint64_t mem, uint64_t offset, uint64_t size, uint64_t handle, const ImageInfo& info, int64_t now_ms) {
+        uint64_t base;
+        {
+            std::lock_guard lock(mtx_);
+            auto it = memory_.find(mem);
+            if (it == memory_.end()) return;
+            base = it->second.first + offset;
+            images_[handle] = info;
+            image_place_[handle] = {base, size};
+        }
+        bound(base, size, kImage, handle, false, now_ms);
+    }
+    void image_gone(uint64_t handle, int64_t now_ms) {
+        std::pair<uint64_t, uint64_t> at;
+        {
+            std::lock_guard lock(mtx_);
+            auto it = image_place_.find(handle);
+            if (it == image_place_.end()) return;
+            at = it->second;
+            image_place_.erase(it);
+        }
+        unbound(at.first, at.second, kImage, handle, now_ms);
+        image_destroyed(handle);
     }
     // The image behind `handle`; a handle used again gets the new one's.
     void image(uint64_t handle, const ImageInfo& info) {
@@ -142,6 +185,7 @@ private:
     std::vector<Range> gone_;              // ring of the last kGone
     size_t gone_next_ = 0;
     std::unordered_map<uint64_t, ImageInfo> images_;
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> memory_, image_place_;  // handle -> address, size
     uint64_t largest_ = 0, binds_ = 0;
 };
 
