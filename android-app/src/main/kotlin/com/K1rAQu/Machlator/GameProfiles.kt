@@ -67,6 +67,19 @@ object GameProfiles {
     fun sparseHeapsByItself(bundleId: String, ramMb: Int): Boolean =
         savesMemoryByItself(bundleId, ramMb) && memoryProfile(bundleId)!!.sparseHeaps
 
+    /**
+     * What a game's Java starts with here (by bundle id; owner, 2026-12-19), before the player's own options, which win.
+     * Project Zomboid: its Mac build asks for ZGC, which cannot run here, so its Java falls back to G1 with a heap of 3 GB.
+     * The values are the ones the Zomdroid port settled on for Build 42: short collections, unused heap given back soon,
+     * equal strings kept once; a phone with 8 GB or less gets 2 GB of heap (the game needs 1.4 to 1.8 GB alive).
+     */
+    fun javaOptionsByItself(bundleId: String, ramMb: Int): String {
+        if (!bundleId.equals("Project Zomboid", ignoreCase = true)) return ""
+        val heap = if (ramMb in 1..8 * 1024) "-Xmx2048m " else ""
+        return "-Xms512m $heap-XX:MaxGCPauseMillis=120 -XX:+UseStringDeduplication -XX:MinHeapFreeRatio=10 " +
+            "-XX:MaxHeapFreeRatio=20 -XX:ParallelGCThreads=6 -XX:ConcGCThreads=2"
+    }
+
     /** Games whose hero walks after the cursor: the pad-as-mouse scheme starts as WALK (by bundle id). */
     fun walksAfterCursor(bundleId: String): Boolean = bundleId.startsWith("com.GGG.PathOfExile", ignoreCase = true)
 }

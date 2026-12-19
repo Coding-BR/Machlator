@@ -629,6 +629,10 @@ class MainActivity : Activity() {
                 "Вычислительные задачи игры идут строго одна за другой, как раньше, даже там, где игра разрешает выполнять их одновременно. Если картинка мерцает или в ней шум, включите для сравнения.",
                 "Обчислювальні завдання гри йдуть суворо одне за одним, як раніше, навіть там, де гра дозволяє виконувати їх одночасно. Якщо картинка мерехтить або в ній шум, увімкніть для порівняння."))),
         tr("Picture checks", "Проверка картинки", "Перевірка картинки") to listOf(
+            RuntimeSwitch("MACHLATOR_SPLIT_PASS", "0", tr(
+                "No Man's Sky: the map its reflections and ambient light come from is drawn whole in every frame, as the game asks. Without this, one half per frame. Turn it on to compare reflections and speed.",
+                "No Man's Sky: карта, из которой берутся отражения и рассеянный свет, рисуется целиком в каждом кадре, как просит игра. Без этого — по половине за кадр. Включите, чтобы сравнить отражения и скорость.",
+                "No Man's Sky: карта, з якої беруться відображення й розсіяне світло, малюється цілком у кожному кадрі, як просить гра. Без цього — по половині за кадр. Увімкніть, щоб порівняти відображення й швидкість.")),
             RuntimeSwitch("MACHLATOR_BINDLESS_FALLBACK", "magenta", tr(
                 "Textures the game samples but never gave show magenta instead of black.",
                 "Текстуры, которые игра читает, но не передала, видны пурпурными, а не чёрными.",
@@ -1009,15 +1013,15 @@ class MainActivity : Activity() {
         pic.addView(aspectSeg)
         pic.addView(ui.body(tr("The height stays the chosen render height, the width follows the ratio. Screen: the own " +
             "proportions of this phone or tablet, the picture fills it without bars: a real wider view where the game follows, " +
-            "stretched where it keeps its own shape. Wider means more pixels and more GPU load. With another ratio a game that " +
+            "where it keeps its own shape, enlarged with its edges cut off (or stretched, a choice in the game's panel). Wider means more pixels and more GPU load. With another ratio a game that " +
             "does not support it shows bars. Full screen can also be switched in the game.",
             "Высота остаётся выбранной высотой рендера, ширина следует соотношению. «Экран» — пропорции самого телефона или планшета, " +
-            "картинка на весь экран без полос: если игра подстраивается — настоящий широкий обзор, если нет — растянется. " +
+            "картинка на весь экран без полос: если игра подстраивается — настоящий широкий обзор, если нет — увеличится, и края обрежутся (или растянется, по выбору в панели игры). " +
             "Шире — больше пикселей и нагрузка на GPU. При другом соотношении игра, которая его не поддерживает, покажет " +
             "полосы. «На весь экран» переключается и в игре.",
             "Висота залишається вибраною висотою рендера, ширина йде за співвідношенням. «Екран» — пропорції самого " +
             "телефона чи планшета, картинка на весь екран без смуг: якщо гра підлаштовується — справжній широкий огляд, якщо ні — " +
-            "розтягнеться. Ширше — більше пікселів і навантаження на GPU. За іншого співвідношення гра, яка його не підтримує, " +
+            "збільшиться, і краї обріжуться (або розтягнеться, на вибір у панелі гри). Ширше — більше пікселів і навантаження на GPU. За іншого співвідношення гра, яка його не підтримує, " +
             "покаже смуги. «На весь екран» перемикається і в грі."),
             Ui.DIM, 11f))
         liveSync += {
@@ -2080,6 +2084,12 @@ class MainActivity : Activity() {
                     "игры. С ошибочным параметром игра не запустится: тогда очистите поле.",
                 "Для Java всередині гри; вони важливіші за параметри самої гри. -Xmx2g — не більше 2 ГБ пам'яті для " +
                     "Java-частини гри. З помилковим параметром гра не запуститься: тоді очистіть поле."), Ui.DIM, 11f))
+            val preset = GameProfiles.javaOptionsByItself(game.bundleId, DEVICE_RAM_MB)
+            if (preset.isNotEmpty()) {
+                launch.addView(ui.body(tr("This game already starts with: $preset. What you write above wins over them.",
+                    "Эта игра уже запускается с: $preset. То, что вы впишете выше, важнее.",
+                    "Ця гра вже запускається з: $preset. Те, що ви впишете вище, важливіше."), Ui.DIM, 11f))
+            }
         }
         col.addView(launch, ui.panelLp())
 
@@ -3076,7 +3086,8 @@ class MainActivity : Activity() {
             val options = LaunchScript.launchOptions(launchOptionsText())
             putExtra(GameActivity.EXTRA_PLAYER_ARGS, options.args.toTypedArray())
             // The later one of two variables of the same name wins: the debug tab's.
-            val java = javaOptionsText().lines().joinToString(" ") { it.trim() }.trim()
+            val java = (GameProfiles.javaOptionsByItself(game.bundleId, DEVICE_RAM_MB) + " " +
+                javaOptionsText().lines().joinToString(" ") { it.trim() }).trim()
             val saving = listOfNotNull(textureMaxSide().takeIf { it > 0 }?.let { "${RuntimeVars.TEXTURE_MAX}=$it" },
                 if (sparseHeaps()) "${RuntimeVars.SPARSE_HEAPS}=1" else null)
             val env = saving + options.env + (if (java.isEmpty()) emptyList() else listOf("_JAVA_OPTIONS=$java")) +

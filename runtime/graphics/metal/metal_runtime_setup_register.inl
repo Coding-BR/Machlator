@@ -2097,6 +2097,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         note_pass_thread();
         sub->cur_vp = root->cur_vp;
         sub->cur_sc = root->cur_sc;
+        sub->split = root->split;
+        sub->split_sc = root->split_sc;
         // Frame probe: the sub-encoder's draws are listed under the root's pass (PROBEBIND for its first draws, and
         // PIXELS: queries begun and ended inside the secondary, in the root's pool, reset before the pass began). Until
         // 0.4.27 they were left out, and Death Stranding's G-buffer pass, whose draws all go through sub-encoders,

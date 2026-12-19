@@ -7,6 +7,7 @@
 
 import com.K1rAQu.Machlator.AppRelease
 import com.K1rAQu.Machlator.GameProfiles
+import com.K1rAQu.Machlator.RecordNames
 import com.K1rAQu.Machlator.LaunchScript
 import com.K1rAQu.Machlator.LibraryIds
 import com.K1rAQu.Machlator.NpuFiles
@@ -68,6 +69,14 @@ fun runtimeVarsTests() {
     eq("memory profile: nothing by itself with 16 GB",
         GameProfiles.textureSideByItself(nms, 15100) to GameProfiles.sparseHeapsByItself(robocop, 15100), 0 to false)
     eq("memory profile: no texture limit for another game", GameProfiles.textureSideByItself("com.aspyr.civ6.steam", 7400), 0)
+    val at = java.time.LocalDateTime.of(2026, 12, 19, 23, 5, 9)
+    eq("video name: plain", RecordNames.file("No Man's Sky", at), "No Man's Sky 2026-12-19_23-05-09.mp4")
+    eq("video name: signs a file name cannot hold", RecordNames.file("RoboCop: Rogue/City?", at), "RoboCop Rogue City 2026-12-19_23-05-09.mp4")
+    eq("video name: no name", RecordNames.file(" ..", at), "Machlator 2026-12-19_23-05-09.mp4")
+    eq("Java options: none for another game", GameProfiles.javaOptionsByItself("com.aspyr.civ6.steam", 7400), "")
+    eq("Java options: Project Zomboid with 12 GB keeps the game's own heap",
+        GameProfiles.javaOptionsByItself("Project Zomboid", 11170).let { it.contains("-Xmx") to it.contains("MaxGCPauseMillis=120") }, false to true)
+    eq("Java options: 2 GB of heap with 8 GB", GameProfiles.javaOptionsByItself("Project Zomboid", 7400).contains("-Xmx2048m"), true)
     eq("memory profile: no other game", GameProfiles.savesMemoryByItself("com.aspyr.civ6.steam", 7400), false)
 }
 

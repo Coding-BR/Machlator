@@ -16,10 +16,12 @@ TESTS = {
     "gpu_addresses": ["tests/test_metal_logic/gpu_addresses_test.cpp"],
     "open_cmdbufs": ["tests/test_metal_logic/open_cmdbufs_test.cpp"],
     "particles": ["tests/test_metal_logic/particles_test.cpp"],
+    "present_fit": ["tests/test_metal_logic/present_fit_test.cpp"],
     "present_pacing": ["tests/test_metal_logic/present_pacing_test.cpp"],
     "pso_wait": ["tests/test_metal_logic/pso_wait_test.cpp"],
     "scene_rule": ["tests/test_metal_logic/scene_rule_test.cpp"],
     "spirv_undef": ["tests/test_metal_logic/spirv_undef_test.cpp"],
+    "split_pass": ["tests/test_metal_logic/split_pass_test.cpp"],
 }
 OUT = "/tmp/mlr_metal_logic_test"
 

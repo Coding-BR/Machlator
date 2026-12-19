@@ -205,6 +205,15 @@ class LiveSettings {
      * width follows the ratio. Up to 0.2.44 only 16:9 or the screen's ([widescreen]).
      */
     var aspectMode = ASPECT_16_9
+
+    /** The video recorder: the video's rows (RECORD_SIZES, 0 = as on the screen), its quality (0..2), H.265, the microphone. */
+    var recordSize = 0
+    var recordQuality = 1
+    var recordHevc = false
+    var recordMic = false
+
+    /** Full screen in a game that keeps drawing another shape: stretched over the screen; false = its edges are cut off. */
+    var fullScreenStretch = false
     /** The game renders at the screen's own aspect ratio instead of 16:9 (= aspectMode ASPECT_SCREEN). */
     var widescreen: Boolean
         get() = aspectMode == ASPECT_SCREEN
@@ -347,6 +356,11 @@ class LiveSettings {
         p.setProperty(K_STARTUP_BUILD, startupBuild.toString())
         p.setProperty(K_WIDESCREEN, widescreen.toString())
         p.setProperty(K_ASPECT, aspectMode.toString())
+        p.setProperty(K_STRETCH, fullScreenStretch.toString())
+        p.setProperty(K_REC_SIZE, recordSize.toString())
+        p.setProperty(K_REC_QUALITY, recordQuality.toString())
+        p.setProperty(K_REC_HEVC, recordHevc.toString())
+        p.setProperty(K_REC_MIC, recordMic.toString())
         for ((id, label) in gfxLevels) p.setProperty(K_GFX_PREFIX + id, label)
         p.setProperty(K_POPULATION, population.toString())
         overlay.write { key, value -> p.setProperty(key, value) }
@@ -579,6 +593,13 @@ class LiveSettings {
         val SCREEN_RATE_LABELS get() = listOf(tr("As the phone's", "Как у телефона", "Як у телефона"), tr("60 Hz", "60 Гц", "60 Гц"))
         private const val K_WIDESCREEN = "widescreen"
         private const val K_ASPECT = "aspect_mode"
+        private const val K_STRETCH = "full_screen_stretch"
+        private const val K_REC_SIZE = "record_size"
+        private const val K_REC_QUALITY = "record_quality"
+        private const val K_REC_HEVC = "record_hevc"
+        private const val K_REC_MIC = "record_microphone"
+
+        val RECORD_SIZES = listOf(0, 1080, 720)
         private const val K_THERMAL_GUARD = "thermal_guard"
         private const val K_HDR_OUTPUT = "hdr_output"
         private const val K_COMPILE_MODE = "compile_mode"
@@ -771,6 +792,11 @@ class LiveSettings {
             s.widescreen = bool(K_WIDESCREEN, old.getBoolean(LogStorage.KEY_WIDESCREEN, false))
             // The ratio (0.2.45); a file from before it has only the widescreen switch, read just above.
             p.getProperty(K_ASPECT)?.trim()?.toIntOrNull()?.let { s.aspectMode = it.coerceIn(ASPECT_16_9, ASPECT_4_3) }
+            s.fullScreenStretch = bool(K_STRETCH, s.fullScreenStretch)
+            s.recordSize = p.getProperty(K_REC_SIZE)?.trim()?.toIntOrNull()?.takeIf { it in RECORD_SIZES } ?: 0
+            s.recordQuality = (p.getProperty(K_REC_QUALITY)?.trim()?.toIntOrNull() ?: 1).coerceIn(0, 2)
+            s.recordHevc = bool(K_REC_HEVC, s.recordHevc)
+            s.recordMic = bool(K_REC_MIC, s.recordMic)
             for (g in GameGraphics.groups) {
                 p.getProperty(K_GFX_PREFIX + g.id)?.trim()?.let { saved ->
                     g.levels.firstOrNull { it.matches(saved) }?.let { s.gfxLevels[g.id] = it.key }

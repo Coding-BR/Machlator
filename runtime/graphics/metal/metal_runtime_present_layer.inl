@@ -5,7 +5,14 @@
 // so everything above in metal_runtime.cpp and its earlier parts is visible here (docs/runtime-audit.md,
 // phase 5: split without changing the compiled code).
 
-std::atomic<bool> g_fill_screen{false};  // set_fill_screen
+std::atomic<ScreenFill> g_screen_fill{ScreenFill::Fit};  // set_screen_fill
+const char* screen_fill_name(ScreenFill f) {
+    switch (f) {
+        case ScreenFill::Crop: return "over the whole of it in the game's proportions, the edges that stick out cut off";
+        case ScreenFill::Stretch: return "stretched over the whole of it";
+        default: return "scaled to fit, centered, black at the sides";
+    }
+}
 
 // --- HDR output (set_hdr_output) ---
 // macOS EDR as the game asks for it (Control's d3d.dylib configureLayerForHDR 0x2f448): wantsExtendedDynamicRange-
@@ -392,7 +399,7 @@ MlrMTLTexture* composite_backing_texture(MlrCAMetalLayer* l, uint32_t w, uint32_
     MLR_LOGI(kTag, "Drawable %ux%u (MTLPixelFormat %llu, VkFormat %d) is composited into the %ux%u swapchain "
              "(VkFormat %d): %s%s", w, h, static_cast<unsigned long long>(fmt),
              static_cast<int>(t->vk_img.format), sc_ext.width, sc_ext.height, static_cast<int>(sc_fmt),
-             g_fill_screen.load(std::memory_order_relaxed) ? "over the whole of it" : "scaled to fit, centered, black bars",
+             screen_fill_name(g_screen_fill.load(std::memory_order_relaxed)),
              srgb_to_unorm(t->vk_img.format) != t->vk_img.format && srgb_to_unorm(sc_fmt) == sc_fmt
                  ? " (sRGB drawable into a UNORM swapchain: through the copy shader, which encodes it)"
                  : "");

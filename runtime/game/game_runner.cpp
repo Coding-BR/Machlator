@@ -1974,6 +1974,17 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
             // Not one file: dropping its older half, when full, would hold up every lookup for as long as that takes.
             ::setenv("MESA_DISK_CACHE_DATABASE_NUM_PARTS", "4", 1);
         }
+    } else {
+        // An OpenGL game with the phone's own driver: Zink (Mesa too) keeps its compiled programs the same way, and off by
+        // default on Android as well, so every start compiled them all again. With Turnip both use the folder above.
+        const std::string dir = cfg.data_dir + "/shader_cache/zink_cache";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (!ec) {
+            ::setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
+            ::setenv("MESA_SHADER_CACHE_DIR", dir.c_str(), 0);
+            ::setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
+        }
     }
     if (tu_perf) {
         ::setenv("MESA_GPU_TRACES", "print", 1);

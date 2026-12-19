@@ -21,6 +21,10 @@ void set_display_config(const DisplayConfig& cfg);
 // The size of the picture the game presents, whenever it changes (the present path tells it): whether the game follows
 // a screen that changed its size (request_display_resize).
 void note_picture_size(uint32_t width, uint32_t height);
+// Where that picture is on the surface, in parts of the surface: its left and top edge, its width and height. Bars make it
+// smaller than the surface, "full screen" with cut edges larger. The pointer's positions below are given in parts of the
+// surface too and are taken through this one.
+void note_picture_place(float x, float y, float w, float h);
 // The screen the game sees (NSScreen / NSWindow / CGDisplay); CAMetalLayer drawables default to this size.
 DisplayConfig get_display_config();
 // The refresh rate the game is told (NSScreen, CGDisplayMode, CVDisplayLink); 60 without a call. Before the game starts.

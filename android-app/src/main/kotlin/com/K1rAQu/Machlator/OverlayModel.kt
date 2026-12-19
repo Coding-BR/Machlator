@@ -27,6 +27,13 @@ object ScreenShape {
     /** The launcher's list: the screen's own shape first. */
     val ORDER = listOf(SCREEN, RATIO_16_9, RATIO_21_9, RATIO_16_10, RATIO_4_3)
 
+    /** What the runtime does with a picture of another shape than the screen (nativeSetScreenFill). */
+    const val FILL_BARS = 0
+    const val FILL_CROP = 1
+    const val FILL_STRETCH = 2
+
+    fun fill(mode: Int, stretch: Boolean): Int = if (mode != SCREEN) FILL_BARS else if (stretch) FILL_STRETCH else FILL_CROP
+
     /** The game's "full screen" switch: off gives back [launched], the shape the game was started with. */
     fun forFullScreen(on: Boolean, launched: Int): Int = when {
         on -> SCREEN
@@ -114,6 +121,8 @@ object OverlayModel {
         // The game: the HUD over it and how this panel behaves.
         OverlayItem("hud_mode", G),
         OverlayItem("hud_place", G),
+        // The video recorder (user, 2026-12-19): the frames as they are shown, generated ones included.
+        OverlayItem("record", G, shown = { !it.warmupRun }),
         OverlayItem("panel", G),
         // The picture. The upscaler: the implementation of the game's MetalFX upscaler once the game has run it, until
         // then the present-time FSR 1 / SGSR 1 (user, 2026-12-10 and 2026-12-14).

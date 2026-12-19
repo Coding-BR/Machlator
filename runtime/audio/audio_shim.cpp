@@ -34,6 +34,7 @@
 #include "../core/logger.hpp"
 #include "../darwin/thread_policy.hpp"
 #include "../loader/macho_mapper.hpp"
+#include "../media/game_recorder.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "audio_abi.hpp"
 #include "audio_converter.hpp"
@@ -320,6 +321,7 @@ aaudio_data_callback_result_t aaudio_callback(
     }
     if (ends_early(out, static_cast<size_t>(num_frames), out_ch)) ++g->gaps;
     apply_output_gain(out, static_cast<size_t>(num_frames) * out_ch);
+    media::recorder::tap_sound(g, out, static_cast<uint32_t>(num_frames), out_ch, static_cast<uint32_t>(g->sample_rate));
 
     const auto now = std::chrono::steady_clock::now();
     if (now >= g->next_report) {
@@ -998,6 +1000,7 @@ aaudio_data_callback_result_t aq_aaudio_callback(AAudioStream*, void* user, void
         std::memset(out + written * ch, 0, (static_cast<size_t>(num_frames) - written) * ch * sizeof(float));
     }
     apply_output_gain(out, static_cast<size_t>(written) * ch);
+    media::recorder::tap_sound(q, out, static_cast<uint32_t>(num_frames), ch, static_cast<uint32_t>(q->fmt.mSampleRate));
     if (returned_any) q->cv.notify_one();
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
@@ -1599,6 +1602,7 @@ aaudio_data_callback_result_t av_aaudio_callback(
     }
     if (ends_early(out, static_cast<size_t>(num_frames), kAvOutChannels)) g_av_gaps.fetch_add(1, std::memory_order_relaxed);
     apply_output_gain(out, static_cast<size_t>(num_frames) * kAvOutChannels);
+    media::recorder::tap_sound(&st, out, static_cast<uint32_t>(num_frames), kAvOutChannels, static_cast<uint32_t>(st.sample_rate));
     // Two vDSO clock reads and four relaxed atomics per ~10 ms callback. The max is only raised here and reset by
     // the stats thread, hence the compare-exchange.
     const uint64_t dt = static_cast<uint64_t>(std::max<int64_t>(0, monotonic_ns() - t0));

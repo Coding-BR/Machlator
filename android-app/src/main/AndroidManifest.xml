@@ -22,6 +22,9 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Controller rumble of the game (CoreHaptics) on the controller's motors or the phone's vibrator. -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- The video recorder's microphone switch (off by default; asked for when it is switched on). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="false" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false" />

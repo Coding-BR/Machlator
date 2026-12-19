@@ -556,6 +556,24 @@ std::atomic<uint64_t> g_input_pushed{0}, g_input_delivered{0}, g_input_dropped{0
 
 double view_w() { return static_cast<double>(g_display.width); }
 double view_h() { return static_cast<double>(g_display.height); }
+// note_picture_place, one axis each: the two floats {start, size} in one word, so a reader never sees half of a change.
+std::atomic<uint64_t> g_place_x{0}, g_place_y{0};
+struct PlaceAxis {
+    float start = 0.0f, size = 1.0f;
+};
+PlaceAxis place_axis(const std::atomic<uint64_t>& a) {
+    const uint64_t v = a.load(std::memory_order_acquire);
+    return v == 0 ? PlaceAxis{} : std::bit_cast<PlaceAxis>(v);
+}
+// A position on the surface (0..1) as one on the picture, and back.
+double on_picture(const std::atomic<uint64_t>& axis, float n) {
+    const PlaceAxis a = place_axis(axis);
+    return (static_cast<double>(n) - a.start) / a.size;
+}
+double on_surface(const std::atomic<uint64_t>& axis, double n) {
+    const PlaceAxis a = place_axis(axis);
+    return n * a.size + a.start;
+}
 // Where the pointer can be on a display: x from 0 to just below the width, y (counted from the bottom) from just above 0
 // to the height. macOS keeps the pointer in steps of 1/256 point, so the last place on the right is width - 1/256. At
 // x = width a game took the pointer for one outside its window, and a strategy game did not scroll its map at that edge;
@@ -1231,9 +1249,9 @@ std::atomic<uint64_t> g_display_resize_pending{0};
 
 std::atomic<bool> g_shown_resize_pending{false};
 
-// A game that does not follow keeps drawing the old shape, which the screen then shows stretched (gfx::metal::
-// set_fill_screen). It also goes on counting the pointer in the old size, so with the new one the cursor ran ahead of the
-// finger. After kFollowSeconds the screen it is told of is the old one again; the picture stays stretched.
+// A game that does not follow keeps drawing the old shape, which the screen then shows with its edges cut off or stretched
+// (gfx::metal::set_screen_fill). It also goes on counting the pointer in the old size, so with the new one the cursor ran
+// ahead of the finger. After kFollowSeconds the screen it is told of is the old one again; the picture stays as it is.
 std::atomic<uint64_t> g_picture_size{0};  // note_picture_size: (width << 32) | height
 constexpr double kFollowSeconds = 5.0;
 struct ScreenChange {  // main run loop only
@@ -1273,7 +1291,7 @@ void look_whether_game_follows() {
     const uint64_t p = g_picture_size.load(std::memory_order_acquire);
     const auto pw = static_cast<uint32_t>(p >> 32), ph = static_cast<uint32_t>(p);
     if (p == 0 || same_shape(pw, ph, g_display.width, g_display.height) || !same_shape(pw, ph, was.width, was.height)) return;
-    set_screen_size(was.width, was.height, " again, the game did not follow (its picture is stretched)");
+    set_screen_size(was.width, was.height, " again, the game did not follow (its picture is fitted to the screen as it is)");
 }
 
 void deliver_pending_window_events() {
@@ -3963,6 +3981,12 @@ void note_picture_size(uint32_t width, uint32_t height) {
     g_picture_size.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_release);
 }
 
+void note_picture_place(float x, float y, float w, float h) {
+    if (!(w > 0.0f) || !(h > 0.0f)) return;
+    g_place_x.store(std::bit_cast<uint64_t>(PlaceAxis{x, w}), std::memory_order_release);
+    g_place_y.store(std::bit_cast<uint64_t>(PlaceAxis{y, h}), std::memory_order_release);
+}
+
 void request_display_resize(uint32_t width, uint32_t height) {
     if (width < 160 || height < 90) return;
     g_display_resize_pending.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_release);
@@ -4064,8 +4088,8 @@ void push_mouse_move_absolute(float nx, float ny) {
     {
         std::lock_guard lock(g_input_mtx);
         cursor_place_default_locked();
-        const double x = cursor_clamp_x(static_cast<double>(nx) * view_w());
-        const double y = cursor_clamp_y((1.0 - static_cast<double>(ny)) * view_h());
+        const double x = cursor_clamp_x(on_picture(g_place_x, nx) * view_w());
+        const double y = cursor_clamp_y((1.0 - on_picture(g_place_y, ny)) * view_h());
         const double dx = x - g_cursor_x, dy = g_cursor_y - y;  // deltaY: + = down
         g_cursor_warped = false;  // a finger on the picture is the newer word
         g_cursor_x = x;
@@ -4078,11 +4102,12 @@ void push_mouse_move_absolute(float nx, float ny) {
 
 void push_mouse_pointer(float nx, float ny, float dnx, float dny) {
     if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(dnx) || !std::isfinite(dny)) return;
-    const double dx = static_cast<double>(dnx) * view_w(), dy = static_cast<double>(dny) * view_h();
+    const double dx = static_cast<double>(dnx) / place_axis(g_place_x).size * view_w();
+    const double dy = static_cast<double>(dny) / place_axis(g_place_y).size * view_h();
     {
         std::lock_guard lock(g_input_mtx);
-        g_cursor_x = cursor_clamp_x(static_cast<double>(nx) * view_w());
-        g_cursor_y = cursor_clamp_y((1.0 - static_cast<double>(ny)) * view_h());
+        g_cursor_x = cursor_clamp_x(on_picture(g_place_x, nx) * view_w());
+        g_cursor_y = cursor_clamp_y((1.0 - on_picture(g_place_y, ny)) * view_h());
         enqueue_move_locked(dx, dy);
     }
     gc_mouse_feed(dx, -dy, -1, false, 0.0, 0.0);
@@ -4093,8 +4118,8 @@ bool take_cursor_warp(float& nx, float& ny) {
     std::lock_guard lock(g_input_mtx);
     if (!g_cursor_warped) return false;
     g_cursor_warped = false;
-    nx = static_cast<float>(g_cursor_x / std::max(view_w(), 1.0));
-    ny = static_cast<float>(1.0 - g_cursor_y / std::max(view_h(), 1.0));
+    nx = static_cast<float>(std::clamp(on_surface(g_place_x, g_cursor_x / std::max(view_w(), 1.0)), 0.0, 1.0));
+    ny = static_cast<float>(std::clamp(on_surface(g_place_y, 1.0 - g_cursor_y / std::max(view_h(), 1.0)), 0.0, 1.0));
     return true;
 }
 
