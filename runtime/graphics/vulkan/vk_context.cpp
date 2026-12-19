@@ -1565,6 +1565,14 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     // extra_swapchain_images_: frame generation presents two or three images per game frame, and each of them is
     // held from its acquire until the display took it.
     uint32_t img_cnt = std::max(caps.minImageCount, 2u) + extra_swapchain_images_;
+    // The pacer thread holds an acquired image until the GPU finished its frame (fg_pacer presents it without a
+    // semaphore once the work is done) and the compositor holds the one being scanned out. Surfaces whose minimum is
+    // 3 images (X11/XCB under gamescope) then leave no spare image: a game that acquires its next drawable on the
+    // display link (Unity's CVDisplayLink) waits for the compositor to release one and skips ticks. Ask for one more
+    // image when the surface allows it (4 instead of 3; frame generation keeps its own extra images).
+    if (extra_swapchain_images_ == 0 && img_cnt < 4 && (caps.maxImageCount == 0 || caps.maxImageCount >= 4)) {
+        img_cnt = 4;
+    }
     if (caps.maxImageCount > 0) img_cnt = std::min(img_cnt, caps.maxImageCount);
 
     VkSwapchainCreateInfoKHR swci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
@@ -1667,9 +1675,10 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     }
 #endif
     hdr_active_.store(hdr_out, std::memory_order_release);
-    MLR_LOGI(kTag, "Swapchain: %ux%u VkFormat %d, color space %d (%s), %u images requested, compositeAlpha %s "
-             "(supported 0x%x), readable %d%s", extent.width, extent.height, static_cast<int>(chosen.format),
-             static_cast<int>(chosen.colorSpace), hdr_out ? "HDR10 PQ BT.2020: HDR output" : "SDR", img_cnt,
+    MLR_LOGI(kTag, "Swapchain: %ux%u VkFormat %d, color space %d (%s), %u images requested (surface allows %u..%u), "
+             "compositeAlpha %s (supported 0x%x), readable %d%s", extent.width, extent.height,
+             static_cast<int>(chosen.format), static_cast<int>(chosen.colorSpace),
+             hdr_out ? "HDR10 PQ BT.2020: HDR output" : "SDR", img_cnt, caps.minImageCount, caps.maxImageCount,
              swci.compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? "OPAQUE" : "INHERIT",
              static_cast<unsigned>(caps.supportedCompositeAlpha), swapchain_readable_ ? 1 : 0,
              replacing ? ", replaces the previous swapchain (oldSwapchain)" : "");

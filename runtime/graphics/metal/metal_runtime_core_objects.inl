@@ -542,6 +542,10 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     VkFence fence = VK_NULL_HANDLE;
     MlrCAMetalDrawable* pending_present = nullptr;
     bool swapchain_transitioned = false;
+    // Set on the present worker's command buffer for -[CAMetalDrawable present] (drawable_present_worker): the
+    // commit does not wait for the frame before on the GPU (in_flight). That wait paces the game's render thread;
+    // on the single present worker it would hold back this present and every drawable queued behind it.
+    bool skip_in_flight_wait = false;
     // Set by commit (or when a sub-encoder's recording ended) while other threads may still be encoding into the buffer
     // (args_take_block, adopt_cb_transient read it): atomic since 2026-12-09.
     std::atomic<bool> committed{false};

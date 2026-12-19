@@ -7,8 +7,10 @@
 // -[CAMetalDrawable present]: UE4's FMetalViewport::Present (Mac) blits its back buffer into the drawable and calls
 // [drawable present] from that command buffer's completed handler (thread mlr-mtl-done), never presentDrawable:.
 // Here a present is a command buffer that waits for the drawable's swapchain image and presents it, so the drawable
-// is handed to a worker thread that makes and commits one (commit may wait for frames in flight, which the completion
-// thread must not). The GPU work that wrote the drawable is complete by then, so no ordering is lost.
+// is handed to a worker thread that makes and commits one (the commit normally waits for the frame before on the
+// GPU, which the completion thread must not; this worker skips that wait - skip_in_flight_wait - so one drawable
+// waiting does not hold back the next ones). The GPU work that wrote the drawable is complete by then, so no
+// ordering is lost.
 namespace drawable_present_worker {
 std::mutex g_mtx;
 std::condition_variable g_cv;
@@ -18,6 +20,7 @@ std::atomic<uint64_t> g_presented{0};
 
 void run() {
     pthread_setname_np(pthread_self(), "mlr-drw-present");
+    machlator::darwin::apply_runtime_thread_policy("present");  // docs/runtime-audit.md D4
     MlrMTLCommandQueue* queue = static_cast<MlrMTLCommandQueue*>(dev_new_command_queue(nullptr, nullptr));
     for (;;) {
         MlrCAMetalDrawable* d = nullptr;
@@ -31,6 +34,7 @@ void run() {
             objc::AutoreleasePoolScope pool;
             auto* cb = static_cast<MlrMTLCommandBuffer*>(queue_command_buffer(queue, nullptr));
             if (cb) {
+                cb->skip_in_flight_wait = true;
                 cb_present_drawable(cb, nullptr, d);
                 cb_commit(cb, nullptr);
             }
