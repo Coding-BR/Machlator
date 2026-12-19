@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import host_load  # noqa: E402
 import steam_libs  # noqa: E402
 import toolchain  # noqa: E402
+import zink_libs  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_DIR = ROOT / "android-app"
@@ -439,6 +440,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build the Machlator APK")
     parser.add_argument("--deps-only", action="store_true",
                         help="Only check the toolchain and download what is missing; build nothing")
+    parser.add_argument("--zink-dir", type=Path, metavar="DIR",
+                        help="take Mesa's Zink from this folder (the output of Machlator-Zink's scripts/build.sh) "
+                             "instead of the release named in tools/zink_libs.py")
     parser.add_argument("--no-download", action="store_true",
                         help="Never download: fail with a hint when a tool is missing")
     parser.add_argument("--accept-licenses", action="store_true",
@@ -482,6 +486,10 @@ def main() -> int:
     else:
         # The version is the first line of every build log, and the runtime prints it first in every game log.
         print(f"== Building Machlator {version_name} (versionCode {version_code}) ==")
+    # Before the long part of the build: a download that fails then costs nothing.
+    if not args.native_only:
+        zink = (zink_libs.from_folder(args.zink_dir) if args.zink_dir
+                else zink_libs.for_apk(download=not args.no_download))
     configure_toolchain(toolchain.ensure(download_missing=not args.no_download, accept_licenses=args.accept_licenses))
 
     if WORK.exists():
@@ -676,23 +684,17 @@ def main() -> int:
             raise SystemExit(f"--validation-layer: not a libVkLayer_khronos_validation.so: {args.validation_layer}")
         shutil.copy2(args.validation_layer, WORK / "lib" / "arm64-v8a" / args.validation_layer.name)
         print(f"DEBUG APK: Vulkan validation layer inside ({args.validation_layer.stat().st_size >> 20} MiB)")
-    # OpenGL games on Android: Mesa's Zink (OpenGL over the phone's Vulkan driver), built apart in WSL
-    # (libEGL_mesa.so + libgallium-*.so, Machlator's patch to zink_screen.c) and put in work/zink. Without them the APK
-    # is built as before and OpenGL games have no GL (graphics/gl logs it).
-    zink_dir = ROOT / "work" / "zink"
-    zink_libs = sorted(zink_dir.glob("*.so")) if zink_dir.is_dir() else []
-    if zink_libs:
-        for so in zink_libs:
-            shutil.copy2(so, WORK / "lib" / "arm64-v8a" / so.name)
-        for lic in sorted(zink_dir.glob("Mesa-*.txt")):
-            shutil.copyfile(lic, WORK / "assets" / "licenses" / lic.name)
-        print(f"Mesa (Zink) inside: {', '.join(so.name for so in zink_libs)} "
-              f"({sum(so.stat().st_size for so in zink_libs) >> 20} MiB)")
-    else:
-        for stale in (WORK / "lib" / "arm64-v8a").glob("libEGL_mesa.so"):
+    # OpenGL games on Android: Mesa's Zink (OpenGL over the phone's Vulkan driver), from the release of
+    # K1rAQu/Machlator-Zink that tools/zink_libs.py names, or from a folder of one's own (--zink-dir).
+    for pattern in ("libEGL_mesa.so", "libgallium-*.so"):  # another version's, left from an earlier build
+        for stale in (WORK / "lib" / "arm64-v8a").glob(pattern):
             stale.unlink()
-        for stale in (WORK / "lib" / "arm64-v8a").glob("libgallium-*.so"):
-            stale.unlink()
+    for so in zink[0]:
+        shutil.copy2(so, WORK / "lib" / "arm64-v8a" / so.name)
+    for lic in zink[1]:
+        shutil.copyfile(lic, WORK / "assets" / "licenses" / lic.name)
+    print(f"Zink inside: {args.zink_dir or zink_libs.TAG} ({', '.join(so.name for so in zink[0])}, "
+          f"{sum(so.stat().st_size for so in zink[0]) >> 20} MiB)")
     for so in steam_libs.native_for_apk(download=not args.no_download):
         shutil.copy2(so, WORK / "lib" / "arm64-v8a" / so.name)
     native_libs = sorted((WORK / "lib" / "arm64-v8a").glob("*.so"))

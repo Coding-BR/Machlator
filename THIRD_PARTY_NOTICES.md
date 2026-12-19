@@ -46,7 +46,7 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
 | CyPort (Thijs2004/CyPort) | MIT | reference and specification; see below | no code |
 | [libadrenotools](https://github.com/bylaws/libadrenotools), [liblinkernsbypass](https://github.com/bylaws/liblinkernsbypass) | BSD-2-Clause | the loader of custom Vulkan drivers (`runtime/graphics/vulkan/vk_driver_loader.cpp`) follows their method and takes their driver packages (a `.zip` with `meta.json`) | no code: an implementation of our own |
 | Mesa BPTC tables (BC6H / BC7 partitions, anchors, modes) | MIT | `runtime/graphics/metal/shaders/bcn_decode_tables.glsl` | yes, as SPIR-V inside `libmachlator.so` |
-| Mesa 26.3.2: Zink, EGL, the GL core (with libdrm 2.4.133 linked in) | MIT, BSL-1.0 | built from the signed release tarball by `tools/zink/build_zink.sh` (our patch: `tools/zink/patch_zink.py`); not in the repository; see below | yes, as `libEGL_mesa.so` and `libgallium-26.3.2.so` when the build had them |
+| Mesa: Zink, EGL, the GL core (with libdrm linked in) | MIT, BSL-1.0 | built from Mesa's signed release tarball in [Machlator-Zink](https://github.com/K1rAQu/Machlator-Zink), with the patches there; the release used is named in `tools/zink_libs.py`; see below | yes, as `libEGL_mesa.so` and `libgallium-*.so` |
 | Android NDK interfaces (AAudio, media, native_window, log) | Apache-2.0 | `linux/compat/`: declarations of the part the runtime uses, with the NDK's values; implemented by `linux/host/android_*.cpp` | no; Linux build only |
 | LLVM libc++ / libc++abi / libunwind 18.1.8, built with the NDK's `__ndk1` namespace | Apache-2.0 WITH LLVM-exception | `linux/docker/Dockerfile`, statically linked | no; in the Linux `machlator` executable |
 | FFmpeg 8.0.1: libavformat, libavcodec, libavutil, libswresample, libswscale (decoders only) | LGPL-2.1-or-later | built by `linux/docker/Dockerfile` from the release tarball; see below | no; shared libraries in the Linux package's `lib/` |
@@ -198,10 +198,10 @@ DEALINGS IN THE SOFTWARE.
 
 ## Mesa (Zink, OpenGL over Vulkan): MIT, BSL-1.0
 
-- Where: OpenGL games on Android draw through Mesa's Zink. `tools/zink/build_zink.sh` builds Mesa 26.3.2 (release
-  tarball from <https://archive.mesa3d.org/>, signature checked) and libdrm 2.4.133 (through Mesa's own wrap) for
-  Android arm64; `tools/zink/patch_zink.py` is our one change (Zink takes the Vulkan driver the runtime loaded). The
-  APK carries `libEGL_mesa.so` and `libgallium-26.3.2.so`, and the licence texts as `Mesa-*.txt`.
+- Where: OpenGL games on Android draw through Mesa's Zink. <https://github.com/K1rAQu/Machlator-Zink> builds it, and
+  libdrm through Mesa's own wrap, for Android arm64 from Mesa's release tarball (signature checked), with the few
+  patches kept and explained there. `tools/zink_libs.py` names the release the APK takes and its SHA-256. The APK
+  carries `libEGL_mesa.so` and `libgallium-<version>.so`, and the licence texts as `Mesa-*.txt`.
 - Licences: what is compiled in is MIT (Mesa, libdrm) and BSL-1.0 (`src/c11/impl/threads_posix.c`). The GPL text in the
   Bison-generated parsers (`glcpp-parse.c`, `glsl_parser.cpp`, `program_parse.tab.c`) carries Bison's special
   exception, which allows them under any licence. Checked by the SPDX tags of every compiled source.

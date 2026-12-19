@@ -222,6 +222,10 @@ Kotlin compiler and the Android SDK / NDK are found on the machine or downloaded
 `versionCode` / `versionName`. The result is `work/Machlator.apk`; `--ludashi` and `--pubg` also build the two variants
 under other package names.
 
+OpenGL for Android (Mesa's Zink) is built in its own repository,
+[Machlator-Zink](https://github.com/K1rAQu/Machlator-Zink). `tools/zink_libs.py` names the release the APK takes, with
+its SHA-256; `python tools/zink_libs.py --update` moves to the newest one.
+
 The Linux tool is built in Docker with `linux/build.sh --package` (the image in `linux/docker` cross-compiles and
 carries libc++ in the NDK's namespace, which the runtime binds to). The result is `linux/out/machlator-linux-arm64.tar.gz`.
 The workflow `.github/workflows/linux-steam-tool.yml` builds it for every pull request and push to main and keeps it

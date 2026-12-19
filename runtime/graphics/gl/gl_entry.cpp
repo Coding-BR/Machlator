@@ -111,7 +111,7 @@ void* egl_library() {
 // libvulkan.so: Machlator's patch to zink_screen.c reads these two addresses at eglInitialize.
 void hand_vulkan_to_zink() {
     // EGL's surfaceless platform takes Zink without a DRM device (an app has none) only when asked for it by name
-    // (tools/zink/patch_zink.py).
+    // (github.com/K1rAQu/Machlator-Zink, patches/).
     setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1);
     char gipa[32], gdpa[32];
     if (!vkGetInstanceProcAddr || !vkGetDeviceProcAddr) {
