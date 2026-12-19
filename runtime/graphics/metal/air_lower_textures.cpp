@@ -76,11 +76,14 @@ bool AirLowering::is_rw_tex_read_3d(const AirInst& ins, const std::string& n) {
            rw_tex_vals.count(ins.args[0]) != 0;
 }
 
-// air.read_texture_buffer_1d(tex, coord, access): 1 = access::read, 3 = access::read_write.
+// air.read_texture_buffer_1d(tex, coord, access): 1 = access::read, 3 = access::read_write, and 0 = access::sample, which
+// is how Apple's shader converter declares every D3D SRV (Buffer<T>): as read-only as access::read. Up to 0.5.1 a 0 counted
+// as read_write; with one atomic in the shader all of them then took the decode of every format at each read.
 bool AirLowering::is_rw_texbuf_read(const AirInst& ins) {
     if (ins.args.empty()) return false;
     if (tb_written.count(ins.args[0]) != 0) return true;
-    return ins.args.size() > 2 ? !is_const_u32(ins.args[2], 1 /* access::read */) : !tb_written.empty();
+    if (ins.args.size() <= 2) return !tb_written.empty();
+    return !is_const_u32(ins.args[2], 1 /* access::read */) && !const_is_zero(ins.args[2] /* access::sample */);
 }
 
 AirLowering::Tex2DView AirLowering::tex2d_view_for(const std::string& callee) {
@@ -2399,7 +2402,7 @@ void AirLowering::emit_tb_write_fn() {
 // writes and for reads of a texture it writes too.
 void AirLowering::declare_texture_buffers() {
     if (!texel_buffer_views()) return;
-    bool atomics = false;
+    bool atomics[2] = {false, false};  // on float, on integer texture buffers
     auto name_of = [&](const AirInst& ins) -> const std::string* {
         if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size() || ins.args.empty()) return nullptr;
         return &mod.values[ins.callee_val_idx].name;
@@ -2409,11 +2412,14 @@ void AirLowering::declare_texture_buffers() {
         if (!n) continue;
         const bool atomic = n->rfind("air.atomic_", 0) == 0 && n->find("_explicit_texture_buffer_1d") != std::string::npos;
         if (atomic || n->rfind("air.write_texture_buffer_1d", 0) == 0) tb_written.insert(ins.args[0]);
-        atomics |= atomic;
+        if (atomic) atomics[n->find(".u.") != std::string::npos || n->find(".s.") != std::string::npos ? 1 : 0] = true;
     }
     // Atomics stay on device addresses, so every other access of a texture the shader writes stays with them: the two
-    // ways are not ordered against each other within a dispatch.
-    const bool storage = texel_buffer_writes() && !atomics;
+    // ways are not ordered against each other within a dispatch. A texture has one component type, so this holds only for
+    // the accesses of the atomics' own kind: Niagara's simulations count their particles with one integer atomic and
+    // write the particles themselves as floats.
+    const bool storage[3] = {texel_buffer_writes() && !atomics[0], texel_buffer_writes() && !atomics[1],
+                             texel_buffer_writes() && !atomics[1]};
     bool want[3] = {false, false, false}, want_s[3] = {false, false, false}, rw_reads = false;
     for (const auto& ins : mod.insts) {
         const std::string* n = name_of(ins);
@@ -2431,8 +2437,9 @@ void AirLowering::declare_texture_buffers() {
     // use device addresses throughout, as they always did without complete views.
     if (!texel_views_complete() && !tb_written.empty()) return;
     const bool coherent = has_tex_fence || rw_reads;
-    if (!storage && tb_written.empty()) {
-        for (uint32_t k = 0; k < 3; ++k) want[k] |= want_s[k];
+    for (uint32_t k = 0; k < 3; ++k) {
+        if (!storage[k] && tb_written.empty()) want[k] |= want_s[k];
+        want_s[k] &= storage[k];
     }
     // access::read textures (want): Metal does not let the shader's own writes reach them, so the texture cache is
     // right for them in a shader that writes others, too. Niagara's kernels read that way 60 times for each read of
@@ -2457,7 +2464,7 @@ void AirLowering::declare_texture_buffers() {
             if (want[k]) declare(false, k);
         }
     }
-    if (storage && (want_s[0] || want_s[1] || want_s[2])) {
+    if (want_s[0] || want_s[1] || want_s[2]) {
         spv.add_capability(47 /* ImageBuffer */);
         spv.add_capability(55 /* StorageImageReadWithoutFormat */);
         spv.add_capability(56 /* StorageImageWriteWithoutFormat */);
