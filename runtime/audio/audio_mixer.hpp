@@ -60,6 +60,18 @@ public:
     }
 
     Kind kind() const { return kind_; }
+
+    // A sound put on a bus or taken off it, for a log: called on the thread that did it, outside every lock.
+    struct BusReport {
+        uint32_t bus;
+        bool started;
+        double rate;  // the new sound's format
+        uint32_t channels, bits;
+        uint64_t frames, calls, silent;  // what the sound that ended gave
+        uint32_t errors;
+        float peak;
+    };
+    void set_bus_report(void (*f)(const BusReport&)) { report_ = f; }
     double out_rate() const { return out_rate_.load(std::memory_order_relaxed); }
 
     // --- Properties and parameters (any thread, the callbacks included) ---
@@ -144,7 +156,11 @@ public:
     }
     int32_t set_callback(uint32_t bus, const CallbackStruct& s) {
         Bus* changed = nullptr;
+        bool had = false;
+        StreamDesc format;
         const int32_t e = with_bus(bus, [&](Bus& b) {
+            had = b.set.proc != nullptr;
+            format = b.set.format;
             b.set.proc = s.proc;
             b.set.refcon = s.refcon;
             b.set.source = nullptr;
@@ -153,6 +169,14 @@ public:
         });
         if (e != 0) return e;
         wait_unused(*changed);
+        if (report_) {
+            Bus& b = *changed;
+            BusReport r{bus, false, format.mSampleRate, format.mChannelsPerFrame, format.mBitsPerChannel, b.frames.exchange(0),
+                        b.calls.exchange(0), b.silent.exchange(0), b.errors.exchange(0), b.peak.exchange(0.0f)};
+            if (had) report_(r);
+            r.started = true;
+            if (s.proc) report_(r);
+        }
         return 0;
     }
     int32_t set_source(uint32_t bus, MixerUnit* source) {
@@ -271,6 +295,10 @@ private:
         uint64_t seen = ~uint64_t{0};
         float gain_l = 0.0f, gain_r = 0.0f;
         double sample_time = 0.0;
+        // Since the sound was put on it, for the report
+        std::atomic<uint64_t> frames{0}, calls{0}, silent{0};
+        std::atomic<uint32_t> errors{0};
+        std::atomic<float> peak{0.0f};
     };
 
     void set_bus_count(uint32_t n) {
@@ -470,8 +498,12 @@ private:
         if (err != 0) {
             errors_.fetch_add(1, std::memory_order_relaxed);
             last_error_.store(err, std::memory_order_relaxed);
+            b.errors.fetch_add(1, std::memory_order_relaxed);
         }
         const bool silent = err != 0 || (flags & kRenderFlagOutputIsSilence) != 0;
+        b.frames.fetch_add(frames, std::memory_order_relaxed);
+        b.calls.fetch_add(1, std::memory_order_relaxed);
+        if (silent) b.silent.fetch_add(1, std::memory_order_relaxed);
         const auto read = [&](float* out, uint32_t c) {
             const auto* p = static_cast<const uint8_t*>(buffers[planar ? c : 0].mData);  // the callback may have put its own
             if (silent || !p) {
@@ -484,6 +516,11 @@ private:
         };
         read(l, 0);
         if (r) read(r, 1);
+        if (!silent) {
+            float peak = b.peak.load(std::memory_order_relaxed);
+            for (uint32_t f = 0; f < frames; ++f) peak = std::max(peak, std::fabs(l[f]));
+            b.peak.store(peak, std::memory_order_relaxed);
+        }
         b.rs.commit(frames);
     }
 
@@ -501,6 +538,7 @@ private:
     std::atomic<int32_t> last_error_{0};
     double sample_time_ = 0.0;  // the audio thread's
     std::unique_ptr<uint8_t[]> scratch_;
+    void (*report_)(const BusReport&) = nullptr;  // set before the unit plays
 };
 
 }  // namespace machlator::audio

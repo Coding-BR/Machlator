@@ -28,6 +28,7 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "../core/logger.hpp"
@@ -59,6 +60,36 @@ std::string fourcc_str(uint32_t v) {
     }
     return s;
 }
+
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
+// How much of an output stream's sound lies ready. A low latency stream starts with two bursts (384 frames, 8 ms): a
+// callback that asks for 512 frames, or one that waits for a core while the game has every core busy, leaves the device
+// without sound for a moment and the player hears a crackle. The buffer starts at two callbacks and grows by a burst each
+// time the device ran dry, up to the stream's capacity, as AAudio's documentation advises.
+struct OutputBuffer {
+    std::atomic<int32_t> size{0}, dry{0};
+    int32_t seen = 0;  // the audio thread's
+    // Before the stream starts. `callback_frames`: what one callback is asked for, 0 = a burst.
+    void opened(AAudioStream* s, int32_t callback_frames) {
+        const int32_t burst = std::max(1, AAudioStream_getFramesPerBurst(s));
+        const int32_t want = std::max(callback_frames, burst) * 2;
+        const int32_t have = AAudioStream_getBufferSizeInFrames(s);
+        const int32_t got = want > have ? AAudioStream_setBufferSizeInFrames(s, want) : have;
+        size.store(got > 0 ? got : have);
+        seen = 0;
+    }
+    void callback(AAudioStream* s) {
+        const int32_t n = AAudioStream_getXRunCount(s);
+        if (n <= seen) return;
+        dry.fetch_add(n - seen, std::memory_order_relaxed);
+        seen = n;
+        const int32_t now = AAudioStream_getBufferSizeInFrames(s);
+        if (now >= AAudioStream_getBufferCapacityInFrames(s)) return;
+        const int32_t got = AAudioStream_setBufferSizeInFrames(s, now + std::max(1, AAudioStream_getFramesPerBurst(s)));
+        if (got > 0) size.store(got, std::memory_order_relaxed);
+    }
+};
+#endif
 
 // One instance stands for both an AUGraph and its output unit (AUGraphNodeInfo hands the graph out as the
 // unit), and for a unit made with AudioComponentInstanceNew. `format` is the client-side format the guest
@@ -96,6 +127,8 @@ struct AUGraphInstance {
     std::vector<float> planar;  // kMaxRenderChannels * kMaxFramesPerSlice scratch
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     AAudioStream* stream = nullptr;
+    OutputBuffer buffer;
+    uint32_t gaps = 0;  // the audio thread's: callbacks whose sound ended early
 #endif
     std::atomic<int> in_callback{0};  // the render callback is running (AudioOutputUnitStop waits for it)
     std::atomic<bool> disposed{false};  // instances are never deleted: a second dispose or a late start finds this set
@@ -134,6 +167,20 @@ void apply_output_gain(float* buf, size_t n) {
 }
 
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
+// True when the game's sound ends inside the callback's frames: samples first, nothing but exact zeros at the end. A
+// sound engine that did not have its next block ready fills the rest like this.
+bool ends_early(const float* out, size_t frames, size_t channels) {
+    constexpr size_t kTail = 16;
+    if (frames < kTail * 4) return false;
+    const size_t n = frames * channels;
+    for (size_t i = n - kTail * channels; i < n; ++i) {
+        if (out[i] != 0.0f) return false;
+    }
+    float first = 0.0f;
+    for (size_t i = 0; i < n / 4; ++i) first = std::max(first, std::fabs(out[i]));
+    return first > 0.001f;
+}
+
 // Reads sample `f` of channel `c` from the guest-rendered buffers as float.
 float read_sample(const StreamDesc& fmt, const AudioBufferList* abl, uint32_t c, uint32_t f) {
     const bool planar = (fmt.mFormatFlags & kFmtFlagNonInterleaved) != 0;
@@ -189,12 +236,13 @@ void render_mixer(AUGraphInstance* g, MixerUnit& mixer, float* out, uint32_t out
 }
 
 aaudio_data_callback_result_t aaudio_callback(
-    AAudioStream* /*stream*/,
+    AAudioStream* stream,
     void* user_data,
     void* audio_data,
     int32_t num_frames) {
     auto* g = static_cast<AUGraphInstance*>(user_data);
     const RenderMark mark(g);
+    if (g) g->buffer.callback(stream);
     const uint32_t out_ch = g ? g->channels : 2;
     auto* out = static_cast<float*>(audio_data);
     const size_t out_bytes = static_cast<size_t>(num_frames) * out_ch * sizeof(float);
@@ -270,14 +318,18 @@ aaudio_data_callback_result_t aaudio_callback(
         }
         done += n;
     }
+    if (ends_early(out, static_cast<size_t>(num_frames), out_ch)) ++g->gaps;
     apply_output_gain(out, static_cast<size_t>(num_frames) * out_ch);
 
     const auto now = std::chrono::steady_clock::now();
     if (now >= g->next_report) {
         if (g->next_report.time_since_epoch().count() != 0) {
-            MLR_LOGI(kTag, "AU render: %llu calls, %llu frames, %llu errors, peak %.4f since last report",
+            MLR_LOGI(kTag, "AU render: %llu calls, %llu frames, %llu errors, peak %.4f since last report; device ran dry %d "
+                     "times, game's sound ended early %u times; buffer %d frames",
                      static_cast<unsigned long long>(g->render_calls), static_cast<unsigned long long>(g->rendered_frames),
-                     static_cast<unsigned long long>(g->error_calls), static_cast<double>(g->peak));
+                     static_cast<unsigned long long>(g->error_calls), static_cast<double>(g->peak),
+                     g->buffer.dry.exchange(0, std::memory_order_relaxed), std::exchange(g->gaps, 0u),
+                     g->buffer.size.load(std::memory_order_relaxed));
             if (mixer) {
                 const MixerUnit::Stats st = mixer->stats();
                 MLR_LOGI(kTag, "AU mixer: %u sounds playing, %llu callback errors (last %d)", st.playing,
@@ -321,9 +373,11 @@ aaudio_result_t au_open_stream_locked(AUGraphInstance* g) {
         g->stream = nullptr;
         return rc != AAUDIO_OK ? rc : AAUDIO_ERROR_INTERNAL;
     }
+    g->buffer.opened(g->stream, 0);
     const aaudio_result_t start_rc = AAudioStream_requestStart(g->stream);
-    MLR_LOGI(kTag, "AAudio stream started (%u Hz, %u ch; device rate %d, burst %d, start rc %d)", g->sample_rate,
-             g->channels, AAudioStream_getSampleRate(g->stream), AAudioStream_getFramesPerBurst(g->stream), start_rc);
+    MLR_LOGI(kTag, "AAudio stream started (%u Hz, %u ch; device rate %d, burst %d, buffer %d of %d, start rc %d)", g->sample_rate,
+             g->channels, AAudioStream_getSampleRate(g->stream), AAudioStream_getFramesPerBurst(g->stream),
+             g->buffer.size.load(), AAudioStream_getBufferCapacityInFrames(g->stream), start_rc);
     return AAUDIO_OK;
 }
 
@@ -374,6 +428,7 @@ int32_t dispose_au_graph(AUGraphInstance* g) {
         return -50;
     }
     g->running.store(false);
+    MLR_LOGI(kTag, "AUGraph / AudioUnit %p disposed%s", static_cast<void*>(g), own_callback ? " from its own callback" : "");
     if (own_callback) return 0;
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     if (g->stream) {
@@ -396,6 +451,18 @@ int32_t dispose_au_graph(AUGraphInstance* g) {
 int32_t au_graph_open(AUGraphInstance*) { return 0; }
 int32_t au_graph_close(AUGraphInstance*) { return 0; }
 int32_t au_graph_init(AUGraphInstance*) { return 0; }
+// What a game's sounds on a mixer did: the first ones, so that a game without sound shows how far it came.
+void log_mixer_bus(const MixerUnit::BusReport& r) {
+    static std::atomic<uint32_t> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) >= 120) return;
+    if (r.started) {
+        MLR_LOGI(kTag, "Mixer bus %u: a sound starts (%.0f Hz, %u ch, %u bits)", r.bus, r.rate, r.channels, r.bits);
+    } else {
+        MLR_LOGI(kTag, "Mixer bus %u: the sound ends after %llu frames (%llu callbacks, %llu silent, %u errors), peak %.4f", r.bus,
+                 static_cast<unsigned long long>(r.frames), static_cast<unsigned long long>(r.calls),
+                 static_cast<unsigned long long>(r.silent), r.errors, static_cast<double>(r.peak));
+    }
+}
 // The mixer unit a component description names, if it is one.
 std::unique_ptr<MixerUnit> make_mixer(const AudioComponentDescription& d) {
     if (d.type != fourcc("aumx")) return nullptr;
@@ -418,6 +485,7 @@ int32_t au_graph_add_node(AUGraphInstance* g, const AudioComponentDescription* d
     if (g && desc) {
         GraphNode n{id, *desc, g};
         if (auto mixer = make_mixer(*desc)) {
+            mixer->set_bus_report(&log_mixer_bus);
             n.unit = new AUGraphInstance();
             n.unit->mixer = std::move(mixer);
         }
@@ -558,7 +626,7 @@ int32_t au_graph_start(AUGraphInstance* g) {
 }
 int32_t au_graph_stop(AUGraphInstance* g) {
     if (!g) return 0;
-    g->running.store(false);
+    if (g->running.exchange(false)) MLR_LOGI(kTag, "AU stop: %p", static_cast<void*>(g));
     // CoreAudio returns once the render callback is over: the game frees what the callback reads right after. Called
     // from the callback itself it must not wait.
     if (t_rendering == g) return 0;
@@ -1459,14 +1527,18 @@ bool source_live(const AVAudioState& st, const AVSourceEntry& e) {
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
 constexpr uint32_t kMaxChunk = 2048;
 
+OutputBuffer g_av_buffer;
+std::atomic<uint32_t> g_av_gaps{0};
+
 aaudio_data_callback_result_t av_aaudio_callback(
-    AAudioStream*,
+    AAudioStream* stream,
     void*,
     void* audio_data,
     int32_t num_frames) {
     auto& st = av_audio_state();
     float* out = static_cast<float*>(audio_data);
     if (num_frames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    g_av_buffer.callback(stream);
     // Timed from before the lock: a wait for st.mtx is part of what this callback costs the device's deadline.
     const int64_t t0 = monotonic_ns();
     uint64_t pulls = 0;
@@ -1525,6 +1597,7 @@ aaudio_data_callback_result_t av_aaudio_callback(
         offset += chunk;
         remaining -= chunk;
     }
+    if (ends_early(out, static_cast<size_t>(num_frames), kAvOutChannels)) g_av_gaps.fetch_add(1, std::memory_order_relaxed);
     apply_output_gain(out, static_cast<size_t>(num_frames) * kAvOutChannels);
     // Two vDSO clock reads and four relaxed atomics per ~10 ms callback. The max is only raised here and reset by
     // the stats thread, hence the compare-exchange.
@@ -1613,10 +1686,13 @@ void open_av_stream_locked(AVAudioState& st) {
     AAudioStreamBuilder_setDataCallback(builder, av_aaudio_callback, nullptr);
     AAudioStreamBuilder_setErrorCallback(builder, av_aaudio_error_callback, nullptr);
     if (AAudioStreamBuilder_openStream(builder, &st.stream) == AAUDIO_OK && st.stream) {
+        g_av_buffer.opened(st.stream, kAvFramesPerCallback);
         AAudioStream_requestStart(st.stream);
-        MLR_LOGI(kTag, "AVAudioEngine AAudio stream started (%u Hz, %u ch, sources=%zu, %d frames/callback, burst %d)",
+        MLR_LOGI(kTag, "AVAudioEngine AAudio stream started (%u Hz, %u ch, sources=%zu, %d frames/callback, burst %d, buffer "
+                 "%d of %d)",
                  st.sample_rate, kAvOutChannels, st.sources.size(), AAudioStream_getFramesPerDataCallback(st.stream),
-                 AAudioStream_getFramesPerBurst(st.stream));
+                 AAudioStream_getFramesPerBurst(st.stream), g_av_buffer.size.load(),
+                 AAudioStream_getBufferCapacityInFrames(st.stream));
     } else {
         st.stream = nullptr;
         MLR_LOGW(kTag, "AVAudioEngine AAudio openStream failed");
@@ -1747,6 +1823,13 @@ std::vector<WwiseThread> scan_wwise_threads(const std::vector<WwiseThread>& prev
         const uint64_t calls = g_mix_calls.exchange(0, std::memory_order_relaxed);
         const uint64_t pulls = g_mix_pulls.exchange(0, std::memory_order_relaxed);
         if (calls == 0 && mgr_ns == 0 && other_ns == 0) continue;  // nothing played (paused / in the background)
+        int32_t dry = 0, buffer = 0;
+        uint32_t gaps = 0;
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
+        dry = g_av_buffer.dry.exchange(0, std::memory_order_relaxed);
+        buffer = g_av_buffer.size.load(std::memory_order_relaxed);
+        gaps = g_av_gaps.exchange(0, std::memory_order_relaxed);
+#endif
 
         char mgr[96];
         if (mgr_tid != 0) {
@@ -1756,12 +1839,13 @@ std::vector<WwiseThread> scan_wwise_threads(const std::vector<WwiseThread>& prev
         }
         MLR_LOGI(kTag,
                  "Audio %.1fs (O2): output %s, %s; %s; other AK:: threads %.1f %% (%zu); mixer callback %.1f %% "
-                 "(%llu calls, avg %.0f us, max %.0f us, %.1f sources/call)",
+                 "(%llu calls, avg %.0f us, max %.0f us, %.1f sources/call); device ran dry %d times, game's sound ended "
+                 "early %u times; buffer %d frames",
                  win_ns / 1e9, output_mode_text(), g_mode_note.load(std::memory_order_relaxed), mgr, 100.0 * other_ns / win_ns, others,
                  100.0 * static_cast<double>(mix_ns) / win_ns, static_cast<unsigned long long>(calls),
                  calls ? static_cast<double>(mix_ns) / 1e3 / static_cast<double>(calls) : 0.0,
                  static_cast<double>(mix_max) / 1e3,
-                 calls ? static_cast<double>(pulls) / static_cast<double>(calls) : 0.0);
+                 calls ? static_cast<double>(pulls) / static_cast<double>(calls) : 0.0, dry, gaps, buffer);
     }
 }
 
