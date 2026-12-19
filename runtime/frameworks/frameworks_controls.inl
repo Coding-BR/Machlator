@@ -2207,6 +2207,46 @@ void register_controls(loader::SymbolResolver& resolver) {
                             "setSharingType:", "setContentMinSize:", "setContentMaxSize:", "selectNextKeyView:", "display"}) {
         AM(win, sel, +[](ObjcObject*, SEL, void*) {});
     }
+    // SDL 3 (window set-up), and their neighbours: a fullscreen window has nothing to do for them.
+    for (const char* sel : {"setOneShot:", "setColorSpace:", "setDepthLimit:", "setPreservesContentDuringLiveResize:", "invalidateShadow",
+                            "enableCursorRects", "disableCursorRects", "orderBack:", "setDisplaysWhenScreenProfileChanges:",
+                            "removeChildWindow:"}) {
+        AM(win, sel, +[](ObjcObject*, SEL, void*) {});
+    }
+    AM(win, "addChildWindow:ordered:", +[](ObjcObject*, SEL, void*, int64_t) {});
+    for (const char* sel : {"setAcceptsTouchEvents:", "setAllowedTouchTypes:", "setWantsRestingTouches:", "discardCursorRects"}) {
+        AM(view, sel, +[](ObjcObject*, SEL, void*) {});
+    }
+    // The application's look: always the light one (SDL 3 asks for the system theme).
+    {
+        static ObjcClass* const s_appearance = cls_or_new("NSAppearance", nsobj);
+        static ObjcObject* const s_aqua = objc::alloc_object(s_appearance, sizeof(ObjcObject));
+        M(s_appearance, "name", +[](ObjcObject*, SEL) -> void* { return framework_string_constant("NSAppearanceNameAqua"); });
+        M(s_appearance, "bestMatchFromAppearancesWithNames:", +[](ObjcObject*, SEL, void*) -> void* {
+            return framework_string_constant("NSAppearanceNameAqua");
+        });
+        for (const char* sel : {"currentAppearance", "currentDrawingAppearance"}) {
+            CM(s_appearance, sel, +[](ObjcClass*, SEL) -> void* { return s_aqua; });
+        }
+        CM(s_appearance, "appearanceNamed:", +[](ObjcClass*, SEL, void*) -> void* { return s_aqua; });
+        AM(g_cls_nsapp, "effectiveAppearance", +[](ObjcObject*, SEL) -> void* { return s_aqua; });
+        for (const char* s : {"_NSAppearanceNameAqua", "_NSAppearanceNameDarkAqua", "_NSAppearanceNameVibrantLight",
+                              "_NSAppearanceNameVibrantDark"}) {
+            resolver.register_host_library_symbol("AppKit", s, new void*(framework_string_constant(s + 1)));
+        }
+    }
+    // NSColorSpace: an object to hand on (-[NSWindow setColorSpace:]); the frame's colours follow its layer.
+    {
+        static ObjcClass* const s_space = cls_or_new("NSColorSpace", nsobj);
+        static ObjcObject* const s_rgb = objc::alloc_object(s_space, sizeof(ObjcObject));
+        for (const char* sel : {"sRGBColorSpace", "extendedSRGBColorSpace", "deviceRGBColorSpace", "genericRGBColorSpace",
+                                "displayP3ColorSpace", "adobeRGB1998ColorSpace"}) {
+            CM(s_space, sel, +[](ObjcClass*, SEL) -> void* { return s_rgb; });
+        }
+        M(s_space, "numberOfColorComponents", +[](ObjcObject*, SEL) -> int64_t { return 3; });
+        M(s_space, "colorSpaceModel", +[](ObjcObject*, SEL) -> int64_t { return 1; });  // NSColorSpaceModelRGB
+        M(s_space, "localizedName", +[](ObjcObject*, SEL) -> void* { return new_text("sRGB IEC61966-2.1"); });
+    }
     AM(win, "setFrameUsingName:", +[](ObjcObject*, SEL, void*) -> bool { return false; });
     AM(win, "isReleasedWhenClosed", +[](ObjcObject*, SEL) -> bool { return false; });
     AM(win, "cascadeTopLeftFromPoint:", +[](ObjcObject*, SEL, NSPoint p) -> NSPoint { return p; });

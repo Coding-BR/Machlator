@@ -2081,6 +2081,11 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     });
     reg_at("_AudioComponentInstanceDispose", &dispose_au_graph);
     reg_at("_AudioQueueNewOutput", &aq_new_output);
+    // Recording: no input device here (kAudioQueueErr_InvalidDevice).
+    reg_at("_AudioQueueNewInput", +[](const void*, void*, void*, void*, void*, uint32_t, void** out) -> int32_t {
+        if (out) *out = nullptr;
+        return -66680;
+    });
     reg_at("_AudioQueueAllocateBuffer", &aq_allocate_buffer);
     reg_at("_AudioQueueAllocateBufferWithPacketDescriptions", &aq_allocate_buffer_with_packets);
     reg_at("_AudioQueueEnqueueBuffer", &aq_enqueue_buffer);

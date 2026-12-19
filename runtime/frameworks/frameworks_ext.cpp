@@ -762,6 +762,10 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFGetTypeID", &cf_get_type_id);
     reg_cf("_CFArrayCreateMutable", &cf_array_create_mutable);
     reg_cf("_CFArrayAppendValue", &cf_array_append);
+    reg_cf("_CFArrayExchangeValuesAtIndices", +[](CFMutableArr* a, int64_t i, int64_t j) {
+        if (!a || i < 0 || j < 0 || static_cast<size_t>(i) >= a->items.size() || static_cast<size_t>(j) >= a->items.size()) return;
+        std::swap(a->items[static_cast<size_t>(i)], a->items[static_cast<size_t>(j)]);
+    });
     reg_cf("_CFArraySortValues", &cf_array_sort_values);
     reg_cf("_CFLocaleCopyPreferredLanguages", &cf_locale_preferred_langs);
     reg_cf("_CFBundleGetVersionNumber", &cf_bundle_version_number);
@@ -832,6 +836,12 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
              "_NSWindowDidExitFullScreenNotification", "_NSWindowDidMoveNotification", "_NSWindowWillMoveNotification",
              "_NSWindowWillStartLiveResizeNotification", "_NSWindowWillEnterFullScreenNotification",
              "_NSWindowDidChangeScreenNotification", "_NSWindowDidChangeOcclusionStateNotification",
+             // SDL 3's window listener. A nil name asks for EVERY notification of the window: each one would have been
+             // "the window was miniaturized" as well.
+             "_NSWindowDidExposeNotification", "_NSWindowWillMiniaturizeNotification", "_NSWindowDidMiniaturizeNotification",
+             "_NSWindowDidDeminiaturizeNotification", "_NSWindowDidChangeBackingPropertiesNotification",
+             "_NSWindowDidChangeScreenProfileNotification", "_NSBackingPropertyOldScaleFactorKey",
+             "_NSBackingPropertyOldColorSpaceKey", "_NSDeviceRGBColorSpace", "_NSFilenamesPboardType",
              "_NSWorkspaceActiveSpaceDidChangeNotification", "_NSWorkspaceSessionDidBecomeActiveNotification",
              "_NSWorkspaceSessionDidResignActiveNotification"}) {
         reg_ak(s, new void*(framework_string_constant(s + 1)));
@@ -844,6 +854,10 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     };
     static void* g_cg_color_black_ptr = g_cg_color_black;
     reg_cg("_kCGColorBlack", &g_cg_color_black_ptr);
+    static uint8_t s_cg_color_clear[sizeof(g_cg_color_black)] = {};
+    static void* s_cg_color_clear_ptr = s_cg_color_clear;
+    reg_cg("_kCGColorClear", &s_cg_color_clear_ptr);
+    reg_cg("_CGDisplayIDToOpenGLDisplayMask", +[](uint32_t display) -> uint32_t { return display == 1 ? 1u : 0u; });
     // The names CGColorSpaceCreateWithName takes: strings, as on macOS (_kCGColorSpaceITUR_2100_PQ held the colour space
     // itself until 0.3.81). Names registered elsewhere (sRGB, Display P3) keep their text too.
     for (const char* s : {"_kCGColorSpaceITUR_2100_PQ", "_kCGColorSpaceITUR_2100_HLG", "_kCGColorSpaceAdobeRGB1998",

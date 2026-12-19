@@ -2148,6 +2148,7 @@ void register_darwin_symbols(
     reg("_frexpf", &std::frexpf);
     reg("___isfinited", +[](double x) -> int { return std::isfinite(x) ? 1 : 0; });
     reg("_feclearexcept", &feclearexcept);
+    reg("_feholdexcept", &feholdexcept);
     reg("_fetestexcept", &fetestexcept);
     reg("_fegetround", &fegetround);
     reg("_fesetround", &fesetround);
@@ -2187,6 +2188,21 @@ void register_darwin_symbols(
     reg("_wcsstr", +[](const wchar_t* s, const wchar_t* f) -> const wchar_t* { return std::wcsstr(s, f); });
     reg("_wcspbrk", +[](const wchar_t* s, const wchar_t* a) -> const wchar_t* { return std::wcspbrk(s, a); });
     reg("_wcslcpy", +[](wchar_t* d, const wchar_t* s, size_t n) -> size_t { return wcslcpy(d, s, n); });
+    reg("_wcsnlen", +[](const wchar_t* s, size_t n) -> size_t {
+        size_t i = 0;
+        while (i < n && s[i]) ++i;
+        return i;
+    });
+    reg("_wcslcat", +[](wchar_t* d, const wchar_t* s, size_t n) -> size_t {
+        size_t have = 0;
+        while (have < n && d[have]) ++have;
+        const size_t add = std::wcslen(s);
+        if (have == n) return n + add;  // no terminator within the buffer: nothing is written
+        const size_t take = add < n - have - 1 ? add : n - have - 1;
+        std::wmemcpy(d + have, s, take);
+        d[have + take] = 0;
+        return have + add;
+    });
     reg("_strlcat", +[](char* d, const char* s, size_t n) -> size_t { return strlcat(d, s, n); });
     reg("_strcoll", +[](const char* a, const char* b) -> int { return std::strcoll(a, b); });
     reg("_strtoumax", errno_synced<&std::strtoumax, Fails::kErrnoSet>);

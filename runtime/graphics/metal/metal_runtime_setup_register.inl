@@ -4061,6 +4061,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_layer, "setBackgroundColor:", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL, void*) {}));
     objc::register_method(g_cls_layer, "setMaximumDrawableCount:", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL, uint64_t) {}));
     objc::register_method(g_cls_layer, "maximumDrawableCount", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL) -> uint64_t { return 3; }));
+    objc::register_method(g_cls_layer, "setAllowsNextDrawableTimeout:", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL, bool) {}));
+    objc::register_method(g_cls_layer, "allowsNextDrawableTimeout", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL) -> bool { return true; }));
     objc::register_method(g_cls_layer, "setDisplaySyncEnabled:", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL, bool) {}));
     objc::register_method(g_cls_layer, "displaySyncEnabled", reinterpret_cast<objc::IMP>(+[](MlrCAMetalLayer*, objc::SEL) -> bool { return true; }));
     // The colour space says how the frame is encoded (update_layer_hdr): a PQ one (Cyberpunk 2077's HDR10) is copied

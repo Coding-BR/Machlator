@@ -3440,6 +3440,9 @@ void register_virtual_game_controller() {
         if (c) c->handler_queue = q;
         if (q) MLR_LOGW(kTag, "GameController: custom handlerQueue %p ignored, handlers run on the main run loop", q);
     }));
+    // macOS 10.9's way to hear of the pause button; the menu button reports it here like any other.
+    objc::register_method(cls_ctrl, "setControllerPausedHandler:", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL, void*) {}));
+    objc::register_method(cls_ctrl, "controllerPausedHandler", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
     for (const char* nil_sel : {"haptics", "light", "motion", "battery"}) {
         objc::register_method(cls_ctrl, nil_sel, reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
     }
@@ -4458,6 +4461,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             uint64_t style_mask = 0;
             uint64_t collection_behavior = 0;
             bool visible = true;
+            bool opaque = true;  // AppKit's default
         };
         struct ViewState {
             void* layer = nullptr;
@@ -4751,7 +4755,17 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }));
         objc::register_method(g_cls_nswindow, "setFrame:display:animate:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSRect, bool, bool) {}));
         objc::register_method(g_cls_nswindow, "standardWindowButton:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, uint64_t) -> void* { return nullptr; }));
-        objc::register_method(g_cls_nswindow, "setOpaque:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, bool) {}));
+        // A window is opaque until the game says otherwise. SDL 3 takes one that answers NO for a transparent window, and
+        // its GPU API does not draw into those ("The GPU API doesn't support transparent windows", FNA games).
+        objc::register_method(g_cls_nswindow, "setOpaque:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, bool v) {
+            std::lock_guard lock(AppKitState::mtx());
+            AppKitState::windows()[w].opaque = v;
+        }));
+        objc::register_method(g_cls_nswindow, "isOpaque", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> bool {
+            std::lock_guard lock(AppKitState::mtx());
+            const auto it = AppKitState::windows().find(w);
+            return it == AppKitState::windows().end() || it->second.opaque;
+        }));
         objc::register_method(g_cls_nswindow, "setBackgroundColor:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
         objc::register_method(g_cls_nswindow, "setRestorable:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, bool) {}));
         objc::register_method(g_cls_nswindow, "setTitleVisibility:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, int64_t) {}));
@@ -4854,9 +4868,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_class_method(g_cls_nswindow, "frameRectForContentRect:styleMask:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, NSRect r, uint64_t) -> NSRect { return r; }));
     // Path of Exile works its window's size out with this one: the content of a window here is the whole window.
     objc::register_class_method(g_cls_nswindow, "contentRectForFrameRect:styleMask:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, NSRect r, uint64_t) -> NSRect { return r; }));
-    // Key-value observing of a window or a view (MoltenVK watches its view's "layer"): what they are asked to watch does
-    // not change here, so no notification ever comes.
-    for (objc::ObjcClass* c : {g_cls_nswindow, g_cls_nsview}) {
+    // Key-value observing of a window, a view (MoltenVK watches its view's "layer") or the application (SDL 3 watches
+    // its "effectiveAppearance"): what they are asked to watch does not change here, so no notification ever comes.
+    for (objc::ObjcClass* c : {g_cls_nswindow, g_cls_nsview, g_cls_nsapp}) {
         objc::register_method(c, "addObserver:forKeyPath:options:context:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, uint64_t, void*) {}));
         objc::register_method(c, "removeObserver:forKeyPath:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*) {}));
         objc::register_method(c, "removeObserver:forKeyPath:context:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, void*) {}));

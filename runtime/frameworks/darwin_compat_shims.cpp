@@ -2224,6 +2224,21 @@ CfUuidBytes compat_cf_uuid_get_bytes(void* uuid) {
     if (uuid) std::memcpy(r.b, static_cast<CfUuidObj*>(uuid)->bytes, 16);
     return r;
 }
+// CFUUIDGetConstantUUIDWithBytes: one object per value, never released (IOKit plug-in interface ids).
+void* compat_cf_uuid_constant(void*, uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5, uint8_t b6, uint8_t b7,
+                              uint8_t b8, uint8_t b9, uint8_t b10, uint8_t b11, uint8_t b12, uint8_t b13,
+                              uint8_t b14, uint8_t b15) {
+    const std::array<uint8_t, 16> key{b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15};
+    static std::mutex s_mtx;
+    static std::map<std::array<uint8_t, 16>, CfUuidObj*> s_all;
+    std::lock_guard<std::mutex> lock(s_mtx);
+    CfUuidObj*& u = s_all[key];
+    if (!u) {
+        u = static_cast<CfUuidObj*>(objc::alloc_object(g_cls_opaque, sizeof(CfUuidObj)));
+        std::memcpy(u->bytes, key.data(), 16);
+    }
+    return u;
+}
 // "68753A44-4D6F-1226-9C60-0050E4C00067", upper case as CoreFoundation writes it (Assassin's Creed Shadows, 2026-12-18).
 void* compat_cf_uuid_create_string(void*, void* uuid) {
     if (!uuid) return nullptr;
@@ -3481,6 +3496,12 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg_str("Foundation", "_NSFileSystemFreeSize", "NSFileSystemFreeSize");
     reg_str("Foundation", "_NSKeyValueChangeNewKey", "new");
     reg_str("Foundation", "_NSURLAuthenticationMethodServerTrust", "NSURLAuthenticationMethodServerTrust");
+    reg_str_named("CoreFoundation", "_NSCurrentLocaleDidChangeNotification");
+    reg_str_named("CoreFoundation", "_NSURLIsAliasFileKey");
+    reg_str("CoreServices", "_kUTTagClassMIMEType", "public.mime-type");
+    reg_str("CoreServices", "_kUTTagClassFilenameExtension", "public.filename-extension");
+    reg_str("CoreServices", "_kUTTypeFileURL", "public.file-url");
+    reg_str("CoreServices", "_kUTTypeUTF8PlainText", "public.utf8-plain-text");
     reg_str("AppKit", "_NSModalPanelRunLoopMode", "NSModalPanelRunLoopMode");
     reg_str("AppKit", "_NSPasteboardTypeString", "public.utf8-plain-text");
     reg_str("AppKit", "_NSPasteboardTypeFileURL", "public.file-url");
@@ -4165,6 +4186,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             return sample(sb, &v) ? v.num_samples : 0;
         });
         reg("CoreMedia", "_CMSampleBufferIsValid", +[](void* sb) -> bool { av::SampleView v; return sample(sb, &v); });
+        // kCMSampleBufferError_BufferHasNoSampleTimingInfo: the buffers here carry one time for all their samples.
+        reg("CoreMedia", "_CMSampleBufferGetSampleTimingInfo", +[](void*, int64_t, void*) -> int32_t { return -12736; });
         reg("CoreMedia", "_CMSampleBufferDataIsReady", +[](void* sb) -> bool { av::SampleView v; return sample(sb, &v); });
         for (const char* s : {"_CMSampleBufferGetPresentationTimeStamp", "_CMSampleBufferGetOutputPresentationTimeStamp",
                               "_CMSampleBufferGetDecodeTimeStamp"}) {
@@ -4654,6 +4677,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFLocaleGetValue", &compat_cf_locale_get_value);
     reg(cf, "_CFUUIDCreate", &compat_cf_uuid_create);
     reg(cf, "_CFUUIDGetUUIDBytes", &compat_cf_uuid_get_bytes);
+    reg(cf, "_CFUUIDGetConstantUUIDWithBytes", &compat_cf_uuid_constant);
+    // macOS 15.5's CoreFoundation (a double, not a string); 0 reads as a system older than any.
+    static double s_cf_version = 3502.1;
+    reg(cf, "_kCFCoreFoundationVersionNumber", &s_cf_version);
     reg(cf, "_CFUUIDCreateString", &compat_cf_uuid_create_string);
     // Garbage collection's leftover: returns its argument (unresolved, it returned NULL in place of the object).
     reg(cf, "_CFMakeCollectable", +[](void* obj) -> void* { return obj; });
@@ -4826,6 +4853,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cv, "_CVDisplayLinkGetNominalOutputVideoRefreshPeriod", &cv_display_link_nominal_period);
     reg(cv, "_CVDisplayLinkGetCurrentCGDisplay", &compat_cv_display_link_get_display);
     reg(cv, "_CVDisplayLinkSetCurrentCGDisplay", &compat_cv_display_link_set_display);
+    reg(cv, "_CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext", +[](void*, void*, void*) -> int32_t { return 0; });  // one display
+    reg(cv, "_CVPixelBufferGetIOSurface", &compat_io_null1);  // plain memory, as a buffer made without a surface says
     reg(cv, "_CVMetalTextureCacheCreate", &av::metal_texture_cache_create);
     reg(cv, "_CVMetalTextureCacheCreateTextureFromImage", &av::metal_texture_from_image);
     reg(cv, "_CVMetalTextureCacheFlush", &av::metal_texture_cache_flush);
@@ -4884,6 +4913,16 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return 0;
     });
     reg(io, "_IONotificationPortGetRunLoopSource", &compat_io_null1);
+    // Devices neither come nor go here: the notification is accepted, its iterator holds nothing. The iterator was left
+    // unwritten before, and the callers (SDL's HID device watch, libusb) walk it.
+    reg(io, "_IOServiceAddMatchingNotification", +[](void*, const char*, void*, void*, void*, uint32_t* it) -> int32_t {
+        if (it) *it = io_make_iterator({});
+        return 0;
+    });
+    reg(io, "_IONotificationPortGetMachPort", +[](void*) -> uint32_t { return 0; });  // MACH_PORT_NULL
+    reg(io, "_IODispatchCalloutFromMessage", +[](void*, void*, void*) {});
+    reg(io, "_IOIteratorIsValid", +[](uint32_t) -> int32_t { return 1; });
+    reg(io, "_IORegistryEntryFromPath", +[](uint32_t, const char*) -> uint32_t { return 0; });  // MACH_PORT_NULL: no such entry
     reg(io, "_IOHIDGetAccelerationWithKey", &compat_iohid_accel);
     reg(io, "_IOHIDSetAccelerationWithKey", &compat_iohid_set_accel);
     reg(io, "_IOMasterPort", &compat_io_master_port);
@@ -4920,6 +4959,37 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("Carbon", "_TISCopyCurrentASCIICapableKeyboardLayoutInputSource", &compat_tis_copy_current_layout);
     reg("Carbon", "_TISGetInputSourceProperty", &compat_tis_get_property);
     reg("Carbon", "_LMGetKbdType", &compat_lm_get_kbd_type);
+    reg("Carbon", "_KBGetLayoutType", +[](int16_t) -> uint32_t { return 0x414E5349u; });  // kKeyboardANSI 'ANSI'
+    reg("CoreServices", "_LSOpenCFURLRef", +[](void*, void** launched) -> int32_t {
+        UE4_ONCE("LSOpenCFURLRef", "no other application can be opened from here: kLSApplicationNotFoundErr");
+        if (launched) *launched = nullptr;
+        return -10814;
+    });
+    // The types a clipboard names, MIME <-> UTI (SDL 3). An unknown one gets a "dyn." name of its own, as on macOS.
+    struct UtiMime {
+        const char* uti;
+        const char* mime;
+    };
+    static constexpr UtiMime kUtiMimes[] = {
+        {"public.utf8-plain-text", "text/plain;charset=utf-8"}, {"public.plain-text", "text/plain"}, {"public.html", "text/html"},
+        {"public.png", "image/png"}, {"public.jpeg", "image/jpeg"}, {"public.tiff", "image/tiff"},
+        {"com.microsoft.bmp", "image/bmp"}, {"com.compuserve.gif", "image/gif"}, {"public.json", "application/json"}};
+    reg("CoreServices", "_UTTypeCreatePreferredIdentifierForTag", +[](void*, void* tag, void*) -> void* {
+        if (!tag) return nullptr;
+        const std::string t = cf_string_utf8(tag);
+        for (const UtiMime& m : kUtiMimes) {
+            if (t == m.mime) return cf_make_string(m.uti);
+        }
+        return cf_make_string(("dyn." + t).c_str());
+    });
+    reg("CoreServices", "_UTTypeCopyPreferredTagWithClass", +[](void* uti, void* tag_class) -> void* {
+        if (!uti || !tag_class || cf_string_utf8(tag_class) != "public.mime-type") return nullptr;
+        const std::string u = cf_string_utf8(uti);
+        for (const UtiMime& m : kUtiMimes) {
+            if (u == m.uti) return cf_make_string(m.mime);
+        }
+        return u.rfind("dyn.", 0) == 0 ? cf_make_string(u.c_str() + 4) : nullptr;
+    });
     reg("CoreServices", "_UCKeyTranslate", &compat_uc_key_translate);
 
     // --- CoreMedia / MediaToolbox / Security --------------------------------------------------------------------------
