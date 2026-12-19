@@ -89,8 +89,13 @@ std::atomic<uint64_t> g_full{0};
 LineFn g_line = nullptr;
 AddrFn g_addr = nullptr;
 
-thread_local bool t_inside = false;  // this module's own work: its allocations go to the system's malloc
-thread_local uintptr_t t_stack_lo = 0, t_stack_hi = 0;
+// What each thread keeps: whether it is in this module's own work (its allocations go to the system's malloc then) and
+// the bounds of its stack. NOT thread_local: the NDK's is emulated (__emutls_get_address) and takes its memory from
+// malloc, which is this module again: 0.4.99 ran out of stack that way in the first thread made after the start. The
+// values lie in the keys themselves, nothing is allocated for them. Made by start(), used only after it.
+pthread_key_t g_key_inside, g_key_lo, g_key_hi;
+bool inside() { return pthread_getspecific(g_key_inside) != nullptr; }
+void set_inside(bool on) { pthread_setspecific(g_key_inside, on ? &g_key_inside : nullptr); }
 
 int64_t now_ns() {
     timespec ts{};
@@ -115,18 +120,22 @@ uint64_t front_of(const Slot* s) { return kFront ^ reinterpret_cast<uintptr_t>(s
 // thread's stack (a game's own fibre stacks give one address).
 uint32_t stack_id(const void* frame) {
     if (!frame || !g_stacks) return 0;
-    if (t_stack_hi == 0) {
-        t_stack_hi = 1;
+    uintptr_t stack_lo = reinterpret_cast<uintptr_t>(pthread_getspecific(g_key_lo));
+    uintptr_t stack_hi = reinterpret_cast<uintptr_t>(pthread_getspecific(g_key_hi));
+    if (stack_hi == 0) {
+        stack_hi = 1;
         pthread_attr_t at;
         if (pthread_getattr_np(pthread_self(), &at) == 0) {
             void* lo = nullptr;
             size_t n = 0;
             if (pthread_attr_getstack(&at, &lo, &n) == 0 && lo && n) {
-                t_stack_lo = reinterpret_cast<uintptr_t>(lo);
-                t_stack_hi = t_stack_lo + n;
+                stack_lo = reinterpret_cast<uintptr_t>(lo);
+                stack_hi = stack_lo + n;
             }
             pthread_attr_destroy(&at);
         }
+        pthread_setspecific(g_key_lo, reinterpret_cast<void*>(stack_lo));
+        pthread_setspecific(g_key_hi, reinterpret_cast<void*>(stack_hi));
     }
     uintptr_t pc[kDepth];
     uint32_t n = 0;
@@ -140,7 +149,7 @@ uint32_t stack_id(const void* frame) {
     const uintptr_t code_mask = ~uintptr_t{0};
 #endif
     while (n < kDepth && (fp & 7) == 0) {
-        const bool on_stack = fp >= t_stack_lo && fp + 16 <= t_stack_hi;
+        const bool on_stack = fp >= stack_lo && fp + 16 <= stack_hi;
         if (!on_stack && n > 0) break;
         const auto* rec = reinterpret_cast<const uintptr_t*>(fp);  // the first one is the caller's own live frame
         if (rec[1] == 0) break;
@@ -318,7 +327,7 @@ void write_reports() {  // g_write_mtx held
 }
 
 void* check_thread(void*) {
-    t_inside = true;
+    set_inside(true);
 #if defined(__linux__)
     pthread_setname_np(pthread_self(), "mlr-heap-check");
 #endif
@@ -349,9 +358,9 @@ void* check_thread(void*) {
 }
 
 struct Inside {
-    const bool before = t_inside;
-    Inside() { t_inside = true; }
-    ~Inside() { t_inside = before; }
+    const bool before = inside();
+    Inside() { set_inside(true); }
+    ~Inside() { set_inside(before); }
 };
 
 }  // namespace
@@ -365,6 +374,9 @@ bool owns(const void* p) {
 
 bool start(LineFn line, AddrFn addr, bool thread) {
     if (on()) return true;
+    static const bool s_keys = pthread_key_create(&g_key_inside, nullptr) == 0 &&
+                               pthread_key_create(&g_key_lo, nullptr) == 0 && pthread_key_create(&g_key_hi, nullptr) == 0;
+    if (!s_keys) return false;
     Inside in;
     void* st = mmap(nullptr, kStacks * sizeof(Stack), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
                     -1, 0);
@@ -388,7 +400,7 @@ bool start(LineFn line, AddrFn addr, bool thread) {
 }
 
 void* alloc(size_t size, const void* frame) {
-    if (size > kMostBytes || !g_on.load(std::memory_order_acquire) || t_inside) return nullptr;
+    if (size > kMostBytes || !g_on.load(std::memory_order_acquire) || inside()) return nullptr;
     Inside in;
     const int cls = size == 0 ? 0 : static_cast<int>((size - 1) / kUnit);
     const size_t bytes = slot_bytes(cls);

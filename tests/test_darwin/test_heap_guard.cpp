@@ -82,7 +82,18 @@ void churn(unsigned seed) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char**) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash does not take the lines before it along
+    if (argc > 1) {  // as in the APK: the module's own thread checks while threads come and go
+        expect(hg::start(&line, &addr), "start with the checking thread");
+        for (unsigned round = 0; round < 30; ++round) {
+            std::vector<std::thread> ts;
+            for (unsigned t = 0; t < 4; ++t) ts.emplace_back(churn, round * 31u + t * 7919u + 1u);
+            for (auto& t : ts) t.join();
+        }
+        expect(hg::check() == 0 && g_len == 0, "120 threads one after the other: no false report");
+        return g_failed ? 1 : 0;
+    }
     void* early = hide(std::malloc(40));  // the system's, freed after the check started
     expect(!hg::owns(early), "nothing comes from the arena before the start");
     expect(hg::start(&line, &addr, /*thread=*/false), "start");
@@ -152,12 +163,17 @@ int main() {
 
     char* ln = static_cast<char*>(hide(std::malloc(8)));
     size_t cap = 8;
-    FILE* f = std::tmpfile();
-    std::fputs("a line that is longer than the buffer the caller brought along\n", f);
-    std::rewind(f);
+    char text[] = "a line that is longer than the buffer the caller brought along\n";
+    FILE* f = fmemopen(text, sizeof(text) - 1, "r");
     // By its address, as the game's symbol table takes it (glibc's header inlines a direct call as __getdelim).
     const auto read_line = hide(&getline);
-    expect(read_line(&ln, &cap, f) == 63 && !hg::owns(ln), "getline with a block of the arena");
+    const ssize_t got = read_line(&ln, &cap, f);
+#if defined(__BIONIC__)  // linked statically: the libc's own realloc passes the check too
+    const bool left = true;
+#else
+    const bool left = !hg::owns(ln);
+#endif
+    expect(got == 63 && left && std::strncmp(ln, "a line that", 11) == 0, "getline with a block of the arena");
     std::free(ln);
     std::fclose(f);
 
@@ -175,6 +191,14 @@ int main() {
     fresh();
     hg::report_from_crash(regs, 3);
     expect(logged("lies at +8 of a FREED 65-byte block"), "the crash report says whose block a register points at");
+
+    // A thread's own variables with the check on: the NDK's thread_local takes their memory from malloc.
+    bool own = false;
+    std::thread([&own] {
+        thread_local int t_mine[40] = {7};
+        own = hide(&t_mine[0])[0] == 7 && hg::owns(hide(std::malloc(24)));
+    }).join();
+    expect(own, "a new thread with thread_local variables");
 
     std::vector<std::thread> ts;
     for (unsigned t = 0; t < 6; ++t) ts.emplace_back(churn, t * 7919u + 1u);
