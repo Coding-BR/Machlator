@@ -462,6 +462,7 @@ extern "C" long darwin_sysconf(int name) {
         case 29: r = getpagesize(); break;
         case 57: r = cpu_count_answer("sysconf(_SC_NPROCESSORS_CONF)"); break;
         case 58: r = cpu_count_answer("sysconf(_SC_NPROCESSORS_ONLN)"); break;
+        case 70: case 71: r = 4096; break;         // _SC_GETGR_R_SIZE_MAX, _SC_GETPW_R_SIZE_MAX
         case 200: r = static_cast<long>(get_safe_memsize_bytes() / static_cast<uint64_t>(getpagesize())); break;
         default:
             MLR_LOGW(kTag, "Unhandled Darwin sysconf(%d)", name);

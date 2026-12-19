@@ -346,6 +346,7 @@ int darwin_getpwuid_r(uid_t, struct passwd*, char*, size_t, struct passwd**);
 const char* darwin_getlogin();
 
 int darwin_sigprocmask(int, const uint32_t*, uint32_t*);
+int darwin_sigsuspend(const uint32_t*);
 int darwin_pthread_sigmask(int, const uint32_t*, uint32_t*);
 int darwin_sigaction(int, const void*, void*);
 void* darwin_signal(int, void*);
@@ -1668,6 +1669,11 @@ void register_darwin_symbols(
     reg("_calloc", &std::calloc);
     reg("_realloc", &realloc_keeping_readable);
     reg("_free", &free_keeping_readable);
+    reg("_reallocf", +[](void* p, size_t n) -> void* {  // realloc that frees the old block when it fails
+        void* const r = realloc_keeping_readable(p, n);
+        if (!r && n != 0) free_keeping_readable(p);
+        return r;
+    });
     reg("_posix_memalign", &posix_memalign);
     reg("_aligned_alloc", &darwin_aligned_alloc);
     reg("_memset_pattern16", &darwin_memset_pattern16);
@@ -1796,6 +1802,10 @@ void register_darwin_symbols(
     reg("_fopen", &darwin_fopen);
     reg("_freopen", errno_synced<&std::freopen, Fails::kNull>);
     reg("_fdopen", &darwin_fdopen);
+    reg("_fdopen$DARWIN_EXTSN", &darwin_fdopen);
+    reg("_flockfile", &::flockfile);
+    reg("_funlockfile", &::funlockfile);
+    reg("_ftrylockfile", &::ftrylockfile);
     reg("_fclose", &darwin_fclose);
     reg("_fread", &darwin_fread);
     reg("_fwrite", &darwin_fwrite);
@@ -2586,6 +2596,7 @@ void register_darwin_symbols(
 
     // Signals & setjmp/longjmp
     reg("_sigprocmask", &darwin_sigprocmask);
+    reg("_sigsuspend", &darwin_sigsuspend);
     reg("_pthread_sigmask", &darwin_pthread_sigmask);
     reg("_sigaction", &darwin_sigaction);
     reg("_signal", &darwin_signal);

@@ -458,7 +458,14 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
             const auto* fp = static_cast<const uintptr_t*>(__builtin_frame_address(0));
             note_guest_map(p, len, (lflags & MAP_ANONYMOUS) != 0, map_caller(__builtin_return_address(0), fp[0]));
         }
-        if (len >= (64ULL << 20)) MLR_LOGI(kTag, "mmap(len=%zu [0x%zx], prot=0x%x) -> %p", len, len, prot, p);
+        if (len >= (64ULL << 20)) {
+            // A program may look for a free address by trying thousands of them (19000 lines of the 0.4.96 Java log).
+            static std::atomic<uint32_t> s_large{0};
+            const uint32_t n = s_large.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 256 || (n & (n - 1)) == 0) {
+                MLR_LOGI(kTag, "mmap #%u (addr=%p, len=%zu [0x%zx], prot=0x%x) -> %p", n, addr, len, len, prot, p);
+            }
+        }
     }
     return p;
 }

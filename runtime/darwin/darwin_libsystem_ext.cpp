@@ -24,6 +24,7 @@
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/times.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <termios.h>
@@ -3387,6 +3388,19 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     // fchown: an app may not give a file away; macOS refuses a change of owner the same way (EPERM), and the same
     // owner is accepted.
     reg(sys, "_fchown", +[](int fd, uid_t u, gid_t g) -> int { return ::fchown(fd, u, g) == 0 ? 0 : fail_host(); });
+    reg(sys, "_chown", +[](const char* path, uid_t u, gid_t g) -> int { return ::chown(path, u, g) == 0 ? 0 : fail_host(); });
+    reg(sys, "_fchdir", +[](int fd) -> int { return ::fchdir(fd) == 0 ? 0 : fail_host(); });
+    // struct tms is four 64-bit counts on both systems, in ticks of 1/100 s.
+    reg(sys, "_times", +[](struct tms* t) -> clock_t {
+        const clock_t r = ::times(t);
+        if (r == static_cast<clock_t>(-1)) sync_darwin_errno_from_host();
+        return r;
+    });
+    // The log of sign-ins and the list of all processes: empty here.
+    reg(sys, "_setutxent", +[]() {});
+    reg(sys, "_endutxent", +[]() {});
+    reg(sys, "_getutxent", +[]() -> void* { return nullptr; });
+    reg(sys, "_proc_listpids", +[](uint32_t, uint32_t, void*, int) -> int { return 0; });
     reg(sys, "_utimes", &utimes_impl);
     reg(sys, "_futimes", &futimes_impl);
     reg(sys, "_futimens", &futimens_impl);
