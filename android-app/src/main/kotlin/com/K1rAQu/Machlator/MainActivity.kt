@@ -2929,18 +2929,72 @@ class MainActivity : Activity() {
         box.addView(appStorePanel())
     }
 
+    private fun macAddressHelpText(): String = tr(
+        "On the Mac the game was downloaded on:\n" +
+            "• System Settings → Network → Wi-Fi (MacBook) or Ethernet (iMac, Mac mini, Mac Studio) → Details… → Hardware → MAC address (not the Private Wi-Fi Address)\n" +
+            "• Or in Terminal:  networksetup -getmacaddress en0\n" +
+            "Kept only on this phone and filled in for other App Store games.",
+        "На том Mac, на который скачали игру:\n" +
+            "• Системные настройки → Сеть → Wi-Fi (MacBook) или Ethernet (iMac, Mac mini, Mac Studio) → Подробнее… → Оборудование → MAC-адрес (не «Частный адрес Wi-Fi»)\n" +
+            "• Или в «Терминале»:  networksetup -getmacaddress en0\n" +
+            "Хранится только на этом телефоне и подставляется для других игр из App Store.",
+        "На тому Mac, на який завантажили гру:\n" +
+            "• Системні параметри → Мережа → Wi-Fi (MacBook) або Ethernet (iMac, Mac mini, Mac Studio) → Докладніше… → Обладнання → MAC-адреса (не «Приватна адреса Wi-Fi»)\n" +
+            "• Або в «Терміналі»:  networksetup -getmacaddress en0\n" +
+            "Зберігається лише на цьому телефоні та підставляється для інших ігор з App Store.")
+
     /**
-     * Settings panel of a Mac App Store game: DRM-free — the receipt check (exit 173) is bypassed by the runtime,
-     * so neither the receipt file nor the Mac's network address is required.
+     * Settings panel of a Mac App Store game: whether its receipt is there, and the network address (en0) of the Mac it
+     * was downloaded on. The game matches the two at start. Without the address the check fails and the game calls
+     * exit(173), which the runtime answers by returning (darwin_crt.cpp): some games go on from there, others stop for
+     * good before their first picture (Resident Evil 2, 2026-12-19), so a start without it is allowed but said to be unsure.
      */
     private fun appStorePanel(): View {
         val panel = ui.panel(Ui.ACCENT)
-        panel.addView(ui.header("", "App Store", "DRM-FREE"))
-        panel.addView(ui.body(tr(
-            "DRM-free: the Mac App Store receipt check is bypassed. The game starts without a receipt and without the Mac's network address.",
-            "DRM-free: проверка чека Mac App Store пропускается. Игра запускается без чека и без сетевого адреса Mac.",
-            "DRM-free: перевірка чека Mac App Store пропускається. Гра запускається без чека і без мережевої адреси Mac."),
-            Ui.OK, 12f))
+        panel.addView(ui.header("", "App Store", tr("RECEIPT", "ЧЕК", "ЧЕК")))
+        // A game run from a PC: its folder is not readable from here, so there is nothing to say about the receipt.
+        if (!game.isNet) panel.addView(if (File(game.appDir, "Contents/_MASReceipt/receipt").isFile) {
+            ui.body(tr("App Store receipt found.", "Чек App Store найден.", "Чек App Store знайдено."), Ui.OK, 12f)
+        } else {
+            ui.body(tr("No App Store receipt (Contents/_MASReceipt/receipt): copy the whole .app from the Mac again, with the _MASReceipt folder.",
+                "Нет чека App Store (Contents/_MASReceipt/receipt): скопируйте .app с Mac заново целиком, вместе с папкой _MASReceipt.",
+                "Немає чека App Store (Contents/_MASReceipt/receipt): скопіюйте .app з Mac заново повністю, разом із текою _MASReceipt."), Ui.WARN, 12f)
+        })
+        panel.addView(ui.label(tr("Mac's network address", "Сетевой адрес Mac", "Мережева адреса Mac"), top = 14))
+        val status = ui.body("", Ui.DIM, 11f)
+        fun showStatus() {
+            val t = macAddress.trim()
+            status.text = when {
+                t.isEmpty() -> tr("Not set: the receipt check will fail, and the game may stop on a black screen.",
+                    "Не задан: проверка чека не пройдёт, и игра может остановиться на чёрном экране.",
+                    "Не задано: перевірка чека не пройде, і гра може зупинитися на чорному екрані.")
+                isMacAddress(t) -> tr("Will be given to the game.", "Будет передан игре.", "Буде передано грі.")
+                else -> tr("Not an address: six pairs of 0-9 / a-f, e.g. a4:83:e7:12:34:56.",
+                    "Это не адрес: нужны шесть пар 0-9 / a-f, например a4:83:e7:12:34:56.",
+                    "Це не адреса: потрібні шість пар 0-9 / a-f, наприклад a4:83:e7:12:34:56.")
+            }
+            status.setTextColor(if (isMacAddress(t)) Ui.DIM else Ui.WARN)
+        }
+        val field = ui.input(macAddress).apply { hint = "a4:83:e7:12:34:56" }
+        field.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                macAddress = s?.toString()?.trim() ?: ""
+                showStatus()
+                savePrefs()
+            }
+        })
+        panel.addView(field)
+        showStatus()
+        panel.addView(status)
+        panel.addView(ui.body(macAddressHelpText(), Ui.DIM, 11f))
+        val copy = ui.ghost(tr("Copy the Terminal command", "Скопировать команду для Терминала", "Скопіювати команду для Термінала")) {
+            (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
+                .setPrimaryClip(ClipData.newPlainText("macOS command", "networksetup -getmacaddress en0"))
+            Toast.makeText(this, tr("Command copied", "Команда скопирована", "Команду скопійовано"), Toast.LENGTH_SHORT).show()
+        }
+        panel.addView(copy, ui.full(copy, 6))
         return panel
     }
 
