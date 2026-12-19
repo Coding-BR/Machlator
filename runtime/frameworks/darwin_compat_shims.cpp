@@ -352,7 +352,7 @@ int compat_statfs(const char* path, DarwinStatfs* out) {
     }
     const std::string host = darwin::remap_darwin_path(path);
     struct statvfs sv {};
-    if (::statvfs(host.c_str(), &sv) != 0) return fail_with_host_errno();
+    if (darwin::host_volume_stat(host, &sv) != 0) return fail_with_host_errno();
     std::memset(out, 0, sizeof(*out));
     out->f_bsize = static_cast<uint32_t>(sv.f_frsize ? sv.f_frsize : sv.f_bsize);
     out->f_iosize = static_cast<int32_t>(sv.f_bsize);
@@ -3361,20 +3361,11 @@ bool compat_sec_trust_evaluate(void*, void** error) {
 }
 
 constexpr int32_t kAudioUnspecifiedError = 0x77686174;  // 'what'
-int32_t compat_au_ok1(void*) { return 0; }
-int32_t compat_au_ok2(void*, int32_t) { return 0; }
-int32_t compat_au_ok3(void*, int32_t, uint32_t) { return 0; }
 int32_t compat_au_graph_update(void*, int32_t* out) {
     if (out) *out = 0;
     return 0;
 }
 void* compat_audio_component_register(const void*, void*, uint32_t, void*) { return nullptr; }
-int32_t compat_audio_converter_new(const void*, const void*, void** out) {
-    if (out) *out = nullptr;
-    UE4_ONCE("AudioConverterNew", "not supported ('fmt?')");
-    return 0x666d743f;  // 'fmt?'
-}
-int32_t compat_audio_converter_fill(void*, void*, void*, uint32_t*, void*, void*) { return 0x666d743f; }
 int32_t compat_audio_unit_render(void*, uint32_t*, const void*, uint32_t, uint32_t, void*) { return -10867; }
 int32_t compat_audio_device_create_ioproc(uint32_t, void*, void*, void** out) {
     if (out) *out = nullptr;
@@ -5442,14 +5433,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
 
     // --- AudioToolbox / CoreAudio: what the shared audio shim does not cover ---------------------------------------
     const char* at = "AudioToolbox";
-    reg(at, "_AUGraphDisconnectNodeInput", &compat_au_ok3);
-    reg(at, "_AUGraphRemoveNode", &compat_au_ok2);
     reg(at, "_AUGraphUpdate", &compat_au_graph_update);
     reg(at, "_AudioComponentRegister", &compat_audio_component_register);
-    reg(at, "_AudioConverterNew", &compat_audio_converter_new);
-    reg(at, "_AudioConverterDispose", &compat_au_ok1);
-    reg(at, "_AudioConverterReset", &compat_au_ok1);
-    reg(at, "_AudioConverterFillComplexBuffer", &compat_audio_converter_fill);
     reg(at, "_AudioUnitRender", &compat_audio_unit_render);
     const char* ca = "CoreAudio";
     reg(ca, "_AudioDeviceCreateIOProcID", &compat_audio_device_create_ioproc);

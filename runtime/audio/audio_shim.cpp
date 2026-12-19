@@ -19,6 +19,7 @@
 #include <ctime>
 #include <deque>
 #include <dirent.h>
+#include <memory>
 #include <mutex>
 #include <pthread.h>
 #include <string>
@@ -33,6 +34,10 @@
 #include "../darwin/thread_policy.hpp"
 #include "../loader/macho_mapper.hpp"
 #include "../objc/objc_runtime.hpp"
+#include "audio_abi.hpp"
+#include "audio_converter.hpp"
+#include "audio_mixer.hpp"
+#include "pi_mutex.hpp"
 
 namespace machlator::frameworks {
 void* cf_make_string(const std::string& utf8);  // frameworks_core.cpp: a new CFString, +1
@@ -46,68 +51,36 @@ namespace {
 
 constexpr const char* kTag = "MLR_AUD";
 
-// Apple AudioToolbox AURenderCallback / AudioBufferList minimal ABI
-struct AudioBuffer {
-    uint32_t mNumberChannels;
-    uint32_t mDataByteSize;
-    void* mData;
-};
-
-struct AudioBufferList {
-    uint32_t mNumberBuffers;
-    AudioBuffer mBuffers[1];
-};
-
-struct AudioTimeStamp {
-    double mSampleTime;
-    uint64_t mHostTime;
-    double mRateScalar;
-    uint64_t mWordClockTime;
-    uint8_t mSMPTETime[24];
-    uint32_t mFlags;
-    uint32_t mReserved;
-};
-
-using AURenderCallback = int32_t (*)(
-    void* inRefCon,
-    uint32_t* ioActionFlags,
-    const AudioTimeStamp* inTimeStamp,
-    uint32_t inBusNumber,
-    uint32_t inNumberFrames,
-    AudioBufferList* ioData);
-
-// AudioStreamBasicDescription (CoreAudioBaseTypes.h), 40 bytes.
-struct StreamDesc {
-    double mSampleRate;
-    uint32_t mFormatID;
-    uint32_t mFormatFlags;
-    uint32_t mBytesPerPacket;
-    uint32_t mFramesPerPacket;
-    uint32_t mBytesPerFrame;
-    uint32_t mChannelsPerFrame;
-    uint32_t mBitsPerChannel;
-    uint32_t mReserved;
-};
-static_assert(sizeof(StreamDesc) == 40);
-
-constexpr uint32_t kFmtFlagFloat = 0x1;
-constexpr uint32_t kFmtFlagSignedInt = 0x4;
-constexpr uint32_t kFmtFlagPacked = 0x8;
-constexpr uint32_t kFmtFlagNonInterleaved = 0x20;
-constexpr uint32_t kMaxRenderChannels = 16;
-constexpr uint32_t kMaxFramesPerSlice = 4096;
-
-// The canonical AUHAL client format on macOS: Float32, packed, non-interleaved, stereo, 48 kHz.
-constexpr StreamDesc default_stream_desc() {
-    return StreamDesc{48000.0, 0x6c70636dU /* 'lpcm' */, kFmtFlagFloat | kFmtFlagPacked | kFmtFlagNonInterleaved,
-                      4, 1, 4, 2, 32, 0};
+std::string fourcc_str(uint32_t v) {
+    std::string s;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        char c = static_cast<char>((v >> sh) & 0xFF);
+        s.push_back((c >= 32 && c < 127) ? c : '?');
+    }
+    return s;
 }
 
 // One instance stands for both an AUGraph and its output unit (AUGraphNodeInfo hands the graph out as the
 // unit), and for a unit made with AudioComponentInstanceNew. `format` is the client-side format the guest
 // set on the input scope (kAudioUnitProperty_StreamFormat); the render callback is called with an
 // AudioBufferList laid out for it and its output is converted to the interleaved float AAudio stream.
+// A mixer node ('aumx') of a graph is an instance of its own with `mixer`; the output plays it once they are connected.
+struct AUGraphInstance;
+struct AudioComponentDescription {
+    uint32_t type, subtype, manufacturer, flags, flags_mask;
+};
+struct GraphNode {
+    int32_t id;
+    AudioComponentDescription desc;
+    AUGraphInstance* unit;
+};
 struct AUGraphInstance {
+    std::unique_ptr<MixerUnit> mixer;         // this is a mixer unit
+    std::atomic<MixerUnit*> source{nullptr};  // the mixer this output plays instead of `callback`
+    std::mutex nodes_mtx;
+    std::vector<GraphNode> nodes;  // a graph's
+    PiMutex notify_mtx;
+    std::vector<CallbackStruct> notifies;  // an output unit's; a mixer has its own
     AURenderCallback callback = nullptr;
     void* refcon = nullptr;
     StreamDesc format = default_stream_desc();
@@ -163,25 +136,56 @@ void apply_output_gain(float* buf, size_t n) {
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
 // Reads sample `f` of channel `c` from the guest-rendered buffers as float.
 float read_sample(const StreamDesc& fmt, const AudioBufferList* abl, uint32_t c, uint32_t f) {
-    const bool non_interleaved = (fmt.mFormatFlags & kFmtFlagNonInterleaved) != 0;
-    const uint32_t ch = std::max<uint32_t>(1, fmt.mChannelsPerFrame);
-    const void* base;
-    size_t index;
-    if (non_interleaved) {
-        base = abl->mBuffers[c].mData;
-        index = f;
-    } else {
-        base = abl->mBuffers[0].mData;
-        index = static_cast<size_t>(f) * ch + c;
-    }
+    const bool planar = (fmt.mFormatFlags & kFmtFlagNonInterleaved) != 0;
+    const auto* base = static_cast<const uint8_t*>(abl->mBuffers[planar ? c : 0].mData);
     if (!base) return 0.0f;
-    if (fmt.mFormatFlags & kFmtFlagFloat) {
-        if (fmt.mBitsPerChannel == 64) return static_cast<float>(static_cast<const double*>(base)[index]);
-        return static_cast<const float*>(base)[index];
+    const size_t step = pcm_sample_bytes(fmt);
+    return read_pcm_sample(fmt, base + (planar ? f * step : (static_cast<size_t>(f) * std::max<uint32_t>(1, fmt.mChannelsPerFrame) + c) * step));
+}
+
+// The output unit's own render notifications, before and after a slice.
+void notify_output(AUGraphInstance* g, uint32_t when, const AudioTimeStamp& ts, uint32_t frames, AudioBufferList* abl) {
+    std::array<CallbackStruct, 8> list;
+    size_t n;
+    {
+        std::lock_guard lock(g->notify_mtx);
+        n = std::min(g->notifies.size(), list.size());
+        std::copy_n(g->notifies.begin(), n, list.begin());
     }
-    if (fmt.mBitsPerChannel == 16) return static_cast<float>(static_cast<const int16_t*>(base)[index]) * (1.0f / 32768.0f);
-    if (fmt.mBitsPerChannel == 32) return static_cast<float>(static_cast<const int32_t*>(base)[index]) * (1.0f / 2147483648.0f);
-    return 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t flags = when;
+        list[i].proc(list[i].refcon, &flags, &ts, 0, frames, abl);
+    }
+}
+
+// A graph whose output plays a mixer.
+void render_mixer(AUGraphInstance* g, MixerUnit& mixer, float* out, uint32_t out_ch, uint32_t frames) {
+    constexpr uint32_t kSlice = MixerUnit::kSlice;
+    float left[kSlice], right[kSlice];
+    for (uint32_t done = 0; done < frames;) {
+        const uint32_t n = std::min(frames - done, kSlice);
+        AudioTimeStamp ts{};
+        ts.mSampleTime = static_cast<double>(g->rendered_frames);
+        ts.mHostTime = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        ts.mRateScalar = 1.0;
+        ts.mFlags = 0x7;  // SampleTimeValid | HostTimeValid | RateScalarValid
+        struct {
+            uint32_t n;
+            AudioBuffer b[2];
+        } planes{2, {{1, n * 4, left}, {1, n * 4, right}}};
+        auto* abl = reinterpret_cast<AudioBufferList*>(&planes);
+        notify_output(g, kRenderFlagPreRender, ts, n, abl);
+        mixer.render(left, right, n, ts.mHostTime);
+        notify_output(g, kRenderFlagPostRender, ts, n, abl);
+        float* dst = out + static_cast<size_t>(done) * out_ch;
+        for (uint32_t f = 0; f < n; ++f) {
+            for (uint32_t c = 0; c < out_ch; ++c) dst[static_cast<size_t>(f) * out_ch + c] = c == 0 ? left[f] : right[f];
+            g->peak = std::max(g->peak, std::max(std::fabs(left[f]), std::fabs(right[f])));
+        }
+        ++g->render_calls;
+        g->rendered_frames += n;
+        done += n;
+    }
 }
 
 aaudio_data_callback_result_t aaudio_callback(
@@ -194,7 +198,8 @@ aaudio_data_callback_result_t aaudio_callback(
     const uint32_t out_ch = g ? g->channels : 2;
     auto* out = static_cast<float*>(audio_data);
     const size_t out_bytes = static_cast<size_t>(num_frames) * out_ch * sizeof(float);
-    if (!g || !g->callback || !g->running.load()) {
+    MixerUnit* const mixer = g ? g->source.load() : nullptr;
+    if (!g || (!g->callback && !mixer) || !g->running.load()) {
         std::memset(audio_data, 0, out_bytes);
         return g && g->disposed.load() ? AAUDIO_CALLBACK_RESULT_STOP : AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
@@ -212,6 +217,10 @@ aaudio_data_callback_result_t aaudio_callback(
     auto* abl = reinterpret_cast<AudioBufferList*>(abl_storage);
 
     uint32_t done = 0;
+    if (mixer) {
+        render_mixer(g, *mixer, out, out_ch, static_cast<uint32_t>(num_frames));
+        done = static_cast<uint32_t>(num_frames);
+    }
     while (done < static_cast<uint32_t>(num_frames)) {
         const uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(num_frames) - done, kMaxFramesPerSlice);
         auto* scratch = reinterpret_cast<uint8_t*>(g->planar.data());
@@ -236,7 +245,9 @@ aaudio_data_callback_result_t aaudio_callback(
         ts.mHostTime = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
         ts.mRateScalar = 1.0;
         ts.mFlags = 0x7;  // SampleTimeValid | HostTimeValid | RateScalarValid
+        notify_output(g, kRenderFlagPreRender, ts, n, abl);
         const int32_t err = g->callback(g->refcon, &flags, &ts, 0, n, abl);
+        notify_output(g, kRenderFlagPostRender, ts, n, abl);
         ++g->render_calls;
         g->rendered_frames += n;
         if (g->render_calls == 1) {
@@ -267,6 +278,11 @@ aaudio_data_callback_result_t aaudio_callback(
             MLR_LOGI(kTag, "AU render: %llu calls, %llu frames, %llu errors, peak %.4f since last report",
                      static_cast<unsigned long long>(g->render_calls), static_cast<unsigned long long>(g->rendered_frames),
                      static_cast<unsigned long long>(g->error_calls), static_cast<double>(g->peak));
+            if (mixer) {
+                const MixerUnit::Stats st = mixer->stats();
+                MLR_LOGI(kTag, "AU mixer: %u sounds playing, %llu callback errors (last %d)", st.playing,
+                         static_cast<unsigned long long>(st.errors), st.last_error);
+            }
             g->peak = 0.0f;
         }
         g->next_report = now + std::chrono::seconds(10);
@@ -366,40 +382,145 @@ int32_t dispose_au_graph(AUGraphInstance* g) {
         g->stream = nullptr;
     }
 #endif
+    g->source.store(nullptr);
+    if (g->mixer) g->mixer->release();
+    {
+        std::lock_guard nodes_lock(g->nodes_mtx);
+        for (const GraphNode& n : g->nodes) {
+            if (n.unit != g && !n.unit->disposed.exchange(true)) n.unit->mixer->release();
+        }
+    }
     std::vector<float>().swap(g->planar);
     return 0;
 }
 int32_t au_graph_open(AUGraphInstance*) { return 0; }
 int32_t au_graph_close(AUGraphInstance*) { return 0; }
 int32_t au_graph_init(AUGraphInstance*) { return 0; }
-int32_t au_graph_add_node(AUGraphInstance*, const void*, int32_t* out_node) {
-    static std::atomic<int32_t> s_node{1};
-    if (out_node) *out_node = s_node.fetch_add(1);
-    return 0;
+// The mixer unit a component description names, if it is one.
+std::unique_ptr<MixerUnit> make_mixer(const AudioComponentDescription& d) {
+    if (d.type != fourcc("aumx")) return nullptr;
+    if (d.subtype == fourcc("3dem") || d.subtype == fourcc("3dmx")) return std::make_unique<MixerUnit>(MixerUnit::Kind::Spatial);
+    if (d.subtype == fourcc("mcmx")) return std::make_unique<MixerUnit>(MixerUnit::Kind::MultiChannel);
+    if (d.subtype == fourcc("smxr")) return std::make_unique<MixerUnit>(MixerUnit::Kind::Stereo);
+    return nullptr;
 }
-int32_t au_graph_node_info(AUGraphInstance* g, int32_t /*node*/, void*, void** out_unit) {
-    if (out_unit) *out_unit = g;
-    return 0;
-}
-int32_t au_graph_connect(AUGraphInstance*, int32_t, uint32_t, int32_t, uint32_t) { return 0; }
-int32_t au_graph_set_input_cb(AUGraphInstance* g, int32_t /*node*/, uint32_t /*bus*/, const void* cb_struct) {
-    if (g && cb_struct) {
-        struct AURenderCallbackStruct {
-            AURenderCallback inputProc;
-            void* inputProcRefCon;
-        };
-        const auto* s = static_cast<const AURenderCallbackStruct*>(cb_struct);
-        g->callback = s->inputProc;
-        g->refcon = s->inputProcRefCon;
-        MLR_LOGI(kTag, "AUGraphSetNodeInputCallback registered: proc=%p", reinterpret_cast<void*>(g->callback));
+// The unit of a node; the graph itself for every node that is no mixer.
+AUGraphInstance* node_unit(AUGraphInstance* g, int32_t node) {
+    std::lock_guard lock(g->nodes_mtx);
+    for (const GraphNode& n : g->nodes) {
+        if (n.id == node) return n.unit;
     }
+    return g;
+}
+int32_t au_graph_add_node(AUGraphInstance* g, const AudioComponentDescription* desc, int32_t* out_node) {
+    static std::atomic<int32_t> s_node{1};
+    const int32_t id = s_node.fetch_add(1);
+    if (g && desc) {
+        GraphNode n{id, *desc, g};
+        if (auto mixer = make_mixer(*desc)) {
+            n.unit = new AUGraphInstance();
+            n.unit->mixer = std::move(mixer);
+        }
+        MLR_LOGI(kTag, "AUGraph node %d: '%s' '%s'%s", id, fourcc_str(desc->type).c_str(), fourcc_str(desc->subtype).c_str(),
+                 n.unit != g ? " (a mixer of its own)" : "");
+        std::lock_guard lock(g->nodes_mtx);
+        g->nodes.push_back(n);
+    }
+    if (out_node) *out_node = id;
+    return 0;
+}
+int32_t au_graph_node_info(AUGraphInstance* g, int32_t node, AudioComponentDescription* out_desc, void** out_unit) {
+    if (!g) return -50;
+    if (out_unit) *out_unit = node_unit(g, node);
+    if (out_desc) {
+        std::lock_guard lock(g->nodes_mtx);
+        for (const GraphNode& n : g->nodes) {
+            if (n.id == node) *out_desc = n.desc;
+        }
+    }
+    return 0;
+}
+int32_t au_graph_connect(AUGraphInstance* g, int32_t from, uint32_t, int32_t to, uint32_t bus) {
+    if (!g) return -50;
+    AUGraphInstance* const src = node_unit(g, from);
+    AUGraphInstance* const dst = node_unit(g, to);
+    if (!src->mixer) return 0;
+    if (dst->mixer) return dst->mixer->set_source(bus, src->mixer.get());
+    g->source.store(src->mixer.get());
+    return 0;
+}
+int32_t au_graph_disconnect(AUGraphInstance* g, int32_t node, uint32_t bus) {
+    if (!g) return -50;
+    AUGraphInstance* const dst = node_unit(g, node);
+    if (dst->mixer) return dst->mixer->set_source(bus, nullptr);
+    g->source.store(nullptr);
+    return 0;
+}
+int32_t au_graph_stop(AUGraphInstance* g);
+int32_t au_graph_remove_node(AUGraphInstance* g, int32_t node) {
+    if (!g) return -50;
+    AUGraphInstance* const unit = node_unit(g, node);
+    std::vector<AUGraphInstance*> others;
+    {
+        std::lock_guard lock(g->nodes_mtx);
+        std::erase_if(g->nodes, [&](const GraphNode& n) { return n.id == node; });
+        for (const GraphNode& n : g->nodes) others.push_back(n.unit);
+    }
+    if (!unit->mixer) return 0;
+    // Nothing plays it any more; the unit itself stays until the graph's end (the audio thread may be in it).
+    for (AUGraphInstance* o : others) {
+        if (o->mixer) o->mixer->forget_source(unit->mixer.get());
+    }
+    MixerUnit* was = unit->mixer.get();
+    g->source.compare_exchange_strong(was, nullptr);
+    return 0;
+}
+int32_t au_graph_set_input_cb(AUGraphInstance* g, int32_t node, uint32_t bus, const CallbackStruct* s) {
+    if (!g || !s) return 0;
+    AUGraphInstance* const unit = node_unit(g, node);
+    if (unit->mixer) return unit->mixer->set_callback(bus, *s);
+    g->callback = s->proc;
+    g->refcon = s->refcon;
+    MLR_LOGI(kTag, "AUGraphSetNodeInputCallback registered: proc=%p", reinterpret_cast<void*>(g->callback));
+    return 0;
+}
+int32_t au_add_render_notify(AUGraphInstance* u, AURenderCallback proc, void* refcon) {
+    if (!u || !proc) return -50;
+    if (u->mixer) {
+        u->mixer->add_notify({proc, refcon});
+        return 0;
+    }
+    std::lock_guard lock(u->notify_mtx);
+    u->notifies.push_back({proc, refcon});
+    return 0;
+}
+int32_t au_remove_render_notify(AUGraphInstance* u, AURenderCallback proc, void* refcon) {
+    if (!u) return -50;
+    if (u->mixer) {
+        u->mixer->remove_notify({proc, refcon});
+        return 0;
+    }
+    std::lock_guard lock(u->notify_mtx);
+    std::erase_if(u->notifies, [&](const CallbackStruct& n) { return n.proc == proc && n.refcon == refcon; });
+    return 0;
+}
+int32_t audio_unit_set_parameter(AUGraphInstance* u, uint32_t id, uint32_t scope, uint32_t elem, float value, uint32_t) {
+    return u && u->mixer ? u->mixer->set_parameter(id, scope, elem, value) : 0;
+}
+int32_t audio_unit_get_parameter(AUGraphInstance* u, uint32_t id, uint32_t scope, uint32_t elem, float* out) {
+    if (!u || !out) return -50;
+    if (u->mixer) return u->mixer->get_parameter(id, scope, elem, *out);
+    if (id != 14) return kAUInvalidParameterError;
+    *out = 1.0f;  // kHALOutputParam_Volume: the output's own volume is not changed here
     return 0;
 }
 int32_t au_graph_start(AUGraphInstance* g) {
     if (!g || g->disposed.load()) return -50;
     g->running.store(true);
-    if (g->format.mSampleRate >= 8000.0 && g->format.mSampleRate <= 192000.0) {
-        const auto rate = static_cast<uint32_t>(g->format.mSampleRate);
+    const MixerUnit* const mixer = g->source.load();
+    const double client_rate = mixer ? mixer->out_rate() : g->format.mSampleRate;
+    if (client_rate >= 8000.0 && client_rate <= 192000.0) {
+        const auto rate = static_cast<uint32_t>(client_rate);
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
         if (rate != g->sample_rate && t_rendering != g) {
             // The stream of the last start plays at the old rate: the sound would be too high or too low.
@@ -417,6 +538,7 @@ int32_t au_graph_start(AUGraphInstance* g) {
     MLR_LOGI(kTag, "AU start: client format %.0f Hz, %u ch, flags 0x%x, %u bits, callback %p",
              g->format.mSampleRate, g->format.mChannelsPerFrame, g->format.mFormatFlags, g->format.mBitsPerChannel,
              reinterpret_cast<void*>(g->callback));
+    if (mixer) MLR_LOGI(kTag, "AU start: the output plays a mixer unit at %.0f Hz", client_rate);
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     {
         std::lock_guard lock(g_au_streams_mtx);
@@ -457,11 +579,6 @@ struct AudioObjectPropertyAddress {
     uint32_t mElement;
 };
 
-constexpr uint32_t fourcc(const char (&s)[5]) {
-    return (static_cast<uint32_t>(static_cast<uint8_t>(s[0])) << 24) | (static_cast<uint32_t>(static_cast<uint8_t>(s[1])) << 16) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(s[2])) << 8) | static_cast<uint32_t>(static_cast<uint8_t>(s[3]));
-}
-
 constexpr uint32_t kHalSystemObject = 1;
 constexpr uint32_t kHalOutputDevice = 2;
 constexpr uint32_t kHalOutputStream = 3;
@@ -470,15 +587,6 @@ constexpr int32_t kHalUnknownPropertyError = static_cast<int32_t>(fourcc("who?")
 constexpr int32_t kHalBadObjectError = 560947818;  // '!obj'
 constexpr uint32_t kHalChannels = 2;
 constexpr double kHalSampleRate = 48000.0;
-
-std::string fourcc_str(uint32_t v) {
-    std::string s;
-    for (int sh = 24; sh >= 0; sh -= 8) {
-        char c = static_cast<char>((v >> sh) & 0xFF);
-        s.push_back((c >= 32 && c < 127) ? c : '?');
-    }
-    return s;
-}
 
 // Fills `out` with the property value; false = unknown property for that object.
 bool hal_property(uint32_t obj, const AudioObjectPropertyAddress& a, std::vector<uint8_t>& out) {
@@ -659,29 +767,6 @@ struct AVSourceEntry {
 struct AVEngineEntry {
     void* engine = nullptr;
     bool running = false;
-};
-
-// The AAudio data callback runs on a real-time thread and shares AVAudioState::mtx with ordinary game threads
-// (every -setPosition: / -setVolume: of a voice takes it). With a plain mutex a game thread that is preempted while
-// holding it stalls the callback until the scheduler gets back to that thread (priority inversion: an audible
-// dropout under CPU load). A priority-inheriting mutex lends the holder the callback's priority for that moment.
-class PiMutex {
-public:
-    PiMutex() {
-        pthread_mutexattr_t attr;
-        pthread_mutexattr_init(&attr);
-        pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
-        pthread_mutex_init(&m_, &attr);
-        pthread_mutexattr_destroy(&attr);
-    }
-    ~PiMutex() { pthread_mutex_destroy(&m_); }
-    PiMutex(const PiMutex&) = delete;
-    PiMutex& operator=(const PiMutex&) = delete;
-    void lock() { pthread_mutex_lock(&m_); }
-    void unlock() { pthread_mutex_unlock(&m_); }
-
-private:
-    pthread_mutex_t m_;
 };
 
 struct AVAudioState {
@@ -1971,20 +2056,13 @@ void set_output_gain_percent(int percent) {
 void note_output_mode(const char* text) { g_mode_note.store(text, std::memory_order_relaxed); }
 
 // --- AudioUnit properties (AUHAL output unit) ---
-constexpr uint32_t kAUPropSampleRate = 2;
-constexpr uint32_t kAUPropStreamFormat = 8;
-constexpr uint32_t kAUPropElementCount = 11;
 constexpr uint32_t kAUPropLatency = 12;
 constexpr uint32_t kAUPropMaxFramesPerSlice = 14;
-constexpr uint32_t kAUPropSetRenderCallback = 23;
 constexpr uint32_t kAUPropShouldAllocateBuffer = 51;
 constexpr uint32_t kAUOutPropCurrentDevice = 2000;
 constexpr uint32_t kAUOutPropIsRunning = 2001;
 constexpr uint32_t kAUOutPropEnableIO = 2003;
 constexpr uint32_t kAUOutPropHasIO = 2006;
-constexpr uint32_t kAUScopeInput = 1;
-constexpr int32_t kAUInvalidPropertyError = -10879;
-constexpr int32_t kAUInvalidPropertyValueError = -10851;
 
 void log_au_property_once(const char* what, uint32_t prop, uint32_t scope, uint32_t elem, const char* note) {
     static std::mutex mtx;
@@ -2002,6 +2080,15 @@ void log_au_property_once(const char* what, uint32_t prop, uint32_t scope, uint3
 int32_t audio_unit_set_property(AUGraphInstance* u, uint32_t prop, uint32_t scope, uint32_t elem, const void* data,
                                 uint32_t size) {
     if (!u) return -50;
+    if (u->mixer) {
+        const int32_t r = u->mixer->set_property(prop, scope, elem, data, size);
+        if (r == MixerUnit::kNotHandled) {
+            log_au_property_once("AudioUnitSetProperty", prop, scope, elem, "mixer: accepted, not applied");
+            return 0;
+        }
+        if (r != 0) MLR_LOGW(kTag, "mixer unit: property %u (scope %u, bus %u, %u bytes) refused: %d", prop, scope, elem, size, r);
+        return r;
+    }
     if (prop == kAUPropStreamFormat) {
         if (!data || size < sizeof(StreamDesc)) return kAUInvalidPropertyValueError;
         StreamDesc d{};
@@ -2047,6 +2134,16 @@ int32_t audio_unit_get_property(AUGraphInstance* u, uint32_t prop, uint32_t scop
         v.resize(sizeof(x));
         std::memcpy(v.data(), &x, sizeof(x));
     };
+    if (u && u->mixer) {
+        v.resize(64);
+        uint32_t n = 0;
+        const int32_t r = u->mixer->get_property(prop, scope, elem, v.data(), n);
+        if (r == 0) {
+            if (out_data) std::memcpy(out_data, v.data(), std::min(*io_size, n));
+            *io_size = std::min(*io_size, n);
+        }
+        if (r != MixerUnit::kNotHandled) return r;
+    }
     switch (prop) {
         case kAUPropStreamFormat:
             if (scope == kAUScopeInput && u) {
@@ -2098,7 +2195,33 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     reg_at("_AudioUnitSetProperty", &audio_unit_set_property);
     reg_at("_AudioUnitGetProperty", &audio_unit_get_property);
     reg_at("_AudioUnitInitialize", +[](void*) -> int32_t { return 0; });
-    reg_at("_AudioUnitSetParameter", +[](void*, uint32_t, uint32_t, uint32_t, float, uint32_t) -> int32_t { return 0; });
+    reg_at("_AudioUnitSetParameter", &audio_unit_set_parameter);
+    reg_at("_AudioUnitGetParameter", &audio_unit_get_parameter);
+    reg_at("_AudioUnitAddRenderNotify", &au_add_render_notify);
+    reg_at("_AudioUnitRemoveRenderNotify", &au_remove_render_notify);
+    reg_at("_AUGraphAddRenderNotify", &au_add_render_notify);
+    reg_at("_AUGraphRemoveRenderNotify", &au_remove_render_notify);
+    reg_at("_AUGraphDisconnectNodeInput", &au_graph_disconnect);
+    reg_at("_AUGraphRemoveNode", &au_graph_remove_node);
+    reg_at("_AudioConverterNew", +[](const StreamDesc* src, const StreamDesc* dst, AudioConverter** out) -> int32_t {
+        const int32_t r = audio_converter_new(src, dst, out);
+        static std::atomic<int> s_logs{0};
+        if (src && dst && (r != 0 || s_logs.load() < 16) && s_logs.fetch_add(1) < 64) {
+            MLR_LOGI(kTag, "AudioConverterNew: '%s' %.0f Hz, %u ch, %u bits, flags 0x%x -> '%s' %.0f Hz, %u ch, %u bits, flags 0x%x: %s",
+                     fourcc_str(src->mFormatID).c_str(), src->mSampleRate, src->mChannelsPerFrame, src->mBitsPerChannel,
+                     src->mFormatFlags, fourcc_str(dst->mFormatID).c_str(), dst->mSampleRate, dst->mChannelsPerFrame,
+                     dst->mBitsPerChannel, dst->mFormatFlags, r == 0 ? "ok" : "not supported ('fmt?')");
+        }
+        return r;
+    });
+    reg_at("_AudioConverterDispose", &audio_converter_dispose);
+    reg_at("_AudioConverterReset", &audio_converter_reset);
+    reg_at("_AudioConverterSetProperty", &audio_converter_set_property);
+    reg_at("_AudioConverterGetProperty", &audio_converter_get_property);
+    reg_at("_AudioConverterGetPropertyInfo", &audio_converter_get_property_info);
+    reg_at("_AudioConverterFillComplexBuffer", &audio_converter_fill_complex_buffer);
+    reg_at("_AudioConverterConvertBuffer", &audio_converter_convert_buffer);
+    reg_at("_AudioConverterConvertComplexBuffer", &audio_converter_convert_complex_buffer);
     reg_at("_AudioUnitUninitialize", +[](void*) -> int32_t { return 0; });
     reg_at("_AudioOutputUnitStart", +[](AUGraphInstance* u) -> int32_t { return au_graph_start(u); });
     reg_at("_AudioOutputUnitStop", &au_graph_stop);

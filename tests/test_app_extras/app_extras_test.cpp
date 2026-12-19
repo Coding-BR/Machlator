@@ -531,7 +531,20 @@ static ObjcClass* game_class(const char* name, const char* super) {
     c->from_game = true;
     return c;
 }
+// The application class of the game's own, which Info.plist names (eON's takes the keyboard in -sendEvent:).
+static int g_app_made = 0, g_app_events = 0;
+static IMP g_plain_send_event = nullptr;
+static void* ns_app() { return *static_cast<void**>(g_resolver.resolve("AppKit", "_NSApp", true)); }
 static void make_game_classes() {
+    void* plain = ns_app();
+    CHECK(plain && std::string(objc::object_class(plain)->name) == "NSApplication");  // there before anybody asks
+    g_plain_send_event = mlr_objc_lookup_imp(plain, objc::register_selector("sendEvent:"));
+    ObjcClass* own = game_class("GameApplication", "NSApplication");
+    objc::register_method(own, "init", reinterpret_cast<IMP>(+[](void* self, SEL) -> void* { ++g_app_made; return self; }));
+    objc::register_method(own, "sendEvent:", reinterpret_cast<IMP>(+[](void* self, SEL s, void* e) {
+        ++g_app_events;
+        reinterpret_cast<void (*)(void*, SEL, void*)>(g_plain_send_event)(self, s, e);
+    }));
     ObjcClass* app = game_class("AppDelegate", "NSObject");
     objc::register_method(app, "applicationDidFinishLaunching:", reinterpret_cast<IMP>(+[](void*, SEL, void*) { ++g_launched; g_events += "launched "; }));
     game_class("GameWindow", "NSWindow");
@@ -577,7 +590,12 @@ static void test_storyboard() {
     g_log.clear();
     const auto app_main = sym<int (*)(int, const char**)>("AppKit", "_NSApplicationMain");
     const char* argv[] = {"game"};
+    fw::push_key(0, true);
+    fw::push_key(0, false);
     app_main(1, argv);
+    CHECK(std::string(objc::object_class(ns_app())->name) == "GameApplication" && g_app_made == 1);
+    CHECK(msg(cls("NSApplication"), "sharedApplication") == ns_app() && msg(cls("GameApplication"), "sharedApplication") == ns_app());
+    CHECK(g_app_events >= 2);  // -run sends them as messages
     CHECK(g_launched == 1 && g_loaded == 1 && g_appeared == 1);
     CHECK(g_events.rfind("loaded launched", 0) == 0 || g_events.rfind("loaded size launched", 0) == 0);
     void* window = msg(msg(cls("NSApplication"), "sharedApplication"), "keyWindow");

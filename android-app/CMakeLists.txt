@@ -67,6 +67,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/darwin/darwin_libarchive.cpp"
     "${RUNTIME_DIR}/frameworks/discord_stub.cpp"
     "${RUNTIME_DIR}/audio/audio_shim.cpp"
+    "${RUNTIME_DIR}/audio/audio_converter.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_context.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/gpu_allocator.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_dispatch.cpp"

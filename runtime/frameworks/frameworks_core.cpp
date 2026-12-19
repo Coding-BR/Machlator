@@ -1912,6 +1912,11 @@ void* nsnc_defaultCenter(objc::ObjcClass*, objc::SEL) {
 // The first +sharedApplication makes NSApp an instance of the class it was sent to, as AppKit does: the principal class
 // of Info.plist (Unity's PlayerApplication overrides -sendEvent:) gets its own methods. Sent to NSApplication itself
 // (or a class that is not one of its subclasses) it is a plain NSApplication.
+// NSApp itself is there before that (a plain object made with the classes): some programs read it without asking, and
+// SDL makes an application of its own class only when there is none. Up to 0.5.12 that object was also the answer to
+// the first +sharedApplication, so no game ever had its own class: eON takes the keyboard in its -sendEvent:, and The
+// Witcher heard no key.
+bool g_app_asked = false;  // +sharedApplication was sent
 bool is_nsapp_subclass(objc::ObjcClass* cls) {
     for (int depth = 0; cls && depth < 64; ++depth) {
         if (cls == g_cls_nsapp) return true;
@@ -1920,10 +1925,15 @@ bool is_nsapp_subclass(objc::ObjcClass* cls) {
     return false;
 }
 void* nsapp_sharedApplication(objc::ObjcClass* cls, objc::SEL) {
-    if (!g_shared_app) {
+    if (!g_app_asked) {
+        g_app_asked = true;
         objc::ObjcClass* use = (cls && cls != g_cls_nsapp && is_nsapp_subclass(cls)) ? cls : g_cls_nsapp;
-        g_shared_app = objc::alloc_object(use, sizeof(objc::ObjcObject));
+        if (use != g_cls_nsapp || !g_shared_app) g_shared_app = objc::alloc_object(use, sizeof(objc::ObjcObject));
         if (use != g_cls_nsapp) {
+            // As +alloc and -init: a subclass may set its own fields up there. NSApp is the new object already then.
+            if (void* app = objc::mlr_objc_msgSend(g_shared_app, objc::register_selector("init"))) {
+                g_shared_app = static_cast<objc::ObjcObject*>(app);
+            }
             MLR_LOGI(kTag, "NSApp is an instance of %s (a subclass of NSApplication)", use->name ? use->name : "?");
         } else if (cls && cls != g_cls_nsapp) {
             MLR_LOGW(kTag, "+sharedApplication sent to %s, which is not seen as a subclass of NSApplication: NSApp is a "
@@ -2026,6 +2036,7 @@ void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
     darwin_dispatch_set_main_queue_waker(&wake_main_run_loop);
     int64_t stats_ms = start_ms;
     uint64_t ticks = 0;
+    static const objc::SEL s_send_event = objc::register_selector("sendEvent:");
     while (!g_should_quit.load(std::memory_order_relaxed)) {
         quit_after_last_window();
         quit_if_asked_on_main();
@@ -2036,7 +2047,8 @@ void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
             void* ev = input_next_event(~0ull, true);
             if (!ev) break;
             ev = apply_local_monitors(ev);
-            if (ev) nsapp_sendEvent(self, nullptr, ev);
+            // As a message: the game's application class may have its own.
+            if (ev) objc::mlr_objc_msgSend(self, s_send_event, ev);
         }
         ++ticks;
         const int64_t now = now_steady_ms();
