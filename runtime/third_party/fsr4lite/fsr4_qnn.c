@@ -426,6 +426,12 @@ static int qnn_ahb_alloc(qnn_ahb *b, size_t bytes, size_t dline) {
     return 1;
 }
 
+// A V73 has no clock of its own for the matrix unit (HMX): Qualcomm's library refuses a whole setting that asks for one.
+static int has_hmx_clock(void) {
+    const char *arch = htp_arch();
+    return !arch || atoi(arch) >= 75;
+}
+
 static int apply_power_profile(qnn_rt *rt, const char *mode) {
     const char *eff_mode = (mode && *mode) ? mode : "balanced";
     if (!rt->has_power_id) {
@@ -582,13 +588,14 @@ static int apply_power_profile(qnn_rt *rt, const char *mode) {
     hmx_to.hmxTimeoutIntervalUsConfig = hmx_timeout_us;
 
     int applied_hmx_to = 0;
+    const int hmx_clock = has_hmx_clock();
     Qnn_ErrorHandle_t rc = 1;
-    if (hmx_timeout_us > 0u) {
+    if (hmx_clock && hmx_timeout_us > 0u) {
         const QnnHtpPerfInfrastructure_PowerConfig_t *cfgs5[] = {&dcvs, &lat, &poll, &hmx, &hmx_to, NULL};
         rc = rt->perf->setPowerConfig(rt->power_id, cfgs5);
         if (rc == QNN_SUCCESS_CODE) applied_hmx_to = 1;
     }
-    if (rc != QNN_SUCCESS_CODE) {
+    if (hmx_clock && rc != QNN_SUCCESS_CODE) {
         const QnnHtpPerfInfrastructure_PowerConfig_t *cfgs4[] = {&dcvs, &lat, &poll, &hmx, NULL};
         rc = rt->perf->setPowerConfig(rt->power_id, cfgs4);
     }
@@ -601,9 +608,9 @@ static int apply_power_profile(qnn_rt *rt, const char *mode) {
     if (rt->power_mode != eff_mode) {
         snprintf(rt->power_mode, sizeof rt->power_mode, "%s", eff_mode);
     }
-    F4_LOGI("QNN HTP power profile='%s' sleepDisable=%u sleepLat=%uus rpcPoll=%uus hmxTo=%uus(%d) core=0x%x..0x%x..0x%x hmx=0x%x..0x%x..0x%x",
+    F4_LOGI("QNN HTP power profile='%s' sleepDisable=%u sleepLat=%uus rpcPoll=%uus hmxTo=%uus(%d) core=0x%x..0x%x..0x%x hmx=0x%x..0x%x..0x%x%s",
             eff_mode, sleep_disable, sleep_lat_us, rpc_poll_us, hmx_timeout_us, applied_hmx_to,
-            min_corner, tgt_corner, max_corner, hmx_min, hmx_tgt, hmx_max);
+            min_corner, tgt_corner, max_corner, hmx_min, hmx_tgt, hmx_max, hmx_clock ? "" : " (not on this chip)");
     return 0;
 }
 
@@ -706,7 +713,7 @@ static void rt_teardown_locked(void) {
         hmx.hmxV2Config.hmxVoltageCornerMin = QNN_HTP_EXP_VCORNER_DISABLE;
         hmx.hmxV2Config.hmxVoltageCornerTarget = QNN_HTP_EXP_VCORNER_DISABLE;
         hmx.hmxV2Config.hmxVoltageCornerMax = QNN_HTP_EXP_VCORNER_DISABLE;
-        const QnnHtpPerfInfrastructure_PowerConfig_t *cfgs[] = {&dcvs, &hmx, NULL};
+        const QnnHtpPerfInfrastructure_PowerConfig_t *cfgs[] = {&dcvs, has_hmx_clock() ? &hmx : NULL, NULL};
         if (rt->perf->setPowerConfig) rt->perf->setPowerConfig(rt->power_id, cfgs);
         if (rt->perf->destroyPowerConfigId) rt->perf->destroyPowerConfigId(rt->power_id);
         rt->has_power_id = 0;
