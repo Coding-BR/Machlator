@@ -1701,7 +1701,13 @@ bool task_ditto(TaskObj* t, const std::vector<std::string>& args) {
 bool task_run_here(TaskObj* t) {
     if (!t) return false;
     std::string name = t->path.substr(t->path.rfind('/') + 1);
-    if (name != "ditto" && name != "xattr") return false;
+    // sh -c "sleep 3; open <app>": the game starts itself again once it has quit (shell_open.hpp).
+    std::vector<std::string> open;
+    if (name == "sh" || name == "bash" || name == "zsh") {
+        const std::vector<std::string> a = strings_of(t->arguments);
+        if (a.size() == 2 && a[0] == "-c") open = darwin::shell_open_command(a[1]);
+    }
+    if (name != "ditto" && name != "xattr" && open.empty()) return false;
     if (t->launched) return true;
     t->launched = true;
     static std::atomic<int> s_pid{4200};
@@ -1710,6 +1716,17 @@ bool task_run_here(TaskObj* t) {
         g_task_runs[t] = TaskRun{true, true, 0, s_pid.fetch_add(1)};
     }
     objc::retain_object(t);  // the running task's reference, given back by task_finished
+    if (!open.empty()) {
+        std::vector<char*> argv;
+        for (std::string& s : open) argv.push_back(s.data());
+        argv.push_back(nullptr);
+        pid_t pid = 0;
+        const int err = darwin::spawn_program(&pid, "/usr/bin/open", argv.data(), false, __builtin_return_address(0));
+        MLR_LOGI(kTag, "NSTask: %s %s: %s", name.c_str(), ns_describe(t->arguments).c_str(),
+                 err == 0 ? "the launcher starts that app once this one has ended" : "not started");
+        task_finished(t, err == 0 ? 0 : 1);
+        return true;
+    }
     const std::vector<std::string> args = strings_of(t->arguments);
     if (name == "xattr") {
         // Extended attributes (quarantine flags) do not exist here: removing them is done at once.

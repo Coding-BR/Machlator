@@ -47,6 +47,7 @@
 #include "../core/thread_annotations.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
+#include "../darwin/shell_open.hpp"
 #include "../darwin/thread_policy.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
