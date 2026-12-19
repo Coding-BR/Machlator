@@ -2050,6 +2050,7 @@ void register_darwin_symbols(
     reg("_getpid", &getpid);
     reg("_getuid", &getuid);
     reg("_geteuid", &geteuid);
+    reg("_issetugid", +[]() -> int { return 0; });  // an app process changes neither id
     reg("_getgid", &getgid);
     reg("_getegid", &getegid);
     reg("_getpwuid_r", &darwin_getpwuid_r);

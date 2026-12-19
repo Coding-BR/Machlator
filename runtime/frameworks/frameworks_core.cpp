@@ -4978,6 +4978,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nswindow, "setParentWindow:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
     objc::register_method(g_cls_nswindow, "deepestScreen", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return nsscreen_mainScreen(nullptr, nullptr); }));
     objc::register_method(g_cls_nsview, "convertPoint:fromView:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p, void*) -> NSPoint { return p; }));
+    // NSMouseInRect's twin: the edges as in a view that is not flipped. GLFW asks whether the cursor is over its window.
+    objc::register_method(g_cls_nsview, "mouse:inRect:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p, NSRect r) -> bool {
+        return p.x >= r.x && p.x < r.x + r.w && p.y > r.y && p.y <= r.y + r.h;
+    }));
     objc::register_method(g_cls_nsview, "convertPoint:toView:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint p, void*) -> NSPoint { return p; }));
     // A view's layer has the view's own coordinates. Control takes the cursor's place from -convertPointToLayer: of every
     // mouse event: until 0.3.97 the method was missing and the cursor of its menus was not where the mouse was.

@@ -772,6 +772,10 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFStringGetMaximumSizeForEncoding", &cf_string_max_size_for_enc);
     reg_cf("_CFStringGetBytes", &cf_string_get_bytes);
     reg_cf("_CFStringCreateWithCharacters", &cf_string_create_with_characters);
+    // The characters are copied; the caller's buffer is never freed here. GLFW asks for the names of the keys this way.
+    reg_cf("_CFStringCreateWithCharactersNoCopy", +[](void* alloc, const char16_t* chars, long n, void*) -> void* {
+        return cf_string_create_with_characters(alloc, chars, n);
+    });
     reg_cf("_CFStringCompare", &cf_string_compare);
     reg_cf("_CFURLCreateFromFileSystemRepresentation", +[](void*, const uint8_t* p, long n, bool) -> void* {
         std::string s(reinterpret_cast<const char*>(p), static_cast<size_t>(n));
