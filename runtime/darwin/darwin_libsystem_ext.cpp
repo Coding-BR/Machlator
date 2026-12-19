@@ -1721,11 +1721,19 @@ void fill_passwd(DarwinPasswd* p, uint32_t uid, const char* name, const char* ho
 // The one user of this process: the app's uid, named "player" (NSUserName), home = HOME.
 DarwinPasswd* getpwuid_impl(uint32_t uid) {
     if (uid != getuid() && uid != geteuid()) return nullptr;  // macOS: no entry, errno untouched
-    static DarwinPasswd s_pw;
-    static std::string s_home;
-    s_home = env_dir("HOME", "/data/local/tmp");
-    if (s_home.size() > 1) s_home.pop_back();
-    fill_passwd(&s_pw, uid, "player", s_home.c_str());
+    // Made once and then only read. Up to 0.4.98 every call assigned the static string again: a thread that still read
+    // the answer before it had freed memory, and two callers at once freed the string twice or cut its end off in
+    // memory that was no longer theirs. An entry has the same contents every time, as on a Mac.
+    static const std::string s_home = [] {
+        std::string h = env_dir("HOME", "/data/local/tmp");
+        if (h.size() > 1) h.pop_back();
+        return h;
+    }();
+    static DarwinPasswd s_pw = [] {
+        DarwinPasswd p{};
+        fill_passwd(&p, getuid(), "player", s_home.c_str());
+        return p;
+    }();
     return &s_pw;
 }
 int getpwuid_r_impl(uint32_t uid, DarwinPasswd* pw, char* buf, size_t buflen, DarwinPasswd** result) {
