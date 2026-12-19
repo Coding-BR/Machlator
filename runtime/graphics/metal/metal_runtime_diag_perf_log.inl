@@ -557,9 +557,17 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
     // game render pass (begin_render_pass deps[0] / deps[1]). Turnip applies them as a barrier at vkCmdBeginRenderPass
     // and at vkCmdEndRenderPass (tu_subpass_barrier), and with their access masks that is a clean + invalidate of
     // every cache and a wait for idle. Barriers with no command between them share one flush (tu_emit_cache_flush).
+    static uint64_t s_cc[3] = {};
+    double cc[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint64_t v = hot_sum(kHotCcBarriersSkipped + i);
+        cc[i] = static_cast<double>(v - s_cc[i]) / f;
+        s_cc[i] = v;
+    }
     MLR_LOGI(kTag, "Barriers %.1fs per frame: %.1f counted:%s | blit copies without a barrier (disjoint ranges) %.1f | "
+             "compute encoders: %.1f serial, %.1f concurrent, dispatches of those without a barrier %.1f | "
              "plus render pass begin + end dependencies %.1f (not in the count)",
-             secs, bar_total, line.c_str(), static_cast<double>(skip - s_skip) / f, 2.0 * d[0]);
+             secs, bar_total, line.c_str(), static_cast<double>(skip - s_skip) / f, cc[1], cc[2], cc[0], 2.0 * d[0]);
     if (sync_test::g_sites.load(std::memory_order_relaxed) != 0 || sync_test::g_serial.load(std::memory_order_relaxed)) {
         static uint64_t s_full = 0;
         const uint64_t full = sync_test::g_full_barriers.load(std::memory_order_relaxed);
