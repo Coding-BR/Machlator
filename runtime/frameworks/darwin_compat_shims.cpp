@@ -3462,17 +3462,41 @@ void* compat_steam_null1(const char*) { return nullptr; }
 // DRM-free: Steamworks.NET checks GetHSteamPipe/SteamClient after SteamAPI_Init and considers
 // init failed when they return 0/null.  Return non-zero handles and a non-null sentinel so the
 // managed wrapper sets s_bInitialized = true and the game proceeds past the Steam check screen.
-static uint8_t g_steam_drm_sentinel[64] = {};
+//
+// The sentinel must also survive a NATIVE C++ game.  Steamworks.NET only checks the pointer for
+// non-null and then calls the flat C accessors below, but a native game treats the interface as a
+// C++ object and invokes virtual methods on it: No Man's Sky 7.15 calls SteamClient()->GetISteamUtils(),
+// which is vtable slot 9 (offset 0x48), so a bare zeroed buffer's null vtable pointer made that call
+// read address 0x48 and crash on launch (SIGSEGV addr=0x48, thread 'MainThread', right after
+// SteamAPI_Init -> true).  So the sentinel is a real fake object whose first word points to a vtable
+// of stubs that each return the object itself; GetISteam<Iface>() then yields another usable fake
+// object and any further virtual call lands on a stub instead of dereferencing null.  The guest calls
+// these host function pointers through the vtable exactly as steam_bridge.cpp does (same arm64 ABI).
+// The stub ignores its arguments and returns the receiver -- for methods returning void/bool/int the
+// extra pointer left in x0 is simply ignored by the caller.
+struct SteamDrmIface {
+    void* vtable;
+    uint8_t storage[56];
+};
+static void* g_steam_drm_vtable[512];
+static SteamDrmIface g_steam_drm_sentinel;
+void* compat_steam_drm_vtable_stub(void* self) {
+    return self ? self : static_cast<void*>(&g_steam_drm_sentinel);
+}
+void steam_drm_init_fake_object() {
+    for (auto& slot : g_steam_drm_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
+    g_steam_drm_sentinel.vtable = g_steam_drm_vtable;
+}
 int32_t compat_steam_drm_handle() { return g_steam_drm_free ? 1 : 0; }
-void* compat_steam_drm_iface() { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
-void* compat_steam_drm_iface1(const char*) { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
-void* compat_steam_drm_iface2(int32_t, const char*) { return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr; }
+void* compat_steam_drm_iface() { return g_steam_drm_free ? (void*)&g_steam_drm_sentinel : nullptr; }
+void* compat_steam_drm_iface1(const char*) { return g_steam_drm_free ? (void*)&g_steam_drm_sentinel : nullptr; }
+void* compat_steam_drm_iface2(int32_t, const char*) { return g_steam_drm_free ? (void*)&g_steam_drm_sentinel : nullptr; }
 // Steamworks.NET's CSteamAPIContext.Init() asks the ISteamClient for every interface through the flat accessor
 // SteamAPI_ISteamClient_GetISteam<Iface>(ISteamClient*, HSteamUser, HSteamPipe, version) (a few take only the pipe --
 // the unread integer is harmless on arm64). Hand each the sentinel so Init() stores non-null interface pointers and
 // returns true; without them the managed P/Invoke threw EntryPointNotFoundException and SteamManager.Awake() failed.
 void* compat_steam_drm_client_iface(void*, int32_t, int32_t, const char*) {
-    return g_steam_drm_free ? (void*)g_steam_drm_sentinel : nullptr;
+    return g_steam_drm_free ? (void*)&g_steam_drm_sentinel : nullptr;
 }
 // GetAuthSessionTicket(self, pTicket, cbMaxTicket, pcbTicket, ...): offline, no ticket -> zero the out length and
 // return k_HAuthTicketInvalid (0), so the caller gets an empty, invalid ticket instead of reading uninitialized memory.
@@ -5650,7 +5674,10 @@ void set_free_display_link(bool on) { g_free_display_link.store(on, std::memory_
 
 void set_steam_drm_free(bool on) {
     g_steam_drm_free = on;
-    if (on) MLR_LOGI(kTag, "Steam DRM-free: the offline Steam API shim will pretend init succeeded");
+    if (on) {
+        steam_drm_init_fake_object();
+        MLR_LOGI(kTag, "Steam DRM-free: the offline Steam API shim will pretend init succeeded");
+    }
 }
 
 bool guest_image_loaded(const char* needle) {
