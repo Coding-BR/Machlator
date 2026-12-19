@@ -1245,14 +1245,15 @@ class MainActivity : Activity() {
         fun paintNpu() {
             npuBox.removeAllViews()
             if (!MtlfxUpscaler.isLite(live.mtlfxUpscaler)) return
-            if (!Components.npuInstalled(this)) {
+            val pack = Components.npuPack(this)
+            if (pack == null) {
                 npuBox.addView(ui.body(
-                    if (Components.npuArch() == null) tr("FSR 4 Lite runs on the GPU: this phone's chip has no NPU it can use.",
+                    if (!Components.npuPossible()) tr("FSR 4 Lite runs on the GPU: this phone's chip has no NPU it can use.",
                         "FSR 4 Lite работает на видеоядре: NPU этого процессора ему не подходит.",
                         "FSR 4 Lite працює на відеоядрі: NPU цього процесора йому не підходить.")
-                    else tr("FSR 4 Lite runs on the GPU. It can also use the phone's NPU: download its files on the Components tab.",
-                        "FSR 4 Lite работает на видеоядре. Может работать и на NPU телефона: скачайте файлы на вкладке «Компоненты».",
-                        "FSR 4 Lite працює на відеоядрі. Може працювати й на NPU телефона: завантажте файли на вкладці «Компоненти»."),
+                    else tr("FSR 4 Lite runs on the GPU. It can also use the phone's NPU: install its files on the Components tab.",
+                        "FSR 4 Lite работает на видеоядре. Может работать и на NPU телефона: установите файлы на вкладке «Компоненты».",
+                        "FSR 4 Lite працює на відеоядрі. Може працювати й на NPU телефона: встановіть файли на вкладці «Компоненти»."),
                     Ui.MUTED, 11.5f))
                 return
             }
@@ -1265,6 +1266,11 @@ class MainActivity : Activity() {
                 live.mtlfxUpscaler = if (on) MtlfxUpscaler.FSR4_LITE_NPU else MtlfxUpscaler.FSR4_LITE
                 live.save(this)
             }.first)
+            if (Components.npuPacks(this).size > 1) npuBox.addView(ui.ghost(tr("NPU files: ", "Файлы NPU: ", "Файли NPU: ") + pack.title) {
+                Components.chooseNpuPack(this) { paintNpu() }
+            }, ui.full(npuBox, 8))
+            else npuBox.addView(ui.body(pack.title, Ui.MUTED, 11.5f))
+            Components.npuWarning(pack.arch)?.let { npuBox.addView(ui.body(it, Ui.WARN, 11.5f)) }
         }
         val fsr4Note = ui.body(tr("FSR 4 is on (Debug tab): FSR 3.1 plus the network.",
             "Включён FSR 4 (вкладка «Отладка»): FSR 3.1 плюс сеть.",

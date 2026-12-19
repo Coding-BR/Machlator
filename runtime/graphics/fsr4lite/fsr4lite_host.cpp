@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 #endif
@@ -108,9 +109,16 @@ Fsr4lImage img(const Image& i) { return {i.image, i.view, i.format, i.layout}; }
 
 }  // namespace
 
-void set_npu_dir(const std::string& dir) {
+void set_npu_files(const std::string& dir, const std::string& arch) {
     std::lock_guard lock(g_mtx);
     g_npu_dir = dir;
+    // The engine takes the stub and the skel of the version the player's files are for, also on a chip it does not know.
+    // A value from the game's list of variables stays.
+    static bool ours = false;
+    if (!ours && std::getenv("MACHLATOR_HTP_ARCH")) return;
+    ours = !arch.empty();
+    if (ours) ::setenv("MACHLATOR_HTP_ARCH", arch.c_str(), 1);
+    else ::unsetenv("MACHLATOR_HTP_ARCH");
 }
 bool npu_files() {
     std::lock_guard lock(g_mtx);
@@ -182,7 +190,7 @@ void destroy(std::shared_ptr<Context> c) {
 
 #else
 
-void set_npu_dir(const std::string&) {}
+void set_npu_files(const std::string&, const std::string&) {}
 bool npu_files() { return false; }
 std::shared_ptr<Context> build(vk::VkContext*, uint32_t out_w, uint32_t out_h, bool depth_reversed) {
     auto c = std::make_shared<Context>();

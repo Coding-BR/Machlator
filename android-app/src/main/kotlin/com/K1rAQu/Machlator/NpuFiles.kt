@@ -60,6 +60,10 @@ object NpuFiles {
         else -> null
     }
 
+    /** The versions there are files for. */
+    val archs: List<String> get() = byArch.keys.toList()
+    fun known(arch: String): Boolean = arch in byArch
+
     fun parts(arch: String): List<Part> = common + byArch.getValue(arch)
     fun downloadBytes(arch: String): Long = parts(arch).sumOf { it.packed }
     fun diskBytes(arch: String): Long = parts(arch).sumOf { it.size }
@@ -98,9 +102,9 @@ object NpuFiles {
     /**
      * Downloads and unpacks the files into a folder beside [dir] and puts it in [dir]'s place when all of them are right;
      * until then, and after a failure, what was in [dir] stays. On a worker thread; [progress] gets 0..1, [cancelled] is
-     * asked between blocks.
+     * asked between blocks; [finish] gets the whole folder before it takes its place.
      */
-    fun install(dir: File, arch: String, source: Source, cancelled: () -> Boolean, progress: (Float) -> Unit) {
+    fun install(dir: File, arch: String, source: Source, cancelled: () -> Boolean, finish: (File) -> Unit = {}, progress: (Float) -> Unit) {
         val tmp = File(dir.path + ".new")
         tmp.deleteRecursively()
         try {
@@ -112,6 +116,7 @@ object NpuFiles {
                 before += p.packed
             }
             File(tmp, "version").writeText("$VERSION v$arch")
+            finish(tmp)
             dir.deleteRecursively()
             if (!tmp.renameTo(dir)) throw IOException("cannot rename ${tmp.name}")
         } finally {

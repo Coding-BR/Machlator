@@ -394,9 +394,9 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetFsr4(packagePath: String, benchmark: Boolean)
 
-    // The folder with the files FSR 4 Lite needs for the NPU (Components.npuDir), "" = none. Before the game starts.
+    // The folder with the files FSR 4 Lite needs for the NPU (NpuPacks) and the Hexagon version they are for, "" = none. Before the game starts.
     @JvmStatic
-    external fun nativeSetNpuFiles(dir: String)
+    external fun nativeSetNpuFiles(dir: String, arch: String)
 
     // FSR 4 Lite: out (3): [0] MtlfxUpscaler.LITE_*, [1] / [2] its GPU / NPU time in µs (0 = not measured yet). Returns why it
     // cannot run, or what the NPU does.

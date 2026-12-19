@@ -939,17 +939,11 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFsr4(JNIEnv* env, jclass /*clazz
     machlator::gfx::nn::set_config(p, benchmark == JNI_TRUE);
 }
 
-// The folder with the files FSR 4 Lite needs for the NPU (Components in the launcher), "" = none. Before the game starts.
+// The folder with the files FSR 4 Lite needs for the NPU (Components in the launcher) and the Hexagon version they are for,
+// "" = none. Before the game starts.
 extern "C" JNIEXPORT void JNICALL
-Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetNpuFiles(JNIEnv* env, jclass /*clazz*/, jstring dir) {
-    std::string d;
-    if (dir) {
-        if (const char* c = env->GetStringUTFChars(dir, nullptr)) {
-            d = c;
-            env->ReleaseStringUTFChars(dir, c);
-        }
-    }
-    machlator::gfx::fsr4lite::set_npu_dir(d);
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetNpuFiles(JNIEnv* env, jclass /*clazz*/, jstring dir, jstring arch) {
+    machlator::gfx::fsr4lite::set_npu_files(jstring_to_std(env, dir), jstring_to_std(env, arch));
 }
 
 // FSR 4 Lite: out[0] = 0 not chosen, 1 runs on the GPU, 2 on the NPU, 3 being built (FSR 3.1 meanwhile), 4 cannot run

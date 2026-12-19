@@ -1726,8 +1726,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetMtlfxUpscaler(live.upscalerInUse())
         // The spatial upscaler (a game that runs no MetalFX upscaler): the surface already has the screen's size for it.
         MachlatorJni.nativeSetPresentUpscaler(spatialUpscalerInUse(), live.spatialSharpness)
-        // FSR 4 Lite's way to the NPU: Qualcomm's files, if the player downloaded them (Components).
-        MachlatorJni.nativeSetNpuFiles(if (Components.npuInstalled(this)) Components.npuDir(this).path else "")
+        // FSR 4 Lite's way to the NPU: the set of Qualcomm's files in use, if the player installed any (Components).
+        val npu = Components.npuPack(this)
+        MachlatorJni.nativeSetNpuFiles(npu?.dir?.path ?: "", npu?.arch ?: "")
         // FSR 4's network: the installed package (read and checked by the runtime now: MLR_FSR4 lines) and the speed test.
         MachlatorJni.nativeSetFsr4(Components.fsr4Package(this).takeIf { it.isFile }?.absolutePath ?: "", live.fsr4BenchmarkInUse())
         MachlatorJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)

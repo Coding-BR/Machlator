@@ -84,7 +84,7 @@ internal object PicturePage {
         val choices = MtlfxUpscaler.choices(debug)
         fun chosen() = MtlfxUpscaler.indexIn(choices, live.upscalerInUse())
         lateinit var row: OverlayRow
-        val npuInstalled = Components.npuInstalled(h.activity)
+        val npuInstalled = Components.npuPack(h.activity) != null
         var npuRow: OverlayRow? = null
         var npuSwitch: android.widget.Switch? = null
         // FSR 3.1's own options (FSR 4 works on its picture): shown while it is the one that runs the upscaler.

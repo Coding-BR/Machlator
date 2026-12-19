@@ -42,8 +42,8 @@ struct Context {
     void* engine = nullptr;
 };
 
-// The folder with the NPU's files, before the game starts; empty = none were downloaded.
-void set_npu_dir(const std::string& dir);
+// The folder with the NPU's files and the Hexagon version they are for ("73"), before the game starts; empty = none.
+void set_npu_files(const std::string& dir, const std::string& arch);
 bool npu_files();
 
 // Builds one on a thread of its own (some seconds the first time). Never null; a failure is its state.

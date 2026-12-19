@@ -22,7 +22,7 @@ engine (its section is below). To keep the first one contained, the LSFG code:
 FSR 4 Lite is kept apart in the same way: its own library `libmlr_fsr4lite.so` (target `mlr_fsr4lite`, `build_fsr4lite`),
 opened by `runtime/graphics/fsr4lite/fsr4lite_host.cpp` with `dlopen` when the player chooses it, called only through the
 C functions of `fsr4lite/fsr4lite_bridge.h`. Qualcomm's QNN libraries are in neither the repository nor the APK: the
-player downloads them on the launcher's Components page (`NpuFiles.kt`).
+player downloads them on the launcher's Components page (`NpuFiles.kt`) or installs a set from a file (`NpuPacks.kt`).
 
 ## Changes from the original sources
 
