@@ -777,6 +777,10 @@ private:
     // shifts/divisions/remainders. add/mul/shl/or/xor of non-negative values count as non-negative: an overflow
     // into the sign bit would be a >= 2 GiB offset, outside any buffer. Anything loaded, sub, float->int: unknown.
     std::vector<uint8_t> nonneg_val{};  // built on first use
+    std::vector<uint8_t> ptr_read_val{};  // ptr_read_through, built on first use
+    // psb_ptr_of: {pointer type, address} -> pointer, for the block being written (spv.blocks_begun()).
+    std::unordered_map<uint64_t, uint32_t> block_ptrs{};
+    uint32_t block_ptrs_of = ~0u;
 
     // --- State set up by local_pointer_lowering() (or used from there on).
     uint32_t cur_bb{};
@@ -866,6 +870,11 @@ private:
     bool is_nonneg(uint32_t vid);
     const AirInst* def_of(uint32_t vid);
     bool is_constant_ptr(uint32_t vid);
+    bool ptr_read_through(uint32_t vid);
+    uint32_t low_zero_bits(uint32_t vid, int depth = 0);
+    bool has_guard_here(uint32_t vid) const;
+    bool select_guard(const AirInst& inst, uint32_t cond);
+    uint32_t psb_ptr_of(uint32_t ptr_t, uint32_t addr_u64);
     uint32_t index_u32(uint32_t id, uint32_t t);
     uint32_t clamped_index(uint32_t arg_vi, uint32_t cnt);
     uint32_t scaled_wg_u32_index(uint32_t arg_vi, uint32_t word_cnt);
@@ -935,6 +944,7 @@ private:
     bool is_rw_tex_read_3d(const AirInst& ins, const std::string& n);
     Tex2DView tex2d_view_for(const std::string& callee);
     SampleLod sample_lod(const AirInst& in, const std::string& callee, uint32_t level_flag_arg, uint32_t value_arg, uint32_t grad_arg, uint32_t offset_arg, uint32_t min_lod_arg);
+    uint32_t int_texel(uint32_t type, uint32_t bits, uint32_t c_v4f);
     void pack_v4_result(const AirInst& inst, uint32_t c_v4f);
     bool call_sample_texture_3d_cube(const AirInst& inst, const std::string& cname);
     bool call_sample_compare_depth(const AirInst& inst, const std::string& cname);

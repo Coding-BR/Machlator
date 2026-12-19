@@ -155,6 +155,21 @@ AirLowering::SampleLod AirLowering::sample_lod(const AirInst& in, const std::str
     return r;
 }
 
+// The four texel words of the float4 carrier as the integer vector `type` of `bits` per lane. A fetch gives 32-bit lanes;
+// ushort / short texels (read_texture_*.u.v4i16) are their low halves. A bitcast of all 128 bits, as before, was invalid
+// SPIR-V for them.
+uint32_t AirLowering::int_texel(uint32_t type, uint32_t bits, uint32_t c_v4f) {
+    const uint32_t out = spv.alloc_id();
+    if (bits >= 32) {
+        spv.emit_op(124 /* OpBitcast */, {type, out, c_v4f});
+        return out;
+    }
+    const uint32_t words = spv.alloc_id();
+    spv.emit_op(124 /* OpBitcast */, {t_v4u32, words, c_v4f});
+    spv.emit_op(113 /* OpUConvert */, {type, out, words});
+    return out;
+}
+
 // Stores a texture-style result (float4 carrier holding the texel bits) into the AIR call result:
 // the bare vector, or a struct whose member 0 is the vector (half / int vectors converted / bitcast).
 void AirLowering::pack_v4_result(const AirInst& inst, uint32_t c_v4f) {
@@ -172,9 +187,12 @@ void AirLowering::pack_v4_result(const AirInst& inst, uint32_t c_v4f) {
                 const auto& m0t = mod.types[st.elems[0]];
                 if (m_spv != t_v4f32 && m0t.kind == AirType::Vector && !m0t.elems.empty() &&
                     m0t.elems[0] < mod.types.size()) {
-                    mv = spv.alloc_id();
-                    spv.emit_op(mod.types[m0t.elems[0]].kind == AirType::Half ? 115 /* OpFConvert */ : 124 /* OpBitcast */,
-                                {m_spv, mv, c_v4f});
+                    if (mod.types[m0t.elems[0]].kind == AirType::Half) {
+                        mv = spv.alloc_id();
+                        spv.emit_op(115 /* OpFConvert */, {m_spv, mv, c_v4f});
+                    } else {
+                        mv = int_texel(m_spv, mod.types[m0t.elems[0]].bits, c_v4f);
+                    }
                 } else if (m_spv != t_v4f32) {
                     mv = spv.const_null(m_spv);
                 }
@@ -797,8 +815,7 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
                             m0_val = spv.alloc_id();
                             spv.emit_op(115 /* OpFConvert */, {m0_spv, m0_val, c_v4f});
                         } else if (mod.types[m0t.elems[0]].kind == AirType::Int) {
-                            m0_val = spv.alloc_id();
-                            spv.emit_op(124 /* OpBitcast */, {m0_spv, m0_val, c_v4f});
+                            m0_val = int_texel(m0_spv, mod.types[m0t.elems[0]].bits, c_v4f);
                         }
                     } else if (m0t.kind == AirType::Float || m0t.kind == AirType::Half) {  // a depth: the red channel
                         m0_val = spv.alloc_id();
@@ -1005,6 +1022,9 @@ void AirLowering::set_tex_vector_result(const AirInst& inst, uint32_t c_v4f) {
             v4_t = spv.type_vector(map_type(mod.types[rt_air].elems[0]), 4);
             v4 = spv.alloc_id();
             spv.emit_op(124 /* OpBitcast */, {v4_t, v4, c_v4f});
+        } else if (et.kind == AirType::Int && et.bits < 32) {
+            v4_t = spv.type_vector(map_type(mod.types[rt_air].elems[0]), 4);
+            v4 = int_texel(v4_t, et.bits, c_v4f);
         } else if (et.kind == AirType::Half) {
             v4_t = spv.type_vector(map_type(mod.types[rt_air].elems[0]), 4);
             v4 = spv.alloc_id();
@@ -1142,8 +1162,7 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
                             m0_val = spv.alloc_id();
                             spv.emit_op(115 /* OpFConvert */, {m0_spv, m0_val, c_v4f});
                         } else if (mod.types[m0t.elems[0]].kind == AirType::Int) {
-                            m0_val = spv.alloc_id();
-                            spv.emit_op(124 /* OpBitcast */, {m0_spv, m0_val, c_v4f});
+                            m0_val = int_texel(m0_spv, mod.types[m0t.elems[0]].bits, c_v4f);
                         }
                     } else if (m0t.kind == AirType::Float || m0t.kind == AirType::Half) {  // a depth: the red channel
                         m0_val = spv.alloc_id();

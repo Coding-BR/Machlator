@@ -9,6 +9,7 @@
 #include "air_lower.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -222,9 +223,21 @@ uint32_t AirLowering::ro_block_ptr_type(uint32_t member_t) {
 
 // Read-only Block { member_t } pointer at `addr_u64` (index it with OpAccessChain 0, ...).
 uint32_t AirLowering::ro_member_ptr(uint32_t member_t, uint32_t addr_u64) {
-    const uint32_t blk_ptr = spv.alloc_id();
-    spv.emit_op(120 /* OpConvertUToPtr */, {ro_block_ptr_type(member_t), blk_ptr, addr_u64});
-    return blk_ptr;
+    return psb_ptr_of(ro_block_ptr_type(member_t), addr_u64);
+}
+
+// The address as a pointer, converted once per block: a material shader of RoboCop converted 275 times for 38 addresses.
+uint32_t AirLowering::psb_ptr_of(uint32_t ptr_t, uint32_t addr_u64) {
+    if (block_ptrs_of != spv.blocks_begun()) {
+        block_ptrs.clear();
+        block_ptrs_of = spv.blocks_begun();
+    }
+    uint32_t& p = block_ptrs[(static_cast<uint64_t>(ptr_t) << 32) | addr_u64];
+    if (p == 0) {
+        p = spv.alloc_id();
+        spv.emit_op(120 /* OpConvertUToPtr */, {ptr_t, p, addr_u64});
+    }
+    return p;
 }
 
 uint32_t AirLowering::emit_phys_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64, bool already_guarded, bool read_only) {
@@ -355,8 +368,7 @@ uint32_t AirLowering::emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t ro
         }
         base_ptr = ro_member_ptr(t_rarr_u32_s4, root);
     } else {
-        base_ptr = spv.alloc_id();
-        spv.emit_op(120 /* OpConvertUToPtr */, {t_ptr_psb_u32_s4, base_ptr, root});
+        base_ptr = psb_ptr_of(t_ptr_psb_u32_s4, root);
     }
     std::vector<uint32_t> w;
     uint32_t w_ptr0 = 0;
@@ -810,6 +822,121 @@ bool AirLowering::is_constant_ptr(uint32_t vid) {
         return t < mod.types.size() && mod.types[t].kind == AirType::Pointer && mod.types[t].addrspace == 2;
     }
     return false;
+}
+
+// Whether memory may be read or written through the pointer value `vid`. False when only texture and sampler calls take
+// it: Metal's handles are pointers in AIR, the shader reads them from an argument buffer and hands them on, and their
+// "address" is a slot number, which needs no guard (half of the guards in RoboCop's material shaders, 2026-12-19). Every
+// other consumer guards an address without one by itself, so a wrong "false" costs instructions, not safety.
+bool AirLowering::ptr_read_through(uint32_t vid) {
+    if (ptr_read_val.empty()) {
+        const size_t n = mod.values.size();
+        ptr_read_val.assign(n, 0);
+        auto mark = [&](uint32_t a) {
+            if (a < n) ptr_read_val[a] = 1;
+        };
+        // Backwards, so that a bitcast's result is known before its source (a phi marks its sources either way).
+        for (size_t ii = mod.insts.size(); ii-- > 0;) {
+            const AirInst& in = mod.insts[ii];
+            if (in.rec_code == 34 /* CALL */ && in.callee_val_idx < n) {
+                const std::string& cn = mod.values[in.callee_val_idx].name;
+                if (cn.rfind("air.", 0) == 0 && (cn.find("texture") != std::string::npos ||
+                                                  cn.find("_depth_") != std::string::npos ||
+                                                  cn.find("sampler") != std::string::npos)) {
+                    continue;
+                }
+            }
+            if (in.rec_code == 3 /* CAST */ && in.op_kind == 11 /* bitcast */ && in.val_idx < n &&
+                ptr_read_val[in.val_idx] == 0) {
+                continue;
+            }
+            for (uint32_t a : in.args) mark(a);
+            for (const auto& inc : in.phi_incoming) {
+                if (inc.first >= 0) mark(static_cast<uint32_t>(inc.first));
+            }
+        }
+    }
+    return vid >= ptr_read_val.size() || ptr_read_val[vid] != 0;
+}
+
+// How many low bits of an integer value are surely zero (0 = not known).
+uint32_t AirLowering::low_zero_bits(uint32_t vid, int depth) {
+    if (depth > 8 || vid >= mod.values.size()) return 0;
+    const AirValue& v = mod.values[vid];
+    if (v.kind == AirValue::Const) {
+        if (v.ce_rec_code != 0 || !v.elems.empty() || v.is_undef) return 0;
+        const uint64_t u = static_cast<uint64_t>(v.i_val);
+        return v.is_null || u == 0 ? 32u : std::min<uint32_t>(32u, static_cast<uint32_t>(std::countr_zero(u)));
+    }
+    const AirInst* d = def_of(vid);
+    if (d == nullptr || d->args.empty()) return 0;
+    if (d->rec_code == 3 /* CAST */) return d->op_kind <= 2 /* trunc zext sext */ ? low_zero_bits(d->args[0], depth + 1) : 0;
+    if (d->rec_code != 2 /* BINOP */ || d->args.size() < 2) return 0;
+    const uint32_t a = low_zero_bits(d->args[0], depth + 1);
+    switch (d->op_kind) {
+        case 0: case 1: case 11: case 12:  // add sub or xor
+            return a == 0 ? 0 : std::min(a, low_zero_bits(d->args[1], depth + 1));
+        case 2: return std::min(32u, a + low_zero_bits(d->args[1], depth + 1));  // mul
+        case 10: return std::max(a, low_zero_bits(d->args[1], depth + 1));       // and
+        case 7: {                                                                // shl
+            const AirValue& s = mod.values[d->args[1]];
+            if (s.kind != AirValue::Const || s.ce_rec_code != 0 || s.is_undef || s.i_val < 0 || s.i_val > 31) return a;
+            return std::min<uint32_t>(32u, a + static_cast<uint32_t>(s.i_val));
+        }
+        default: return 0;
+    }
+}
+
+// The value has a guarded address that may be used in the block being written.
+bool AirLowering::has_guard_here(uint32_t vid) const {
+    return vid < mod.values.size() && mod.values[vid].guarded_spv_id != 0 &&
+           !(struct_spill && vid < spill_escapes.size() && spill_escapes[vid] && spill_def_bb[vid] != spill_cur_bb);
+}
+
+// `select %in_range, ptr %p, ptr null`, the bounds check of Metal's shader converter (and a select of two guarded
+// pointers): the result takes the guard of what was picked, nil being the null buffer with its mask. Before, the sum of
+// the unguarded select and its index was tested again at every access; a large index added to nil even passed that
+// test. Fills the result's guard (its value itself is the caller's); false = no guard, every use tests by itself.
+bool AirLowering::select_guard(const AirInst& inst, uint32_t cond) {
+    if (inst.val_idx >= mod.values.size() || null_bda == 0 || spv.result_type_of(cond) != t_bool) return false;
+    struct Side {
+        uint32_t root = 0, mask = 0, off = 0;
+        bool nil = false;
+    } s[2];
+    for (int k = 0; k < 2; ++k) {
+        const uint32_t vid = inst.args[k];
+        if (vid >= mod.values.size() || local_ptrs.count(vid) || multi_ptrs.count(vid)) return false;
+        const AirValue& v = mod.values[vid];
+        if (v.kind == AirValue::Const && (v.is_null || v.is_undef)) {
+            s[k] = {null_bda, spv.const_u32(kDynNullWordMask), 0, true};
+        } else if (has_guard_here(vid) && v.guard_mask != 0 && v.guarded_root != 0 && v.guarded_dyn == 0) {
+            s[k] = {v.guarded_root, v.guard_mask, v.guarded_off, false};
+        } else {
+            return false;
+        }
+    }
+    if (s[0].nil && s[1].nil) return false;
+    if (!s[0].nil && !s[1].nil && s[0].off != s[1].off) return false;
+    const uint32_t off = s[0].nil ? s[1].off : s[0].off;
+    const uint32_t root = spv.alloc_id();
+    spv.emit_op(169 /* OpSelect */, {t_u64, root, cond, s[0].root, s[1].root});
+    const uint32_t mask = spv.alloc_id();
+    spv.emit_op(169 /* OpSelect */, {t_u32, mask, cond, s[0].mask, s[1].mask});
+    uint32_t addr = root;
+    if (off != 0) {
+        addr = spv.alloc_id();
+        spv.emit_op(128 /* OpIAdd */, {t_u64, addr, root, spv.const_u64(off)});
+    }
+    AirValue& d = mod.values[inst.val_idx];
+    d.is_physical_ptr = true;
+    d.guarded_spv_id = addr;
+    d.guarded_off = off;
+    d.guarded_root = root;
+    d.guarded_dyn = 0;
+    d.guarded_dyn_signed = false;
+    d.guarded_dyn_base = 0;
+    d.guard_mask = mask;
+    return true;
 }
 
 // u32 form of an index value id of spv type `t` (GEP indices are i32 / i64; arithmetic on them is modulo 2^32 here).
@@ -1476,6 +1603,7 @@ void AirLowering::lower_gep(const AirInst& inst) {
             uint64_t stride;
             bool nonneg;  // known non-negative regardless of is_nonneg(vid) (peeled through a zext)
             uint32_t spv_u32;  // != 0: a clamped index (clamped_terms), this u32 id instead of vid's value
+            bool bytes4 = false;  // a 32-bit byte offset that is a multiple of 4: words = value >> 2
         };
         std::vector<PeeledTerm> peeled_terms;
         for (const auto& [idx_vid0, stride0] : dyn_terms) peeled_terms.push_back({idx_vid0, stride0, false, 0});
@@ -1530,13 +1658,28 @@ void AirLowering::lower_gep(const AirInst& inst) {
                 idx_vid = rest;
             }
         }
+        // `gep i8, %heap, sext(i32 %slot * 24)`, how Metal's shader converter addresses a descriptor: whole words too.
+        // Only an index that is a 32-bit value (value >> 2, then << 2, gives it back exactly, sign-extended or not).
+        for (auto& pt : peeled_terms) {
+            if (pt.spv_u32 != 0 || pt.stride == 0 || (pt.stride % 4) == 0 || pt.vid >= mod.values.size()) continue;
+            if (pt.stride != 1) continue;
+            const AirInst* di = def_of(pt.vid);
+            if (di != nullptr && di->rec_code == 3 /* CAST */ && (di->op_kind == 1 || di->op_kind == 2) && !di->args.empty()) {
+                const uint32_t st = mod.values[di->args[0]].type_id;
+                if (st >= mod.types.size() || mod.types[st].kind != AirType::Int || mod.types[st].bits != 32) continue;
+            } else {
+                const uint32_t it = mod.values[pt.vid].type_id;
+                if (it >= mod.types.size() || mod.types[it].kind != AirType::Int || mod.types[it].bits != 32) continue;
+            }
+            pt.bytes4 = low_zero_bits(pt.vid) >= 2;
+        }
         const int64_t total_const = static_cast<int64_t>(bv.guarded_off) + const_total_delta;
         bool dyn_ok = has_dynamic && base_has_guard && bv.guard_mask != 0 && bv.guarded_root != 0 &&
                       const_delta >= 0 && total_const <= static_cast<int64_t>(kMaxGuardedOffsetDyn);
         // The word offset is unsigned (root-relative loads: Turnip zero-extends their 32-bit offset) when
         // every index is provably non-negative; otherwise it is sign-extended into a 64-bit base.
         bool dyn_signed = bv.dyn_signed;
-        for (const auto& [idx_vid, stride, known_nonneg, spv_u32] : peeled_terms) {
+        for (const auto& [idx_vid, stride, known_nonneg, spv_u32, bytes4] : peeled_terms) {
             if (!dyn_ok) break;
             if (spv_u32 != 0) {  // u32, non-negative
                 dyn_ok = stride != 0 && (stride % 4) == 0 && stride / 4 <= 0x7FFFFFFFull;
@@ -1545,12 +1688,12 @@ void AirLowering::lower_gep(const AirInst& inst) {
             const uint32_t itid = mod.values[idx_vid].type_id;
             const bool int_ok = itid < mod.types.size() && mod.types[itid].kind == AirType::Int &&
                                 (mod.types[itid].bits == 32 || mod.types[itid].bits == 64);
-            dyn_ok = int_ok && stride != 0 && (stride % 4) == 0 && stride / 4 <= 0x7FFFFFFFull;
+            dyn_ok = int_ok && (bytes4 || (stride != 0 && (stride % 4) == 0 && stride / 4 <= 0x7FFFFFFFull));
             if (dyn_ok && !known_nonneg && !is_nonneg(idx_vid)) dyn_signed = true;
         }
         if (dyn_ok) {
             uint32_t words = bv.guarded_dyn;  // 0 = none yet
-            for (const auto& [idx_vid, stride, known_nonneg, spv_u32] : peeled_terms) {
+            for (const auto& [idx_vid, stride, known_nonneg, spv_u32, bytes4] : peeled_terms) {
                 const uint32_t itid = spv_u32 != 0 ? 0 : mod.values[idx_vid].type_id;
                 const uint32_t iv = spv_u32 != 0 ? spv_u32 : get_val(idx_vid);
                 uint32_t iv32 = iv;  // AIR i32 maps to t_u32
@@ -1559,7 +1702,10 @@ void AirLowering::lower_gep(const AirInst& inst) {
                     spv.emit_op(113 /* OpUConvert */, {t_u32, iv32, iv});  // low word
                 }
                 uint32_t term = iv32;
-                if (stride != 4) {
+                if (bytes4) {
+                    term = spv.alloc_id();
+                    spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, term, iv32, spv.const_u32(2)});
+                } else if (stride != 4) {
                     term = spv.alloc_id();
                     spv.emit_op(132 /* OpIMul */,
                                 {t_u32, term, iv32, spv.const_u32(static_cast<uint32_t>(stride / 4))});
@@ -1999,7 +2145,10 @@ void AirLowering::lower_load(const AirInst& inst) {
         } else {
             out_id = emit_phys_load(res_t, align, get_val(pvi), false, ro);
         }
-        if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Pointer) {
+        if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Pointer &&
+            !ptr_read_through(inst.val_idx)) {
+            mod.values[inst.val_idx].is_physical_ptr = true;  // a texture or sampler handle
+        } else if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Pointer) {
             mod.values[inst.val_idx].is_physical_ptr = true;
             mod.values[inst.val_idx].guarded_spv_id =
                 guard_addr(out_id, &mod.values[inst.val_idx].guard_mask);

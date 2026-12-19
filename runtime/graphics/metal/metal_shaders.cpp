@@ -2552,16 +2552,18 @@ uint32_t SpirvBuilder::add_variable(uint32_t ptr_type_id, uint32_t storage_class
 }
 
 void SpirvBuilder::begin_function(uint32_t ret_type_id, uint32_t fn_id, uint32_t fn_type_id) {
+    ++blocks_begun_;
     push_word(functions_, 54 /* OpFunction */, {ret_type_id, fn_id, 0, fn_type_id});
 }
 
 uint32_t SpirvBuilder::add_label() {
     uint32_t id = alloc_id();
-    push_word(functions_, 248 /* OpLabel */, {id});
+    add_label_id(id);
     return id;
 }
 
 void SpirvBuilder::add_label_id(uint32_t id) {
+    ++blocks_begun_;
     push_word(functions_, 248 /* OpLabel */, {id});
 }
 

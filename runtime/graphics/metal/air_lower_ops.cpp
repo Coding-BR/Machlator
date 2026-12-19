@@ -604,6 +604,9 @@ void AirLowering::lower_select(const AirInst& inst) {
     spv.emit_op(169 /* OpSelect */, {rt, res, cond, tv, fv});
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;
+    if (rt == t_u64 && (mod.values[inst.args[0]].is_physical_ptr || mod.values[inst.args[1]].is_physical_ptr)) {
+        select_guard(inst, cond);
+    }
 }
 
 void AirLowering::lower_extractelement(const AirInst& inst) {

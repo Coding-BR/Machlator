@@ -752,6 +752,8 @@ public:
     void begin_function(uint32_t ret_type_id, uint32_t fn_id, uint32_t fn_type_id);
     uint32_t add_label();
     void add_label_id(uint32_t id);
+    // Changes with every block (and function) begun: an id emitted under the same number is in the block being written.
+    uint32_t blocks_begun() const { return blocks_begun_; }
     void emit_op(uint16_t opcode, std::span<const uint32_t> operands);
     // The braced form, emit_op(op, {a, b, c}), which nearly every call site uses: no temporary vector (one heap
     // allocation per emitted instruction until this overload existed).
@@ -778,6 +780,7 @@ private:
     void note_result_type(uint16_t opcode, const uint32_t* operands, size_t count);
 
     uint32_t next_id_ = 1;
+    uint32_t blocks_begun_ = 0;
     uint32_t version_ = 0x00010300u;
     uint32_t addr_model_ = 0;
     uint32_t mem_model_ = 1;  // GLSL450
