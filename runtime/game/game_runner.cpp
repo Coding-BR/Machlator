@@ -2112,6 +2112,10 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     // kExpParallelInline).
     vk_ctx.set_module_identifiers_requested(true);
     vk_ctx.set_robust_image_off(false);  // its Debug bit went in 0.3.75
+    // Which picture or freed memory a GPU fault hit. Breadcrumbs add barriers that can hide a fault; the variable turns on
+    // the report alone.
+    const char* addr_report = std::getenv("MACHLATOR_ADDRESS_REPORT");
+    vk_ctx.set_address_report_requested(cfg.gpu_breadcrumbs || (addr_report && std::strcmp(addr_report, "1") == 0));
     vk_ctx.set_robust_buffer_on((cfg.ab_flags & RunnerConfig::kExpRobustBuffer) != 0);
     vk_ctx.set_ubo_cbuffers_requested((cfg.ab_flags & RunnerConfig::kExpNoUboCbuffers) == 0);
     if ((cfg.ab_flags & RunnerConfig::kExpNoUboCbuffers) != 0) {

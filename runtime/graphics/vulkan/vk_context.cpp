@@ -30,6 +30,7 @@
 #include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
 #include "../../core/thread_annotations.hpp"
+#include "gpu_addresses.hpp"
 #include "gpu_allocator.hpp"
 #include "gpu_turbo.hpp"
 #include "mali_counters.hpp"
@@ -229,6 +230,7 @@ bool VkContext::create_instance(const std::vector<const char*>& requested_exts, 
     auto try_create = [&](const char* label) -> bool {
         inst_exts = requested_exts;
         has_swapchain_colorspace_ = false;
+        address_utils_ = false;
         if (!requested_exts.empty() && vkGetInstanceProcAddr) {  // only with a window (surface extensions requested)
             auto enum_inst_exts = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
                 vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
@@ -246,8 +248,14 @@ bool VkContext::create_instance(const std::vector<const char*>& requested_exts, 
                 if (std::strcmp(e.extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0) {
                     has_swapchain_colorspace_ = true;
                 }
+                // With a validation run the layer brings VK_EXT_debug_utils for its own messages.
+                if (address_report_requested_ && !val_mode &&
+                    std::strcmp(e.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0) {
+                    address_utils_ = true;
+                }
             }
             if (has_swapchain_colorspace_) inst_exts.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+            if (address_utils_) inst_exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
             MLR_LOGI(kTag, "Instance extensions (%s loader, %zu): %s; VK_EXT_swapchain_colorspace %s", label,
                      avail.size(), names.empty() ? "none" : names.c_str(),
                      has_swapchain_colorspace_ ? "enabled" : "not offered");
@@ -596,6 +604,10 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // VK_EXT_device_fault: GPU fault address / vendor report after DEVICE_LOST.
     const bool fault_ext = avail_set.count(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) != 0;
     VkPhysicalDeviceFaultFeaturesEXT fault_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    // VK_EXT_device_address_binding_report: the address range of every object, for that report (diagnostic).
+    const bool addr_ext = address_utils_ && avail_set.count(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME) != 0;
+    VkPhysicalDeviceAddressBindingReportFeaturesEXT addr_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT};
     const bool eds3_ext = avail_set.count(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) != 0;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_feat{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
@@ -620,6 +632,10 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (fault_ext) {
         *query_tail = &fault_feat;
         query_tail = &fault_feat.pNext;
+    }
+    if (addr_ext) {
+        *query_tail = &addr_feat;
+        query_tail = &addr_feat.pNext;
     }
     if (eds3_ext) {
         *query_tail = &eds3_feat;
@@ -1026,6 +1042,19 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         enable_tail = &en_fault.pNext;
         dev_exts.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
         has_device_fault_ = true;
+    }
+    VkPhysicalDeviceAddressBindingReportFeaturesEXT en_addr{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT};
+    address_report_ = addr_ext && addr_feat.reportAddressBinding;
+    if (address_report_) {
+        en_addr.reportAddressBinding = VK_TRUE;
+        *enable_tail = &en_addr;
+        enable_tail = &en_addr.pNext;
+        dev_exts.push_back(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
+        install_address_messenger();  // before the device: the driver reports from its first allocation
+    } else if (address_report_requested_) {
+        MLR_LOGW(kTag, "Addresses of images for a GPU fault report: not available (debug_utils=%u extension=%u "
+                 "feature=%u)", address_utils_ ? 1u : 0u, addr_ext ? 1u : 0u, addr_feat.reportAddressBinding);
     }
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT en_eds3{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
@@ -1773,6 +1802,13 @@ void VkContext::shutdown() {
         surface_ = VK_NULL_HANDLE;
     }
     if (instance_ != VK_NULL_HANDLE) {
+        if (addr_messenger_ != VK_NULL_HANDLE) {
+            if (auto destroy = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+                    vkGetInstanceProcAddr(instance_, "vkDestroyDebugUtilsMessengerEXT"))) {
+                destroy(instance_, addr_messenger_, nullptr);
+            }
+            addr_messenger_ = VK_NULL_HANDLE;
+        }
         if (val_messenger_ != VK_NULL_HANDLE) {
             if (auto destroy = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
                     vkGetInstanceProcAddr(instance_, "vkDestroyDebugUtilsMessengerEXT"))) {
@@ -1811,7 +1847,54 @@ VKAPI_ATTR VkBool32 VKAPI_CALL validation_message(VkDebugUtilsMessageSeverityFla
     }
     return VK_FALSE;
 }
+
+// Address report: what the driver said so far. Never destroyed: driver threads may still report while the process ends.
+GpuAddresses& gpu_addresses() {
+    static auto* a = new GpuAddresses();
+    return *a;
+}
+int64_t address_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+VKAPI_ATTR VkBool32 VKAPI_CALL address_message(VkDebugUtilsMessageSeverityFlagBitsEXT /*severity*/,
+                                               VkDebugUtilsMessageTypeFlagsEXT types,
+                                               const VkDebugUtilsMessengerCallbackDataEXT* data, void* /*user*/) {
+    if (!data || !(types & VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT)) return VK_FALSE;
+    const VkDeviceAddressBindingCallbackDataEXT* b = nullptr;
+    for (auto* p = static_cast<const VkBaseInStructure*>(data->pNext); p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT) {
+            b = reinterpret_cast<const VkDeviceAddressBindingCallbackDataEXT*>(p);
+            break;
+        }
+    }
+    if (!b) return VK_FALSE;
+    const bool named = data->objectCount != 0 && data->pObjects;
+    const uint32_t type = named ? static_cast<uint32_t>(data->pObjects[0].objectType) : 0u;
+    const uint64_t handle = named ? data->pObjects[0].objectHandle : 0u;
+    if (b->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT) {
+        gpu_addresses().bound(b->baseAddress, b->size, type, handle,
+                              (b->flags & VK_DEVICE_ADDRESS_BINDING_INTERNAL_OBJECT_BIT_EXT) != 0, address_now_ms());
+    } else {
+        gpu_addresses().unbound(b->baseAddress, b->size, type, handle, address_now_ms());
+    }
+    return VK_FALSE;
+}
 }  // namespace
+
+void VkContext::install_address_messenger() {
+    auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+        vkGetInstanceProcAddr(instance_, "vkCreateDebugUtilsMessengerEXT"));
+    VkDebugUtilsMessengerCreateInfoEXT ci{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    ci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
+                         VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    ci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT;
+    ci.pfnUserCallback = address_message;
+    const VkResult r = create ? create(instance_, &ci, nullptr, &addr_messenger_) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (r != VK_SUCCESS) addr_messenger_ = VK_NULL_HANDLE;
+    MLR_LOGW(kTag, "Addresses of images for a GPU fault report: %s (%d)", r == VK_SUCCESS ? "on" : "FAILED",
+             static_cast<int>(r));
+}
 
 void VkContext::install_validation_messenger() {
     if (!validation_ || instance_ == VK_NULL_HANDLE) return;
@@ -2937,6 +3020,10 @@ std::vector<uint64_t> VkContext::log_device_fault() {
         MLR_LOGW(kTag, "vkGetDeviceFaultInfoEXT(counts) failed");
         return out;
     }
+    if (address_report_) {
+        MLR_LOGE(kTag, "Address ranges the driver has reported so far: %llu",
+                 static_cast<unsigned long long>(gpu_addresses().binds()));
+    }
     std::vector<VkDeviceFaultAddressInfoEXT> addrs(counts.addressInfoCount);
     std::vector<VkDeviceFaultVendorInfoEXT> vendors(counts.vendorInfoCount);
     counts.vendorBinarySize = 0;
@@ -2957,6 +3044,9 @@ std::vector<uint64_t> VkContext::log_device_fault() {
                  static_cast<unsigned long long>(a.reportedAddress & mask),
                  static_cast<unsigned long long>((a.reportedAddress & mask) + (a.addressPrecision ? a.addressPrecision : 1) - 1));
         if (a.reportedAddress != 0) out.push_back(a.reportedAddress);
+        if (address_report_ && a.reportedAddress != 0) {
+            MLR_LOGE(kTag, "    %s", gpu_addresses().describe(a.reportedAddress, address_now_ms()).c_str());
+        }
     }
     for (uint32_t i = 0; i < counts.vendorInfoCount && i < vendors.size(); ++i) {
         MLR_LOGE(kTag, "  vendor[%u] \"%s\" code=0x%llx data=0x%llx", i, vendors[i].description,
@@ -3222,6 +3312,11 @@ bool VkContext::create_image(
         }
         out_img.alloc_bytes = req.size;
         mem_images_.fetch_add(req.size, std::memory_order_relaxed);
+    }
+    if (address_report_) {
+        gpu_addresses().image(reinterpret_cast<uint64_t>(out_img.image),
+                              {ici.extent.width, ici.extent.height, ici.extent.depth, ici.mipLevels, ici.arrayLayers,
+                               static_cast<uint32_t>(ici.format), static_cast<uint32_t>(ici.usage)});
     }
 
     VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -3584,8 +3679,10 @@ void VkContext::destroy_image(VkAllocatedImage& img) {
         img.view = VK_NULL_HANDLE;
     }
     if (img.image != VK_NULL_HANDLE) {
+        const uint64_t handle = reinterpret_cast<uint64_t>(img.image);
         vkDestroyImage(device_, img.image, nullptr);
         img.image = VK_NULL_HANDLE;
+        if (address_report_) gpu_addresses().image_destroyed(handle);
     }
     if (img.suballoc != 0) {
         if (allocator_) allocator_->release(img.suballoc);
