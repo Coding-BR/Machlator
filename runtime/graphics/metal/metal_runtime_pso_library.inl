@@ -28,6 +28,7 @@ std::mutex g_psolib_mtx;
 bool g_psolib_loaded = false;                       // guarded by g_psolib_mtx
 std::unordered_set<std::string> g_psolib_states;    // lines of states.txt
 std::unordered_set<uint64_t> g_psolib_fns;          // fn_<key>.bin files present
+size_t g_psolib_drawn_before = 0;                   // graphics states of earlier runs (guarded by g_psolib_mtx)
 // Threadgroup sizes recorded for each compute function ("C" lines), for the background compiles that build them ahead
 // of the first dispatch (dev_new_compute_pso, 0.1.270). Guarded by g_psolib_mtx.
 std::unordered_map<uint64_t, std::vector<std::array<uint32_t, 3>>> g_psolib_cs_sizes;
@@ -81,6 +82,7 @@ bool psolib_load_locked() {
         while (std::fgets(line, sizeof(line), f)) {
             std::string s(line, std::strcspn(line, "\r\n"));
             if (s.size() > 2) {
+                if (s[0] == 'R') ++g_psolib_drawn_before;
                 psolib_index_compute_line(s);
                 g_psolib_states.insert(std::move(s));
             }
@@ -421,15 +423,8 @@ void psolib_record_compute(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t 
 // DC (0.1.234+): the static depth-clamp variant (g_static_depth_clamp); older builds reject such a line.
 // AC (Machlator 0.1.93+): alphaToCoverage on (BlendStates::alpha_to_coverage); likewise rejected by older builds.
 // Older "G" lines (single color attachment, no depth) are still read by the warm-up.
-// `in_cache`: the full pipeline was made just now (false: linked from libraries, the full compile is still to come).
-void psolib_record_graphics(MlrMTLFunction* vs, MlrMTLFunction* fs, bool raster, const RtSignature& sig,
-                            const BlendStates& blend, const VertexInputState* vin, bool depth_clamp, bool in_cache) {
-    if (t_psolib_warmup || g_debug_opts.pso_library_dir.empty()) return;
-    std::lock_guard lock(g_psolib_mtx);
-    if (!psolib_load_locked()) return;
-    const uint64_t kv = psolib_store_fn_locked(vs);
-    const uint64_t kf = psolib_store_fn_locked(fs);
-    if ((vs && !kv) || (fs && !kf)) return;
+std::string psolib_graphics_line(uint64_t kv, uint64_t kf, bool raster, const RtSignature& sig, const BlendStates& blend,
+                                 const VertexInputState* vin, bool depth_clamp) {
     const uint32_t n = sig.color_count();
     char buf[128];
     std::snprintf(buf, sizeof(buf), "R %016llx %016llx %d %d %u", static_cast<unsigned long long>(kv),
@@ -446,7 +441,69 @@ void psolib_record_graphics(MlrMTLFunction* vs, MlrMTLFunction* fs, bool raster,
     if (depth_clamp) state += " DC";
     if (blend.alpha_to_coverage) state += " AC";
     if (vin) state += " " + vin->key;
-    psolib_add_state_locked(state, in_cache);
+    return state;
+}
+
+// hot.txt: the recorded states drawn with most in the last run whose full compile never came (a hot phone does few of them).
+// The next start builds these before the game, whatever else it leaves for later.
+std::string psolib_hot_path() { return g_debug_opts.pso_library_dir + "/hot.txt"; }
+
+std::unordered_set<std::string> psolib_read_hot() {
+    std::unordered_set<std::string> hot;
+    if (FILE* f = std::fopen(psolib_hot_path().c_str(), "r")) {
+        char line[2048];
+        while (std::fgets(line, sizeof(line), f)) {
+            std::string s(line, std::strcspn(line, "\r\n"));
+            if (s.size() > 2 && s[0] == 'R') hot.insert(std::move(s));
+        }
+        std::fclose(f);
+    }
+    return hot;
+}
+
+void psolib_write_hot(const std::vector<std::string>& lines) {
+    const std::string path = psolib_hot_path(), tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "w");
+    if (!f) return;
+    bool ok = true;
+    for (const std::string& l : lines) ok = std::fprintf(f, "%s\n", l.c_str()) > 0 && ok;
+    ok = std::fclose(f) == 0 && ok;
+    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) std::remove(tmp.c_str());
+}
+
+// `in_cache`: the full pipeline was made just now (false: linked from libraries, the full compile is still to come).
+void psolib_record_graphics(MlrMTLFunction* vs, MlrMTLFunction* fs, bool raster, const RtSignature& sig,
+                            const BlendStates& blend, const VertexInputState* vin, bool depth_clamp, bool in_cache) {
+    if (t_psolib_warmup || g_debug_opts.pso_library_dir.empty()) return;
+    std::lock_guard lock(g_psolib_mtx);
+    if (!psolib_load_locked()) return;
+    const uint64_t kv = psolib_store_fn_locked(vs);
+    const uint64_t kf = psolib_store_fn_locked(fs);
+    if ((vs && !kv) || (fs && !kf)) return;
+    psolib_add_state_locked(psolib_graphics_line(kv, kf, raster, sig, blend, vin, depth_clamp), in_cache);
+}
+
+// The line psolib_record_graphics records for such a pipeline, without writing any file; empty = it records none.
+std::string psolib_line_of_locked(MlrMTLFunction* vs, MlrMTLFunction* fs, bool raster, const RtSignature& sig, const BlendStates& blend,
+                                  const VertexInputState* vin, bool depth_clamp) {
+    uint64_t k[2] = {};
+    MlrMTLFunction* const fns[2] = {vs, fs};
+    for (int i = 0; i < 2; ++i) {  // the keys of psolib_store_fn_locked
+        MlrMTLFunction* const fn = fns[i];
+        if (!fn) continue;
+        if (fn->isa != g_cls_function || (fn->stage_in_linked && (fn->lib_key == 0 || fn->linked_keys.empty()))) return {};
+        if (!fn->lib_key) fn->lib_key = psolib_fn_key_of(fn->meta);
+        k[i] = fn->lib_key;
+    }
+    return psolib_graphics_line(k[0], k[1], raster, sig, blend, vin, depth_clamp);
+}
+
+// Was such a pipeline drawn with, in an earlier run or in this one? `known`: the library can tell.
+bool psolib_drawn_before_locked(MlrMTLFunction* vs, MlrMTLFunction* fs, bool raster, const RtSignature& sig, const BlendStates& blend,
+                                const VertexInputState* vin, bool depth_clamp, bool& known) {
+    const std::string line = psolib_line_of_locked(vs, fs, raster, sig, blend, vin, depth_clamp);
+    known = !line.empty();
+    return known && g_psolib_states.count(line) != 0;
 }
 
 // Render pass used to create pipelines for a signature (render-pass compatibility only looks at formats and
@@ -2304,10 +2361,14 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
         if (how != StartupBuild::kLeast) particles::prepare(shader_files, game_follows);
         return res;
     }
-    const auto first_end = std::stable_partition(todo.begin(), todo.end(), &holds_the_game);
+    const std::unordered_set<std::string> hot = psolib_read_hot();
+    const auto hot_end = std::stable_partition(todo.begin(), todo.end(), [&hot](const WarmState& s) { return hot.count(*s.line) != 0; });
+    const auto n_hot = static_cast<size_t>(hot_end - todo.begin());
+    const auto first_end = std::stable_partition(hot_end, todo.end(), &holds_the_game);
     const auto n_first = static_cast<size_t>(first_end - todo.begin());
-    MLR_LOGI(kTag, "PSO warm-up: %zu of %u recorded pipelines to build (%zu shaders), first %zu the game would stand still "
-             "for...", todo.size(), res.recorded, fn_keys.size(), n_first);
+    MLR_LOGI(kTag, "PSO warm-up: %zu of %u recorded pipelines to build (%zu shaders), first %zu: %zu the last run drew with most "
+             "and never got to compile in full, %zu the game would stand still for...", todo.size(), res.recorded, fn_keys.size(),
+             n_first, n_hot, n_first - n_hot);
     const std::vector<WarmState> rest(first_end, todo.end());
     todo.erase(first_end, todo.end());
 

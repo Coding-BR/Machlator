@@ -600,7 +600,15 @@ class MainActivity : Activity() {
             RuntimeSwitch("MACHLATOR_AIR_STATIC_INIT_TRACE", "1", tr(
                 "Logs the shaders' static initializers the translator evaluates.",
                 "Пишет в лог статические инициализаторы шейдеров, которые вычисляет переводчик.",
-                "Пише в лог статичні ініціалізатори шейдерів, які обчислює перекладач."))),
+                "Пише в лог статичні ініціалізатори шейдерів, які обчислює перекладач.")),
+            RuntimeSwitch("MACHLATOR_BUILD_ALL_PIPELINES", "1", tr(
+                "Builds every pipeline the game makes at once, as before. Without this, those it never drew with in earlier runs wait until it draws with them. To compare loading time and new things that appear late.",
+                "Собирает сразу все пайплайны, которые создаёт игра, как раньше. Без этого те, которыми она в прошлых запусках не рисовала, ждут, пока понадобятся. Чтобы сравнить время загрузки и то, не появляются ли новые объекты с опозданием.",
+                "Збирає одразу всі пайплайни, які створює гра, як раніше. Без цього ті, якими вона в минулих запусках не малювала, чекають, доки знадобляться. Щоб порівняти час завантаження й те, чи не з'являються нові об'єкти із запізненням.")),
+            RuntimeSwitch("MACHLATOR_SERIAL_COMPUTE", "1", tr(
+                "The game's compute work runs strictly one after another, as before, also where the game allows it side by side. If the picture flickers or has noise, turn it on to compare.",
+                "Вычислительные задачи игры идут строго одна за другой, как раньше, даже там, где игра разрешает выполнять их одновременно. Если картинка мерцает или в ней шум, включите для сравнения.",
+                "Обчислювальні завдання гри йдуть суворо одне за одним, як раніше, навіть там, де гра дозволяє виконувати їх одночасно. Якщо картинка мерехтить або в ній шум, увімкніть для порівняння."))),
         tr("Picture checks", "Проверка картинки", "Перевірка картинки") to listOf(
             RuntimeSwitch("MACHLATOR_BINDLESS_FALLBACK", "magenta", tr(
                 "Textures the game samples but never gave show magenta instead of black.",
