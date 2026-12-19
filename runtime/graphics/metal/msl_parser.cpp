@@ -22,7 +22,9 @@ bool is_builtin_type_name(const std::string& n) {
                                 "rasterization_rate_map_decoder", "rasterization_rate_map_data",
                                 // tessellation: factor buffer records, post-tessellation control points
                                 "MTLTriangleTessellationFactorsHalf", "MTLQuadTessellationFactorsHalf",
-                                "patch_control_point"};
+                                "patch_control_point",
+                                // a helper template's return type, from its return statements (ANGLE)
+                                "auto"};
         for (const char* b : {"bool", "char", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "half",
                               "float", "double"}) {
             s.insert(b);
@@ -56,7 +58,221 @@ bool is_qualifier(const std::string& s) {
 
 class Parser {
 public:
-    Parser(const std::vector<Token>& t, Program& p) : toks_(t), prog_(p) {}
+    Parser(const std::vector<Token>& t, Program& p) : toks_(lower_angle_texture_envs(strip_gnu_attributes(t))), prog_(p) {}
+
+    // ANGLE's Metal back end (libGLESv2.dylib of SDL / cocos2d-x games) passes every GLSL sampler around as an
+    // ANGLE_TextureEnv<T> { thread T *texture; thread metal::sampler *sampler; }, gathered in a struct
+    // ANGLE_TextureEnvs that the entry point fills with ANGLE_addressof(<texture argument>) and hands to the helper
+    // functions; the texture macros read them back as `*env.texture`, `*env.sampler`. A struct of pointers to
+    // textures has no AIR form here, so the environments are dissolved before parsing:
+    //   - the ANGLE_TextureEnv / ANGLE_TextureEnvs structs, the ANGLE_addressof template, the `ANGLE_TextureEnvs v;`
+    //     declaration and the `v.X.texture = ANGLE_addressof(t);` stores are dropped;
+    //   - `*v.X.texture` / `*v.X.sampler` become the entry point's texture / sampler arguments t, s;
+    //   - a parameter `thread ANGLE_TextureEnvs & v` becomes `thread T & t, thread metal::sampler & s, ...`, and `v`
+    //     passed as an argument becomes `t, s, ...` (same names everywhere, so the helpers read the same names).
+    static std::vector<Token> lower_angle_texture_envs(const std::vector<Token>& in) {
+        bool angle = false;
+        for (const auto& t : in) angle = angle || (t.kind == Token::Ident && t.text == "ANGLE_TextureEnv");
+        if (!angle) return in;
+        const size_t n = in.size();
+        auto txt = [&](size_t i) -> const std::string& {
+            static const std::string none;
+            return i < n && in[i].kind != Token::End ? in[i].text : none;
+        };
+        auto match_close = [&](size_t open, const char* o, const char* c) {  // index of the matching closer
+            int depth = 0;
+            for (size_t j = open; j < n && in[j].kind != Token::End; ++j) {
+                if (txt(j) == o) ++depth;
+                if (txt(j) == c && --depth == 0) return j;
+            }
+            return n;
+        };
+        auto template_start = [&](size_t i) {  // back to `template <...>` right before a declaration, if any
+            size_t j = i;
+            for (size_t k = 0; k < 12 && j > 0; ++k) {
+                --j;
+                if (txt(j) == "template") return j;
+                if (txt(j) == ";" || txt(j) == "}") break;
+            }
+            return i;
+        };
+        std::vector<bool> drop(n, false);
+        auto drop_range = [&](size_t a, size_t b) {
+            for (size_t k = a; k <= b && k < n; ++k) drop[k] = true;
+        };
+        struct Env {
+            std::string name;
+            std::vector<Token> type;  // the texture type
+            std::string tex, smp;     // the entry point's texture and sampler arguments
+        };
+        std::vector<Env> envs;
+        std::set<std::string> vars;  // variables / parameters of type ANGLE_TextureEnvs
+        for (size_t i = 0; i < n; ++i) {
+            if (txt(i) == "struct" && txt(i + 1) == "ANGLE_TextureEnv" && txt(i + 2) == "{") {
+                const size_t e = match_close(i + 2, "{", "}");
+                drop_range(template_start(i), txt(e + 1) == ";" ? e + 1 : e);
+            } else if (txt(i) == "struct" && txt(i + 1) == "ANGLE_TextureEnvs" && txt(i + 2) == "{") {
+                const size_t e = match_close(i + 2, "{", "}");
+                for (size_t k = i + 3; k < e; ++k) {  // ANGLE_TextureEnv < TYPE > NAME ;
+                    if (txt(k) != "ANGLE_TextureEnv" || txt(k + 1) != "<") continue;
+                    Env env;
+                    int depth = 1;
+                    size_t j = k + 2;
+                    for (; j < e && depth > 0; ++j) {
+                        if (txt(j) == "<") ++depth;
+                        if (txt(j) == ">") --depth;
+                        if (txt(j) == ">>") {
+                            if (depth == 2) {  // `T<float>>`: the first '>' closes the type's own list
+                                Token gt = in[j];
+                                gt.text = ">";
+                                env.type.push_back(gt);
+                            }
+                            depth -= 2;
+                        }
+                        if (depth > 0) env.type.push_back(in[j]);
+                    }
+                    if (j < e && in[j].kind == Token::Ident) env.name = txt(j);
+                    if (!env.name.empty()) envs.push_back(std::move(env));
+                    k = j;
+                }
+                drop_range(i, txt(e + 1) == ";" ? e + 1 : e);
+            } else if (txt(i) == "ANGLE_addressof" && txt(i + 1) == "(" && i > 0 && txt(i - 1) == "*") {
+                const size_t close = match_close(i + 1, "(", ")");
+                if (txt(close + 1) == "{") drop_range(template_start(i), match_close(close + 1, "{", "}"));
+            } else if (txt(i) == "ANGLE_TextureEnvs") {
+                size_t j = i + 1;
+                if (txt(j) == "&") ++j;
+                if (j < n && in[j].kind == Token::Ident) vars.insert(txt(j));
+            }
+        }
+        if (vars.empty()) {
+            std::vector<Token> out;
+            for (size_t i = 0; i < n; ++i) {
+                if (!drop[i]) out.push_back(in[i]);
+            }
+            return out;
+        }
+        auto env_of = [&](const std::string& name) -> Env* {
+            for (auto& e : envs) {
+                if (e.name == name) return &e;
+            }
+            return nullptr;
+        };
+        // v . X . texture = ANGLE_addressof ( t ) ;
+        for (size_t i = 0; i + 9 < n; ++i) {
+            if (!vars.count(txt(i)) || txt(i + 1) != "." || txt(i + 3) != "." || txt(i + 5) != "=" ||
+                txt(i + 6) != "ANGLE_addressof" || txt(i + 7) != "(" || txt(i + 9) != ")") {
+                continue;
+            }
+            Env* e = env_of(txt(i + 2));
+            if (e == nullptr) continue;
+            (txt(i + 4) == "texture" ? e->tex : e->smp) = txt(i + 8);
+            drop_range(i, txt(i + 10) == ";" ? i + 10 : i + 9);
+        }
+        auto tok = [](const Token& at, Token::Kind k, const std::string& text) {
+            Token t = at;
+            t.kind = k;
+            t.text = text;
+            return t;
+        };
+        std::vector<Token> out;
+        out.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (drop[i]) continue;
+            const Token& t = in[i];
+            if (t.kind == Token::Ident && t.text == "ANGLE_TextureEnvs") {
+                size_t j = i + 1;
+                const bool ref = txt(j) == "&";
+                if (ref) ++j;
+                if (!ref && txt(j + 1) == ";") {  // the entry point's `ANGLE_TextureEnvs v;`
+                    i = j + 1;
+                    continue;
+                }
+                // a parameter: the texture and sampler of every environment (an address space before it is
+                // repeated before each of them)
+                std::string space;
+                if (!out.empty() && out.back().kind == Token::Ident &&
+                    (out.back().text == "thread" || out.back().text == "constant" || out.back().text == "device")) {
+                    space = out.back().text;
+                    out.pop_back();
+                }
+                bool first = true;
+                for (const auto& e : envs) {
+                    for (int which = 0; which < 2; ++which) {
+                        if (!first) out.push_back(tok(t, Token::Punct, ","));
+                        first = false;
+                        out.push_back(tok(t, Token::Ident, space.empty() ? "thread" : space));
+                        if (which == 0) {
+                            for (const auto& x : e.type) out.push_back(x);
+                        } else {
+                            out.push_back(tok(t, Token::Ident, "metal"));
+                            out.push_back(tok(t, Token::Punct, "::"));
+                            out.push_back(tok(t, Token::Ident, "sampler"));
+                        }
+                        out.push_back(tok(t, Token::Punct, "&"));
+                        out.push_back(tok(t, Token::Ident, which == 0 ? e.tex : e.smp));
+                    }
+                }
+                i = j;
+                continue;
+            }
+            if (t.kind == Token::Ident && vars.count(t.text)) {
+                // `*v.X.texture` / `v.X.sampler`
+                if (txt(i + 1) == "." && txt(i + 3) == "." && (txt(i + 4) == "texture" || txt(i + 4) == "sampler")) {
+                    if (const Env* e = env_of(txt(i + 2))) {
+                        if (!out.empty() && out.back().kind == Token::Punct && out.back().text == "*") out.pop_back();
+                        out.push_back(tok(t, Token::Ident, txt(i + 4) == "texture" ? e->tex : e->smp));
+                        i += 4;
+                        continue;
+                    }
+                }
+                if (txt(i + 1) != ".") {  // passed on as an argument
+                    bool first = true;
+                    for (const auto& e : envs) {
+                        for (const std::string* a : {&e.tex, &e.smp}) {
+                            if (!first) out.push_back(tok(t, Token::Punct, ","));
+                            first = false;
+                            out.push_back(tok(t, Token::Ident, *a));
+                        }
+                    }
+                    if (first) {  // no environment at all: the argument disappears, with one comma
+                        if (!out.empty() && out.back().text == ",") {
+                            out.pop_back();
+                        } else if (txt(i + 1) == ",") {
+                            ++i;
+                        }
+                    }
+                    continue;
+                }
+            }
+            out.push_back(t);
+        }
+        return out;
+    }
+
+    // `__attribute__((...))` (ANGLE's ANGLE_ALWAYS_INLINE = always_inline) only steers inlining: it is dropped.
+    static std::vector<Token> strip_gnu_attributes(const std::vector<Token>& in) {
+        std::vector<Token> out;
+        out.reserve(in.size());
+        for (size_t i = 0; i < in.size(); ++i) {
+            if (in[i].kind == Token::Ident && in[i].text == "__attribute__" && i + 1 < in.size() &&
+                in[i + 1].kind == Token::Punct && in[i + 1].text == "(") {
+                int depth = 0;
+                size_t j = i + 1;
+                for (; j < in.size(); ++j) {
+                    if (in[j].kind != Token::Punct) continue;
+                    if (in[j].text == "(") ++depth;
+                    if (in[j].text == ")" && --depth == 0) break;
+                }
+                if (j < in.size()) {
+                    i = j;
+                    continue;
+                }
+            }
+            out.push_back(in[i]);
+        }
+        return out;
+    }
 
     void run() {
         while (!at_end()) {
@@ -143,7 +359,7 @@ public:
     }
 
 private:
-    const std::vector<Token>& toks_;
+    const std::vector<Token> toks_;  // own copy: the constructor filters the stream (ANGLE environments, attributes)
     Program& prog_;
     size_t pos_ = 0;
     std::set<std::string> struct_names_;
@@ -201,7 +417,8 @@ private:
     bool is_decl_start() const {
         if (cur().kind != Token::Ident) return false;
         if (is_qualifier(cur().text)) return true;
-        size_t k = 0;  // past `ns::` of the source's own namespaces (aspyr::Pair p;)
+        size_t k = 0;  // past `metal::` (metal::float4 v = ...;) and `ns::` of the source's own namespaces
+        if (peek(0).kind == Token::Ident && peek(0).text == "metal" && peek_is(1, "::")) k = 2;
         while (peek(k).kind == Token::Ident && namespaces_.count(peek(k).text) && peek_is(k + 1, "::")) k += 2;
         if (peek(k).kind != Token::Ident || !is_type_name(peek(k).text)) return false;
         const Token& n = peek(k + 1);
