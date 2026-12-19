@@ -20,6 +20,7 @@
 
 #include "../core/controller_use.hpp"
 #include "../core/logger.hpp"
+#include "objc_ivars.hpp"
 
 // Fallback IMP for unimplemented selectors (assembly below): logs, then returns nil / 0 in x0, x1 and d0-d3.
 extern "C" void mlr_objc_unimplemented_sel();
@@ -2767,6 +2768,35 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
                 pending.push_back({rc, ro, registered});
             }
         }
+    }
+
+    // Pass 1b: instances of a class whose superclass is larger than the compiler took it for (objc_ivars.hpp). The superclass
+    // first, for it may grow as well; one of another image has its size already.
+    {
+        std::unordered_map<const void*, size_t> of_image;
+        for (size_t i = 0; i < pending.size(); ++i) of_image.emplace(pending[i].raw, i);
+        std::vector<bool> laid_out(pending.size());
+        uint32_t moved = 0;
+        auto lay_out = [&](auto&& self, size_t i) -> void {
+            if (laid_out[i]) return;
+            laid_out[i] = true;
+            const PendingClass& pc = pending[i];
+            const auto* raw_super = reinterpret_cast<void*>(pc.raw->superclass);
+            if (!raw_super) return;
+            if (const auto s = of_image.find(raw_super); s != of_image.end()) self(self, s->second);
+            const ObjcClass* super = normalize_class(const_cast<void*>(raw_super));
+            if (!super || super == pc.host) return;
+            const uint32_t by = move_ivars(pc.ro->instance_start, super->instance_size,
+                                           reinterpret_cast<const RawObjcIvarList*>(pc.ro->ivars));
+            if (by == 0) return;
+            pc.host->instance_size = std::max<size_t>(pc.host->instance_size, size_t{pc.ro->instance_size} + by);
+            if (++moved <= 32) {
+                MLR_LOGI(kTag, "Guest class %s lies behind %s, which has %zu bytes where the compiler expected %u: its variables "
+                         "move by %u bytes, an instance has %zu", pc.host->name, super->name ? super->name : "?",
+                         super->instance_size, pc.ro->instance_start, by, pc.host->instance_size);
+            }
+        };
+        for (size_t i = 0; i < pending.size(); ++i) lay_out(lay_out, i);
     }
 
     // Pass 2: link superclasses (including guest-to-guest) & load instance + class methods
