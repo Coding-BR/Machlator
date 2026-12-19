@@ -1295,6 +1295,15 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                      static_cast<unsigned long long>(ms.pool_blocks >> 20),
                      static_cast<unsigned long long>(ms.pool_used >> 20),
                      static_cast<unsigned long long>(ms.device_total() >> 20), mem_avail / 1024);
+#if defined(__ANDROID__)
+            if (vk::DriverHeapStats dh{}; vk::custom_driver_heap_stats(&dh)) {
+                MLR_LOGI(kTag, "Driver heap (MACHLATOR_DRIVER_HEAP): %llu MiB in use, %llu MiB at most, %llu MiB of "
+                         "addresses, %llu threads", static_cast<unsigned long long>(dh.live_bytes >> 20),
+                         static_cast<unsigned long long>(dh.peak_bytes >> 20),
+                         static_cast<unsigned long long>(dh.reach_bytes >> 20),
+                         static_cast<unsigned long long>(dh.thread_heaps));
+            }
+#endif
         }
         static uint64_t s_prev_tlv = 0;
         static uint64_t s_prev_big_n = 0, s_prev_big_bytes = 0;

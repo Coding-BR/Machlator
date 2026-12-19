@@ -619,6 +619,10 @@ class MainActivity : Activity() {
                 "Смешивание выключено: отрисовка с альфой 0 всё равно видна.",
                 "Змішування вимкнено: малювання з альфою 0 однаково видно."))),
         tr("Memory", "Память", "Пам'ять") to listOf(
+            RuntimeSwitch("MACHLATOR_DRIVER_HEAP", "1", tr(
+                "Experimental, Turnip only: the graphics driver takes its small memory blocks from a fast allocator of ours instead of Android's. Meant to build shaders and pipelines faster; if the game crashes with it, turn it off.",
+                "Экспериментально, только Turnip: драйвер видеокарты берёт мелкие блоки памяти из нашего быстрого распределителя, а не из системного. Чтобы шейдеры и пайплайны собирались быстрее; если игра с этим вылетает, выключите.",
+                "Експериментально, лише Turnip: драйвер відеокарти бере дрібні блоки пам'яті з нашого швидкого розподілювача, а не із системного. Щоб шейдери й пайплайни збиралися швидше; якщо гра з цим вилітає, вимкніть.")),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", tr(
                 "Every ~30 s logs how much of the game's placement heaps holds data (which parts could stay without memory). Costs a short pause each time.",
                 "Примерно раз в 30 с пишет в лог, какая часть куч размещения игры заполнена данными (какие части могли бы обойтись без памяти). Каждый раз даёт короткую паузу.",

@@ -72,6 +72,9 @@
 #include "../vulkan/gpu_allocator.hpp"
 #include "../vulkan/gpu_turbo.hpp"
 #include "../vulkan/mali_counters.hpp"
+#if defined(__ANDROID__)
+#include "../vulkan/vk_driver_loader.hpp"
+#endif
 
 #include <condition_variable>
 #include <deque>
