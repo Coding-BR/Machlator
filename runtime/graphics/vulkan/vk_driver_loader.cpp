@@ -259,8 +259,8 @@ void* open_custom_vulkan_loader(const VkDriverConfig& cfg) {
     params.get_exported_namespace = g_api.get_exported_namespace;
     params.link_namespaces = g_api.link_namespaces;
     params.caller_addr = g_api.caller;
-    const char* own_heap = std::getenv("MACHLATOR_DRIVER_HEAP");  // the player's switch (launcher: runtime switches)
-    params.driver_heap = own_heap && std::strcmp(own_heap, "1") == 0 ? 1u : 0u;
+    const char* own_heap = std::getenv("MACHLATOR_DRIVER_HEAP");  // "0": the player turned it off (launcher: Debug)
+    params.driver_heap = own_heap && std::strcmp(own_heap, "0") == 0 ? 0u : 1u;
     if (init(&params) != 0) {
         MLR_LOGE(kTag, "mlr_vkhook_init rejected the parameters");
         return nullptr;

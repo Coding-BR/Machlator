@@ -132,6 +132,8 @@ class MainActivity : Activity() {
 
     // Persistent state (SharedPreferences: only the launcher writes these)
     private var renderHeight = GameActivity.DEFAULT_RENDER_HEIGHT
+    private var textureChoice: Int? = null      // RuntimeVars.TEXTURE_SIDES; null = not chosen by the player
+    private var sparseChoice: Boolean? = null   // only for a game with a memory profile; null = not chosen
     private var alarmSec = 0
     private var driverId = DriverStore.SYSTEM_ID
     private val tuFlags = mutableSetOf<String>()
@@ -514,6 +516,17 @@ class MainActivity : Activity() {
                 .apply()
         }
         live.debugMode = debugMode
+        textureChoice = if (p.contains(LogStorage.KEY_TEXTURE_MAX))
+            p.getInt(LogStorage.KEY_TEXTURE_MAX, 0).takeIf { it in RuntimeVars.TEXTURE_SIDES } else null
+        sparseChoice = if (p.contains(LogStorage.KEY_SPARSE_HEAPS)) p.getBoolean(LogStorage.KEY_SPARSE_HEAPS, false) else null
+        if (!p.getBoolean(LogStorage.KEY_VARS_MOVED, false)) {
+            // Up to 0.5.6 debug variables, which counted only in debug mode. A game with a memory profile starts with that.
+            val profile = GameProfiles.hasMemoryProfile(game.bundleId)
+            val moved = RuntimeVars.moveOut(p.getString(LogStorage.KEY_ENV_VARS, "") ?: "", profile)
+            if (debugMode && !profile && moved.textureSide > 0) textureChoice = moved.textureSide
+            p.edit().putBoolean(LogStorage.KEY_VARS_MOVED, true).putString(LogStorage.KEY_ENV_VARS, moved.text)
+                .apply { textureChoice?.let { putInt(LogStorage.KEY_TEXTURE_MAX, it) } }.apply()
+        }
     }
 
     private fun savePrefs() {
@@ -525,6 +538,10 @@ class MainActivity : Activity() {
             .putBoolean(LogStorage.KEY_DEBUG_LOG, debugLog)
             .putBoolean(LogStorage.KEY_SHADER_DEBUG, shaderDebug)
             .putInt(LogStorage.KEY_RENDER_HEIGHT, renderHeight)
+            .apply {
+                textureChoice?.let { putInt(LogStorage.KEY_TEXTURE_MAX, it) }
+                sparseChoice?.let { putBoolean(LogStorage.KEY_SPARSE_HEAPS, it) }
+            }
             .putString(LogStorage.KEY_VK_DRIVER, driverId)
             .putBoolean(LogStorage.KEY_PERF_DIAG, perfDiag)
             .putBoolean(LogStorage.KEY_GPU_BREADCRUMBS, gpuBreadcrumbs)
@@ -627,26 +644,24 @@ class MainActivity : Activity() {
                 "Смешивание выключено: отрисовка с альфой 0 всё равно видна.",
                 "Змішування вимкнено: малювання з альфою 0 однаково видно."))),
         tr("Memory", "Память", "Пам'ять") to listOf(
-            RuntimeSwitch("MACHLATOR_DRIVER_HEAP", "1", tr(
-                "Experimental, Turnip only: the graphics driver takes its small memory blocks from a fast allocator of ours instead of Android's. Meant to build shaders and pipelines faster; if the game crashes with it, turn it off.",
-                "Экспериментально, только Turnip: драйвер видеокарты берёт мелкие блоки памяти из нашего быстрого распределителя, а не из системного. Чтобы шейдеры и пайплайны собирались быстрее; если игра с этим вылетает, выключите.",
-                "Експериментально, лише Turnip: драйвер відеокарти бере дрібні блоки пам'яті з нашого швидкого розподілювача, а не із системного. Щоб шейдери й пайплайни збиралися швидше; якщо гра з цим вилітає, вимкніть.")),
+            RuntimeSwitch(RuntimeVars.DRIVER_HEAP, "0", tr(
+                "Turns off our fast allocator for Turnip's small memory blocks, which is on by default and builds shaders and pipelines faster. Tick it if the game crashes, to compare. No effect on Qualcomm's driver: it always uses Android's own.",
+                "Выключает наш быстрый распределитель мелких блоков памяти для Turnip: по умолчанию он включён и ускоряет сборку шейдеров и пайплайнов. Отметьте для сравнения, если игра вылетает. На драйвер Qualcomm не влияет: он всегда берёт память у системы.",
+                "Вимикає наш швидкий розподілювач дрібних блоків пам'яті для Turnip: типово він увімкнений і пришвидшує збирання шейдерів і пайплайнів. Позначте для порівняння, якщо гра вилітає. На драйвер Qualcomm не впливає: він завжди бере пам'ять у системи.")),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", tr(
                 "Every ~30 s logs how much of the game's placement heaps holds data (which parts could stay without memory). Costs a short pause each time.",
                 "Примерно раз в 30 с пишет в лог, какая часть куч размещения игры заполнена данными (какие части могли бы обойтись без памяти). Каждый раз даёт короткую паузу.",
                 "Приблизно раз на 30 с пише в лог, яка частина куп розміщення гри заповнена даними (які частини могли б обійтися без пам'яті). Щоразу дає коротку паузу.")),
-            RuntimeSwitch("MACHLATOR_TEXTURE_MAX", "256", tr(
-                "Textures without their largest detail levels: no more than 256 texels a side (write 512 or 1024 for less loss). For games whose textures do not fit the phone's memory: surfaces close by are blurrier.",
-                "Текстуры без самых крупных уровней детализации: не больше 256 точек по стороне (можно вписать 512 или 1024 — потеря меньше). Для игр, чьи текстуры не помещаются в память телефона: поверхности вблизи более размытые.",
-                "Текстури без найбільших рівнів деталізації: не більше 256 точок по стороні (можна вписати 512 або 1024 — втрата менша). Для ігор, чиї текстури не вміщуються в пам'ять телефону: поверхні зблизька більш розмиті.")),
-            RuntimeSwitch("MACHLATOR_SPARSE_HEAPS", "1", tr(
+            RuntimeSwitch(RuntimeVars.SPARSE_HEAPS, "1", tr(
                 "Experimental: the game's placement heaps get memory only where it puts its buffers and textures or first writes (textures laid over each other share it, as on a Mac), not their whole size at once (sparse binding; Turnip). Meant for games that reserve far more than they use (Assassin's Creed Shadows); what only the GPU writes elsewhere in a heap is lost.",
                 "Экспериментально: кучи размещения игры получают память только там, где игра кладёт свои буферы и текстуры или впервые пишет (наложенные друг на друга текстуры делят её, как на Mac), а не сразу на весь размер (sparse; Turnip). Для игр, которые резервируют гораздо больше, чем используют (Assassin's Creed Shadows); то, что пишет в другие места кучи только видеокарта, теряется.",
                 "Експериментально: купи розміщення гри отримують пам'ять лише там, де гра кладе свої буфери й текстури або вперше пише (накладені одна на одну текстури ділять її, як на Mac), а не одразу на весь розмір (sparse; Turnip). Для ігор, які резервують набагато більше, ніж використовують (Assassin's Creed Shadows); те, що пише в інші місця купи лише відеокарта, втрачається.")),
             RuntimeSwitch("MACHLATOR_SPARSE_SYNC", "1", tr(
                 "Only with MACHLATOR_SPARSE_HEAPS: every change of the game's memory waits until the graphics chip has finished its work. Slower; a test for games that end with a hung graphics chip.",
                 "Только вместе с MACHLATOR_SPARSE_HEAPS: каждое изменение памяти игры ждёт, пока видеокарта закончит свою работу. Медленнее; проверка для игр, которые вылетают из-за зависания видеокарты.",
-                "Лише разом з MACHLATOR_SPARSE_HEAPS: кожна зміна пам'яті гри чекає, поки відеокарта закінчить свою роботу. Повільніше; перевірка для ігор, які вилітають через зависання відеокарти."))),
+                "Лише разом з MACHLATOR_SPARSE_HEAPS: кожна зміна пам'яті гри чекає, поки відеокарта закінчить свою роботу. Повільніше; перевірка для ігор, які вилітають через зависання відеокарти.")))
+            // This game has a switch of its own for it (memoryProfilePanel).
+            .filter { it.name != RuntimeVars.SPARSE_HEAPS || !GameProfiles.hasMemoryProfile(game.bundleId) },
         tr("Processor", "Процессор", "Процесор") to listOf(
             RuntimeSwitch("MACHLATOR_CLOCK_SPIN", "1", tr(
                 "A game thread that waits for the next frame by reading the clock over and over keeps a core busy, as before; without this it sleeps in short steps. To compare load and smoothness.",
@@ -668,19 +683,10 @@ class MainActivity : Activity() {
                 "Стежить за дрібними блоками пам'яті рантайму й гри: якщо хтось пише в чужий блок, лог називає цей блок і того, хто його створив. Повільніше й займає більше пам'яті; для падінь, які щоразу трапляються в новому місці."))),
     )
 
-    /** The variables field's lines with [name] set to [value] (or removed when null), other lines as they are. */
-    private fun withEnvVar(text: String, name: String, value: String?): String {
-        val lines = text.lines().filter { line ->
-            val l = line.trim().removePrefix("export ").trim()
-            !(l.startsWith("$name=") || l.startsWith("$name ="))
-        }.filter { it.isNotBlank() }.toMutableList()
-        if (value != null) lines += "$name=$value"
-        return lines.joinToString("\n")
-    }
-
     private fun runtimeSwitchesLabel(): String {
-        val set = LogStorage.parseEnvVars(envVarsText()).map { it.substringBefore('=') }.toSet()
-        val on = runtimeSwitches().flatMap { it.second }.filter { it.name in set }.map { it.name.removePrefix("MACHLATOR_") }
+        val set = LogStorage.parseEnvVars(envVarsText()).associate { it.substringBefore('=') to it.substringAfter('=') }
+        val on = runtimeSwitches().flatMap { it.second }.filter { it.name in set }
+            .map { it.name.removePrefix("MACHLATOR_") + set[it.name].let { v -> if (v == "1") "" else "=$v" } }
         return if (on.isEmpty()) tr("Runtime switches: none", "Переключатели рантайма: нет", "Перемикачі рантайму: немає")
         else tr("Runtime switches: ", "Переключатели рантайма: ", "Перемикачі рантайму: ") + on.joinToString(", ")
     }
@@ -693,7 +699,7 @@ class MainActivity : Activity() {
             list.addView(ui.label(title, Ui.ACCENT, top = if (i == 0) 0 else 14))
             for (s in switches) {
                 list.addView(ui.check("${s.name}=${s.value}", s.hint, set[s.name] == s.value) { on ->
-                    envVarsField.setText(withEnvVar(envVarsField.text.toString(), s.name, if (on) s.value else null))
+                    envVarsField.setText(RuntimeVars.with(envVarsField.text.toString(), s.name, if (on) s.value else null))
                     label.text = runtimeSwitchesLabel()
                     savePrefs()
                 }, ui.full(View(this), 0))
@@ -1108,6 +1114,66 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- page: graphics
 
+    /** The longest side of a texture the game starts with: the player's choice, else what its memory profile says. */
+    private fun textureMaxSide(): Int =
+        textureChoice ?: if (GameProfiles.savesMemoryByItself(game.bundleId, DEVICE_RAM_MB)) 256 else 0
+
+    private fun sparseHeaps(): Boolean = GameProfiles.hasMemoryProfile(game.bundleId) &&
+        (sparseChoice ?: GameProfiles.savesMemoryByItself(game.bundleId, DEVICE_RAM_MB))
+
+    private fun addTextureQuality(panel: LinearLayout) {
+        // Every game's (owner, 2026-12-19; up to 0.5.6 a debug variable): MACHLATOR_TEXTURE_MAX, taken at the next start.
+        panel.addView(ui.label(tr("Texture quality", "Качество текстур", "Якість текстур"), top = 8))
+        panel.addView(ui.segmented(
+            RuntimeVars.TEXTURE_SIDES.map { if (it == 0) tr("Full", "Полное", "Повна") else "$it" },
+            RuntimeVars.TEXTURE_SIDES.indexOf(textureMaxSide()).coerceAtLeast(0)) { i ->
+            textureChoice = RuntimeVars.TEXTURE_SIDES[i]
+            savePrefs()
+        }.first)
+        panel.addView(ui.body(tr("If the game runs out of memory (it closes by itself or slows down), lower this: textures take less " +
+            "memory, but surfaces close by are blurrier. The number is the longest side of a texture in pixels; Full is as " +
+            "the game made them. Applies when the game starts.",
+            "Если игре не хватает памяти (вылетает или тормозит), снизьте качество: текстуры займут меньше места, но " +
+            "поверхности вблизи будут более размытыми. Число — наибольшая сторона текстуры в пикселях, «Полное» — как " +
+            "задумано в игре. Применяется при запуске игры.",
+            "Якщо грі бракує пам'яті (вилітає або гальмує), знизьте якість: текстури займуть менше місця, але поверхні " +
+            "зблизька будуть більш розмитими. Число — найбільша сторона текстури в пікселях, «Повна» — як задумано в грі. " +
+            "Застосовується під час запуску гри."),
+            Ui.DIM, 11f))
+    }
+
+    /** A game that runs out of memory on phones: what saves some, on by itself with 12 GB or less (owner, 2026-12-19). */
+    private fun memoryProfilePanel(): View {
+        val panel = ui.panel(Ui.ACCENT2)
+        panel.addView(ui.header("", tr("Game profile", "Профиль игры", "Профіль гри"), "RAM"))
+        panel.addView(ui.body(if (GameProfiles.savesMemoryByItself(game.bundleId, DEVICE_RAM_MB))
+            tr("This game needs a lot of memory. On phones with 12 GB of RAM or less, memory saving turns on by itself; both " +
+                "settings can be changed here.",
+                "Этой игре нужно много памяти. На телефонах с 12 ГБ ОЗУ и меньше экономия включается сама; обе настройки " +
+                "можно изменить здесь.",
+                "Цій грі потрібно багато пам'яті. На телефонах із 12 ГБ ОЗП і менше заощадження вмикається саме; обидва " +
+                "налаштування можна змінити тут.")
+            else tr("This game needs a lot of memory. This phone has enough to start without saving; if the game still closes " +
+                "by itself, turn the saving on here.",
+                "Этой игре нужно много памяти. На этом телефоне её должно хватать и без экономии; если игра всё же вылетает, " +
+                "включите экономию здесь.",
+                "Цій грі потрібно багато пам'яті. На цьому телефоні її має вистачати й без заощадження; якщо гра все ж " +
+                "вилітає, увімкніть заощадження тут."), Ui.MUTED, 11.5f))
+        addTextureQuality(panel)
+        panel.addView(ui.toggle(tr("Memory only where it is used", "Память только по мере надобности", "Пам'ять лише за потреби"),
+            tr("The game reserves more video memory than it fills; only the part it uses is taken. Turnip only. If the picture " +
+                "has glitches or the game hangs, turn it off. Applies when the game starts.",
+                "Игра резервирует больше видеопамяти, чем заполняет; занимается только нужная часть. Только Turnip. Если в " +
+                "картинке артефакты или игра зависает, выключите. Применяется при запуске игры.",
+                "Гра резервує більше відеопам'яті, ніж заповнює; займається лише потрібна частина. Лише Turnip. Якщо на " +
+                "картинці артефакти або гра зависає, вимкніть. Застосовується під час запуску гри."),
+            sparseHeaps()) {
+            sparseChoice = it
+            savePrefs()
+        }.first)
+        return panel
+    }
+
     private fun buildGraphicsPage(): View {
         val col = pageColumn()
 
@@ -1187,6 +1253,7 @@ class MainActivity : Activity() {
                 "гри». У кожної групи пресети від «Вимк» до «Ультра», змінюються на льоту, вибір запам'ятовується."),
             Ui.MUTED, 11.5f,
         ))
+        if (!GameProfiles.hasMemoryProfile(game.bundleId)) addTextureQuality(gfx)
         // Unreal Engine 5 games: Nanite off (user, 2026-12-15), taken at the next start through the game's saved Engine.ini.
         if (game.engine == "UE5" || game.engine.startsWith("UE 5")) {
             val (naniteRow, naniteSw) = ui.toggle(LiveSettings.NANITE_OFF_TITLE, LiveSettings.NANITE_OFF_TEXT, live.naniteOff) {
@@ -1321,6 +1388,7 @@ class MainActivity : Activity() {
         }
         addGpuFaultNote(gfx)
         col.addView(gfx, ui.panelLp())
+        if (GameProfiles.hasMemoryProfile(game.bundleId)) col.addView(memoryProfilePanel(), ui.panelLp())
 
         // Low latency and ADPF: launcher settings since 0.1.198 (the markers machlator_no_low_latency / machlator_adpf
         // are gone), also in the in-game panel, applied while the game runs.
@@ -2642,7 +2710,7 @@ class MainActivity : Activity() {
         val driver = DriverStore.find(this, driverId)
         playStatusBox.removeAllViews()
         playStatusBox.addView(
-            if (game.profileId.isNotEmpty()) ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("Yes", "Есть", "Є"), Ui.OK)
+            if (game.profileId.isNotEmpty() || GameProfiles.hasMemoryProfile(game.bundleId)) ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("Yes", "Есть", "Є"), Ui.OK)
             else ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("None: experimental", "Нет: экспериментально", "Немає: експериментально"), Ui.WARN))
         playStatusBox.addView(ui.stat(tr("Render", "Рендер", "Рендер"), resolutionLabel(), Ui.TEXT))
         playStatusBox.addView(ui.stat(tr("Driver", "Драйвер", "Драйвер"), driver?.name ?: tr("System", "Системный", "Системний"), if (driver != null) Ui.ACCENT2 else Ui.TEXT))
@@ -2926,7 +2994,9 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_PLAYER_ARGS, options.args.toTypedArray())
             // The later one of two variables of the same name wins: the debug tab's.
             val java = javaOptionsText().lines().joinToString(" ") { it.trim() }.trim()
-            val env = options.env + (if (java.isEmpty()) emptyList() else listOf("_JAVA_OPTIONS=$java")) +
+            val saving = listOfNotNull(textureMaxSide().takeIf { it > 0 }?.let { "${RuntimeVars.TEXTURE_MAX}=$it" },
+                if (sparseHeaps()) "${RuntimeVars.SPARSE_HEAPS}=1" else null)
+            val env = saving + options.env + (if (java.isEmpty()) emptyList() else listOf("_JAVA_OPTIONS=$java")) +
                 (if (dbg) LogStorage.parseEnvVars(envVarsText()) else emptyList())
             putExtra(GameActivity.EXTRA_ENV_VARS, env.toTypedArray())
             putExtra(GameActivity.EXTRA_GPU_TURBO, live.gpuTurbo)

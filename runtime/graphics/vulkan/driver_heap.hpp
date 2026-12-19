@@ -1,6 +1,6 @@
 #pragma once
 
-// A heap of its own for the Vulkan driver (launcher runtime switch MACHLATOR_DRIVER_HEAP=1, Turnip only).
+// A heap of its own for the Vulkan driver (Turnip only; on by default, MACHLATOR_DRIVER_HEAP=0 turns it off).
 //
 // Turnip's shader compiler makes and frees millions of small blocks per pipeline, on several threads at once, and
 // Android's allocator (scudo) checks and locks for every one of them. vk_driver_hook.cpp points the driver's own imports

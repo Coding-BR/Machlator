@@ -200,7 +200,7 @@ void redirect_driver_ioctl(const DriverImage& im) {
          patched ? "on (contexts are created with fault info)" : "off (the driver's ioctl import was not found)");
 }
 
-// ---- The driver's own heap (driver_heap.hpp; the player's switch MACHLATOR_DRIVER_HEAP) ------------------------------
+// ---- The driver's own heap (driver_heap.hpp; off with MACHLATOR_DRIVER_HEAP=0) -----------------------------------
 // Only for a driver that is one library over the system's C and platform libraries (Turnip): Qualcomm's consists of
 // several that free each other's blocks, and only this one's imports are redirected.
 
@@ -232,7 +232,7 @@ void redirect_driver_heap(const DriverImage& im) {
     }
     for (const auto* d = im.dynamic; d->d_tag != DT_NULL; ++d) {
         if (d->d_tag == DT_NEEDED && !system_library(im.strtab + d->d_un.d_val)) {
-            note(ANDROID_LOG_WARN, "driver heap: off, only for Turnip (this driver needs %s)", im.strtab + d->d_un.d_val);
+            note(ANDROID_LOG_INFO, "driver heap: off, only for Turnip (this driver needs %s)", im.strtab + d->d_un.d_val);
             return;
         }
     }

@@ -6,12 +6,14 @@
 // bootstraps take (a .NET / FNA one like ScourgeBringer's, a Unity-style one, a Godot-style one); no game file is used.
 
 import com.K1rAQu.Machlator.AppRelease
+import com.K1rAQu.Machlator.GameProfiles
 import com.K1rAQu.Machlator.LaunchScript
 import com.K1rAQu.Machlator.LibraryIds
 import com.K1rAQu.Machlator.NpuFiles
 import com.K1rAQu.Machlator.NpuPacks
 import com.K1rAQu.Machlator.StoreInstalls
 import com.K1rAQu.Machlator.RunningGameNotice
+import com.K1rAQu.Machlator.RuntimeVars
 
 private var failures = 0
 private var checks = 0
@@ -39,6 +41,26 @@ fun launchOptionsTests() {
     eq("options: %command% variables", steam.env, listOf("A=1", "B=x y"))
     eq("options: %command% arguments", steam.args, listOf("-novid", "C=2"))
     eq("options: NAME=value alone is an argument", args("C=2"), listOf("C=2"))
+}
+
+fun runtimeVarsTests() {
+    eq("vars: a line added", RuntimeVars.with("A=1", "B", "2"), "A=1\nB=2")
+    eq("vars: a line replaced", RuntimeVars.with("export B = 5\n\nA=1\nBB=3", "B", "2"), "A=1\nBB=3\nB=2")
+    eq("vars: a line removed", RuntimeVars.with("A=1\nB=2\n# B=3\nword", "B", null), "A=1\n# B=3\nword")
+    fun moved(text: String, profile: Boolean = false) = RuntimeVars.moveOut(text, profile).let { it.text to it.textureSide }
+    eq("vars: the old switches leave the field",
+        moved("MACHLATOR_TEXTURE_MAX=256\nMACHLATOR_SPARSE_HEAPS=1\nMACHLATOR_DRIVER_HEAP=1"), "MACHLATOR_SPARSE_HEAPS=1" to 256)
+    eq("vars: the last of two lines counts", moved("MACHLATOR_TEXTURE_MAX=256\nexport MACHLATOR_TEXTURE_MAX=\"512\""), "" to 512)
+    eq("vars: a size the setting lacks stays", moved("MACHLATOR_TEXTURE_MAX=128"), "MACHLATOR_TEXTURE_MAX=128" to 0)
+    eq("vars: the heap turned off stays", moved("MACHLATOR_DRIVER_HEAP=0"), "MACHLATOR_DRIVER_HEAP=0" to 0)
+    eq("vars: an empty field", moved(""), "" to 0)
+    eq("vars: a memory profile has its own heap switch",
+        moved("A=1\nMACHLATOR_SPARSE_HEAPS=1\nMACHLATOR_SPARSE_SYNC=1", true), "A=1\nMACHLATOR_SPARSE_SYNC=1" to 0)
+    val robocop = "com.nacon.robocoproguecitysteam"
+    eq("memory profile: phones of 8, 12, 16 GB, unknown",
+        listOf(7400, 11170, 15100, 0).map { GameProfiles.savesMemoryByItself(robocop, it) }, listOf(true, true, false, false))
+    eq("memory profile: Assassin's Creed Shadows", GameProfiles.savesMemoryByItself("com.ubisoft.assassinscreed.Red.mobile", 11170), true)
+    eq("memory profile: no other game", GameProfiles.savesMemoryByItself("com.aspyr.civ6.steam", 7400), false)
 }
 
 fun launchScriptTests() {
@@ -465,6 +487,7 @@ fun main() {
     npuFilesTests()
     npuPacksTests()
     launchOptionsTests()
+    runtimeVarsTests()
     launchScriptTests()
     storeInstallsTests()
     libraryIdsTests()

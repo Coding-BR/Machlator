@@ -20,7 +20,7 @@ std::string custom_driver_status();
 // True once the hook has loaded the custom HAL for the loader copy.
 bool custom_driver_hal_loaded();
 
-// The driver's own heap (driver_heap.hpp, launcher switch MACHLATOR_DRIVER_HEAP=1); false when the driver uses the system's.
+// The driver's own heap (driver_heap.hpp, on unless MACHLATOR_DRIVER_HEAP=0); false when the driver uses the system's.
 struct DriverHeapStats {
     uint64_t live_bytes, peak_bytes;  // pages in use
     uint64_t reach_bytes;             // address space used so far

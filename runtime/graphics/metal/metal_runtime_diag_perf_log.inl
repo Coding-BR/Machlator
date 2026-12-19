@@ -1305,7 +1305,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                      static_cast<unsigned long long>(ms.device_total() >> 20), mem_avail / 1024);
 #if defined(__ANDROID__)
             if (vk::DriverHeapStats dh{}; vk::custom_driver_heap_stats(&dh)) {
-                MLR_LOGI(kTag, "Driver heap (MACHLATOR_DRIVER_HEAP): %llu MiB in use, %llu MiB at most, %llu MiB of "
+                MLR_LOGI(kTag, "Driver heap (MACHLATOR_DRIVER_HEAP=0 turns it off): %llu MiB in use, %llu MiB at most, %llu MiB of "
                          "addresses, %llu threads", static_cast<unsigned long long>(dh.live_bytes >> 20),
                          static_cast<unsigned long long>(dh.peak_bytes >> 20),
                          static_cast<unsigned long long>(dh.reach_bytes >> 20),
