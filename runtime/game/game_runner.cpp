@@ -47,6 +47,7 @@
 
 #include "../audio/audio_shim.hpp"
 #include "../core/device_info.hpp"
+#include "../core/heap_guard.hpp"
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "../core/trampoline_pool.hpp"
@@ -278,6 +279,26 @@ void describe_addr(uintptr_t addr, const char* prefix) {
     std::snprintf(buf, sizeof(buf), "  %s0x%llx (<unknown>)\n",
                   prefix, static_cast<unsigned long long>(addr));
     emit_crash_line(buf);
+}
+
+// The player's switch MACHLATOR_HEAP_GUARD=1 (core/heap_guard.hpp): from here on small blocks are watched. Its reports go
+// into the log as raw lines, like a crash report's, with code addresses named the same way.
+void start_heap_check() {
+#if defined(__ANDROID__)
+    init_va_mask();
+    snapshot_host_modules();
+    const bool ok = core::heap_guard::start(
+        &emit_crash_line, [](uintptr_t a, const char* prefix) { describe_addr(a & g_va_mask, prefix); });
+    if (ok) {
+        MLR_LOGW(kTag, "Heap check on (MACHLATOR_HEAP_GUARD=1): blocks of up to %zu bytes of the runtime and the game are "
+                 "watched, a damaged one is reported as [HEAP CHECK #n]. Slower, more memory",
+                 core::heap_guard::kMostBytes);
+    } else {
+        MLR_LOGE(kTag, "Heap check: no address space for it, off");
+    }
+#else
+    MLR_LOGW(kTag, "MACHLATOR_HEAP_GUARD: only in the Android build");
+#endif
 }
 
 // Reads 16 bytes for the crash handler's frame walk without faulting (write(2) on a pipe returns EFAULT for
@@ -631,6 +652,14 @@ void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* fol
         fp = next_fp;
     }
     if (uc && (sig == SIGSEGV || sig == SIGBUS)) dump_register_memory(uc);
+#if defined(__aarch64__)
+    if (uc && sig != SIGALRM && core::heap_guard::on()) {
+        uintptr_t values[30];
+        values[0] = info ? reinterpret_cast<uintptr_t>(info->si_addr) & g_va_mask : 0;
+        for (int r = 0; r < 29; ++r) values[r + 1] = static_cast<uintptr_t>(uc->uc_mcontext.regs[r]) & g_va_mask;
+        core::heap_guard::report_from_crash(values, 30);
+    }
+#endif
     if (sig == SIGTRAP || sig == SIGABRT) {
         // In plain words for whoever reads the log: the game ended itself; its message and what happened to its files.
         emit_crash_line(sig == SIGTRAP
@@ -1665,6 +1694,7 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
             setenv(k.c_str(), v.c_str(), 1);
             MLR_LOGI(kTag, "The player's variable: %s=%s", k.c_str(), v.c_str());
         }
+        if (const char* v = std::getenv("MACHLATOR_HEAP_GUARD"); v && std::strcmp(v, "1") == 0) start_heap_check();
     }
 
     darwin::set_path_mappings(cfg.game_root, cfg.data_dir);

@@ -21,6 +21,7 @@ add_compile_options(-march=armv8.2-a+lse+rcpc)
 add_library(machlator SHARED
     src/main/cpp/jni_bridge.cpp
     "${RUNTIME_DIR}/core/logger.cpp"
+    "${RUNTIME_DIR}/core/heap_guard.cpp"
     "${RUNTIME_DIR}/core/device_info.cpp"
     "${RUNTIME_DIR}/core/trampoline_pool.cpp"
     "${RUNTIME_DIR}/loader/macho_parser.cpp"
@@ -148,6 +149,8 @@ target_compile_options(machlator PRIVATE -fno-semantic-interposition)
 target_compile_options(machlator PRIVATE -Wthread-safety -D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS)
 # No vulkan: entry points are loaded at run time (runtime/graphics/vulkan/vk_dispatch.hpp).
 target_link_libraries(machlator PRIVATE android dl aaudio mediandk log)
+# The runtime's own malloc calls pass the heap check first (runtime/core/heap_guard.cpp); as in tools/build_apk.py.
+target_link_options(machlator PRIVATE -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free -Wl,--wrap=posix_memalign -Wl,--wrap=malloc_usable_size -Wl,--wrap=getline)
 
 # Custom Vulkan driver hook (see docs/custom_drivers.md): -z global, no libc++.
 add_library(mlr_vkhook SHARED "${RUNTIME_DIR}/graphics/vulkan/vk_driver_hook.cpp")

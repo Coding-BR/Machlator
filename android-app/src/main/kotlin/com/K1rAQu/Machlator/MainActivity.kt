@@ -649,7 +649,11 @@ class MainActivity : Activity() {
             RuntimeSwitch("MACHLATOR_TRACE_SIGNALS", "1", tr(
                 "Logs every fault the game's own handlers take (for games whose crash handler hangs).",
                 "Пишет в лог каждый сбой, который ловят обработчики самой игры (для игр, у которых зависает свой обработчик падений).",
-                "Пише в лог кожен збій, який ловлять обробники самої гри (для ігор, у яких зависає власний обробник падінь)."))),
+                "Пише в лог кожен збій, який ловлять обробники самої гри (для ігор, у яких зависає власний обробник падінь).")),
+            RuntimeSwitch("MACHLATOR_HEAP_GUARD", "1", tr(
+                "Watches the small memory blocks of the runtime and the game: when something writes into a block that is not its own, the log names the block and who made it. Slower and takes more memory; for crashes that come at a different place every time.",
+                "Следит за мелкими блоками памяти рантайма и игры: если кто-то пишет в чужой блок, лог называет этот блок и того, кто его создал. Медленнее и занимает больше памяти; для падений, которые каждый раз случаются в новом месте.",
+                "Стежить за дрібними блоками пам'яті рантайму й гри: якщо хтось пише в чужий блок, лог називає цей блок і того, хто його створив. Повільніше й займає більше пам'яті; для падінь, які щоразу трапляються в новому місці."))),
     )
 
     /** The variables field's lines with [name] set to [value] (or removed when null), other lines as they are. */

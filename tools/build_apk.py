@@ -527,6 +527,10 @@ def main() -> int:
             "-llog",
             # A source missing from the list must fail the link, not dlopen on the phone (0.1.26).
             "-Wl,--no-undefined",
+            # The runtime's own malloc calls pass the heap check first (runtime/core/heap_guard.cpp, off unless the
+            # launcher's switch MACHLATOR_HEAP_GUARD=1 turns it on); the same list as in android-app/CMakeLists.txt.
+            *[f"-Wl,--wrap={f}" for f in ("malloc", "calloc", "realloc", "free", "posix_memalign",
+                                          "malloc_usable_size", "getline")],
         ],
         "libmachlator.so",
         version_name,
