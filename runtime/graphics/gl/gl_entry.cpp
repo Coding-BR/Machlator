@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +23,7 @@
 #endif
 #include "gl_api.hpp"
 #include "gl_host.hpp"
+#include "gl_shader_source.hpp"
 
 namespace machlator::gfx::gl {
 namespace {
@@ -72,6 +74,7 @@ namespace machlator::gfx::gl {
 namespace {
 
 void* thunk_target(const char* name);
+void* gl_proc(const char* name);
 
 }  // namespace
 }  // namespace machlator::gfx::gl
@@ -340,6 +343,44 @@ const uint8_t* mac_glGetStringi(GLenum name, GLuint index) {
     return e->GetStringi(name, index);
 }
 
+// The game's GLSL, changed only where Apple's compiler takes what Mesa's refuses (gl_shader_source.hpp).
+std::string mac_source(GLsizei count, const char* const* strings, const GLint* lengths) {
+    std::string whole;
+    for (GLsizei i = 0; i < count; ++i) {
+        if (!strings[i]) return {};  // the host's error
+        whole += lengths && lengths[i] >= 0 ? std::string_view(strings[i], static_cast<size_t>(lengths[i]))
+                                            : std::string_view(strings[i]);
+    }
+    std::string changed = outputs_set_in_main(whole);
+    static std::atomic<bool> s_told{false};
+    if (!changed.empty() && !s_told.exchange(true)) {
+        MLR_LOGI(kTag, "The game's GLSL gives outputs their values where they are declared, which only Apple's compiler "
+                 "takes: they are set in main() instead (logged once)");
+    }
+    return changed;
+}
+
+// Also as glShaderSourceARB: its GLhandleARB is a pointer on macOS, the same register with the number in its low half.
+template <bool kArb>
+void mac_glShaderSource(GLuint shader, GLsizei count, const char* const* strings, const GLint* lengths) {
+    static const auto host = reinterpret_cast<void (*)(GLuint, GLsizei, const char* const*, const GLint*)>(
+        gl_proc(kArb ? "glShaderSourceARB" : "glShaderSource"));
+    if (count == 0 && !strings) return;  // a game drops a compiled shader's text so; Mesa calls it an error
+    const std::string changed = count > 0 && strings ? mac_source(count, strings, lengths) : std::string();
+    if (changed.empty()) return host(shader, count, strings, lengths);
+    const char* const text = changed.c_str();
+    host(shader, 1, &text, nullptr);
+}
+
+GLuint mac_glCreateShaderProgramv(GLenum type, GLsizei count, const char* const* strings) {
+    static const auto host =
+        reinterpret_cast<GLuint (*)(GLenum, GLsizei, const char* const*)>(gl_proc("glCreateShaderProgramv"));
+    const std::string changed = count > 0 && strings ? mac_source(count, strings, nullptr) : std::string();
+    if (changed.empty()) return host(type, count, strings);
+    const char* const text = changed.c_str();
+    return host(type, 1, &text);
+}
+
 void mac_glGetIntegerv(GLenum name, GLint* data) {
     if (current_profile() == CurrentProfile::kNone) return;
     if (data && (name == GL_MAJOR_VERSION || name == GL_MINOR_VERSION || name == GL_NUM_EXTENSIONS)) {
@@ -436,6 +477,9 @@ void* resolve_gl_import(const std::string& lib_base, const std::string& sym) {
         if (egl_library()) MLR_LOGW(kTag, "%s: the host GL has no such function", entry->name);
         return nullptr;
     }
+    if (name == "glShaderSource") return reinterpret_cast<void*>(&mac_glShaderSource<false>);
+    if (name == "glShaderSourceARB") return reinterpret_cast<void*>(&mac_glShaderSource<true>);
+    if (name == "glCreateShaderProgramv") return reinterpret_cast<void*>(&mac_glCreateShaderProgramv);
     if (entry->bind == GlBind::kDirect) return host;
     std::lock_guard lock(g_resolve_mtx);
     if (!g_gl_thunk_targets[entry->index]) MLR_LOGI(kTag, "%s: bound through a calling-convention thunk", entry->name);
