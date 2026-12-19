@@ -1279,13 +1279,106 @@ const char* cf_string_get_cstr_ptr(void* s) {
     if (cstr->flags == kCFConstUtf16) return utf16_constant_as_utf8(cstr);
     return cstr->str ? cstr->str : "";
 }
+// CFStringGetCStringPtr(string, encoding): return a direct pointer only when the string's internal storage already
+// matches the requested encoding; otherwise return NULL as CFString.h specifies ("may return NULL at any time; be
+// prepared to call CFStringGetCString / CFStringGetCharacters"). Previously the encoding parameter was ignored, so a
+// caller requesting kCFStringEncodingUnicode (0x0100, UTF-16) received UTF-8 bytes and decoded them as garbage UTF-16.
+const char* cf_string_get_cstr_ptr_enc(void* s, uint32_t enc) {
+    if (!s || !cf_is_string(s)) return nullptr;
+    const bool utf8_compat = enc == 0x08000100 || enc == 0x0600 || enc == 0 || enc == 0x0BFF;
+    if (utf8_compat) return cf_string_get_cstr_ptr(s);
+    // For ASCII-only strings, ISO/Windows Latin-1 matches UTF-8 bytes directly; otherwise let caller fall back.
+    if (enc == 0x0201 || enc == 0x0500) {
+        const char* p = cf_string_get_cstr_ptr(s);
+        for (const unsigned char* c = reinterpret_cast<const unsigned char*>(p); *c; ++c) {
+            if (*c >= 0x80) return nullptr;
+        }
+        return p;
+    }
+    // For constant UTF-16 strings on little-endian hosts, kCFStringEncodingUnicode / UTF16LE is already in place.
+    if (enc == 0x0100 || enc == 0x14000100) {
+        auto* obj = static_cast<objc::ObjcObject*>(s);
+        if (!is_host_nsstring(obj)) {
+            auto* cstr = static_cast<AppleCFConstantString*>(s);
+            if (cstr->flags == kCFConstUtf16 && cstr->str) return cstr->str;
+        }
+    }
+    return nullptr;
+}
+// CFStringCreateMutable(allocator, maxLength): an empty mutable CFString backed by CFStringObj / NSMutableString.
+void* cf_string_create_mutable(void* allocator, long max_length) {
+    (void)allocator;
+    (void)max_length;
+    objc::ObjcClass* cls = g_cls_nsmutablestring ? g_cls_nsmutablestring : g_cls_nsstring;
+    auto* o = static_cast<CFStringObj*>(objc::alloc_object(cls, sizeof(CFStringObj)));
+    new (&o->utf8) std::string();
+    objc::set_object_dtor(o, &cf_string_obj_dtor);
+    return o;
+}
+// CFStringAppendCString(str, cStr, encoding): append NUL-terminated cStr into a mutable CFString.
+void cf_string_append_cstring(void* str, const char* cstr, uint32_t encoding) {
+    if (!str || !cstr) return;
+    if (!cf_is_string(str) || !is_host_nsstring(static_cast<objc::ObjcObject*>(str))) {
+        cf_log_once_per_class("CFStringAppendCString on a non-mutable/non-string (ignored)", str,
+                              __builtin_return_address(0));
+        return;
+    }
+    auto* o = static_cast<CFStringObj*>(str);
+    if (encoding == 0x0201 || encoding == 0x0500) {  // ISOLatin1 / WindowsLatin1 -> UTF-8
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(cstr); *p; ++p) {
+            cf_put_utf8(o->utf8, *p);
+        }
+        return;
+    }
+    if (encoding != 0x08000100 && encoding != 0x0600 && encoding != 0 && encoding != 0x0BFF) {
+        static std::atomic<int> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGW(kTag, "CFStringAppendCString: encoding 0x%x appended as UTF-8, caller %p", encoding,
+                     __builtin_return_address(0));
+        }
+    }
+    o->utf8.append(cstr);
+}
+// CFStringNormalize(str, form): identity for ASCII/UTF-8 paths (no ICU in the runtime).
+void cf_string_normalize(void* /*str*/, long /*form*/) {}
 // CFString lengths are UTF-16 units (Apple); this was the UTF-8 byte count, so any non-ASCII string looked longer.
 long cf_string_get_length(void* s) {
     return static_cast<long>(cf_string_utf16(s).size());
 }
-bool cf_string_get_cstr(void* s, char* buf, long buf_sz, uint32_t) {
+bool cf_string_get_cstr(void* s, char* buf, long buf_sz, uint32_t enc) {
+    if (!buf || buf_sz <= 0) return false;
+    if (enc == 0x0100 || enc == 0x14000100 || enc == 0x10000100) {  // UTF-16 host/LE/BE
+        const std::u16string u = cf_string_utf16(s);
+        const bool big_endian = enc == 0x10000100;
+        if (static_cast<long>(u.size()) * 2 + 2 > buf_sz) return false;
+        for (size_t i = 0; i < u.size(); ++i) {
+            buf[i * 2] = static_cast<char>(big_endian ? (u[i] >> 8) : (u[i] & 0xFF));
+            buf[i * 2 + 1] = static_cast<char>(big_endian ? (u[i] & 0xFF) : (u[i] >> 8));
+        }
+        buf[u.size() * 2] = 0;
+        buf[u.size() * 2 + 1] = 0;
+        return true;
+    }
+    if (enc == 0x0201 || enc == 0x0500) {  // ISOLatin1 / WindowsLatin1
+        const std::u16string u = cf_string_utf16(s);
+        if (static_cast<long>(u.size() + 1) > buf_sz) return false;
+        for (size_t i = 0; i < u.size(); ++i) {
+            if (u[i] > 0xFF) return false;  // cannot losslessly represent in Latin-1
+            buf[i] = static_cast<char>(u[i] & 0xFF);
+        }
+        buf[u.size()] = 0;
+        return true;
+    }
+    const bool utf8_compat = enc == 0x08000100 || enc == 0x0600 || enc == 0 || enc == 0x0BFF;
+    if (!utf8_compat) {
+        static std::atomic<int> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGW(kTag, "CFStringGetCString: encoding 0x%x not implemented (written as UTF-8), caller %p", enc,
+                     __builtin_return_address(0));
+        }
+    }
     std::string str = extract_cfstring(s);
-    if (!buf || buf_sz <= 0 || static_cast<long>(str.size() + 1) > buf_sz) return false;
+    if (static_cast<long>(str.size() + 1) > buf_sz) return false;
     std::memcpy(buf, str.c_str(), str.size() + 1);
     return true;
 }
@@ -4970,6 +5063,63 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(tracking, "options", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> uint64_t { return a ? a->options : 0; }));
     objc::register_method(tracking, "owner", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> void* { return a ? a->owner : nullptr; }));
     objc::register_method(tracking, "userInfo", reinterpret_cast<objc::IMP>(+[](TrackingArea* a, objc::SEL) -> void* { return a ? a->user_info : nullptr; }));
+    // NSOperation: -start runs -main (a game's subclass brings its own). NSBlockOperation's -main runs its block. Java's
+    // launcher (libjli.dylib) starts the whole game as -start of one, performed on the main thread.
+    {
+        // The state is kept beside the object: a game's subclass may lay its own ivars right behind the isa.
+        struct OpState {
+            void* block = nullptr;
+            std::atomic<bool> finished{false}, executing{false}, cancelled{false};
+            ~OpState() { if (block) darwin_Block_release(block); }
+        };
+        static std::mutex s_ops_mtx;
+        static std::unordered_map<const void*, std::shared_ptr<OpState>> s_ops;
+        static std::shared_ptr<OpState> (*const state_of)(void*) = +[](void* self) -> std::shared_ptr<OpState> {
+            std::lock_guard lock(s_ops_mtx);
+            auto& s = s_ops[self];
+            if (!s) {
+                s = std::make_shared<OpState>();
+                objc::set_object_dtor(static_cast<objc::ObjcObject*>(self), +[](objc::ObjcObject* o) {
+                    std::shared_ptr<OpState> last;  // its block is released after the lock
+                    std::lock_guard l(s_ops_mtx);
+                    if (auto it = s_ops.find(o); it != s_ops.end()) {
+                        last = std::move(it->second);
+                        s_ops.erase(it);
+                    }
+                });
+            }
+            return s;
+        };
+        objc::ObjcClass* op = objc::register_class("NSOperation", nsobj);
+        objc::register_method(op, "main", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) {}));
+        objc::register_method(op, "start", reinterpret_cast<objc::IMP>(+[](void* o, objc::SEL) {
+            if (!o) return;
+            const std::shared_ptr<OpState> s = state_of(o);
+            if (s->finished.load() || s->executing.exchange(true)) return;
+            objc::retain_object(static_cast<objc::ObjcObject*>(o));
+            if (!s->cancelled.load()) objc::mlr_objc_msgSend(static_cast<objc::ObjcObject*>(o), objc::register_selector("main"));
+            s->finished.store(true);
+            s->executing.store(false);
+            objc::release_object(static_cast<objc::ObjcObject*>(o));
+        }));
+        objc::register_method(op, "cancel", reinterpret_cast<objc::IMP>(+[](void* o, objc::SEL) { if (o) state_of(o)->cancelled.store(true); }));
+        objc::register_method(op, "isFinished", reinterpret_cast<objc::IMP>(+[](void* o, objc::SEL) -> bool { return o && state_of(o)->finished.load(); }));
+        objc::register_method(op, "isExecuting", reinterpret_cast<objc::IMP>(+[](void* o, objc::SEL) -> bool { return o && state_of(o)->executing.load(); }));
+        objc::register_method(op, "isCancelled", reinterpret_cast<objc::IMP>(+[](void* o, objc::SEL) -> bool { return o && state_of(o)->cancelled.load(); }));
+        objc::register_method(op, "isReady", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
+        objc::ObjcClass* bo = objc::register_class("NSBlockOperation", op);
+        objc::register_class_method(bo, "blockOperationWithBlock:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* cls, objc::SEL, void* blk) -> void* {
+            objc::ObjcObject* o = objc::alloc_object(cls, sizeof(objc::ObjcObject));
+            if (blk) state_of(o)->block = darwin_Block_copy(blk);  // it often lives on the caller's stack
+            return objc::autorelease_object(o);
+        }));
+        objc::register_method(bo, "main", reinterpret_cast<objc::IMP>(+[](void* o, objc::SEL) {
+            const std::shared_ptr<OpState> s = o ? state_of(o) : nullptr;
+            if (!s || !s->block) return;
+            struct Lit { void* isa; int32_t flags; int32_t reserved; void (*invoke)(void*); void* desc; };
+            static_cast<Lit*>(s->block)->invoke(s->block);
+        }));
+    }
     // +[NSOperationQueue mainQueue] / currentQueue (from the UE4 module since 0.1.68: Control has no engine module and
     // its input.dylib asks for mainQueue in a static initializer, log 174258). Games pass the queue to
     // -addObserverForName:object:queue:usingBlock: and compare it; those blocks run where the notification is posted,
@@ -4991,7 +5141,15 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         // entryOSX] at 0x10815e4b8, which calls the game's main) as an operation of a private queue (0x10815b18c). Up to
         // 0.2.50 that ran on the main queue, the main thread never came back to the run loop, and every block the game
         // queued on the main queue afterwards (the movie player's "playable" handler 0x10896e794) waited for ever.
+        // An item is a block, or an NSOperation with the lowest bit set (-addOperation:); both are owned.
+        static constexpr uintptr_t kIsOperation = 1;
         static void (*const run_op)(void*) = +[](void* b) {
+            if (reinterpret_cast<uintptr_t>(b) & kIsOperation) {
+                auto* op = reinterpret_cast<objc::ObjcObject*>(reinterpret_cast<uintptr_t>(b) & ~kIsOperation);
+                objc::mlr_objc_msgSend(op, objc::register_selector("start"));
+                objc::release_object(op);
+                return;
+            }
             struct Lit { void* isa; int32_t flags; int32_t reserved; void (*invoke)(void*); void* desc; };
             static_cast<Lit*>(b)->invoke(b);
             darwin_Block_release(b);
@@ -5037,9 +5195,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             --q.threads;
             if (q.threads == 0 && q.ops.empty()) q.idle.notify_all();
         };
-        objc::register_method(opq, "addOperationWithBlock:", reinterpret_cast<objc::IMP>(+[](void* self, objc::SEL, void* blk) {
-            if (!blk) return;
-            void* copy = darwin_Block_copy(blk);
+        static void (*const enqueue)(void*, void*) = +[](void* self, void* copy) {
             void* main_q = objc::mlr_objc_msgSend(objc::lookup_class("NSOperationQueue"), objc::register_selector("mainQueue"));
             if (self == main_q) {
                 darwin_dispatch_async_f(darwin_dispatch_main_q, copy, run_op);
@@ -5070,6 +5226,14 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                          "thread of its own (rc=%d), as on macOS", self, rc);
             }
             if (rc != 0) darwin_dispatch_async_f(darwin_dispatch_get_global_queue(0, 0), arg, run_queue);
+        };
+        objc::register_method(opq, "addOperationWithBlock:", reinterpret_cast<objc::IMP>(+[](void* self, objc::SEL, void* blk) {
+            if (self && blk) enqueue(self, darwin_Block_copy(blk));
+        }));
+        objc::register_method(opq, "addOperation:", reinterpret_cast<objc::IMP>(+[](void* self, objc::SEL, void* op) {
+            if (!self || !op) return;
+            objc::retain_object(static_cast<objc::ObjcObject*>(op));
+            enqueue(self, reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(op) | kIsOperation));
         }));
         objc::register_method(opq, "setMaxConcurrentOperationCount:", reinterpret_cast<objc::IMP>(+[](void* self, objc::SEL, int64_t n) {
             const std::shared_ptr<OpQueue> q = queue_of(self);
@@ -6935,9 +7099,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFAllocatorGetDefault", +[]() -> void* { return &g_cf_allocator_default; });
     reg_cf("_CFStringCreateWithCString", &cf_string_create_cstr);
     reg_cf("_CFStringCreateWithBytes", &cf_string_create_bytes);
-    reg_cf("_CFStringGetCStringPtr", &cf_string_get_cstr_ptr);
+    reg_cf("_CFStringGetCStringPtr", &cf_string_get_cstr_ptr_enc);
     reg_cf("_CFStringGetLength", &cf_string_get_length);
     reg_cf("_CFStringGetCString", &cf_string_get_cstr);
+    reg_cf("_CFStringCreateMutable", &cf_string_create_mutable);
+    reg_cf("_CFStringAppendCString", &cf_string_append_cstring);
+    reg_cf("_CFStringNormalize", &cf_string_normalize);
     reg_cf("_CFArrayCreate", &cf_array_create);
     reg_cf("_CFArrayGetCount", &cf_array_get_count);
     reg_cf("_CFArrayGetValueAtIndex", &cf_array_get_value);

@@ -3370,6 +3370,11 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_sys_icache_invalidate", +[](void* start, size_t len) {
         __builtin___clear_cache(static_cast<char*>(start), static_cast<char*>(start) + len);
     });
+    // ___clear_cache(begin, end): compiler-rt/libSystem builtin that clang lowers __builtin___clear_cache to.
+    // Takes (begin, end) rather than (start, len); without it any guest JIT using the clang builtin runs stale icache.
+    reg(sys, "___clear_cache", +[](void* begin, void* end) {
+        if (begin && end > begin) __builtin___clear_cache(static_cast<char*>(begin), static_cast<char*>(end));
+    });
 
     // Files
     reg(sys, "_dup", +[](int fd) -> int {

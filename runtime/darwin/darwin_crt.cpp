@@ -230,6 +230,8 @@ int darwin_pthread_once(DarwinPthreadOnce*, void (*)());
 int darwin_pthread_attr_init(DarwinPthreadAttr*);
 int darwin_pthread_attr_destroy(DarwinPthreadAttr*);
 int darwin_pthread_attr_setstacksize(DarwinPthreadAttr*, size_t);
+int darwin_pthread_attr_setguardsize(DarwinPthreadAttr*, size_t);
+int darwin_pthread_attr_getguardsize(const DarwinPthreadAttr*, size_t*);
 int darwin_pthread_attr_setdetachstate(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_setinheritsched(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_getinheritsched(const DarwinPthreadAttr*, int*);
@@ -1643,6 +1645,8 @@ void register_darwin_symbols(
     reg("__DefaultRuneLocale", &g_default_rune_locale);
     reg("__FE_DFL_ENV", &g_fe_dfl_env);
     reg("_mach_task_self_", &g_mach_task_self);
+    // Function wrapper alongside the global variable (dlsym("mach_task_self") from JNA/OSHI).
+    reg("_mach_task_self", +[]() -> uint32_t { return g_mach_task_self; });
     // Host and task statistics (darwin_mach_host.cpp): Unreal Engine's memory figures.
     reg("_mach_host_self", &darwin_mach_host_self);
     reg("_host_statistics", &darwin_host_statistics);
@@ -2318,6 +2322,8 @@ void register_darwin_symbols(
     reg("_pthread_attr_init", &darwin_pthread_attr_init);
     reg("_pthread_attr_destroy", &darwin_pthread_attr_destroy);
     reg("_pthread_attr_setstacksize", &darwin_pthread_attr_setstacksize);
+    reg("_pthread_attr_setguardsize", &darwin_pthread_attr_setguardsize);
+    reg("_pthread_attr_getguardsize", &darwin_pthread_attr_getguardsize);
     reg("_pthread_attr_setdetachstate", &darwin_pthread_attr_setdetachstate);
     reg("_pthread_attr_setinheritsched", &darwin_pthread_attr_setinheritsched);
     reg("_pthread_attr_getinheritsched", &darwin_pthread_attr_getinheritsched);
