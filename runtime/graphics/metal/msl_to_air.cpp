@@ -2479,7 +2479,7 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
     if (name == "dot") {
         std::vector<RVal> a;
         const int t = float_args(2, a);
-        if (width(t) < 2) fail(l, "dot of scalars");
+        if (width(t) < 2) return arith("*", a[0], a[1], l);  // GLSL dot(float, float), as ANGLE_dot passes it
         const int rt = t_scalar(sk(t));
         return {i_call("air.dot." + suffix(t), air_t(rt), {a[0].v, a[1].v}), rt};
     }

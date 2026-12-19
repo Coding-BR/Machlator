@@ -4,7 +4,7 @@ Linux or macOS PC with the host C++ compiler (g++ / clang++).
 
 ANGLE (libGLESv2.dylib) is the OpenGL ES of SDL and cocos2d-x games on macOS (Astro Duel 2): every shader such a game
 draws with reaches newLibraryWithSource: in this shape. Each source must compile for every vertex-fetch variant,
-every module must pass spirv-val (Vulkan 1.3), and matrix_values.metal, whose inputs are constants, must fold under
+every module must pass spirv-val (Vulkan 1.3), and matrix_values.metal / trait_values.metal, whose inputs are constants, must fold under
 spirv-opt to the values computed by hand (m * v, v * m, m * s, m[i], float2x2 products, unpack_snorm4x8_to_float).
 
     python3 -I tests/test_msl/run_angle_test.py
@@ -37,6 +37,13 @@ EXPECTED_FOLDS = {
     "v * m (dot of v with each column)": ["10.75", "25.75", "40.75", "55.75"],
     "(m * 0.5) * float4(1, 2, 3, 4) through a helper": ["45", "50", "55", "60"],
     "column 1 of m * 0.5": ["2.5", "3", "3.5", "4"],
+}
+# trait_values.metal: ANGLE's prelude built-ins taking scalars, and ANGLE_tensor (metal::array) members.
+EXPECTED_TRAIT_FOLDS = {
+    "metal::float2 parameter: ANGLE_s1(float2(0.25, 0.75), 0, 1)": ["0.25", "0.75", "0", "1"],
+    "ANGLE_length(-2.5), ANGLE_dot(3, 0.5), ANGLE_length(float2(3, 4)), ANGLE_dot(float2(1, 2), float2(3, 4))":
+        ["2.5", "1.5", "5", "11"],
+    "ANGLE_tensor members indexed through ANGLE_int_clamp": ["8", "6", "9.5", "10.5"],
 }
 
 
@@ -90,15 +97,16 @@ def main() -> int:
         if v.returncode != 0:
             fails += 1
             print(f"FAIL spirv-val {spv.name}: {(v.stdout + v.stderr).strip()[:300]}")
-    mats = sorted(out.glob("matrix_values.*plain.spv"))
-    if not mats:
-        fails += 1
-        print("FAIL no matrix_values module")
-    else:
-        folded = out / "matrix_values.opt.spv"
-        subprocess.run([str(opt), "-O", str(mats[0]), "-o", str(folded)], check=True)
+    for stem, expected in (("matrix_values", EXPECTED_FOLDS), ("trait_values", EXPECTED_TRAIT_FOLDS)):
+        mods = sorted(out.glob(stem + ".*plain.spv"))
+        if not mods:
+            fails += 1
+            print(f"FAIL no {stem} module")
+            continue
+        folded = out / (stem + ".opt.spv")
+        subprocess.run([str(opt), "-O", str(mods[0]), "-o", str(folded)], check=True)
         text = subprocess.run([str(dis), str(folded)], capture_output=True, text=True, check=True).stdout
-        for what, vals in EXPECTED_FOLDS.items():
+        for what, vals in expected.items():
             want = "OpConstantComposite %v4float " + " ".join(const_name(x) for x in vals)
             ok = want in text
             fails += not ok

@@ -58,7 +58,7 @@ bool is_qualifier(const std::string& s) {
 
 class Parser {
 public:
-    Parser(const std::vector<Token>& t, Program& p) : toks_(lower_angle_texture_envs(strip_gnu_attributes(t))), prog_(p) {}
+    Parser(const std::vector<Token>& t, Program& p) : toks_(lower_metal_array_decls(lower_angle_texture_envs(lower_angle_trait_templates(strip_gnu_attributes(t))))), prog_(p) {}
 
     // ANGLE's Metal back end (libGLESv2.dylib of SDL / cocos2d-x games) passes every GLSL sampler around as an
     // ANGLE_TextureEnv<T> { thread T *texture; thread metal::sampler *sampler; }, gathered in a struct
@@ -266,6 +266,170 @@ public:
                 }
                 if (j < in.size()) {
                     i = j;
+                    continue;
+                }
+            }
+            out.push_back(in[i]);
+        }
+        return out;
+    }
+
+    // ANGLE's program prelude builds some GLSL built-ins that also take scalars (sign, length, distance, dot,
+    // normalize, ...) from C++ type traits: `ANGLE_enable_if`, `ANGLE_is_scalar`, `ANGLE_scalar_of_t`, and
+    // `ANGLE_foo_impl<T>` structs whose static `exec` the helper `ANGLE_foo(T x)` calls. The compiler does not
+    // do struct templates; its own built-ins already take scalars where Metal's do not. So the trait and impl
+    // templates (top-level `template <...> struct ANGLE_...` and `template <...> using ...`) are dropped, a
+    // helper whose body is `return ANGLE_foo_impl<...>::exec(args);` calls `metal::foo(args)` instead, and a
+    // return type spelled with a dropped trait becomes `auto`.
+    static std::vector<Token> lower_angle_trait_templates(const std::vector<Token>& in) {
+        auto P = [&](size_t k, const char* t) {
+            return k < in.size() && in[k].kind == Token::Punct && in[k].text == t;
+        };
+        auto I = [&](size_t k, const char* t) {
+            return k < in.size() && in[k].kind == Token::Ident && in[k].text == t;
+        };
+        // End (exclusive) of a `<...>` list starting at k ('<'); `>>` closes two levels.
+        auto angle_end = [&](size_t k) -> size_t {
+            int depth = 0;
+            for (size_t j = k; j < in.size(); ++j) {
+                if (in[j].kind != Token::Punct) continue;
+                const std::string& t = in[j].text;
+                if (t == "<") ++depth;
+                else if (t == ">") { if (--depth == 0) return j + 1; }
+                else if (t == ">>") { depth -= 2; if (depth <= 0) return j + 1; }
+                else if (t == ";" || t == "{") return 0;
+            }
+            return 0;
+        };
+        // End (exclusive) of a `{...}` block starting at k ('{').
+        auto brace_end = [&](size_t k) -> size_t {
+            int depth = 0;
+            for (size_t j = k; j < in.size(); ++j) {
+                if (P(j, "{")) ++depth;
+                else if (P(j, "}") && --depth == 0) return j + 1;
+            }
+            return 0;
+        };
+        bool any = false;
+        for (size_t i = 0; i + 3 < in.size(); ++i)
+            if (I(i, "struct") && in[i + 1].kind == Token::Ident && in[i + 1].text.rfind("ANGLE_", 0) == 0 &&
+                in[i + 1].text.size() > 5 && in[i + 1].text.compare(in[i + 1].text.size() - 5, 5, "_impl") == 0)
+                any = true;
+        if (!any) return in;
+        std::set<std::string> traits;
+        std::vector<Token> out;
+        out.reserve(in.size());
+        int depth = 0;
+        for (size_t i = 0; i < in.size(); ++i) {
+            if (depth == 0 && I(i, "template") && P(i + 1, "<")) {
+                const size_t h = angle_end(i + 1);
+                if (h && I(h, "struct") && h + 1 < in.size() && in[h + 1].kind == Token::Ident &&
+                    in[h + 1].text.rfind("ANGLE_", 0) == 0 && in[h + 1].text != "ANGLE_TextureEnv") {
+                    size_t j = h + 2;
+                    while (j < in.size() && !P(j, "{") && !P(j, ";")) ++j;
+                    if (P(j, "{")) j = brace_end(j);
+                    if (j && P(j, ";")) {
+                        traits.insert(in[h + 1].text);
+                        i = j;
+                        continue;
+                    }
+                }
+                if (h && I(h, "using") && h + 1 < in.size() && in[h + 1].kind == Token::Ident) {
+                    size_t j = h;
+                    while (j < in.size() && !P(j, ";")) ++j;
+                    if (j < in.size()) {
+                        traits.insert(in[h + 1].text);
+                        i = j;
+                        continue;
+                    }
+                }
+                // A helper function template calling an impl struct's exec.
+                if (h) {
+                    size_t n = h;  // the function name: the identifier before the first '(' at depth 0
+                    while (n + 1 < in.size() && !P(n + 1, "(") && !P(n, ";") && !P(n, "{")) ++n;
+                    if (n + 1 < in.size() && P(n + 1, "(") && in[n].kind == Token::Ident) {
+                        size_t b = n + 1;
+                        int pd = 0;
+                        for (; b < in.size(); ++b) {
+                            if (P(b, "(")) ++pd;
+                            else if (P(b, ")") && --pd == 0) break;
+                        }
+                        ++b;
+                        // body: { return X_impl < ... > :: exec ( ... ) ; }
+                        if (P(b, "{") && I(b + 1, "return") && b + 2 < in.size() &&
+                            in[b + 2].kind == Token::Ident && traits.count(in[b + 2].text) && P(b + 3, "<")) {
+                            const size_t e = angle_end(b + 3);
+                            const std::string impl = in[b + 2].text;
+                            if (e && P(e, "::") && I(e + 1, "exec") && impl.size() > 11 &&
+                                impl.compare(impl.size() - 5, 5, "_impl") == 0) {
+                                for (size_t k = i; k < h; ++k) out.push_back(in[k]);
+                                bool trait_ret = false;
+                                for (size_t k = h; k < n; ++k)
+                                    if (in[k].kind == Token::Ident && traits.count(in[k].text)) trait_ret = true;
+                                if (trait_ret) {
+                                    Token a = in[n];
+                                    a.text = "auto";
+                                    out.push_back(a);
+                                } else {
+                                    for (size_t k = h; k < n; ++k) out.push_back(in[k]);
+                                }
+                                for (size_t k = n; k <= b + 1; ++k) out.push_back(in[k]);
+                                Token m = in[b + 2], cc = in[e], f = in[b + 2];
+                                m.text = "metal";
+                                f.text = impl.substr(6, impl.size() - 11);
+                                out.push_back(m);
+                                out.push_back(cc);
+                                out.push_back(f);
+                                ++depth;    // the body's '{' was copied above
+                                i = e + 1;  // continue after `exec`, at its argument list
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if (P(i, "{")) ++depth;
+            else if (P(i, "}")) --depth;
+            out.push_back(in[i]);
+        }
+        return out;
+    }
+
+    // `metal::array<T, N> name` (ANGLE writes it through its `ANGLE_tensor` macro, for uniform arrays and
+    // arrayed varyings) is laid out like the C array `T name[N]`: the declaration is rewritten to that form,
+    // which the rest of the compiler already handles. Only declarations are rewritten: a type followed by a name.
+    static std::vector<Token> lower_metal_array_decls(const std::vector<Token>& in) {
+        auto punct = [&](size_t k, const char* t) {
+            return k < in.size() && in[k].kind == Token::Punct && in[k].text == t;
+        };
+        std::vector<Token> out;
+        out.reserve(in.size());
+        for (size_t i = 0; i < in.size(); ++i) {
+            size_t a = i;
+            if (in[i].kind == Token::Ident && in[i].text == "metal" && punct(i + 1, "::")) a = i + 2;
+            if (a < in.size() && in[a].kind == Token::Ident && in[a].text == "array" && punct(a + 1, "<")) {
+                int depth = 0;
+                size_t comma = 0, close = 0;
+                for (size_t j = a + 2; j < in.size(); ++j) {
+                    if (in[j].kind != Token::Punct) continue;
+                    const std::string& t = in[j].text;
+                    if (t == "<" || t == "(") ++depth;
+                    else if (t == ")") --depth;
+                    else if (t == ">" && depth > 0) --depth;
+                    else if (t == "," && depth == 0 && !comma) comma = j;
+                    else if (t == ">" && depth == 0) { close = j; break; }
+                    else if (t == ";" || t == "{" || t == "}") break;
+                }
+                if (comma && close && close + 1 < in.size() && in[close + 1].kind == Token::Ident) {
+                    for (size_t k = a + 2; k < comma; ++k) out.push_back(in[k]);
+                    out.push_back(in[close + 1]);
+                    Token lb = in[close], rb = in[close];
+                    lb.text = "[";
+                    rb.text = "]";
+                    out.push_back(lb);
+                    for (size_t k = comma + 1; k < close; ++k) out.push_back(in[k]);
+                    out.push_back(rb);
+                    i = close + 1;
                     continue;
                 }
             }
@@ -585,7 +749,9 @@ private:
         if (cur().kind == Token::Ident && peek_is(1, "(")) {
             const Token& a = peek(2);
             const bool params = (a.kind == Token::Punct && a.text == ")") ||
-                                (a.kind == Token::Ident && (is_qualifier(a.text) || is_type_name(a.text)));
+                                (a.kind == Token::Ident && (is_qualifier(a.text) || is_type_name(a.text) ||
+                                                            a.text == "struct" ||
+                                                            (a.text == "metal" && peek_is(3, "::"))));
             if (params && t.name != "sampler") {
                 FunctionDecl f;
                 f.loc = t.loc;
