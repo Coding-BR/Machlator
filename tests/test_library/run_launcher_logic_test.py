@@ -10,6 +10,7 @@ LibraryIds.kt, RunningGameNotice.kt, AppRelease.kt, NpuFiles.kt or NpuPacks.kt.
 Usage: python tests/test_library/run_launcher_logic_test.py
 Outputs go to work/test_launcher_logic/ (ignored by git).
 """
+import re
 import shutil
 import subprocess
 import sys
@@ -28,7 +29,20 @@ SOURCES = [KT / "LaunchScript.kt", KT / "StoreInstalls.kt", KT / "LibraryIds.kt"
            Path(__file__).resolve().parent / "LauncherLogicTest.kt"]
 
 
+def request_codes_differ() -> None:
+    """Two requests with one code: a picked file goes to the other one's handler, which may write over it."""
+    users: dict[str, list[str]] = {}
+    for f in sorted(KT.glob("*.kt")):
+        for name, code in re.findall(r"const val (REQ_\w+) = (\d+)", f.read_text(encoding="utf-8")):
+            users.setdefault(code, []).append(f"{f.name}: {name}")
+    twice = {code: names for code, names in users.items() if len(names) > 1}
+    if twice or not users:
+        raise SystemExit(f"FAIL request codes used twice: {twice}" if twice else "FAIL no request codes found")
+    print(f"ok   {len(users)} request codes, all different", flush=True)
+
+
 def main() -> int:
+    request_codes_differ()
     host_load.be_gentle()
     tc = toolchain.find()
     if WORK.exists():

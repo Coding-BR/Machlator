@@ -55,7 +55,7 @@ class LibraryActivity : Activity() {
         private const val REQ_PICK_LSFG = 2004
         private const val REQ_PICK_DMG = 2005
         private const val REQ_PICK_INSTALL_DIR = 2006
-        private const val REQ_PICK_NPU = 2007
+        private const val REQ_PICK_NPU = 2008
         private const val REQ_EXPORT_LAUNCHER_LOG = 2007
         /** How often the removable drives that hold games are looked at while the library is on screen (driveWatch). */
         private const val DRIVE_WATCH_MS = 2500L
