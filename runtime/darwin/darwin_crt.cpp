@@ -1548,14 +1548,17 @@ extern "C" void darwin_note_opened_file(FILE* f, const char* host_path, const ch
     // Also a Logs folder of the game's own under Application Support (Civilization VI 1.4.6:
     // ".../Firaxis Games/Sid Meier's Civilization VI/Logs/Net.log", Lua.log, ...), which is in the app's private
     // storage where the player cannot read it.
+    // And files there that are logs by their name: *.log, and eON's own (eon.txt: what it finds wrong with the OpenGL).
+    const size_t slash = p.rfind('/');
+    const std::string name = slash == std::string::npos ? p : p.substr(slash + 1);
+    const bool by_name = name == "eon.txt" || (name.size() > 4 && name.compare(name.size() - 4, 4, ".log") == 0);
     if (p.find("/Library/Logs/") == std::string::npos &&
-        (p.find("/Application Support/") == std::string::npos || p.find("/Logs/") == std::string::npos)) {
+        (p.find("/Application Support/") == std::string::npos || (!by_name && p.find("/Logs/") == std::string::npos))) {
         return;
     }
-    const size_t slash = p.rfind('/');
     std::lock_guard lock(g_game_log_mtx);
     auto [it, added] = g_game_logs.try_emplace(f);
-    it->second.name = slash == std::string::npos ? p : p.substr(slash + 1);
+    it->second.name = name;
     it->second.pending.clear();
     it->second.lines = 0;
     if (added) g_game_log_count.fetch_add(1, std::memory_order_release);
