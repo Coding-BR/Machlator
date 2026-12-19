@@ -19,14 +19,16 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
 // (surface, swapchain, acquire, present), null for any other name; and what -[MTLDevice name] says.
 PFN_vkVoidFunction vk_direct_function(std::string_view name);
 // A swapchain the host's GL draws into (graphics/gl): vkCreateSwapchainKHR with this structure in its pNext chain makes
-// its images dma-bufs (VkContext::create_dmabuf_image, VK_FORMAT_R8G8B8A8_UNORM); vk_direct_dmabuf answers an image's
-// (the fd stays the swapchain's). A private structure type, never passed to the driver.
-constexpr VkStructureType kSwapchainDmaBuf = static_cast<VkStructureType>(0x4d4c5201);
-struct SwapchainDmaBuf {
-    VkStructureType sType = kSwapchainDmaBuf;
+// its images shared ones, VK_FORMAT_R8G8B8A8_UNORM: dma-bufs (VkContext::create_dmabuf_image) or, without `dma_buf`,
+// plain linear ones (create_linear_shared_image); vk_direct_shared_image answers an image's (the fd stays the
+// swapchain's). A private structure type, never passed to the driver.
+constexpr VkStructureType kSwapchainForHostGl = static_cast<VkStructureType>(0x4d4c5201);
+struct SwapchainForHostGl {
+    VkStructureType sType = kSwapchainForHostGl;
     const void* pNext = nullptr;
+    bool dma_buf = true;
 };
-bool vk_direct_dmabuf(VkSwapchainKHR sc, uint32_t index, vk::VkContext::DmaBuf& out);
+bool vk_direct_shared_image(VkSwapchainKHR sc, uint32_t index, vk::VkContext::SharedImage& out);
 // Such a game had the driver make `n` pipelines into the runtime's VkPipelineCache, in `ns`: the cache file is written again
 // when enough of them are new.
 void note_direct_pipelines(uint32_t n, int64_t ns);

@@ -216,18 +216,26 @@ public:
         // atomic views of RG32Uint textures); VK_FORMAT_UNDEFINED for none.
         VkFormat extra_view_format = VK_FORMAT_UNDEFINED);
     void destroy_image(VkAllocatedImage& img);
-    // A 2D image of one mip and one layer in LINEAR tiling (DRM format modifier 0) on a dedicated allocation exported
-    // as a dma-buf, for another API on this GPU to draw into (graphics/gl: the host's GL). `fd` is the caller's to
-    // close; `pitch` the bytes between rows. Created in VK_IMAGE_LAYOUT_UNDEFINED. False when dma_buf_export() is off
-    // or the driver refuses.
-    struct DmaBuf {
+    // A 2D image of one mip and one layer in LINEAR tiling, for another API on this GPU to draw into (graphics/gl: the
+    // host's GL). `fd` is the caller's to close; `pitch` the bytes between rows. Created in VK_IMAGE_LAYOUT_UNDEFINED.
+    struct SharedImage {
         int fd = -1;
         uint64_t offset = 0;
         uint64_t pitch = 0;
+        // create_linear_shared_image only:
+        uint64_t memory_size = 0;  // of the allocation
+        bool dedicated = false;    // it is a dedicated one
+        void* mapped = nullptr;    // the allocation's first byte for the CPU, host coherent, for as long as the image lives
     };
+    // Its memory as a dma-buf (DRM format modifier 0, a dedicated allocation). False when dma_buf_export() is off or the
+    // driver refuses.
     bool create_dmabuf_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
-                             VkAllocatedImage& out_img, DmaBuf& out_buf);
+                             VkAllocatedImage& out_img, SharedImage& out);
     bool dma_buf_export() const { return has_dmabuf_export_; }
+    // For a driver without dma-bufs (Qualcomm's own): the memory as an opaque fd where the driver exports it (else fd is
+    // -1) and mapped where the CPU may see it (else null). False when neither is to be had.
+    bool create_linear_shared_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
+                                    VkAllocatedImage& out_img, SharedImage& out);
     // A 2D image of one mip and one layer in LINEAR tiling over the bytes of `buf` from `offset`, rows `row_pitch`
     // bytes apart (Metal -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]): bound to the buffer's own memory,
     // so writes through either are seen by the other. Created in VK_IMAGE_LAYOUT_PREINITIALIZED (its texels are the
@@ -678,6 +686,7 @@ private:
     bool has_gpl_ = false;
     bool has_image_atomic64_ = false;
     bool has_dmabuf_export_ = false;
+    bool has_memory_fd_ = false;  // VK_KHR_external_memory_fd is enabled
     bool sparse_heaps_ = false;              // see sparse_heaps()
     VkDeviceSize placed_map_align_ = 4096;   // see placed_map_alignment()
     PFN_vkVoidFunction map_memory2_ = nullptr;    // vkMapMemory2KHR (own structures in vk_context.cpp: older headers)
