@@ -1,4 +1,10 @@
-// The Witcher: Enhanced Edition (CD Projekt, eON): where its sound stands. A report for the log, nothing is changed.
+// The Witcher: Enhanced Edition (CD Projekt, eON): its sound. A report for the log, and one repair of the saved settings.
+//
+// The repair. The game has a setting "DisableSound" (System/Scripts/hwdepsettings.luc): at every start it tries to open a
+// sound driver, and when that fails it sets the switch itself and saves it with the others in the registry. Until 0.5.13
+// no driver could be opened here, so the switch was saved, and it stays on for good although the sound works since: the
+// game closes its driver right after the start (SetDisableSound -> g_bDisableSound, 0xc4dc88) and never opens it again.
+// So the saved switch is taken out once, at the first start of a version that has sound; after that it is the player's.
 //
 // 2026-12-19, log of 0.5.13: eON's mixer gets its sounds, three are played while the game starts, and from then on none,
 // although eON's audio graph runs until the end: the game itself stops giving sounds, or keeps them at no volume. Which of
@@ -15,11 +21,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <thread>
 
 #include "../../core/logger.hpp"
 #include "../../engines/eon/eon_port.hpp"
+#include "../../engines/eon/eon_registry.hpp"
 #include "../../game/engine_module.hpp"
 #include "../../game/game_runner.hpp"
 #include "../../loader/dyld_compat.hpp"
@@ -35,8 +43,9 @@ constexpr int kMaxLines = 120;
 constexpr uint32_t kExe = 0x400000, kExeTime = 0x543bd3a4, kExeImage = 0xed3000;
 constexpr uint32_t kSoundSlot = 0xedb44c;   // -> the holder of the sound manager
 constexpr uint32_t kMilesImport = 0xb38ba0;  // any function of mss32.dll
-constexpr uint32_t kSoundFlags = 0xc4dc88;  // three numbers next to one another
+constexpr uint32_t kSoundFlags = 0xc4dc88;  // g_bDisableSound (the game's own "no sound" setting), its value before that
 constexpr uint32_t kMilesImageLeast = 0x8e7c0;
+constexpr uint32_t kMilesError = 0x69B30;   // mss32.dll: the text of its last error
 
 // One 32-bit word of the Windows program's memory; false when it has none there.
 bool word(uint32_t at, uint32_t* out) {
@@ -50,6 +59,14 @@ uint32_t word(uint32_t at) {
 }
 uint32_t byte(uint32_t at) { return (word(at & ~3u) >> ((at & 3u) * 8)) & 0xFF; }
 float real(uint32_t at) { return __builtin_bit_cast(float, word(at)); }
+
+std::string text(uint32_t at) {
+    std::string out;
+    for (char c; out.size() < 120 && (c = static_cast<char>(byte(at + static_cast<uint32_t>(out.size())))) != 0;) {
+        out += c >= 0x20 && c < 0x7F ? c : '?';
+    }
+    return out;
+}
 
 bool is_image(uint32_t at, uint32_t time, uint32_t least_size) {
     if ((word(at) & 0xFFFF) != 0x5A4D) return false;  // MZ
@@ -75,13 +92,14 @@ std::string state(uint32_t miles) {
         out = "the game has no sound manager yet";
     } else {
         std::snprintf(b, sizeof(b), "game: ready %u, sounds switched on %u, muted %u, takes no new sounds %u, volumes %.2f %.2f "
-                      "%.2f %.2f (kept for the unmute %.2f %.2f %.2f %.2f), sounds at once 2D %u 3D %u, +15c %u, flags %u %u %u",
+                      "%.2f %.2f (kept for the unmute %.2f %.2f %.2f %.2f), sounds at once 2D %u 3D %u, +15c %u, the game's own "
+                      "\"disable sound\" setting %s (%u, before %u)",
                       byte(s + 0xD4), byte(s + 0x174), byte(s + 0x130), byte(s + 0x12C),
                       static_cast<double>(real(s + 0x104)), static_cast<double>(real(s + 0x108)),
                       static_cast<double>(real(s + 0x10C)), static_cast<double>(real(s + 0x110)),
                       static_cast<double>(real(s + 0x134)), static_cast<double>(real(s + 0x138)),
                       static_cast<double>(real(s + 0x13C)), static_cast<double>(real(s + 0x140)), byte(s + 0x101),
-                      byte(s + 0x102), word(s + 0x15C), word(kSoundFlags), word(kSoundFlags + 4), word(kSoundFlags + 8));
+                      byte(s + 0x102), word(s + 0x15C), word(kSoundFlags) ? "ON" : "off", word(kSoundFlags), word(kSoundFlags + 4));
         out = b;
     }
     const uint32_t d = s ? word(s + 0xD0) : 0;
@@ -96,6 +114,7 @@ std::string state(uint32_t miles) {
     } else {
         out += miles ? " | Miles: no driver" : " | Miles: not found";
     }
+    if (const std::string e = miles ? text(miles + kMilesError) : ""; !e.empty()) out += ", its last error: " + e;
     return out;
 }
 
@@ -130,9 +149,49 @@ void watch() {
     MLR_LOGI(kTag, "Sound: %d lines written, no more in this run", kMaxLines);
 }
 
+bool read_all(const std::string& path, std::string* out) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char b[16384];
+    for (size_t n; (n = std::fread(b, 1, sizeof(b), f)) != 0;) out->append(b, n);
+    const bool ok = std::ferror(f) == 0;
+    std::fclose(f);
+    return ok;
+}
+bool write_all(const std::string& path, const std::string& what) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(what.data(), 1, what.size(), f) == what.size() && std::fflush(f) == 0;
+    return (std::fclose(f) == 0) && ok;
+}
+
+// Before the program runs: eON reads its registry once, at the first call.
+void give_sound_back() {
+    const char* home = std::getenv("HOME");
+    if (!home) return;
+    const std::string path = std::string(home) + engines::eon::kRegistryFile;
+    const std::string done = path + ".mlr_sound";  // there: the repair was made, the setting is the player's from now on
+    if (::access(done.c_str(), F_OK) == 0) return;
+    std::string xml, was;
+    if (read_all(path, &xml) && engines::eon::take_switched_on(xml, "disablesound", &was) != 0) {
+        const std::string next = path + ".mlr_new";
+        if (!write_all(next, xml) || std::rename(next.c_str(), path.c_str()) != 0) {
+            MLR_LOGW(kTag, "Sound: the game's saved \"disable sound\" setting could not be taken out of %s", path.c_str());
+            ::unlink(next.c_str());
+            return;
+        }
+        MLR_LOGI(kTag, "Sound: the game had saved \"disable sound\" (%s) at a start without sound; taken out once, its sound "
+                 "settings decide from now on", was.c_str());
+    } else {
+        MLR_LOGI(kTag, "Sound: no \"disable sound\" among the game's saved settings (%zu bytes read)", xml.size());
+    }
+    write_all(done, "1\n");
+}
+
 void on_image(loader::LoadedImage& img, const game::RunnerConfig& cfg) {
     static std::atomic<bool> s_started{false};
     if (!img.parsed.has_main || cfg.bundle_id != kBundle || s_started.exchange(true)) return;
+    give_sound_back();
     std::thread(watch).detach();
 }
 
