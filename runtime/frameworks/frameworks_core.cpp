@@ -5064,7 +5064,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
     g_cls_nscursor = objc::register_class("NSCursor", nsobj);
     g_cls_nsworkspace = objc::register_class("NSWorkspace", nsobj);
-    g_cls_cametallayer = objc::register_class("CAMetalLayer", nsobj);
+    // CAMetalLayer is a CALayer, as in QuartzCore: ANGLE's Metal back end (Astro Duel 2, SDL 3 GLES) takes a window
+    // only when [window isKindOfClass:[CALayer class]], and the loader would otherwise make CALayer a placeholder.
+    objc::ObjcClass* ca_layer = objc::lookup_class("CALayer");
+    if (!ca_layer) ca_layer = objc::register_class("CALayer", nsobj);
+    g_cls_cametallayer = objc::register_class("CAMetalLayer", ca_layer);
 
     // Additional ObjC classes from cyberpunk's 62 imports
     const char* extra_classes[] = {
