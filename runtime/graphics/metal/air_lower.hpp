@@ -940,6 +940,13 @@ private:
     // --- air_lower_textures.cpp: Textures and samplers.
     void emit_slot64(uint32_t dst, uint32_t handle, uint64_t base);
     uint32_t emit_slot32(uint32_t handle, uint64_t base);
+    uint32_t emit_handle_slot(uint32_t handle, uint64_t base);
+    void nonuniform(uint32_t id, uint32_t slot_a, uint32_t slot_b = 0);
+    bool uniform_value(uint32_t vid, int depth);
+    std::vector<uint8_t> uniform_memo;  // per AIR value: 0 not asked yet, 1 the same in every invocation, 2 not proven
+    std::vector<int32_t> uniform_def;   // the instruction that defines it, or -1
+    std::unordered_set<uint32_t> uniform_slots;  // SPIR-V ids of emit_handle_slot made from such handles
+    bool tb_slot_varies = false;  // a texture buffer whose handle is not: the shared functions decorate their slot
     bool is_rw_tex_read_2d(const AirInst& ins, const std::string& n);
     bool is_rw_tex_read_3d(const AirInst& ins, const std::string& n);
     Tex2DView tex2d_view_for(const std::string& callee);
