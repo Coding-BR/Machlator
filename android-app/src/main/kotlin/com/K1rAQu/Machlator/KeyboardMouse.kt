@@ -56,7 +56,8 @@ class KeyboardMouse(
         private fun has(d: InputDevice, source: Int) = d.sources and source == source
 
         private fun isMouse(d: InputDevice, pads: List<InputDevice>): Boolean =
-            d.isExternal && PhysicalGamepad.rejectReason(d) == null && PointerSources.isPointer(d.sources) &&
+            (d.isExternal || d.name == "scrcpy") &&
+                PhysicalGamepad.rejectReason(d) == null && PointerSources.isPointer(d.sources) &&
                 // The touchpad of a DualShock / DualSense comes as a mouse of its own with the controller's ids.
                 pads.none { it.vendorId == d.vendorId && it.productId == d.productId }
 
@@ -129,6 +130,7 @@ class KeyboardMouse(
 
     private var keyboards: Set<Int> = emptySet()  // device ids
     private var mice: Set<Int> = emptySet()
+    private var scrcpyMousePresent = false
     private var lastReport = ""
 
     private var playing = false
@@ -170,6 +172,7 @@ class KeyboardMouse(
         val m = all.filter { isMouse(it, pads) }
         keyboards = k.map { it.id }.toSet()
         mice = m.map { it.id }.toSet()
+        scrcpyMousePresent = m.any { it.name == "scrcpy" }
         fun names(l: List<InputDevice>) = if (l.isEmpty()) "none" else l.joinToString(", ") { "'${it.name}'" }
         val report = "Keyboards: ${names(k)}; mice and touchpads: ${names(m)}"
         if (report != lastReport) {
@@ -342,7 +345,9 @@ class KeyboardMouse(
     private fun updateArrow() {
         // Without the capture the system shows its own pointer (for a mouse, not for a controller). A game that hid the
         // cursor draws one itself, or wants none.
-        val on = playing && steering && !mouse.locked && !cursorHidden && (padSteers || focusHolder.hasPointerCapture()) &&
+        val captured = focusHolder.hasPointerCapture()
+        val on = playing && steering && !mouse.locked && !cursorHidden && (padSteers || captured) &&
+            !(scrcpyMousePresent && captured) &&
             picture.width > 0
         if (!on) {
             if (arrow.visibility != View.INVISIBLE) arrow.visibility = View.INVISIBLE
