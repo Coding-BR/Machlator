@@ -675,6 +675,25 @@ void enc_draw_indexed_impl(
     }
 }
 
+// Indirect arguments with no vertices but a huge instance count (a game's shader counting down from 0) draw nothing on
+// Apple's GPUs. On Adreno with Turnip they are the prime suspect for a hang: log 20261219_024851 (0.4.94) ends with the
+// GPU 3 s on "0 indices x 4294967295 instances" of a shader without loops. The first word of the arguments is the
+// vertex / index count, so it is given as the draw count too, with at most one draw: 0 vertices = no draw at all, any
+// other count = the one draw as before. Our own counts of 0 never get here (direct draws leave them out on the CPU).
+// MACHLATOR_INDIRECT_PLAIN=1: the plain indirect draw, as up to 0.4.94 (to compare).
+bool skip_empty_indirect() {
+    static const bool s_on = [] {
+        const char* v = std::getenv("MACHLATOR_INDIRECT_PLAIN");
+        const bool plain = v && v[0] == '1';
+        const bool on = !plain && g_vk->is_mesa_turnip() && g_vk->has_draw_indirect_count();
+        MLR_LOGI(kTag, "Indirect draws without vertices: %s",
+                 on ? "left out by the GPU (the vertex count is the draw count)"
+                 : plain ? "drawn as they are (MACHLATOR_INDIRECT_PLAIN=1)" : "drawn as they are (not Turnip, or no drawIndirectCount)");
+        return on;
+    }();
+    return s_on;
+}
+
 // drawPrimitives:indirectBuffer:indirectBufferOffset:
 void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuffer* ibuf, uint64_t ioff) {
     gbuf_log::note_call(enc);
@@ -699,7 +718,11 @@ void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuf
     apply_raster_state_locked(enc);
     bind_vertex_buffers_locked(enc);
     if (enc->dp_pass) frame_probe::dp_draw_begin(enc, "drawIndirect", 0);
-    vkCmdDrawIndirect(enc->rec->cmd, ibuf->vk_buf.buffer, ioff, 1, 16);
+    if (skip_empty_indirect()) {
+        vkCmdDrawIndirectCount(enc->rec->cmd, ibuf->vk_buf.buffer, ioff, ibuf->vk_buf.buffer, ioff, 1, 16);
+    } else {
+        vkCmdDrawIndirect(enc->rec->cmd, ibuf->vk_buf.buffer, ioff, 1, 16);
+    }
     frame_probe::dp_draw_end(enc);
     draw_breadcrumb_locked(enc, "drawIndirect", 0, 0, 0, 0, nullptr, 0, 0, ibuf->vk_buf.device_address + ioff);
     ++enc->prof_draws;
@@ -750,7 +773,11 @@ void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, u
         }
         frame_probe::dp_draw_begin(enc, label, 0);
     }
-    vkCmdDrawIndexedIndirect(enc->rec->cmd, indbuf->vk_buf.buffer, indoff, 1, 20);
+    if (skip_empty_indirect()) {
+        vkCmdDrawIndexedIndirectCount(enc->rec->cmd, indbuf->vk_buf.buffer, indoff, indbuf->vk_buf.buffer, indoff, 1, 20);
+    } else {
+        vkCmdDrawIndexedIndirect(enc->rec->cmd, indbuf->vk_buf.buffer, indoff, 1, 20);
+    }
     frame_probe::dp_draw_end(enc);
     // Count 0: the counts are in the indirect arguments, which the DEVICE_LOST dump reads from their buffer.
     draw_breadcrumb_locked(enc, "drawIndexedIndirect", 0, 0, 0, 0, ibuf, ioff,

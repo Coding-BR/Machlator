@@ -79,7 +79,7 @@ void main() {
     Words rec = Words(pc.records + uint64_t(loc + i) * 32u);
     const uint kind = rec.w[0] & 0xFFu;
     const uint count = rec.w[1];
-    const uint inst = rec.w[2];
+    const uint inst = count != 0u ? rec.w[2] : 0u;  // no vertices x many instances may hang Adreno (skip_empty_indirect)
     put_draw(i, kind == 1u ? count : 0u, kind == 1u ? inst : 0u, rec.w[3], rec.w[5]);
     uint fi = 0u, ok16 = 0u, ok32 = 0u;
     if (kind == 2u || kind == 3u) {
