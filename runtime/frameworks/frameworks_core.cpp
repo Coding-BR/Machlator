@@ -4955,10 +4955,17 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }
         return l;
     }));
+    // -[NSView makeBackingLayer]: AppKit makes a new layer for a view that wants one. Here it is a CAMetalLayer (the
+    // only layer class, it covers the screen). SDL 3's GLES path (Astro Duel 2 on ANGLE) turns wantsLayer on and hands
+    // [view layer] to eglCreateWindowSurface: nil gave "Could not create GLES window surface".
     objc::register_method(g_cls_nsview, "makeBackingLayer", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL) -> void* {
         if (!v) return nullptr;
-        std::lock_guard lock(AppKitState::mtx());
-        return AppKitState::views()[v].layer;
+        {
+            std::lock_guard lock(AppKitState::mtx());
+            if (void* l = AppKitState::views()[v].layer) return l;
+        }
+        objc::ObjcClass* cls = objc::lookup_class("CAMetalLayer");
+        return cls ? objc::mlr_objc_msgSend(reinterpret_cast<objc::ObjcObject*>(cls), objc::register_selector("layer")) : nullptr;
     }));
     objc::register_method(g_cls_nsview, "window", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL) -> void* {
         if (!v) return AppKitState::main_window();
