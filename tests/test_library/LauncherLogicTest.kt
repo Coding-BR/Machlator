@@ -311,7 +311,7 @@ fun appReleaseTests() {
 
 /** An archive with the parts' names at the parts' places; the contents are not Qualcomm's, so the check must refuse them. */
 private fun npuFilesTests() {
-    eq("npu: the owner's kind of phone", NpuFiles.archOf("SM8735"), "75")
+    eq("npu: the owner's kind of phone", NpuFiles.archOf("SM8735"), "73")
     eq("npu: 8 Gen 2, 8 Elite, 8 Elite Gen 5", listOf("SM8550", "SM8750-AC", "SM8850").map { NpuFiles.archOf(it) }, listOf("73", "79", "81"))
     eq("npu: no other chip", listOf("", "MT6991", "SM8475", "SM7675", "s5e9945").map { NpuFiles.archOf(it) }, listOf(null, null, null, null, null))
     for (arch in listOf("73", "75", "79", "81")) {

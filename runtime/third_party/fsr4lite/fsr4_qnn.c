@@ -202,11 +202,11 @@ static void *dlopen_in_sphal(const char *path, int flags) {
 // ---- The Hexagon version of this phone ----
 // A skel (the part that runs on the NPU) and its stub are made for one version. Every chip since the Snapdragon 8 Gen 2 is
 // listed by its model; the platform's name comes second, for several chips share one (SM8735 calls itself "sun", as the
-// SM8750 does, and has an older NPU).
+// SM8750 does, and has an older NPU: Qualcomm's library asks for the V73 stub there, and with the V75 files made no device).
 static const char *htp_arch(void) {
     static const struct { const char *model, *arch; } k_models[] = {
-        {"SM8550", "73"}, {"QCS8550", "73"}, {"SM8635", "73"},
-        {"SM8650", "75"}, {"SM8735", "75"},
+        {"SM8550", "73"}, {"QCS8550", "73"}, {"SM8635", "73"}, {"SM8735", "73"},
+        {"SM8650", "75"},
         {"SM8750", "79"}, {"CQ8725", "79"},
         {"SM8845", "81"}, {"SM8850", "81"},
     };
