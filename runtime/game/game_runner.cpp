@@ -1789,6 +1789,55 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
              on_off(RunnerConfig::kExpParallelInline), cpu_text);
 }
 
+// A Mesa Turnip driver, recognised by its folder / library name like the launcher does (DriverStore.isMesa).
+bool is_turnip_driver(const RunnerConfig& cfg) {
+    std::string drv = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
+    for (char& c : drv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return !cfg.vk_driver_lib.empty() &&
+           (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
+}
+
+// The launcher's switch "MACHLATOR_TURNIP_NO_SCALAR_ALU" (configure_driver).
+bool no_scalar_alu_wanted() {
+    const char* v = std::getenv("MACHLATOR_TURNIP_NO_SCALAR_ALU");
+    return v && std::strcmp(v, "1") == 0;
+}
+
+// Whether the file holds `text` (read in 1 MiB pieces that overlap by the text's length; false if it cannot be read).
+bool file_contains(const std::string& path, const std::string& text) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f || text.empty()) {
+        if (f) std::fclose(f);
+        return false;
+    }
+    std::vector<char> buf((1u << 20) + text.size());
+    size_t keep = 0;
+    bool found = false;
+    for (;;) {
+        const size_t got = std::fread(buf.data() + keep, 1, buf.size() - keep, f);
+        if (got == 0) break;
+        const size_t have = keep + got;
+        if (std::search(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(have), text.begin(), text.end()) !=
+            buf.begin() + static_cast<std::ptrdiff_t>(have)) {
+            found = true;
+            break;
+        }
+        keep = std::min(have, text.size() - 1);
+        std::memmove(buf.data(), buf.data() + have - keep, keep);
+    }
+    std::fclose(f);
+    return found;
+}
+
+// What changes the code Turnip's compiler makes beside the SPIR-V and is not surely in its cache keys: IR3_SHADER_DEBUG
+// and the switch without the scalar ALU. Empty when neither is set; otherwise part of the cache file / folder names.
+std::string compiler_cache_tag(const RunnerConfig& cfg) {
+    std::string tag;
+    for (char c : cfg.ir3_shader_debug) tag.push_back(std::isalnum(static_cast<unsigned char>(c)) ? c : '-');
+    if (is_turnip_driver(cfg) && no_scalar_alu_wanted()) tag += tag.empty() ? "noscalaralu" : "-noscalaralu";
+    return tag;
+}
+
 // Options of the Metal layer: shader dump folder, launcher switches, A/B switches, markers, the RelaxedPrecision
 // experiment and the shader / pipeline cache folders.
 void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfile* profile) {
@@ -1882,13 +1931,10 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     const std::string cache_dir = gfx::metal::init_shader_disk_cache(
         cfg.data_dir + "/shader_cache", cfg.vk_driver_lib.empty() ? std::string("system") : cfg.vk_driver_lib);
     if (!cache_dir.empty()) {
-        // IR3_SHADER_DEBUG changes the code ir3 generates, but nothing guarantees it is part of Turnip's pipeline
-        // cache key: a cache filled without the flag would hand back the old binaries and hide its effect.
-        std::string suffix;
-        for (char c : cfg.ir3_shader_debug) {
-            const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-            suffix.push_back(alnum ? c : '-');
-        }
+        // IR3_SHADER_DEBUG and the switch without the scalar ALU change the code ir3 generates, but nothing guarantees
+        // they are part of Turnip's pipeline cache key: a cache filled without them would hand back the old binaries
+        // and hide their effect.
+        const std::string suffix = compiler_cache_tag(cfg);
         mdo.pipeline_cache_path = cache_dir + (suffix.empty() ? "/vk_pipeline_cache.bin"
                                                               : "/vk_pipeline_cache_ir3-" + suffix + ".bin");
     }
@@ -1899,7 +1945,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
 }
 
 // The Vulkan driver and what it reads when it loads: GPU turbo, Mesa's log capture, TU_DEBUG (sysmem on Turnip),
-// GPU traces, TU_AUTOTUNE_ALGO, IR3_SHADER_DEBUG, Mesa's shader cache. Before the driver library is loaded.
+// GPU traces, TU_AUTOTUNE_ALGO, IR3_SHADER_DEBUG, FD_DEV_FEATURES, Mesa's shader cache. Before the driver library is loaded.
 gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSettings& m) {
     // KEEP AWAKE of a killed earlier run is still in force unless this run wants it again.
     if (cfg.gpu_turbo != gfx::vk::kGpuTurboKeepAwake) gfx::vk::reset_stale_gpu_power();
@@ -1933,12 +1979,8 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
     // Turnip, e.g. to retest a newer driver. The driver is recognised by its folder / library name like the launcher
     // does (DriverStore.isMesa); TU_DEBUG is ignored by other drivers anyway.
     std::string tu_debug = cfg.tu_debug;
-    bool turnip = false;
+    const bool turnip = is_turnip_driver(cfg);
     {
-        std::string drv = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
-        for (char& c : drv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        turnip = !cfg.vk_driver_lib.empty() &&
-                 (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
         if (turnip && !tu_mode) {
             if (m.turnip_gmem) {
                 MLR_LOGW(kTag, "%s/machlator_turnip_gmem exists: Turnip picks GMEM or sysmem per render pass itself "
@@ -1961,6 +2003,27 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
         tu_debug += tu_debug.empty() ? "nolrz" : ",nolrz";
         MLR_LOGI(kTag, "Turnip: LRZ off (TU_DEBUG +nolrz, MACHLATOR_TURNIP_NOLRZ=1), for games whose GPU hangs with it");
     }
+    // Without the scalar ALU (Adreno 7xx / 8xx): ir3 then keeps values that are the same for a whole wave in ordinary
+    // per-pixel registers instead of the wave's shared registers (r48-r55). A test: Resident Evil Village on an Adreno 825
+    // loses the GPU on page faults whose address has a sane low word and a garbage high word, and in its two pixel shaders
+    // the high word of every address comes from a shared register or a constant; only 4 of 33 of its pixel shaders use all
+    // 32 shared register components, both of those among them (2026-12-20). The shaders need more ordinary registers, so
+    // they may run slower. Mesa ends the process on a feature name it does not know, so the name is looked up in the
+    // driver file first.
+    if (turnip && no_scalar_alu_wanted()) {
+        const std::string lib = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
+        if (!file_contains(lib, "FD_DEV_FEATURES") || !file_contains(lib, "has_scalar_alu")) {
+            MLR_LOGW(kTag, "Turnip: MACHLATOR_TURNIP_NO_SCALAR_ALU=1 ignored: this driver does not know FD_DEV_FEATURES "
+                     "has_scalar_alu (%s)", cfg.vk_driver_lib.c_str());
+        } else {
+            std::string features;
+            if (const char* old = std::getenv("FD_DEV_FEATURES"); old && *old) features = std::string(old) + ":";
+            features += "has_scalar_alu=0";
+            ::setenv("FD_DEV_FEATURES", features.c_str(), 1);
+            MLR_LOGI(kTag, "Turnip: no scalar ALU (FD_DEV_FEATURES=%s, MACHLATOR_TURNIP_NO_SCALAR_ALU=1): values the same for "
+                     "a whole wave stay in ordinary registers, not the shared ones; own shader caches", features.c_str());
+        }
+    }
     // The draw trail names the draw a GPU hangs in only if the GPU finishes one draw before the next begins.
     if (const char* trail = std::getenv("MACHLATOR_DRAW_TRAIL");
         turnip && trail && std::strcmp(trail, "1") == 0 && tu_debug.find("syncdraw") == std::string::npos) {
@@ -1975,10 +2038,7 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
     // build and outlives a change of the translator. Of its own folder: IR3_SHADER_DEBUG is not part of Mesa's key.
     if (turnip) {
         std::string dir = cfg.data_dir + "/shader_cache/driver_cache";
-        if (!cfg.ir3_shader_debug.empty()) {
-            dir += "_ir3-";
-            for (char c : cfg.ir3_shader_debug) dir.push_back(std::isalnum(static_cast<unsigned char>(c)) ? c : '-');
-        }
+        if (const std::string tag = compiler_cache_tag(cfg); !tag.empty()) dir += "_ir3-" + tag;
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         if (ec) {
