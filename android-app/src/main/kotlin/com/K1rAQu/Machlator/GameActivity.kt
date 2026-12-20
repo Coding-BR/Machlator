@@ -896,6 +896,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             if (tick % 4 == 0 && mode >= LiveSettings.HUD_FULL) updateNetRow()
             tick++
             if (mode == LiveSettings.HUD_FULL_LOG) showRecentLog()
+            recorder.showHud(hud.root, surfaceView)
             perfHandler.postDelayed(this, 250L)
         }
     }

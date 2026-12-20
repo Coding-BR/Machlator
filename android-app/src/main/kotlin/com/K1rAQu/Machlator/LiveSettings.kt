@@ -206,11 +206,12 @@ class LiveSettings {
      */
     var aspectMode = ASPECT_16_9
 
-    /** The video recorder: the video's rows (RECORD_SIZES, 0 = as on the screen), its quality (0..2), H.265, the microphone. */
+    /** The video recorder: the video's rows (RECORD_SIZES, 0 = as on the screen), its quality (0..2), H.265, the microphone, the HUD. */
     var recordSize = 0
     var recordQuality = 1
     var recordHevc = false
     var recordMic = false
+    var recordHud = true
 
     /** Full screen in a game that keeps drawing another shape: stretched over the screen; false = its edges are cut off. */
     var fullScreenStretch = false
@@ -361,6 +362,7 @@ class LiveSettings {
         p.setProperty(K_REC_QUALITY, recordQuality.toString())
         p.setProperty(K_REC_HEVC, recordHevc.toString())
         p.setProperty(K_REC_MIC, recordMic.toString())
+        p.setProperty(K_REC_HUD, recordHud.toString())
         for ((id, label) in gfxLevels) p.setProperty(K_GFX_PREFIX + id, label)
         p.setProperty(K_POPULATION, population.toString())
         overlay.write { key, value -> p.setProperty(key, value) }
@@ -598,6 +600,7 @@ class LiveSettings {
         private const val K_REC_QUALITY = "record_quality"
         private const val K_REC_HEVC = "record_hevc"
         private const val K_REC_MIC = "record_microphone"
+        private const val K_REC_HUD = "record_hud"
 
         val RECORD_SIZES = listOf(0, 1080, 720)
         private const val K_THERMAL_GUARD = "thermal_guard"
@@ -797,6 +800,7 @@ class LiveSettings {
             s.recordQuality = (p.getProperty(K_REC_QUALITY)?.trim()?.toIntOrNull() ?: 1).coerceIn(0, 2)
             s.recordHevc = bool(K_REC_HEVC, s.recordHevc)
             s.recordMic = bool(K_REC_MIC, s.recordMic)
+            s.recordHud = bool(K_REC_HUD, s.recordHud)
             for (g in GameGraphics.groups) {
                 p.getProperty(K_GFX_PREFIX + g.id)?.trim()?.let { saved ->
                     g.levels.firstOrNull { it.matches(saved) }?.let { s.gfxLevels[g.id] = it.key }

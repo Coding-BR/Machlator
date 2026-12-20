@@ -104,7 +104,7 @@ void set_screen_fill(int fill);
 
 // The screen recorder (metal_runtime_recorder.inl): every picture as it is shown, frames of frame generation included, with
 // the moment it was shown, and the game's own sound, encoded by the phone into an MP4. What Android draws over the game is
-// not in it.
+// not in it, but for the HUD the launcher hands over (set_recording_hud).
 struct RecordOptions {
     std::string path;
     uint32_t short_side = 0;  // the picture is made smaller to this many rows; 0 = as it is on the screen
@@ -130,6 +130,9 @@ struct RecordingState {
 bool start_recording(const RecordOptions& options);  // false: one is under way, or there is no GPU device yet
 void stop_recording(int wait_ms);                    // waits up to wait_ms for the file to be complete
 RecordingState recording_state();
+// The HUD as it is to stand in the video from the next picture on: premultiplied RGBA8, `row` bytes per line, w x h at
+// (x, y) of the upright video (RecordingState width x height). Null = none. False: not taken.
+bool set_recording_hud(const uint8_t* pixels, uint32_t row, int32_t x, int32_t y, uint32_t w, uint32_t h);
 // What the last present really did: the game's frame, the size it has on the screen and what enlarged it (0 bilinear or
 // nothing, 1 FSR 1, 2 SGSR 1). All 0 before the first one. `scene_*`: the size the game draws its 3D scene at, where that can
 // be told (a game that calls Vulkan itself), else 0.

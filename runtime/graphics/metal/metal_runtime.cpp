@@ -314,6 +314,10 @@ void stop_recording(int wait_ms) {
     }
 }
 
+bool set_recording_hud(const uint8_t* pixels, uint32_t row, int32_t x, int32_t y, uint32_t w, uint32_t h) {
+    return g_vk && recorder::set_hud(pixels, row, x, y, w, h);
+}
+
 RecordingState recording_state() {
     std::lock_guard lk(recorder::g_mtx);
     RecordingState s = recorder::g_state;

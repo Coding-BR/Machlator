@@ -1080,6 +1080,9 @@ std::string breadcrumb_stage_tag(const std::string& tok, const char* stage) {
 // Set once a suspect was picked while the GPU was still stuck (5 s watchdog). The DEVICE_LOST dump that usually
 // follows seconds later sees a window of newer submissions that never started and must not blame those.
 std::atomic<bool> g_bc_hang_dumped{false};
+// The shaders the breadcrumbs point at: the first unfinished draw, then the rest of its render pass (or the unfinished
+// dispatch). Under g_trace_mtx. lost_pipelines() takes them first.
+std::string g_lost_suspect_trace;
 
 // Per-draw breadcrumbs of the suspect render pass `pass_seq` (caller holds g_trace_mtx): which draw did not finish,
 // and the buffers that draw and the next one were given.
@@ -1133,6 +1136,7 @@ void dump_pass_draws(uint32_t pass_seq) {
         std::lock_guard dlock(g_draw_bc_mtx);
         sus_desc = (*g_draw_bc_info)[draws[first_open] % kDrawBcSlots].desc;
     }
+    g_lost_suspect_trace = sus_desc + "\n" + g_lost_suspect_trace;
     for (const std::string& tok : breadcrumb_shader_tokens(sus_desc)) {
         for (const char* stage : {"vs:", "fs:"}) {
             const std::string tag = breadcrumb_stage_tag(tok, stage);
@@ -1333,12 +1337,18 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
         MLR_LOGE("MLR_MTL", "  %s #%u: %s%s", k == sus_idx ? "SUSPECT  " : (landed(s) ? "completed" : "pending  "), s,
                  g_bc_desc[s % kBcSlots].c_str(), ia ? (" " + describe_indirect_args(ia)).c_str() : "");
     }
+    // While the GPU hung the watchdog has already picked the right one; a later dump sees newer, unstarted work.
+    std::string hang_suspect;
+    if (!from_hang_watchdog && g_bc_hang_dumped.load()) hang_suspect = g_lost_suspect_trace;
+    g_lost_suspect_trace = window_untouched ? std::string() : g_bc_desc[seqs[sus_idx] % kBcSlots];
     if (g_bc_desc[seqs[sus_idx] % kBcSlots].rfind("render pass", 0) == 0) {
         dump_pass_draws(seqs[sus_idx]);
     } else if (g_draw_bc_on && sus_idx + 1 < seqs.size() &&
                g_bc_desc[seqs[sus_idx + 1] % kBcSlots].rfind("render pass", 0) == 0) {
         dump_pass_draws(seqs[sus_idx + 1]);  // a pass right after an unfinished non-draw unit
     }
+    if (window_untouched) g_lost_suspect_trace.clear();
+    if (!hang_suspect.empty()) g_lost_suspect_trace = std::move(hang_suspect);
 
     // Timing (bc_sample_landings): when the GPU reached the suspect, how long it stayed there, and where the time of
     // the window went. Only breadcrumbs younger than kBcSlots have their own landing time.
@@ -1531,12 +1541,19 @@ void dump_unfinished_submits(size_t count) {
                              static_cast<unsigned long long>(done));
 }
 
-// The pipelines of the oldest two unfinished command buffers that have shaders: the GPU was lost in the first of them, or
-// in the next if the first had ended and its fence was not seen yet.
+// The pipelines the breadcrumbs point at, if they were on (until 0.5.25 left out: Resident Evil Village was lost in command
+// buffer #8586, the fences named #8596, and the shader in question was never logged). Then those of the oldest two
+// unfinished command buffers that have shaders: the GPU was lost in the first of them, or in the next if the first had
+// ended and its fence was not seen yet.
 std::vector<std::string> lost_pipelines() {
     std::vector<std::string> keys;
     const uint64_t done = g_finished_ok_seq.load(std::memory_order_acquire);
     std::lock_guard lock(g_trace_mtx);
+    for (size_t pos = 0; pos < g_lost_suspect_trace.size();) {  // line by line: the draw's own pipeline before the pass's
+        const size_t end = std::min(g_lost_suspect_trace.find('\n', pos), g_lost_suspect_trace.size());
+        pick_lost_pipelines(std::string_view(g_lost_suspect_trace).substr(pos, end - pos), kLostDumpMax, keys);
+        pos = end + 1;
+    }
     const uint64_t n = std::min<uint64_t>(g_recent_submit_seq, g_recent_submits.size());
     int taken = 0;
     for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq && taken < 2; ++i) {

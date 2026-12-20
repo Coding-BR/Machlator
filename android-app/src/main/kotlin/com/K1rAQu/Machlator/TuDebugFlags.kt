@@ -124,6 +124,8 @@ object TuDebugFlags {
             "Ждать после каждого чтения памяти и текстур (медленнее; тест при случайной потере GPU)"),
         Flag("fullnop", "Pauses before every instruction (much slower; the same test, for the order of instructions)",
             "Паузы перед каждой инструкцией (намного медленнее; тот же тест, порядок инструкций)"),
+        Flag("spillall", "As few registers as possible (much slower; tests a GPU lost in one large shader)",
+            "Как можно меньше регистров (намного медленнее; тест при потере GPU в одном большом шейдере)"),
     )
 
     fun ir3DebugLabel(value: String): String =

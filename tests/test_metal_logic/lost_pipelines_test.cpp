@@ -37,6 +37,16 @@ int main() {
         check(k.size() == 3, "full: nothing is added");
     }
     {
+        // The breadcrumbs' suspect: the unfinished draw, then its render pass as the report words it, then the rest.
+        V k;
+        pick_lost_pipelines("vs:ba28b3c0d24d+fs:0d2d93a33070 count=0 indirect", 48, k);
+        pick_lost_pipelines("render pass: [rt id=0x100007b3 fmt=122 640x360] {d=17 v=54} vs:f61431ffd3d1+fs:56b81f77eabd "
+                            "vs:ba28b3c0d24d+fs:0d2d93a33070", 48, k);
+        pick_lost_pipelines(t, 48, k);
+        check(k.size() == 7 && k[0] == "vs:ba28b3c0d24d+fs:0d2d93a33070" && k[1] == "vs:f61431ffd3d1+fs:56b81f77eabd",
+              "the unfinished draw first, its pass next, each once");
+    }
+    {
         V k;
         pick_lost_pipelines("", 48, k);
         pick_lost_pipelines("#1 frame=2: (no shaders)", 48, k);

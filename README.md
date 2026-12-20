@@ -50,6 +50,7 @@ and changes between versions.
 | No Man's Sky | Hello Games' own | **Supported** |
 | Valheim | Unity 6 | **Supported** |
 | RoboCop: Rogue City | Unreal Engine 5 | **Supported** |
+| Dead Island 2 | Unreal Engine 4 | **Supported** |
 | Stray | Unreal Engine 4 | Experimental |
 | Palworld | Unreal Engine 5 | Experimental |
 | Frostpunk 2 | Unreal Engine 5 | Experimental |
