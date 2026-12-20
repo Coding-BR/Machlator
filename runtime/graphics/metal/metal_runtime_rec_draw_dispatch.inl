@@ -1728,16 +1728,15 @@ std::vector<BcRes> cenc_bc_resources(const MlrMTLComputeCommandEncoder* enc) {
     }
     if (g_tbuf_table.mapped) {
         for (uint32_t i = 0; i < 64; ++i) {
-            const uint32_t id = enc->cs_args.textures[i];
-            if (id < 0x10000001u || id - 0x10000001u >= kMaxBindlessTextures) continue;
+            const uint32_t slot = enc->cs_args.textures[i] - kTexBufHandleBit;  // the args hold slots, not ids
+            if (slot >= g_tbuf_slots) continue;
             TexBufEntry e{};
-            std::memcpy(&e, static_cast<const uint8_t*>(g_tbuf_table.mapped) + sizeof(TexBufEntry) * (id - 0x10000001u),
-                        sizeof(e));
+            std::memcpy(&e, static_cast<const uint8_t*>(g_tbuf_table.mapped) + sizeof(TexBufEntry) * slot, sizeof(e));
             if (!e.addr) continue;
             BcRes r;
             r.kind = 't';
             r.idx = static_cast<uint8_t>(i);
-            r.tex_id = id;
+            r.tex_id = static_cast<uint32_t>(kTexIdBase) + kTexBufHandleBit + slot;
             r.elems = e.elems;
             r.bpp = e.meta & 0xFF;
             r.base = r.addr = e.addr;

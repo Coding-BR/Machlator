@@ -3117,10 +3117,27 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         vk_format_block_info(di.format, dbb, dbd);
         const bool s_depth = vk_format_is_depth(si.format), d_depth = vk_format_is_depth(di.format);
         // vkCmdCopyImage reinterprets size-compatible formats (Metal copies need the same format anyway).
-        const bool copy_ok = si.format == di.format || (sbb == dbb && sbd == dbd && !s_depth && !d_depth);
         const bool blit_ok = !s_depth && !d_depth &&
                              (vk_format_features(si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                              (vk_format_features(di.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT);
+        // A swapchain image has the screen's format (RGBA8), whatever format the game's layer has: BGR10A2 or BGRA8 bits
+        // copied as they are gave wrong colours (Control at the screen's own size: the frozen picture behind its menus;
+        // BGRA8: red and blue swapped). Such a copy converts. An sRGB format would be decoded by that: those bits are
+        // copied as before, and drawables have textures of their own format from the next one on.
+        const bool screen_differs = src->is_swapchain_image != dst->is_swapchain_image && si.format != di.format;
+        const bool screen_srgb = srgb_to_unorm(si.format) != si.format || srgb_to_unorm(di.format) != di.format;
+        const bool screen_convert = screen_differs && !screen_srgb && blit_ok;
+        if (screen_differs) {
+            if (!screen_convert) g_drawable_own_format.store(true, std::memory_order_relaxed);
+            static std::atomic<uint32_t> s_screen{0};
+            if (s_screen.fetch_add(1, std::memory_order_relaxed) < 4) {
+                MLR_LOGI(kTag, "Copy %s the screen's image: VkFormat %d -> %d, %s", dst->is_swapchain_image ? "into" : "out of",
+                         static_cast<int>(si.format), static_cast<int>(di.format),
+                         screen_convert ? "converted" : "as it is; drawables get textures of their own format from now on");
+            }
+        }
+        const bool copy_ok = !screen_convert &&
+                             (si.format == di.format || (sbb == dbb && sbd == dbd && !s_depth && !d_depth));
         const VkImageAspectFlags saspect = vk_attachment_aspect(si.format);
         const VkImageAspectFlags daspect = vk_attachment_aspect(di.format);
 
@@ -3217,7 +3234,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 vkCmdBlitImage(cmd, si.image, src_xfer, di.image, dst_xfer, 1, &ib, VK_FILTER_LINEAR);
                 g_stat_tex_copy[kTcBlit].fetch_add(1, std::memory_order_relaxed);
                 g_stat_tex_copy[kTcLevels].fetch_add(1, std::memory_order_relaxed);
-                if (!dst->is_swapchain_image) problem("formats differ, converted by a blit");
+                if (!dst->is_swapchain_image && !screen_convert) problem("formats differ, converted by a blit");
             } else {
                 g_stat_tex_copy[kTcSkipped].fetch_add(1, std::memory_order_relaxed);
                 problem("formats can be neither copied nor blitted, level skipped");
@@ -3545,6 +3562,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             e->raster.dirty = true;
         }
     }));
+    // The forms without stages (macOS 10.13 on) are still called; residency needs nothing here in any form.
+    objc::register_method(g_cls_render_enc, "useHeap:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_render_enc, "useHeaps:count:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t) {}));
+    objc::register_method(g_cls_render_enc, "useResource:usage:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, void*, uint64_t) {}));
+    objc::register_method(g_cls_render_enc, "useResources:count:usage:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t) {}));
     objc::register_method(g_cls_render_enc, "useHeaps:count:stages:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t) {}));
     objc::register_method(g_cls_render_enc, "useResource:usage:stages:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, void*, uint64_t, uint64_t) {}));
     objc::register_method(g_cls_render_enc, "useResources:count:usage:stages:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t, uint64_t) {}));

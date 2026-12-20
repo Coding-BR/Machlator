@@ -626,6 +626,10 @@ class MainActivity : Activity() {
                 "Builds every pipeline the game makes at once, as before. Without this, those it never drew with in earlier runs wait until it draws with them. To compare loading time and new things that appear late.",
                 "Собирает сразу все пайплайны, которые создаёт игра, как раньше. Без этого те, которыми она в прошлых запусках не рисовала, ждут, пока понадобятся. Чтобы сравнить время загрузки и то, не появляются ли новые объекты с опозданием.",
                 "Збирає одразу всі пайплайни, які створює гра, як раніше. Без цього ті, якими вона в минулих запусках не малювала, чекають, доки знадобляться. Щоб порівняти час завантаження й те, чи не з'являються нові об'єкти із запізненням.")),
+            RuntimeSwitch("MACHLATOR_TEXBUF_CHECK", "1", tr(
+                "Turnip: shaders check the range of every read from a buffer texture themselves, as before, although the driver does it too. Slower; if models are torn or stretched, turn it on to compare. Shaders are translated anew once.",
+                "Turnip: шейдеры сами проверяют границы при каждом чтении из буферной текстуры, как раньше, хотя это делает и драйвер. Медленнее; если модели рваные или вытянутые, включите для сравнения. Шейдеры один раз переведутся заново.",
+                "Turnip: шейдери самі перевіряють межі під час кожного читання з буферної текстури, як раніше, хоча це робить і драйвер. Повільніше; якщо моделі рвані чи витягнуті, увімкніть для порівняння. Шейдери один раз перекладуться заново.")),
             RuntimeSwitch("MACHLATOR_SERIAL_COMPUTE", "1", tr(
                 "The game's compute work runs strictly one after another, as before, also where the game allows it side by side. If the picture flickers or has noise, turn it on to compare.",
                 "Вычислительные задачи игры идут строго одна за другой, как раньше, даже там, где игра разрешает выполнять их одновременно. Если картинка мерцает или в ней шум, включите для сравнения.",
@@ -1367,10 +1371,12 @@ class MainActivity : Activity() {
                 return
             }
             npuBox.addView(ui.toggle(tr("FSR 4 Lite on the NPU", "FSR 4 Lite на NPU", "FSR 4 Lite на NPU"),
-                tr("Frees the GPU of part of the work; the picture comes one frame later. While the NPU is not ready the GPU " +
-                    "does it.",
-                    "Снимает с видеоядра часть работы; картинка выходит на кадр позже. Пока NPU не готов, работает видеоядро.",
-                    "Знімає з відеоядра частину роботи; картинка виходить на кадр пізніше. Поки NPU не готовий, працює відеоядро."),
+                tr("More FPS, slower controls: the picture comes one frame later (at 40 FPS 25 ms), and frame generation adds " +
+                    "its own delay. For quick controls leave this off. While the NPU is not ready the GPU does the work.",
+                    "Больше FPS, но отклик управления медленнее: картинка выходит на кадр позже (при 40 FPS это 25 мс), а " +
+                        "генерация кадров добавляет свою задержку. Для быстрого отклика не включайте. Пока NPU не готов, работает видеоядро.",
+                    "Більше FPS, але відгук керування повільніший: картинка виходить на кадр пізніше (за 40 FPS це 25 мс), а " +
+                        "генерація кадрів додає свою затримку. Для швидкого відгуку не вмикайте. Поки NPU не готовий, працює відеоядро."),
                 live.mtlfxUpscaler == MtlfxUpscaler.FSR4_LITE_NPU) { on ->
                 live.mtlfxUpscaler = if (on) MtlfxUpscaler.FSR4_LITE_NPU else MtlfxUpscaler.FSR4_LITE
                 live.save(this)
@@ -2759,6 +2765,7 @@ class MainActivity : Activity() {
         playStatusBox.removeAllViews()
         playStatusBox.addView(
             if (game.profileId.isNotEmpty() || GameProfiles.hasMemoryProfile(game.bundleId)) ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("Yes", "Есть", "Є"), Ui.OK)
+            else if (GameLibrary.isConfirmed(game)) ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("Not needed: supported", "Не нужен: поддерживается", "Не потрібен: підтримується"), Ui.OK)
             else ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("None: experimental", "Нет: экспериментально", "Немає: експериментально"), Ui.WARN))
         playStatusBox.addView(ui.stat(tr("Render", "Рендер", "Рендер"), resolutionLabel(), Ui.TEXT))
         playStatusBox.addView(ui.stat(tr("Driver", "Драйвер", "Драйвер"), driver?.name ?: tr("System", "Системный", "Системний"), if (driver != null) Ui.ACCENT2 else Ui.TEXT))

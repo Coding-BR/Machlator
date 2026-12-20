@@ -1157,11 +1157,14 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
     log_gpu_timing_window(secs, df);
     // Memory / object churn since the last line (live = created - freed over the whole run).
     {
-        size_t pending = 0, free_ids = 0, images_live = 0;
+        size_t pending = 0, free_ids = 0, images_live = 0, tbuf_live = 0;
+        uint64_t next_id = 0;
         {
             std::lock_guard lock(g_release_mtx);
             pending = g_releases.size();
-            free_ids = g_free_tex_ids.size();
+            free_ids = g_image_ids.free.size();
+            next_id = g_image_ids.base + g_image_ids.next;
+            tbuf_live = g_tbuf_ids.next - 1 - g_tbuf_ids.free.size();
             images_live = g_image_owners.size();
         }
         const uint64_t nb = g_stat_new_buffers.load(std::memory_order_relaxed);
@@ -1170,15 +1173,16 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         const uint64_t fbb = g_stat_freed_buffer_bytes.load(std::memory_order_relaxed);
         MLR_LOGI(kTag,
                  "Resources: MTLBuffers live=%llu (%.1f MiB; created %llu, freed %llu) | images live=%llu (freed %llu) | "
-                 "texture ids next=0x%llx free=%zu recycled=%llu | releases pending=%zu | init batches=%llu (%llu ops) | "
+                 "texture ids next=0x%llx free=%zu recycled=%llu, texture buffers %zu of %u | releases pending=%zu | init batches=%llu (%llu ops) | "
                  "staging new=%llu reused=%llu | render passes created=%llu, framebuffers created=%llu, cache hits=%llu | "
                  "samplers unique=%llu reused=%llu",
                  static_cast<unsigned long long>(nb - fb), static_cast<double>(nbb - fbb) / (1024.0 * 1024.0),
                  static_cast<unsigned long long>(nb), static_cast<unsigned long long>(fb),
                  static_cast<unsigned long long>(images_live),
                  static_cast<unsigned long long>(g_stat_freed_images.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_next_tex_id.load(std::memory_order_relaxed)), free_ids,
-                 static_cast<unsigned long long>(g_stat_recycled_slots.load(std::memory_order_relaxed)), pending,
+                 static_cast<unsigned long long>(next_id), free_ids,
+                 static_cast<unsigned long long>(g_stat_recycled_slots.load(std::memory_order_relaxed)), tbuf_live,
+                 g_tbuf_slots, pending,
                  static_cast<unsigned long long>(g_stat_init_batches.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_init_ops.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_staging_new.load(std::memory_order_relaxed)),

@@ -148,9 +148,9 @@ internal object PicturePage {
         row = select.row
         // Offered once its files are installed (Components in the launcher), so a phone without them has no dead switch.
         val npu = h.switchRow(tr("FSR 4 Lite on the NPU", "FSR 4 Lite на NPU", "FSR 4 Lite на NPU"),
-            tr("Frees the GPU of part of the work; the picture comes one frame later.",
-                "Снимает с видеоядра часть работы; картинка выходит на кадр позже.",
-                "Знімає з відеоядра частину роботи; картинка виходить на кадр пізніше."),
+            tr("More FPS, slower controls: the picture comes one frame later. Off: FSR 4 Lite on the GPU, without that delay.",
+                "Больше FPS, но отклик медленнее: картинка выходит на кадр позже. Выключено — FSR 4 Lite на видеоядре, без этой задержки.",
+                "Більше FPS, але відгук повільніший: картинка виходить на кадр пізніше. Вимкнено — FSR 4 Lite на відеоядрі, без цієї затримки."),
             live.mtlfxUpscaler == MtlfxUpscaler.FSR4_LITE_NPU) { on ->
             if (MtlfxUpscaler.isLite(live.mtlfxUpscaler)) {
                 live.mtlfxUpscaler = if (on) MtlfxUpscaler.FSR4_LITE_NPU else MtlfxUpscaler.FSR4_LITE

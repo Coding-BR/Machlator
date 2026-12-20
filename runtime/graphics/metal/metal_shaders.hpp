@@ -231,6 +231,27 @@ uint32_t translator_ab();
 // reads of such buffers are OpImageFetch (air_lower_textures.cpp tb_fetch_fn). Off when the device lacks update-after-
 // bind / dynamic indexing for uniform texel buffers: a cache variant of its own (_q64). Set before the first shader.
 constexpr uint32_t kTexelBufferBinding = 8;
+// Texture buffers have slots of their own (2026-12-20): gpuResourceID = texture base + kTexBufHandleBit + slot, the images'
+// = texture base + slot. Unreal makes one texture per typed view of a buffer: ~120000 live ones in Dead Island 2's
+// world next to ~11000 images, and with one numbering for both the 65536 slots ran out, so everything made after that
+// read as empty. The texture-buffer tables (TexBufEntry, bindings kTexelBufferBinding and kStorageTexelBufferBinding)
+// have texture_buffer_slots() entries: kMaxTexBufSlots, or kSmallTexBufSlots on a device whose descriptor limits hold no
+// more (a cache variant of its own, _q4096). A power of two: shaders mask with it. Slot 0 is never given out (a nil
+// texture binding), nor is the last one (where a nil handle in an argument buffer lands). Set before the first shader.
+constexpr uint32_t kTexBufHandleBit = 0x40000u;
+constexpr uint32_t kMaxTexBufSlots = 0x40000u;
+constexpr uint32_t kSmallTexBufSlots = 0x10000u;
+void set_texture_buffer_slots(uint32_t slots);
+uint32_t texture_buffer_slots();
+// Whether a read through a uniform texel buffer view compares the element with the table's count itself. A view spans
+// exactly that many elements (register_texture_buffer) and an empty slot has the fallback view (zeros), so the check
+// repeats the hardware's where the driver vouches for that: Turnip offers robustBufferAccess2 (a texel read past the
+// view gives zeros) and builds the same code and descriptors with or without it. There the check is left out: it took
+// 22 % of the instructions of Dead Island 2's vertex shaders, which fetch each vertex stream that way (2026-12-20).
+// Every other driver keeps it, as does MACHLATOR_TEXBUF_CHECK=1 (launcher Debug, Runtime switches). A cache variant of
+// its own (_q8192). Set before the first shader.
+void set_texel_read_check(bool on);
+bool texel_read_check();
 // Texture-buffer kinds of the signed 8- / 16-bit formats (metal_runtime texture_buffer_layout): stored as their unsigned
 // twins (kinds 4, 6, 8), sign-extended when read.
 constexpr uint32_t kTexBufKindR8Sint = 23, kTexBufKindRGBA8Sint = 24, kTexBufKindR16Sint = 25;
