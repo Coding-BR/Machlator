@@ -639,6 +639,14 @@ class MainActivity : Activity() {
                     "Отключает LRZ (ранний тест глубины) в Turnip. Попробуйте, если игра закрывается из-за зависания видеокарты; может идти медленнее. На драйвер Qualcomm не влияет.",
                     "Вимикає LRZ (ранній тест глибини) у Turnip. Спробуйте, якщо гра закривається через зависання відеокарти; може йти повільніше. На драйвер Qualcomm не впливає."), onByDefault = itself)
             },
+            RuntimeSwitch("MACHLATOR_TURNIP_NO_OVERLAP", "1", tr(
+                "A test for games that lose the graphics chip on Turnip: pixel shaders get separate registers for what comes in and what goes out. Our copy of the driver is changed for this run only. No effect on Qualcomm's driver.",
+                "Проверка для игр, в которых на Turnip отваливается видеокарта: входные и выходные данные пиксельных шейдеров не делят одни и те же регистры. Меняется только наша копия драйвера и только на этот запуск. На драйвер Qualcomm не влияет.",
+                "Перевірка для ігор, у яких на Turnip відвалюється відеокарта: вхідні й вихідні дані піксельних шейдерів не ділять одні й ті самі регістри. Змінюється лише наша копія драйвера й лише на цей запуск. На драйвер Qualcomm не впливає.")),
+            RuntimeSwitch("MACHLATOR_TURNIP_ONE_WAVE", "1", tr(
+                "The stricter form of the test above, if the game is still lost with it: each core of the graphics chip works on one group of pixels at a time. Can be much slower.",
+                "Более строгая проверка, если с предыдущей галочкой видеокарта всё равно отваливается: каждое ядро видеокарты обрабатывает только одну группу пикселей за раз. Может быть намного медленнее.",
+                "Суворіша перевірка, якщо з попередньою позначкою відеокарта все одно відвалюється: кожне ядро відеокарти обробляє лише одну групу пікселів за раз. Може бути значно повільніше.")),
             RuntimeSwitch("MACHLATOR_OCCLUSION_QUERIES", "0", tr(
                 "On by default: the graphics chip tells the game which objects are hidden behind others, so it does not draw them. Untick to compare if the graphics chip hangs; the game then draws more and may run slower.",
                 "По умолчанию включено: видеокарта сообщает игре, какие объекты закрыты другими, и та их не рисует. Снимите галочку для сравнения, если видеокарта зависает; игра тогда рисует больше и может идти медленнее.",
