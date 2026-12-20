@@ -120,6 +120,10 @@ object TuDebugFlags {
             "Без preamble: uniform-загрузки остаются в теле шейдера (тест стоимости draw)"),
         Flag("noearlypreamble", "Late preamble only, no early one", "Preamble только поздний, без раннего"),
         Flag("nodescprefetch", "No descriptor prefetch in the preamble", "Без предвыборки дескрипторов в preamble"),
+        Flag("fullsync", "Wait after every memory and texture read (slower; tests a GPU that is lost at random)",
+            "Ждать после каждого чтения памяти и текстур (медленнее; тест при случайной потере GPU)"),
+        Flag("fullnop", "Pauses before every instruction (much slower; the same test, for the order of instructions)",
+            "Паузы перед каждой инструкцией (намного медленнее; тот же тест, порядок инструкций)"),
     )
 
     fun ir3DebugLabel(value: String): String =

@@ -498,6 +498,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
             dump_breadcrumbs();
             if (sub_res == VK_ERROR_DEVICE_LOST && g_vk) {
                 g_gpu_device_lost.store(true, std::memory_order_relaxed);
+                if (g_perf_diag && g_vk->supports_executable_stats()) note_lost_pipelines(lost_pipelines());
                 const std::vector<uint64_t> fault_addrs = g_vk->log_device_fault();
                 std::vector<uint64_t> wild;
                 for (uint64_t a : fault_addrs) {

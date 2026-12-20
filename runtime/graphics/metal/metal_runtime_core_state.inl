@@ -643,6 +643,10 @@ SamplerDiag* sampler_diag_locked(uint64_t gpu_id) {
 uint8_t g_dispatch_guard_hash[6] = {};
 DispatchGuardFn g_dispatch_guard_fn = nullptr;
 std::atomic<bool> g_skip_copy_waits{false};      // skip_texture_copy_waits (copy_wait.hpp)
+// spare_left_out_bakes (bake_skip.hpp), and what it did in this run: canvases made smaller and passes into them, compression
+// draws recorded with their count in memory, and those that were spared.
+std::atomic<bool> g_spare_bakes{false};
+std::atomic<uint64_t> g_stat_bake_canvases{0}, g_stat_bake_canvas_passes{0}, g_stat_bake_draws{0}, g_stat_bake_spared{0};
 std::atomic<uint64_t> g_working_set_answer{0};   // set_working_set_answer: what dev_max_working_set says, 0 = its own
 // set_split_pass: written before the game starts (width 0 = none); the history is the recording threads' (its mutex).
 SplitPass g_split_pass{};

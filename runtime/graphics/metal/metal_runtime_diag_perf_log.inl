@@ -702,6 +702,14 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
                  static_cast<unsigned long long>(g_stat_tex_cap_uploads.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_tex_cap_copies.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_tex_cap_holes.load(std::memory_order_relaxed)));
+        if (g_spare_bakes.load(std::memory_order_relaxed)) {
+            MLR_LOGI(kTag, "Baked textures (run): %llu canvases made smaller, %llu passes into them | %llu compression draws, "
+                     "%llu of them left out (the texture goes without the level)",
+                     static_cast<unsigned long long>(g_stat_bake_canvases.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_stat_bake_canvas_passes.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_stat_bake_draws.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_stat_bake_spared.load(std::memory_order_relaxed)));
+        }
     }
 
     // CPU read-backs of GPU copies (0.2.15, host_read_*): getBytes: of texture CPU copies, how many found the last copy

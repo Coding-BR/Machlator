@@ -4283,6 +4283,16 @@ void skip_texture_copy_waits() {
                  : "returns at once (asked for by the game's profile)");
 }
 
+void spare_left_out_bakes() {
+    const char* v = std::getenv("MACHLATOR_SPARE_BAKES");
+    const bool off = v && *v == '0';
+    g_spare_bakes.store(!off, std::memory_order_relaxed);
+    MLR_LOGI(kTag, "Textures baked on the GPU: %s",
+             off ? "every level painted and compressed (MACHLATOR_SPARE_BAKES=0)"
+             : texture_max_side() ? "levels above the texture size limit are left out (asked for by the game's profile)"
+                                  : "every level painted and compressed (no texture size limit)");
+}
+
 void set_split_pass(const SplitPass& pass) {
     const char* v = std::getenv("MACHLATOR_SPLIT_PASS");
     const bool off = v && *v == '0';

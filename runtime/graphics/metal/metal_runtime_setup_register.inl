@@ -2099,6 +2099,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         sub->cur_sc = root->cur_sc;
         sub->split = root->split;
         sub->split_sc = root->split_sc;
+        sub->rt_shift = root->rt_shift;
         // Frame probe: the sub-encoder's draws are listed under the root's pass (PROBEBIND for its first draws, and
         // PIXELS: queries begun and ended inside the secondary, in the root's pool, reset before the pass began). Until
         // 0.4.27 they were left out, and Death Stranding's G-buffer pass, whose draws all go through sub-encoders,
@@ -2525,8 +2526,12 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }
         if (!tex_level_there(dst, dlevel)) {  // a level the image goes without (texture_mip_skip)
             g_stat_tex_cap_uploads.fetch_add(1, std::memory_order_relaxed);
+            if (const uint32_t n = be->cmd_buf->scratch_draws.left_out(reinterpret_cast<uint64_t>(src->vk_buf.buffer), soff)) {
+                g_stat_bake_spared.fetch_add(n, std::memory_order_relaxed);
+            }
             return;
         }
+        be->cmd_buf->scratch_draws.used(reinterpret_cast<uint64_t>(src->vk_buf.buffer), soff);
         // A region past the destination level is invalid in Metal and undefined in Vulkan (the copy may write past
         // the image into whatever shares its memory). 0.1.78 met it in UE4's buffer route of RHICopyTexture (virtual
         // texture tiles of Lies of P and Stray: 544x544 at 5576,5576 of a 5712x5712 pool). Only the part inside the
@@ -2916,6 +2921,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         cmd_transition_image(cmd, src->vk_img.image, bar_aspect, src->vk_img.mip_levels, src->vk_img.array_layers,
                              layout_now(src->vk_img), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vkCmdCopyImageToBuffer(cmd, src->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->vk_buf.buffer, 1, &bic);
+        be->cmd_buf->scratch_draws.copied_out(reinterpret_cast<uint64_t>(src->vk_img.image), mip + (layer << 8),
+                                              reinterpret_cast<uint64_t>(dst->vk_buf.buffer), doff);
         trace_copy(be->cmd_buf, "readback", bic.imageExtent.width, bic.imageExtent.height);
         rb_trace::snap_record(cmd, src, be->cmd_buf);  // diagnostic: every level of a watched depth pyramid
         keep_for_cb(be->cmd_buf, dst);  // the GPU writes it: its memory must not go to a new buffer meanwhile

@@ -501,7 +501,7 @@ bool ensure_bindless_infra() {
     if (!g_vk->create_buffer(
             kArgsRingBytes,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             g_args_ring)) {
         MLR_LOGE(kTag, "create_buffer (args ring) failed");
@@ -1524,7 +1524,8 @@ bool args_ring_next_chunk() MLR_REQUIRES(g_bindless_mtx) {
         ArgsChunk c;
         if (g_vk->create_buffer(kArgsRingBytes,
                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, c.buf) &&
             c.buf.mapped && c.buf.device_address) {
             register_buffer_range(c.buf.device_address, c.buf.size,
@@ -1679,7 +1680,7 @@ void args_release_refs(MlrMTLCommandBuffer* cb) MLR_EXCLUDES(g_bindless_mtx) {
 // Copies `size` bytes into the args ring; returns their device address (0 = failed). `target` / `owner`: the recording
 // target the data is for and its Metal command buffer (nullptr: a direct allocation, as with legacy_record_paths).
 uint64_t alloc_args_ring(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner, const void* data, size_t size,
-                         VkBuffer* out_buf = nullptr, VkDeviceSize* out_off = nullptr) {
+                         VkBuffer* out_buf = nullptr, VkDeviceSize* out_off = nullptr, uint8_t** out_host = nullptr) {
     if (!data || size == 0 || !ensure_bindless_infra() || !g_args_ring.mapped) return 0;
     VkDeviceSize aligned = (static_cast<VkDeviceSize>(size) + 63ULL) & ~63ULL;
     if (aligned > kArgsRingBytes) return 0;
@@ -1711,6 +1712,7 @@ uint64_t alloc_args_ring(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner
     std::memcpy(s.host + s.off, data, size);
     if (out_buf) *out_buf = s.buffer;
     if (out_off) *out_off = s.off;
+    if (out_host) *out_host = s.host + s.off;
     return s.bda + s.off;
 }
 

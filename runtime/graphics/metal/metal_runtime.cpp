@@ -13,8 +13,10 @@
 #include "metal_runtime_present_pacing.hpp"
 #include "present_fit.hpp"
 #include "metal_runtime_scene_rule.hpp"
+#include "bake_skip.hpp"
 #include "copy_wait.hpp"
 #include "split_pass.hpp"
+#include "lost_pipelines.hpp"
 #include "open_cmdbufs.hpp"
 
 #include <algorithm>

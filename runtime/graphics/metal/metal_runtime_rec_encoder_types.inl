@@ -115,6 +115,10 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     VkRect2D cur_sc{};
     bool split = false;     // this pass draws one half of its target (set_split_pass): every scissor is cut to split_sc
     VkRect2D split_sc{};
+    uint32_t rt_shift = 0;  // a pass into a smaller canvas (bake_skip.hpp): the game's coordinates >> rt_shift
+    // A pass into a compression target (bake_skip.hpp): its image (0 = none) and level (| layer << 8).
+    uint64_t bake_image = 0;
+    uint32_t bake_level = 0;
     StageArgs vs_args{};
     StageArgs fs_args{};
     uint64_t vs_args_bda = 0;

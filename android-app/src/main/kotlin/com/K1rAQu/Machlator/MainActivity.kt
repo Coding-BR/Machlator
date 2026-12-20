@@ -643,6 +643,10 @@ class MainActivity : Activity() {
                 "On by default. No Man's Sky: the game does not stop for the GPU after every texture it copies, so worlds load with fewer freezes. Untick to make it wait as before, if textures look wrong, and compare.",
                 "По умолчанию включено. No Man's Sky: игра не останавливается в ожидании видеокарты после каждой скопированной текстуры, поэтому мир грузится с меньшими фризами. Снимите галочку, чтобы она ждала, как раньше, если текстуры выглядят неправильно, и сравните.",
                 "Типово увімкнено. No Man's Sky: гра не зупиняється в очікуванні відеокарти після кожної скопійованої текстури, тому світ завантажується з меншими фризами. Зніміть позначку, щоб вона чекала, як раніше, якщо текстури виглядають неправильно, і порівняйте."), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_SPARE_BAKES", "0", tr(
+                "On by default. No Man's Sky with a texture size limit: the game paints and compresses its textures on the GPU, and the sizes above the limit are left out, so worlds load with shorter freezes. Untick if ships, creatures or buildings have wrong textures, and compare.",
+                "По умолчанию включено. No Man's Sky с ограничением размера текстур: игра сама рисует и сжимает текстуры на видеокарте, и размеры больше ограничения пропускаются, поэтому мир грузится с более короткими фризами. Снимите галочку, если у кораблей, существ или построек неправильные текстуры, и сравните.",
+                "Типово увімкнено. No Man's Sky з обмеженням розміру текстур: гра сама малює й стискає текстури на відеокарті, і розміри понад обмеження пропускаються, тому світ завантажується з коротшими фризами. Зніміть позначку, якщо в кораблів, істот або будівель неправильні текстури, і порівняйте."), onByDefault = true),
             RuntimeSwitch("MACHLATOR_BINDLESS_FALLBACK", "magenta", tr(
                 "Textures the game samples but never gave show magenta instead of black.",
                 "Текстуры, которые игра читает, но не передала, видны пурпурными, а не чёрными.",

@@ -20,6 +20,12 @@
 //
 //   The waits. CommitMemoryDownToMip and DecommitMemoryUpToMip copy the levels into a new texture and wait for the GPU on
 //   the main thread, then only put the old texture on their list of things to destroy (copy_wait.hpp).
+//
+//   The baking (logs 112053, 112538). cGcProceduralTextureManager::BakeTexture paints each ship's, creature's and
+//   building's texture on an RGBA8 canvas (cGcRendertargetTextureCache, flags 0x41000114: all levels) and has every level
+//   compressed on the GPU, as many textures in one frame as have their sources ready: command buffers of 1.0-1.6 s while a
+//   world loads. Under the texture size limit most of that is for levels the textures go without (bake_skip.hpp). The
+//   terrain uses a second cache (flags 0x102: one level), which keeps its size.
 
 #include <atomic>
 
@@ -45,6 +51,7 @@ void on_image(loader::LoadedImage& img, const game::RunnerConfig& cfg) {
     gfx::metal::set_split_pass(map);
     gfx::metal::set_working_set_answer(kSmallestMacWorkingSet);
     gfx::metal::skip_texture_copy_waits();
+    gfx::metal::spare_left_out_bakes();
 }
 
 game::ImageHookRegistration g_registration(&on_image);

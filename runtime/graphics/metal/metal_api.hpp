@@ -453,6 +453,10 @@ void set_working_set_answer(uint64_t bytes);
 // textures returns at once (copy_wait.hpp). MACHLATOR_SKIP_COPY_WAIT=0 turns it off.
 void skip_texture_copy_waits();
 
+// For the profile of a game that bakes its textures on the GPU, before the game runs: under the texture size limit the
+// levels the textures go without are neither painted nor compressed (bake_skip.hpp). MACHLATOR_SPARE_BAKES=0 turns it off.
+void spare_left_out_bakes();
+
 // Frame generation at present (for games without a frame generation of their own): which engine makes the frames
 // while framegen::set_live's multiplier is 2 or 3. Launcher / in-game panel, any thread, before or while the game runs.
 //   0 = LSFG (graphics/framegen/lsfg_host.hpp; needs the player's Lossless.dll at launch);

@@ -443,7 +443,10 @@ std::atomic<int> g_ir_dumps{0};
 // of those pipelines when they are created (at most kHotDumpMax), so the costliest shaders of the last run can be
 // inspected without knowing them in advance.
 constexpr size_t kHotKeep = 4;   // per category (render pipelines, compute pipelines)
-constexpr int kHotDumpMax = 24;  // 8 until 0.1.51: the carried-over list is longer, render keys were never reached
+// 8 until 0.1.51: the carried-over list is longer, render keys were never reached. 24 until 0.5.24: a run after a lost
+// GPU has the pipelines of that command buffer on top (note_lost_pipelines).
+constexpr int kHotDumpMax = 64;
+constexpr size_t kLostDumpMax = 48;
 std::mutex g_hot_mtx;
 std::unordered_map<std::string, double> g_hot_ms;      // pipeline key -> max ms/frame seen this session
 std::unordered_set<std::string> g_hot_wanted;          // keys from the previous session's .hot file
@@ -559,6 +562,24 @@ void save_hot_pipelines() {
     for (const auto& k : out) std::fprintf(f, "%s\n", k.c_str());
     std::fclose(f);
     std::rename(tmp.c_str(), path.c_str());
+}
+
+// The GPU was lost: the pipelines of the command buffers it was in join the list, so the next run logs what the driver
+// made of them. Until 0.5.24 a report had the fault's addresses and the shaders' names but never their code, which
+// differs from one driver build to the next (Resident Evil Village on Turnip: pixel positions used as addresses).
+void note_lost_pipelines(const std::vector<std::string>& keys) {
+    if (keys.empty() || hot_file_path().empty()) return;
+    const std::vector<std::string> done = read_hot_keys(hot_done_path(hot_file_path()));
+    size_t fresh = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_hot_mtx);
+        for (const std::string& k : keys) {
+            if (std::find(done.begin(), done.end(), k) == done.end() && g_hot_wanted.insert(k).second) ++fresh;
+        }
+    }
+    save_hot_pipelines();
+    MLR_LOGE(kTag, "The next start logs the driver's code of the %zu pipelines the GPU was lost in (%zu of them new, "
+             "lines \"IR3 ...\", once): play up to the same place and send that log as well", keys.size(), fresh);
 }
 
 // Whether `key` ("vs:..+fs:.." or "cs:..") is a hot pipeline of the previous session still waiting for its dump.
@@ -1508,6 +1529,24 @@ void dump_unfinished_submits(size_t count) {
     }
     if (shown == 0) MLR_LOGE("MLR_MTL", "No unfinished command buffer known (finished up to #%llu)",
                              static_cast<unsigned long long>(done));
+}
+
+// The pipelines of the oldest two unfinished command buffers that have shaders: the GPU was lost in the first of them, or
+// in the next if the first had ended and its fence was not seen yet.
+std::vector<std::string> lost_pipelines() {
+    std::vector<std::string> keys;
+    const uint64_t done = g_finished_ok_seq.load(std::memory_order_acquire);
+    std::lock_guard lock(g_trace_mtx);
+    const uint64_t n = std::min<uint64_t>(g_recent_submit_seq, g_recent_submits.size());
+    int taken = 0;
+    for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq && taken < 2; ++i) {
+        const RecentSubmit& r = g_recent_submits[i % g_recent_submits.size()];
+        if (r.seq <= done) continue;
+        const size_t before = keys.size();
+        pick_lost_pipelines(r.text, kLostDumpMax, keys);
+        if (keys.size() != before) ++taken;
+    }
+    return keys;
 }
 
 void dump_recent_submits() {

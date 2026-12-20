@@ -1636,14 +1636,19 @@ uint32_t texture_max_side() {
 uint32_t texture_mip_skip(const MlrMTLTextureDescriptor* d) {
     const uint32_t side = texture_max_side();
     if (!side || !d || (d->texture_type != 2 && d->texture_type != 3) || d->sample_count > 1 || t_tbuf_backing) return 0;
-    if (!(d->usage & 0x1) || (d->usage & ~0x11ULL) || d->mipmap_level_count < 2) return 0;  // ShaderRead [| PixelFormatView]
+    // The canvas a game bakes such a texture on (bake_skip.hpp): RGBA8, ShaderRead | RenderTarget [| PixelFormatView].
+    const bool canvas = g_spare_bakes.load(std::memory_order_relaxed) && d->texture_type == 2 &&
+                        (d->pixel_format == 70 || d->pixel_format == 71) && (d->usage & ~0x10ULL) == 0x5 &&
+                        bake_canvas_shape(d->width, d->height, d->mipmap_level_count);
+    if (!canvas && (!(d->usage & 0x1) || (d->usage & ~0x11ULL))) return 0;  // ShaderRead [| PixelFormatView]
+    if (d->mipmap_level_count < 2) return 0;
     const uint64_t longest = std::max(d->width, d->height);
     uint32_t skip = 0;
     while ((longest >> skip) > side) ++skip;
     if (skip == 0 || skip >= d->mipmap_level_count || ((d->width | d->height) & ((1ULL << skip) - 1))) return 0;
     uint32_t blk_bytes = 4, blk_dim = 1;
     vk_format_block_info(mtl_pixel_format_to_vk(d->pixel_format), blk_bytes, blk_dim);
-    return blk_dim > 1 ? skip : 0;
+    return blk_dim > 1 || canvas ? skip : 0;
 }
 // The game's level `level` of `t` as the image's, relative to the view; false: the image goes without it.
 bool tex_level_there(const MlrMTLTexture* t, uint64_t& level) {
@@ -1785,6 +1790,15 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
             }
             tex->mip_skip_bytes = bytes;
             g_stat_tex_cap.fetch_add(1, std::memory_order_relaxed);
+            if (desc->usage & 0x4) {
+                const uint64_t n = g_stat_bake_canvases.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8) {
+                    MLR_LOGI(kTag, "Baked textures: canvas %llux%llu made as %llux%llu (texture size limit)",
+                             static_cast<unsigned long long>(tex->width), static_cast<unsigned long long>(tex->height),
+                             static_cast<unsigned long long>(tex->width >> tex->mip_skip),
+                             static_cast<unsigned long long>(tex->height >> tex->mip_skip));
+                }
+            }
             g_stat_tex_cap_bytes.fetch_add(bytes, std::memory_order_relaxed);
         }
         // MTLTextureType: 5 = Cube (arrayLength 1), 6 = CubeArray (arrayLength = cube count), 7 = 3D.

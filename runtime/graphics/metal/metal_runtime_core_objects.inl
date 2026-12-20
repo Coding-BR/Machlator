@@ -635,6 +635,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     std::atomic<uint32_t> tex_copies{0};
     std::atomic<bool> other_work{false};
     std::atomic<bool> wait_left_out{false};  // a -waitUntilCompleted returned early: the game is told it is completed
+    ScratchDraws scratch_draws;  // compression draws that are spared if the texture goes without the level (bake_skip.hpp)
     friend void note_other_work(MlrMTLCommandBuffer* cb) {
         if (cb) cb->other_work.store(true, std::memory_order_relaxed);
     }

@@ -296,6 +296,29 @@ void draw_bounds_check(const MlrMTLRenderCommandEncoder* enc, uint64_t prim, uin
     }
 }
 
+bool skip_empty_indirect();
+
+// A draw into a compression target (bake_skip.hpp), recorded with its vertex count in memory: blit_buf_to_tex makes it 0 if
+// the texture turns out to go without the level. False: draw as always.
+bool draw_spareable_locked(MlrMTLRenderCommandEncoder* enc, uint64_t vcount, uint64_t inst_count, uint64_t vstart,
+                           uint64_t base_inst) {
+    if (!enc->bake_image || enc->rec != enc->cmd_buf || base_inst != 0) return false;
+    const VkDrawIndirectCommand args{static_cast<uint32_t>(vcount), static_cast<uint32_t>(inst_count),
+                                     static_cast<uint32_t>(vstart), 0};
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceSize off = 0;
+    uint8_t* host = nullptr;
+    if (!alloc_args_ring(enc->rec, enc->cmd_buf, &args, sizeof(args), &buf, &off, &host) || !host) return false;
+    if (skip_empty_indirect()) {
+        vkCmdDrawIndirectCount(enc->rec->cmd, buf, off, buf, off, 1, sizeof(args));
+    } else {
+        vkCmdDrawIndirect(enc->rec->cmd, buf, off, 1, sizeof(args));
+    }
+    enc->cmd_buf->scratch_draws.drawn(enc->bake_image, enc->bake_level, reinterpret_cast<uint32_t*>(host));
+    g_stat_bake_draws.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 void enc_draw_primitives_impl(
     MlrMTLRenderCommandEncoder* enc,
     uint64_t prim,
@@ -328,9 +351,11 @@ void enc_draw_primitives_impl(
         apply_raster_state_locked(enc);
         bind_vertex_buffers_locked(enc);
         if (enc->dp_pass) frame_probe::dp_draw_begin(enc, "draw", vcount * std::max<uint64_t>(1, inst_count));
-        vkCmdDraw(enc->rec->cmd, static_cast<uint32_t>(vcount),
-                  static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
-                  static_cast<uint32_t>(vstart), static_cast<uint32_t>(base_inst));
+        if (!draw_spareable_locked(enc, vcount, inst_count, vstart, base_inst)) {
+            vkCmdDraw(enc->rec->cmd, static_cast<uint32_t>(vcount),
+                      static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
+                      static_cast<uint32_t>(vstart), static_cast<uint32_t>(base_inst));
+        }
         frame_probe::dp_draw_end(enc);
         draw_breadcrumb_locked(enc, "draw", vcount, std::max<uint64_t>(1, inst_count), 0, vstart, nullptr, 0, 0);
     }
