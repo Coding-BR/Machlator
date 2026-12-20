@@ -2326,6 +2326,15 @@ class MainActivity : Activity() {
             "По одній НАЗВА=значення в рядку, ставляться процесу цієї гри під час запуску, після змінних її скрипта " +
                 "запуску. Для діагностичних перемикачів рантайму (MACHLATOR_...) і драйвера. Лише в режимі " +
                 "налагодження; кожне значення пишеться в лог."), Ui.DIM, 11f))
+        // An empty field is every switch at its default: what is on by itself has a line only when it was turned off.
+        diag.addView(ui.ghost(tr("Reset", "Сбросить", "Скинути"), Ui.DANGER) {
+            envVarsField.setText("")
+            switchesValue.text = runtimeSwitchesLabel()
+            savePrefs()
+        }, ui.full(View(this), 8))
+        diag.addView(ui.body(tr("Empties the field and puts every switch back to its default: the ones on by default are ticked again, the others are not.",
+            "Очищает поле и возвращает все переключатели к значениям по умолчанию: включённые по умолчанию снова отмечены, остальные — нет.",
+            "Очищає поле й повертає всі перемикачі до типових значень: типово увімкнені знову позначені, решта — ні."), Ui.DIM, 11f))
         debugBody.addView(diag, ui.panelLp())
 
         val tu = ui.panel(Ui.ACCENT)

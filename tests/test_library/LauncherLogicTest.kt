@@ -56,6 +56,9 @@ fun runtimeVarsTests() {
         listOf(true, false).map { RuntimeVars.valueFor(it, "1", false) }, listOf("1", null))
     eq("switch: the line of a tick and of no tick, on by default",
         listOf(true, false).map { RuntimeVars.valueFor(it, "0", true) }, listOf(null, "0"))
+    eq("switch: an emptied field (no line) is every default",
+        listOf("1" to false, "0" to true, "off" to true).map { (v, on) ->
+            RuntimeVars.ticked(null, v, on) }, listOf(false, true, true))
     fun moved(text: String, profile: Boolean = false) = RuntimeVars.moveOut(text, profile).let { it.text to it.textureSide }
     eq("vars: the old switches leave the field",
         moved("MACHLATOR_TEXTURE_MAX=256\nMACHLATOR_SPARSE_HEAPS=1\nMACHLATOR_DRIVER_HEAP=1"), "MACHLATOR_SPARSE_HEAPS=1" to 256)
