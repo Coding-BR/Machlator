@@ -1224,6 +1224,7 @@ std::atomic<bool> g_rbuf_views{false};
 std::atomic<bool> g_image_atomic64{true};
 std::atomic<uint32_t> g_texbuf_slots{kMaxTexBufSlots};  // set_texture_buffer_slots
 std::atomic<bool> g_texel_read_check{false};
+std::atomic<bool> g_fs_wave_slots{false};  // set_fs_wave_slots
 std::atomic<uint32_t> g_translator_ab{0};  // kTranslatorAb* bits (machlator_translator_ab)
 
 // The cache variant suffix of this run ("" for Turnip without developer switches), see disk_cache_file.
@@ -1235,8 +1236,9 @@ std::string disk_cache_variant_suffix() {
     // 512 = texture-buffer reads keep the address decode next to the view, 1024 = texture-buffer writes through
     // addresses (both 2026-12-14; they mean something only with the views on), 2048 = no 64-bit texture atomics
     // (image_atomic64, 2026-12-15), 4096 = kSmallTexBufSlots texture-buffer slots (2026-12-20), 8192 = reads through
-    // texel buffer views check the range themselves (texel_read_check, 2026-12-20).
-    // No suffix = none of them (Turnip).
+    // texel buffer views check the range themselves (texel_read_check, 2026-12-20), 16384 = one texture slot per wave
+    // in fragment shaders (fs_wave_slots, Turnip on Adreno 8xx, 2026-12-21).
+    // No suffix = none of them (Turnip on Adreno 6xx / 7xx).
     // "_e<mask>": translator_env_switches() (developer environment switches; none in a normal run).
     const int quirks = (g_subgroup_clustered.load(std::memory_order_relaxed) ? 0 : 1) |
                        (g_u64_bitcast_split.load(std::memory_order_relaxed) ? 0 : 2) |
@@ -1250,7 +1252,8 @@ std::string disk_cache_variant_suffix() {
                        (texel_buffer_views() && !texel_buffer_writes() ? 1024 : 0) |
                        (g_image_atomic64.load(std::memory_order_relaxed) ? 0 : 2048) |
                        (texture_buffer_slots() == kMaxTexBufSlots ? 0 : 4096) |
-                       (texel_views_complete() && texel_read_check() ? 8192 : 0);
+                       (texel_views_complete() && texel_read_check() ? 8192 : 0) |
+                       (fs_wave_slots() ? 16384 : 0);
     // "_a<mask>": translator A/B switches (kTranslatorAb*, marker machlator_translator_ab).
     const uint32_t env = translator_env_switches();
     const uint32_t ab = g_translator_ab.load(std::memory_order_relaxed) & kTranslatorAbCacheBits;
@@ -1656,6 +1659,10 @@ uint32_t texture_buffer_slots() { return g_texbuf_slots.load(std::memory_order_r
 void set_texel_read_check(bool on) { g_texel_read_check.store(on, std::memory_order_relaxed); }
 
 bool texel_read_check() { return g_texel_read_check.load(std::memory_order_relaxed); }
+
+void set_fs_wave_slots(bool on) { g_fs_wave_slots.store(on, std::memory_order_relaxed); }
+
+bool fs_wave_slots() { return g_fs_wave_slots.load(std::memory_order_relaxed); }
 
 void set_texel_buffer_views(bool on) { g_texel_views.store(on, std::memory_order_relaxed); }
 

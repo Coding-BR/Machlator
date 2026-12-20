@@ -252,6 +252,18 @@ uint32_t texture_buffer_slots();
 // its own (_q8192). Set before the first shader.
 void set_texel_read_check(bool on);
 bool texel_read_check();
+// One texture slot per wave in fragment shaders (Turnip on Adreno 8xx, 2026-12-21): a slot not proven the same in every
+// invocation (uniform_value) is taken from the wave's first active invocation (OpGroupNonUniformBroadcastFirst) and is
+// not decorated NonUniform, so the driver samples with the "uniform" form of its bindless instruction (s2en.uniform)
+// instead of the per-thread one (s2en.nonuniform). On Adreno 8xx with KGSL the per-thread form in pixel shaders faults
+// the GPU at garbage addresses: Resident Evil Village's PS_Forward lost the GPU on every Turnip build (v27, DD-Turnip,
+// ARMSX2) on the 825 and the 830, and BioSensor MK-V passes it only with its own tex_s2en_helpers_quirk, which makes
+// every such read of that shader s2en.uniform (its driver code with and without it, logs 012320 / 012218). Metal games
+// index their argument-buffer textures by values the same for a whole draw, so a wave reads the texture its pixels ask
+// for. MACHLATOR_TURNIP_WAVE_TEX=0 (launcher Debug, Runtime switches, on by default) keeps the per-thread form. A cache variant of
+// its own (_q16384). Set before the first shader.
+void set_fs_wave_slots(bool on);
+bool fs_wave_slots();
 // Texture-buffer kinds of the signed 8- / 16-bit formats (metal_runtime texture_buffer_layout): stored as their unsigned
 // twins (kinds 4, 6, 8), sign-extended when read.
 constexpr uint32_t kTexBufKindR8Sint = 23, kTexBufKindRGBA8Sint = 24, kTexBufKindR16Sint = 25;

@@ -43,11 +43,26 @@ uint32_t AirLowering::emit_slot32(uint32_t handle, uint64_t base) {
     return dst;  // callers add NonUniform where the index feeds a descriptor access chain
 }
 
+// The 32-bit value `v` of the wave's first active invocation (OpGroupNonUniformBroadcastFirst): the same in the whole wave.
+uint32_t AirLowering::wave_first_u32(uint32_t v) {
+    spv.add_capability(61u /* GroupNonUniform */);
+    spv.add_capability(64u /* GroupNonUniformBallot */);
+    const uint32_t r = spv.alloc_id();
+    spv.emit_op(338 /* OpGroupNonUniformBroadcastFirst */, {t_u32, r, spv.const_u32(3 /* Subgroup */), v});
+    return r;
+}
+
 // The slot of the texture / sampler `handle` (an AIR value), decorated NonUniform unless the handle is the same in every
-// invocation (uniform_value).
+// invocation (uniform_value). In a fragment shader with fs_wave_slots() (Turnip, Adreno 8xx) an unproven slot is the wave's
+// first active invocation's instead (metal_shaders.hpp set_fs_wave_slots).
 uint32_t AirLowering::emit_handle_slot(uint32_t handle, uint64_t base) {
-    const uint32_t slot = emit_slot32(get_val(handle), base);
-    if (uniform_value(handle, 0)) uniform_slots.insert(slot);
+    uint32_t slot = emit_slot32(get_val(handle), base);
+    if (uniform_value(handle, 0)) {
+        uniform_slots.insert(slot);
+    } else if (wave_slots()) {
+        slot = wave_first_u32(slot);
+        uniform_slots.insert(slot);
+    }
     nonuniform(slot, slot);
     return slot;
 }
@@ -1707,8 +1722,17 @@ bool AirLowering::call_texture_buffer_width(const AirInst& inst, const std::stri
     if (!(cname.rfind("air.get_width_texture_buffer_1d", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u)) {
         return false;
     }
-    const uint32_t slot = emit_texbuf_slot64(get_val(inst.args[0]));
-    if (!uniform_value(inst.args[0], 0)) tb_slot_varies = true;
+    uint32_t slot = emit_texbuf_slot64(get_val(inst.args[0]));
+    if (!uniform_value(inst.args[0], 0)) {
+        if (wave_slots()) {  // the wave's first active invocation's slot (set_fs_wave_slots); slots are below 2^32
+            const uint32_t lo = spv.alloc_id(), wide = spv.alloc_id();
+            spv.emit_op(113 /* OpUConvert */, {t_u32, lo, slot});
+            spv.emit_op(113 /* OpUConvert */, {t_u64, wide, wave_first_u32(lo)});
+            slot = wide;
+        } else {
+            tb_slot_varies = true;
+        }
+    }
     uint32_t pcp = spv.alloc_id();
     spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStoragePushConstant, t_u64), pcp, var_pc, spv.const_u32(4)});
     uint32_t tbl = spv.alloc_id();
@@ -1788,8 +1812,17 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
     const bool through_view = !is_atomic && texel_views_complete() && (via_storage ? var_sbuf[tk] : var_tbuf[tk]) != 0;
     const bool checked = !through_view || !is_read || via_storage || texel_read_check();
     // Table entry.
-    const uint32_t slot = emit_texbuf_slot64(get_val(inst.args[0]));
-    if (!uniform_value(inst.args[0], 0)) tb_slot_varies = true;
+    uint32_t slot = emit_texbuf_slot64(get_val(inst.args[0]));
+    if (!uniform_value(inst.args[0], 0)) {
+        if (wave_slots()) {  // the wave's first active invocation's slot (set_fs_wave_slots); slots are below 2^32
+            const uint32_t lo = spv.alloc_id(), wide = spv.alloc_id();
+            spv.emit_op(113 /* OpUConvert */, {t_u32, lo, slot});
+            spv.emit_op(113 /* OpUConvert */, {t_u64, wide, wave_first_u32(lo)});
+            slot = wide;
+        } else {
+            tb_slot_varies = true;
+        }
+    }
     uint32_t pcp = spv.alloc_id();
     spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStoragePushConstant, t_u64), pcp, var_pc, u32c(4)});
     uint32_t tbl = spv.alloc_id();
