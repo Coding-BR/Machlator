@@ -485,8 +485,30 @@ void load_hot_pipelines() {
     const std::vector<std::string> done = read_hot_keys(hot_done_path(path));
     std::vector<std::string> keys = read_hot_keys(path);
     if (keys.empty()) keys = read_hot_keys(legacy_hot_file_path());  // 0.1.68/0.1.69 location
+    // The launcher's switch MACHLATOR_DUMP_PIPELINES ("vs:..+fs:.." / "cs:..", comma separated): dumped in every run,
+    // also after an earlier run dumped them, to compare what two driver builds or driver settings make of one shader
+    // (BioSensor MK-V with and without its tex_s2en_helpers_quirk on Resident Evil Village's PS_Forward, 2026-12-21).
+    std::vector<std::string> forced;
+    if (const char* v = std::getenv("MACHLATOR_DUMP_PIPELINES"); v && *v) {
+        std::string s(v);
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            size_t end = s.find(',', pos);
+            if (end == std::string::npos) end = s.size();
+            std::string k = s.substr(pos, end - pos);
+            while (!k.empty() && k.front() == ' ') k.erase(k.begin());
+            while (!k.empty() && k.back() == ' ') k.pop_back();
+            if ((k.rfind("vs:", 0) == 0 && k.find('+') != std::string::npos) || k.rfind("cs:", 0) == 0) {
+                forced.push_back(std::move(k));
+            }
+            pos = end + 1;
+        }
+    }
     std::string list;
     std::lock_guard<std::mutex> lk(g_hot_mtx);
+    for (auto& k : forced) {
+        if (g_hot_wanted.insert(k).second) list += " " + k + " (MACHLATOR_DUMP_PIPELINES)";
+    }
     for (auto& k : keys) {
         if (std::find(done.begin(), done.end(), k) != done.end()) continue;
         if (g_hot_wanted.insert(k).second) list += " " + k;

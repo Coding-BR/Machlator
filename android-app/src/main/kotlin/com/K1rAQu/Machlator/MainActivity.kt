@@ -723,7 +723,11 @@ class MainActivity : Activity() {
             mkvFixOff("MACHLATOR_DRICONF_tu_heap_global_spec", "false",
                 "descriptor heap specialisation",
                 "специализация кучи дескрипторов",
-                "спеціалізація купи дескрипторів")),
+                "спеціалізація купи дескрипторів"),
+            RuntimeSwitch("MACHLATOR_DUMP_PIPELINES", "vs:ba28b3c0d24d+fs:0d2d93a33070", tr(
+                "Resident Evil Village: the driver's code of the pixel shader the graphics chip is lost in (PS_Forward) goes into the log in every run, to compare drivers and the switches above. Needs Performance diagnostics on; reaching the main menu is enough.",
+                "Resident Evil Village: код драйвера для пиксельного шейдера, на котором отваливается видеокарта (PS_Forward), пишется в лог при каждом запуске, чтобы сравнить драйверы и галочки выше. Нужна включённая «Диагностика производительности»; достаточно дойти до главного меню.",
+                "Resident Evil Village: код драйвера для піксельного шейдера, на якому відвалюється відеокарта (PS_Forward), пишеться в лог під час кожного запуску, щоб порівняти драйвери й позначки вище. Потрібна увімкнена «Діагностика продуктивності»; достатньо дійти до головного меню."))),
         tr("Picture checks", "Проверка картинки", "Перевірка картинки") to listOf(
             RuntimeSwitch("MACHLATOR_SPLIT_PASS", "0", tr(
                 "On by default. No Man's Sky: the map its reflections and ambient light come from is drawn by halves, one per frame, which is faster. Untick to draw it whole in every frame, as the game asks, and compare reflections and speed.",
