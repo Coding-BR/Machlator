@@ -685,7 +685,15 @@ void Playback::set_mix(float volume, std::shared_ptr<AudioTap> tap) {
     cv_.notify_all();
 }
 
+void Playback::note_locked(const char* what, double value) {
+    if (++notes_ > 40) return;
+    MLR_LOGI(kTag, "movie '%s' at %.3f s: the game asks for %s %.3f%s%s", path_.substr(path_.rfind('/') + 1).c_str(),
+             time_locked(now_us()) / 1e6, what, value, clock_running_ ? " (it plays)" : ended_ ? " (it is at its end)" : " (it stands)",
+             notes_ == 40 ? "; no more of this" : "");
+}
+
 void Playback::play_locked() {
+    if (!want_play_.load(std::memory_order_relaxed)) note_locked("rate", rate_.load(std::memory_order_relaxed));
     if (ended_) {
         if (keep_rate_at_end_.load(std::memory_order_relaxed)) {
             want_play_.store(true, std::memory_order_release);
@@ -702,6 +710,7 @@ void Playback::play_locked() {
 
 void Playback::pause() {
     std::lock_guard<std::mutex> lk(mu_);
+    if (want_play_.load(std::memory_order_relaxed)) note_locked("rate", 0.0);
     want_play_.store(false, std::memory_order_release);
     if (clock_running_) {
         const int64_t now = now_us();
@@ -722,6 +731,7 @@ void Playback::seek(int64_t us) {
     std::lock_guard<std::mutex> lk(mu_);
     if (info_.duration_us > 0) us = std::min(us, info_.duration_us);
     us = std::max<int64_t>(0, us);
+    note_locked("time", us / 1e6);
     ++seek_gen_;
     seek_target_us_ = us;
     clock_media_us_ = us;

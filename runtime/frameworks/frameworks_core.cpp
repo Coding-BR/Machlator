@@ -4514,6 +4514,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     });
 
     g_cls_nsdict = objc::register_class("NSDictionary", nsobj, sizeof(CFDictObj));
+    // Released with its pool only after CoreHaptics read it (core_haptics.cpp, the one place that vouches for one).
+    objc::set_owed_on_autorelease(g_cls_nsdict, true);
     objc::register_class_method(g_cls_nsdict, "dictionary", reinterpret_cast<objc::IMP>(&nsdict_cls_dict));
     objc::register_class_method(g_cls_nsdict, "dictionaryWithObjects:forKeys:count:",
         reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* cls, objc::SEL, void* const* vals, void* const* keys, uint64_t count) -> void* {
@@ -6259,6 +6261,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }));
         objc::register_method(item_cls, "setPreferredForwardBufferDuration:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, double) {}));
         objc::register_method(item_cls, "isPlaybackLikelyToKeepUp", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
+        // Rates above 2 and below 0 are not played (Unreal Engine asks before it offers them).
+        for (const char* sel : {"canPlayFastForward", "canPlayFastReverse"}) {
+            objc::register_method(item_cls, sel, reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return false; }));
+        }
         objc::register_method(player_cls, "currentItem", reinterpret_cast<objc::IMP>(+[](PlayerObj* p, objc::SEL) -> void* { return p ? p->item : nullptr; }));
         objc::register_method(player_cls, "play", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) {
             MLR_AV_TRACE("-[AVPlayer play]");

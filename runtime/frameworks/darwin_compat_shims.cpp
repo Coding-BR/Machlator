@@ -3504,14 +3504,39 @@ uint64_t compat_steam_input_vtable_stub() { return 0; }
 bool steam_input_version(const char* version) {
     return version && (std::strncmp(version, "SteamInput", 10) == 0 || std::strncmp(version, "SteamController", 15) == 0);
 }
+// ISteamUser and ISteamClient have objects of their own: GetSteamID() through the stub above was the object's address, so
+// the player was somebody else at every start. No Man's Sky names its save folder by that id (st_<id>): the saves of one
+// run were never found by the next. It is the id the flat SteamAPI_ISteamUser_GetSteamID has always given.
+static void* g_steam_user_vtable[512];
+static void* g_steam_client_vtable[512];
+static SteamDrmIface g_steam_user_sentinel;
+static SteamDrmIface g_steam_client_sentinel;
+int32_t compat_steam_drm_handle();
+uint64_t compat_steam_drm_steamid(void*);
+void* compat_steam_drm_user_iface() { return g_steam_drm_free ? (void*)&g_steam_user_sentinel : nullptr; }
+void* compat_steam_drm_client() { return g_steam_drm_free ? (void*)&g_steam_client_sentinel : nullptr; }
+// "SteamUser023" and not "SteamUserStats..."
+bool steam_version_of(const char* version, const char* name) {
+    const size_t n = std::strlen(name);
+    return version && std::strncmp(version, name, n) == 0 && version[n] >= '0' && version[n] <= '9';
+}
 void steam_drm_init_fake_object() {
     for (auto& slot : g_steam_drm_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
+    for (auto& slot : g_steam_user_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
+    for (auto& slot : g_steam_client_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
+    g_steam_user_vtable[0] = reinterpret_cast<void*>(&compat_steam_drm_handle);       // GetHSteamUser
+    g_steam_user_vtable[2] = reinterpret_cast<void*>(&compat_steam_drm_steamid);      // GetSteamID
+    g_steam_client_vtable[5] = reinterpret_cast<void*>(&compat_steam_drm_user_iface);  // GetISteamUser
+    g_steam_user_sentinel.vtable = g_steam_user_vtable;
+    g_steam_client_sentinel.vtable = g_steam_client_vtable;
     for (auto& slot : g_steam_input_vtable) slot = reinterpret_cast<void*>(&compat_steam_input_vtable_stub);
     g_steam_drm_sentinel.vtable = g_steam_drm_vtable;
     g_steam_input_sentinel.vtable = g_steam_input_vtable;
 }
 void* steam_drm_iface_for(const char* version) {
     if (!g_steam_drm_free) return nullptr;
+    if (steam_version_of(version, "SteamUser")) return &g_steam_user_sentinel;
+    if (steam_version_of(version, "SteamClient")) return &g_steam_client_sentinel;
     if (!steam_input_version(version)) return &g_steam_drm_sentinel;
     void* input = steam_input_interface(version);
     return input ? input : static_cast<void*>(&g_steam_input_sentinel);
@@ -5558,7 +5583,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ManualDispatch_GetNextCallback", &compat_steam_no_callback);
     reg(st, "_SteamAPI_ManualDispatch_FreeLastCallback", &compat_steam_void_pipe);
     reg(st, "_SteamAPI_ManualDispatch_GetAPICallResult", &compat_steam_no_call_result);
-    reg(st, "_SteamClient", &compat_steam_drm_iface);
+    reg(st, "_SteamClient", &compat_steam_drm_client);
     reg(st, "_SteamInternal_CreateInterface", &compat_steam_drm_iface1);
     reg(st, "_SteamGameServer_BSecure", &compat_steam_false);
     reg(st, "_SteamGameServer_GetSteamID", &compat_steam_zero64);
@@ -5570,7 +5595,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamInternal_FindOrCreateGameServerInterface", &compat_steam_drm_iface2);
     reg(st, "_SteamInternal_GameServer_Init", &compat_steam_false4);
     // DRM-free: global interface accessors (Steamworks.NET checks these after init).
-    reg(st, "_SteamUser", &compat_steam_drm_iface);
+    reg(st, "_SteamUser", &compat_steam_drm_user_iface);
     reg(st, "_SteamFriends", &compat_steam_drm_iface);
     reg(st, "_SteamUtils", &compat_steam_drm_iface);
     reg(st, "_SteamMatchmaking", &compat_steam_drm_iface);
@@ -5591,7 +5616,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     }
     // DRM-free: the flat ISteamClient accessors CSteamAPIContext.Init() resolves, one per interface. Init() stops at
     // the first one it cannot find, so the whole set is registered (the game only uses the ones it actually calls).
-    reg(st, "_SteamAPI_ISteamClient_GetISteamUser", &compat_steam_drm_client_iface);
+    reg(st, "_SteamAPI_ISteamClient_GetISteamUser", &compat_steam_drm_user_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamFriends", &compat_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamUtils", &compat_steam_drm_client_iface);
     reg(st, "_SteamAPI_ISteamClient_GetISteamMatchmaking", &compat_steam_drm_client_iface);

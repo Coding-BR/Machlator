@@ -168,6 +168,7 @@ private:
     void report_locked(int64_t now_us);       // the 10 s line of a playing movie
     void check_end();
     void play_locked();
+    void note_locked(const char* what, double value);  // what the game asked of the movie, the first 40 times
     void rebase_clock_locked();  // before the speed of a running clock changes
     double speed() const {
         return static_cast<double>(rate_.load(std::memory_order_relaxed)) * scale_.load(std::memory_order_relaxed);
@@ -193,6 +194,7 @@ private:
     // Since the last 10 s line: pictures handed out, pictures dropped unseen, how far a picture's time was behind /
     // ahead of the time it was asked for; the last pair of times.
     uint32_t stat_given_ = 0, stat_dropped_ = 0;
+    uint32_t notes_ = 0;
     int64_t stat_late_us_ = 0, stat_early_us_ = 0, stat_asked_us_ = 0, stat_pts_us_ = 0, stat_report_us_ = 0;
     std::function<void()> on_end_;
     std::shared_ptr<AudioTap> tap_;

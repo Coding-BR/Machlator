@@ -55,6 +55,7 @@ thread_local int g_darwin_errno = 0;
 struct PathRoots {
     std::string bundle_dir;
     std::string user_dir;
+    std::string home_dir;              // user_dir + "/home": the home folder the game is told of
     std::vector<std::string> aliases;  // macOS install paths of the game ("/Applications/<name>/") -> bundle_dir
 };
 std::mutex g_path_mutex;  // writers of g_roots and g_file_overrides
@@ -719,6 +720,7 @@ void set_path_mappings(const std::string& app_bundle_dir, const std::string& use
     update_roots_locked([&](PathRoots& r) {
         r.bundle_dir = app_bundle_dir;
         r.user_dir = user_data_dir;
+        r.home_dir = user_data_dir.empty() ? std::string() : user_data_dir + "/home";
     });
 }
 
@@ -795,18 +797,22 @@ void log_case_resolved_once(const std::string& dir, const std::string& asked, co
 // A path that does not exist as written is resolved one component at a time. A component that exists as written is kept
 // without listing its folder; only a missing one is looked up, case-insensitively, among its folder's entries. Until
 // 0.1.256 every folder from "/" down was listed, and an app may not list /storage/emulated, so the walk gave up there,
-// long before the game folder, and returned the path unchanged.
-std::string resolve_ci_path(const std::string& path) {
+// long before the game folder, and returned the path unchanged. `known`: that many characters at the start are a folder
+// that is there, with its case right.
+std::string resolve_ci_path(const std::string& path, size_t known = 0) {
     if (path.empty() || ::access(path.c_str(), F_OK) == 0) {
         return path;
     }
     std::string out;
     out.reserve(path.size());
-    bool is_abs = (!path.empty() && path[0] == '/');
-    if (is_abs) out = "/";
+    if (known != 0) {
+        out.assign(path, 0, known);
+    } else if (path[0] == '/') {
+        out = "/";
+    }
     bool still_exists = true;
 
-    size_t i = 0;
+    size_t i = known;
     while (i < path.size()) {
         while (i < path.size() && path[i] == '/') ++i;
         if (i >= path.size()) break;
@@ -845,6 +851,56 @@ std::string resolve_ci_path(const std::string& path) {
         out += matched;
     }
     return out.empty() ? path : out;
+}
+
+// Where the home folder begins in a path the game has rebuilt, npos when it is not in it (or the path needs nothing).
+// No Man's Sky puts its paths in upper case and takes the first '/' off every path that does not begin with "/USER" (on a
+// Mac each home folder is below /Users), so ours turned into a path relative to its data folder: the settings were written
+// to GAMEDATA/DATA/USER/0/.../HOME/LIBRARY/... and read from the home folder, and were the defaults at every start.
+size_t rebuilt_home_at(const PathRoots& roots, const std::string& p) {
+    const std::string& home = roots.home_dir;
+    if (home.size() < 2 || p.size() + 1 < home.size()) return std::string::npos;
+    if (p.compare(0, home.size(), home) == 0) return std::string::npos;
+    auto same_at = [&](size_t at, size_t from) {  // home[from..] at p[at..], whatever the letter case, and a name's end
+        const size_t n = home.size() - from;
+        return p.size() >= at + n && ::strncasecmp(p.c_str() + at, home.c_str() + from, n) == 0 &&
+               (p.size() == at + n || p[at + n] == '/');
+    };
+    if (p[0] != '/') return same_at(0, 1) ? 0 : std::string::npos;
+    if (same_at(0, 0)) return 0;
+    if (!in_bundle(p)) return std::string::npos;
+    for (size_t at = p.find('/', roots.bundle_dir.size()); at != std::string::npos && p.size() - at >= home.size();
+         at = p.find('/', at + 1)) {
+        if (same_at(at, 0)) return at;
+    }
+    return std::string::npos;
+}
+
+// A file that went to the rebuilt path up to 0.5.22 (the player's last settings) is taken over, once: it is copied to
+// where it belongs and its old copy is renamed, so that it does not come back when the game removes its file.
+void adopt_rebuilt_home_file(const std::string& old_path, const std::string& target) {
+    if (vfs::active()) return;
+    static std::mutex s_mutex;
+    static auto* s_seen = new std::unordered_set<std::string>();
+    std::lock_guard lock(s_mutex);
+    if (!s_seen->insert(target).second) return;
+    struct stat st {};
+    if (::stat(target.c_str(), &st) == 0) return;
+    const std::string old_file = resolve_ci_path(old_path);
+    if (::stat(old_file.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(target).parent_path(), ec);
+    const std::string part = target + ".part";
+    if (!std::filesystem::copy_file(old_file, part, std::filesystem::copy_options::overwrite_existing, ec) ||
+        ::rename(part.c_str(), target.c_str()) != 0) {
+        MLR_LOGW(kTag, "Home folder: '%s' could not be taken over from '%s'", target.c_str(), old_file.c_str());
+        ::unlink(part.c_str());
+        return;
+    }
+    const bool renamed = ::rename(old_file.c_str(), (old_file + ".moved").c_str()) == 0;
+    bundle_changed(old_file, true);
+    MLR_LOGI(kTag, "Home folder: '%s' taken over from '%s'%s", target.c_str(), old_file.c_str(),
+             renamed ? "" : " (which stays there)");
 }
 
 bool is_nonempty_path(const char* p) {
@@ -921,6 +977,16 @@ std::string remap_darwin_path(const char* path) {
             if (std::string host = standard_system_version_file(user_dir); !host.empty()) return host;
         }
     }
+    // The home folder inside a path the game has rebuilt from it (rebuilt_home_at).
+    if (const size_t at = rebuilt_home_at(roots, p); at != std::string::npos) {
+        const size_t len = roots.home_dir.size() - (p[0] == '/' ? 0 : 1);
+        const std::string target = resolve_ci_path(roots.home_dir + p.substr(at + len), roots.home_dir.size());
+        if (log_first_time("rebuilt-home")) {
+            MLR_LOGI(kTag, "Home folder found inside a path of the game's: '%s' -> '%s'", p.c_str(), target.c_str());
+        }
+        adopt_rebuilt_home_file(p, target);
+        return vfs::map_path(target);
+    }
     // The game's own macOS install path (a profile names it, add_game_path_alias): up to 0.2.59 Cyberpunk 2077's was
     // written here in the core.
     if (!bundle_dir.empty() && p.size() > 14 && p.compare(0, 14, "/Applications/") == 0) {
@@ -951,7 +1017,9 @@ std::string remap_darwin_path(const char* path) {
     // The game's bundle: answered from its table, without the file system (a missing file too).
     if (std::string real; bundle_lookup(p, &real) != InBundle::Unknown) return real;
     // A network game (runtime/vfs): its overlay's copy of a file wins over the mirror of the PC's folder.
-    return vfs::map_path(resolve_ci_path(p));
+    const bool at_home = !roots.home_dir.empty() && p.size() > roots.home_dir.size() &&
+                         p.compare(0, roots.home_dir.size(), roots.home_dir) == 0 && p[roots.home_dir.size()] == '/';
+    return vfs::map_path(resolve_ci_path(p, at_home ? roots.home_dir.size() : 0));
 }
 
 void note_host_path_changed(const std::string& host) {
