@@ -630,6 +630,15 @@ class MainActivity : Activity() {
                 "A test for games that end because the graphics chip hangs: the log then names the object it stopped at. Leave \"GPU breadcrumbs\" off. Fewer frames per second.",
                 "Проверка для игр, которые закрываются из-за зависания видеокарты: в логе будет объект, на котором она остановилась. «GPU breadcrumbs» не включайте. Кадров в секунду меньше.",
                 "Перевірка для ігор, які закриваються через зависання відеокарти: у лозі буде об'єкт, на якому вона зупинилася. «GPU breadcrumbs» не вмикайте. Кадрів за секунду менше.")),
+            GameProfiles.hangsWithLrz(game.bundleId).let { itself ->
+                RuntimeSwitch(RuntimeVars.TURNIP_NOLRZ, if (itself) "0" else "1", if (itself) tr(
+                    "On by default for this game: Turnip's LRZ (an early depth test) is off, because with it the graphics chip hangs and the game closes. Untick to compare with another version of Turnip. No effect on Qualcomm's driver.",
+                    "Для этой игры включено по умолчанию: LRZ (ранний тест глубины) в Turnip отключён, потому что с ним видеокарта зависает и игра закрывается. Снимите галочку, чтобы проверить другую версию Turnip. На драйвер Qualcomm не влияет.",
+                    "Для цієї гри типово увімкнено: LRZ (ранній тест глибини) у Turnip вимкнено, бо з ним відеокарта зависає і гра закривається. Зніміть позначку, щоб перевірити іншу версію Turnip. На драйвер Qualcomm не впливає.") else tr(
+                    "Turns off Turnip's LRZ (an early depth test). Try it if a game closes because the graphics chip hangs; it may run slower. No effect on Qualcomm's driver.",
+                    "Отключает LRZ (ранний тест глубины) в Turnip. Попробуйте, если игра закрывается из-за зависания видеокарты; может идти медленнее. На драйвер Qualcomm не влияет.",
+                    "Вимикає LRZ (ранній тест глибини) у Turnip. Спробуйте, якщо гра закривається через зависання відеокарти; може йти повільніше. На драйвер Qualcomm не впливає."), onByDefault = itself)
+            },
             RuntimeSwitch("MACHLATOR_OCCLUSION_QUERIES", "0", tr(
                 "On by default: the graphics chip tells the game which objects are hidden behind others, so it does not draw them. Untick to compare if the graphics chip hangs; the game then draws more and may run slower.",
                 "По умолчанию включено: видеокарта сообщает игре, какие объекты закрыты другими, и та их не рисует. Снимите галочку для сравнения, если видеокарта зависает; игра тогда рисует больше и может идти медленнее.",
@@ -3134,7 +3143,8 @@ class MainActivity : Activity() {
                 javaOptionsText().lines().joinToString(" ") { it.trim() }).trim()
             val saving = listOfNotNull(textureMaxSide().takeIf { it > 0 }?.let { "${RuntimeVars.TEXTURE_MAX}=$it" },
                 if (sparseHeaps()) "${RuntimeVars.SPARSE_HEAPS}=1" else null)
-            val env = saving + options.env + (if (java.isEmpty()) emptyList() else listOf("_JAVA_OPTIONS=$java")) +
+            val driverVars = if (GameProfiles.hangsWithLrz(game.bundleId)) listOf("${RuntimeVars.TURNIP_NOLRZ}=1") else emptyList()
+            val env = saving + driverVars + options.env + (if (java.isEmpty()) emptyList() else listOf("_JAVA_OPTIONS=$java")) +
                 (if (dbg) LogStorage.parseEnvVars(envVarsText()) else emptyList())
             putExtra(GameActivity.EXTRA_ENV_VARS, env.toTypedArray())
             putExtra(GameActivity.EXTRA_GPU_TURBO, live.gpuTurbo)

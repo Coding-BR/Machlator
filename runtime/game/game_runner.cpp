@@ -1912,12 +1912,14 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
     start_mesa_capture("Driver messages", "MESA_LOG_FILE");
     bool tu_perf = false;  // the flag "perf" itself ("perfc" / "perfcraw" are counters)
     bool tu_mode = false;  // "gmem" / "sysmem": the user picked how Turnip renders passes
+    bool tu_nolrz = false;
     for (size_t b = 0; b <= cfg.tu_debug.size();) {
         size_t e = cfg.tu_debug.find_first_of(",: ", b);
         if (e == std::string::npos) e = cfg.tu_debug.size();
         tu_perf = tu_perf || cfg.tu_debug.compare(b, e - b, "perf") == 0;
         tu_mode = tu_mode || cfg.tu_debug.compare(b, e - b, "gmem") == 0 ||
                   cfg.tu_debug.compare(b, e - b, "sysmem") == 0;
+        tu_nolrz = tu_nolrz || cfg.tu_debug.compare(b, e - b, "nolrz") == 0;
         b = e + 1;
     }
     // Turnip draws a render pass either straight into memory (sysmem) or tile by tile in on-chip memory (GMEM), chosen
@@ -1947,6 +1949,17 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
                          "dark objects on v27 A8xx; Debug -> Turnip flag gmem or TU_AUTOTUNE gives the choice back");
             }
         }
+    }
+    // Games that hang the GPU on Turnip while its LRZ (the early depth test on a small copy of the depth buffer) is on. Dead
+    // Island 2 on an Adreno 825 (v27, sysmem): lost within four minutes in seven runs at high settings; the draw trail
+    // put the hang between the end of the shadow pass and the first draw of the next one, where LRZ is flushed and set up,
+    // and the run with LRZ off had none, nor did the kernel count a fault (logs 220115, 220955 of 2026-12-20). What in the
+    // driver does it is not known. The launcher names such games (GameProfiles.hangsWithLrz); off for the others, as LRZ
+    // spares them hidden pixels. Not a cure for every hang: Assassin's Creed Shadows had one without LRZ too.
+    if (const char* no_lrz = std::getenv("MACHLATOR_TURNIP_NOLRZ");
+        turnip && !tu_nolrz && no_lrz && std::strcmp(no_lrz, "1") == 0) {
+        tu_debug += tu_debug.empty() ? "nolrz" : ",nolrz";
+        MLR_LOGI(kTag, "Turnip: LRZ off (TU_DEBUG +nolrz, MACHLATOR_TURNIP_NOLRZ=1), for games whose GPU hangs with it");
     }
     // The draw trail names the draw a GPU hangs in only if the GPU finishes one draw before the next begins.
     if (const char* trail = std::getenv("MACHLATOR_DRAW_TRAIL");
