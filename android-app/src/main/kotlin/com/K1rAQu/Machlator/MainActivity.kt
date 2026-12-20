@@ -47,8 +47,7 @@ class MainActivity : Activity() {
         private const val REQ_EXPORT_LOG = 1003
         private const val REQ_EXPORT_LAYOUT = 1004
         private const val REQ_IMPORT_LAYOUT = 1005
-        private const val REQ_PICK_FSR4 = 1006
-        // "_v2": the tab order changed in 0.1.98 (an old index would open another page).
+                // "_v2": the tab order changed in 0.1.98 (an old index would open another page).
         private const val KEY_UI_TAB = "ui_tab_v2"
         /** The executable "Start" opens in a bundle with several (absolute path); absent = ask. */
         private const val KEY_LAUNCH_TARGET = "launch_target"
@@ -1394,9 +1393,8 @@ class MainActivity : Activity() {
         mfxSync += { paintMfxBox() }
         paintMfxBox()
         mfxBox.addView(ui.label(tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)", "Апскейлер MetalFX (гри)"), top = 8))
-        // FSR 4 and its speed test are in the Debug tab (0.2.26); here FSR 4 shows as the FSR 3.1 it builds on, with a note.
-        val mfxChoices = MtlfxUpscaler.choices(debugMode = false)
-        fun mfxIndex() = MtlfxUpscaler.indexIn(mfxChoices, MtlfxUpscaler.inUse(live.mtlfxUpscaler, debugMode = false))
+        val mfxChoices = MtlfxUpscaler.choices()
+        fun mfxIndex() = MtlfxUpscaler.indexIn(mfxChoices, MtlfxUpscaler.inUse(live.mtlfxUpscaler))
         val (mfxSeg, setMfx) = ui.segmented(mfxChoices.map { MtlfxUpscaler.label(it) }, mfxIndex(), Ui.ACCENT2) { i ->
             // Tapped again, FSR 4 Lite keeps its switch for the NPU.
             if (i != mfxIndex()) live.mtlfxUpscaler = mfxChoices[i]
@@ -1436,33 +1434,30 @@ class MainActivity : Activity() {
             else npuBox.addView(ui.body(pack.title, Ui.MUTED, 11.5f))
             Components.npuWarning(pack.arch)?.let { npuBox.addView(ui.body(it, Ui.WARN, 11.5f)) }
         }
-        val fsr4Note = ui.body(tr("FSR 4 is on (Debug tab): FSR 3.1 plus the network.",
-            "Включён FSR 4 (вкладка «Отладка»): FSR 3.1 плюс сеть.",
-            "Увімкнено FSR 4 (вкладка «Налагодження»): FSR 3.1 плюс мережа."), Ui.MUTED, 11f)
         fun paintMfx() {
             setMfx(mfxIndex())
             paintNpu()
-            fsr4Note.visibility = if (live.upscalerInUse() == MtlfxUpscaler.FSR4) View.VISIBLE else View.GONE
         }
         liveSync += { paintMfx() }
         mfxBox.addView(mfxSeg, ui.full(mfxSeg, 8))
-        mfxBox.addView(fsr4Note)
         mfxBox.addView(npuBox)
         paintMfx()
         mfxBox.addView(ui.body(
             tr("When MetalFX is the upscaler chosen in the game's graphics menu. FSR 3.1: AMD FidelityFX Super Resolution " +
                 "3.1, the higher quality and the heavier one, with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 " +
                 "(Qualcomm), built for phone GPUs, lighter, no sharpening. FSR 4 Lite: AMD's FSR 4 neural network in its light " +
-                "version, the steadiest picture and the most work of the three; for recent Snapdragon chips. Also switchable " +
-                "in the game.",
+                "version, the steadiest picture and the most work of the three; for recent Snapdragon chips. Off: the frame " +
+                "is only enlarged, softer, with the least work. Also switchable in the game.",
                 "Когда в графическом меню игры выбран апскейлер MetalFX. FSR 3.1 — AMD FidelityFX Super Resolution 3.1: " +
                 "качественнее и тяжелее, с резкостью. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm): сделан для " +
                 "GPU телефонов, легче, без резкости. FSR 4 Lite — облегчённая нейросеть AMD FSR 4: самая устойчивая " +
-                "картинка и больше всего работы из трёх; для новых Snapdragon. Переключается и в игре.",
+                "картинка и больше всего работы из трёх; для новых Snapdragon. Выкл — кадр просто увеличивается: мягче, " +
+                "меньше всего работы. Переключается и в игре.",
                 "Коли в графічному меню гри вибрано апскейлер MetalFX. FSR 3.1 — AMD FidelityFX Super Resolution 3.1: " +
                 "якісніший і важчий, із різкістю. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm): зроблений для " +
                 "GPU телефонів, легший, без різкості. FSR 4 Lite — полегшена нейромережа AMD FSR 4: найстійкіша " +
-                "картинка й найбільше роботи з трьох; для нових Snapdragon. Перемикається і в грі."),
+                "картинка й найбільше роботи з трьох; для нових Snapdragon. Вимк — кадр просто збільшується: м'якше, " +
+                "найменше роботи. Перемикається і в грі."),
             Ui.DIM, 11f,
         ))
         val oldIni = File(dataDir(), "config_overrides/user.ini")
@@ -2194,7 +2189,7 @@ class MainActivity : Activity() {
             debugMode,
         ) { on ->
             debugMode = on
-            live.debugMode = on  // FSR 4 applies only in debug mode
+            live.debugMode = on  // Debug-only choices apply only in debug mode
             debugBody.visibility = if (on) View.VISIBLE else View.GONE
             savePrefs()
             refreshStatus()
@@ -2609,107 +2604,8 @@ class MainActivity : Activity() {
         }
         ab.addView(cpuSeg, ui.full(cpuSeg, 6))
         debugBody.addView(ab, ui.panelLp())
-        debugBody.addView(buildFsr4Panel(), ui.panelLp())
         return col
     }
-
-    /**
-     * Debug: FSR 4 (FSR 3.1 plus the port's INT8 network), its speed test and its network package. Moved here from the
-     * Graphics page, the in-game panel and Components in 0.2.26; with debug mode on they work as before, with it off a
-     * saved FSR 4 runs as FSR 3.1 and the speed test stays off (LiveSettings.upscalerInUse / fsr4BenchmarkInUse).
-     */
-    private fun buildFsr4Panel(): View {
-        val p = ui.panel(Ui.ACCENT2)
-        p.addView(ui.header("07", "FSR 4", "MLR_FSR4"))
-        var syncing = false
-        lateinit var useSw: Switch
-        val (useRow, useSwitch) = ui.toggle(
-            tr("FSR 4 as the MetalFX upscaler", "FSR 4 как апскейлер MetalFX", "FSR 4 як апскейлер MetalFX"),
-            tr("FSR 3.1 upscales, then the port's INT8 network refines the picture on the GPU. Needs a package (below) " +
-                "or the speed test; falls back to FSR 3.1 when the network cannot run. Off: FSR 3.1.",
-                "FSR 3.1 увеличивает кадр, затем сеть INT8 порта дорабатывает картинку на GPU. Нужен пакет (ниже) или " +
-                "тест скорости; если сеть не может работать, остаётся FSR 3.1. Выкл — FSR 3.1.",
-                "FSR 3.1 збільшує кадр, потім мережа INT8 порту доопрацьовує картинку на GPU. Потрібен пакет (нижче) або " +
-                "тест швидкості; якщо мережа не може працювати, залишається FSR 3.1. Вимк — FSR 3.1."),
-            live.mtlfxUpscaler == MtlfxUpscaler.FSR4,
-        ) { on ->
-            if (syncing) return@toggle
-            if (on && !Components.fsr4Available(this, live)) {
-                Toast.makeText(this, LiveSettings.FSR4_NEEDS_PACKAGE, Toast.LENGTH_LONG).show()
-                syncing = true; useSw.isChecked = false; syncing = false
-                return@toggle
-            }
-            live.mtlfxUpscaler = if (on) MtlfxUpscaler.FSR4 else MtlfxUpscaler.FSR3
-            live.save(this)
-            liveSync.forEach { it() }
-            refreshStatus()
-        }
-        useSw = useSwitch
-        p.addView(useRow)
-        val (benchRow, benchSw) = ui.toggle(
-            tr("FSR 4 speed test", "Тест скорости FSR 4", "Тест швидкості FSR 4"),
-            tr("The network runs on random weights and leaves the picture as it is: its GPU time (log MLR_FSR4, Full " +
-                "HUD) without a package. Works with FSR 4 chosen.",
-                "Сеть работает на случайных весах и не меняет картинку: её время на GPU (лог MLR_FSR4, полный HUD) " +
-                    "без пакета. Работает при выбранном FSR 4.",
-                "Мережа працює на випадкових вагах і не змінює картинку: її час на GPU (лог MLR_FSR4, повний HUD) без " +
-                "пакета. Працює з вибраним FSR 4."),
-            live.fsr4Benchmark,
-        ) { on ->
-            if (syncing) return@toggle
-            live.fsr4Benchmark = on
-            live.save(this)
-            refreshStatus()
-        }
-        p.addView(benchRow)
-        liveSync += {
-            syncing = true
-            val fsr4 = live.mtlfxUpscaler == MtlfxUpscaler.FSR4
-            if (useSw.isChecked != fsr4) useSw.isChecked = fsr4
-            if (benchSw.isChecked != live.fsr4Benchmark) benchSw.isChecked = live.fsr4Benchmark
-            syncing = false
-        }
-
-        // The network package: shared by all games (files/fsr4), installed and removed here.
-        val pkgBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        fun paintPackage() {
-            pkgBox.removeAllViews()
-            val pkg = Components.fsr4Package(this)
-            val name = if (pkg.isFile) Components.fsr4Name(pkg).ifEmpty { "fsr4.mlrnn" } else ""
-            pkgBox.addView(ui.label(tr("Network package (all games)", "Пакет сети (для всех игр)", "Пакет мережі (для всіх ігор)"), top = 10))
-            pkgBox.addView(ui.body(
-                if (pkg.isFile) tr("Installed · $name · ", "Установлен · $name · ", "Встановлено · $name · ") + sizeText(pkg.length())
-                else tr("Not installed: FSR 4 needs the speed test", "Не установлен — FSR 4 работает только с тестом скорости",
-                    "Не встановлено — FSR 4 працює лише з тестом швидкості"),
-                if (pkg.isFile) Ui.TEXT else Ui.MUTED, 12.5f))
-            pkgBox.addView(ui.ghost(tr("Choose a .mlrnn file", "Выбрать файл .mlrnn", "Вибрати файл .mlrnn")) {
-                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                }, REQ_PICK_FSR4)
-            }, ui.full(View(this), 8))
-            // Two taps, like every other deletion: the package is the player's own file.
-            if (pkg.isFile) pkgBox.addView(ui.confirmButton(tr("Delete the package", "Удалить пакет", "Видалити пакет"),
-                tr("Tap again to delete", "Ещё раз — удалить", "Ще раз — видалити")) {
-                Components.deleteFsr4Package(this)
-                paintPackage()
-            }, ui.full(View(this), 6))
-        }
-        fsr4PackageChanged = { paintPackage() }
-        paintPackage()
-        p.addView(pkgBox)
-        p.addView(ui.body(tr("The weights come from a .mlrnn package; none ship with the app. Without a package the " +
-            "speed test runs the network on random weights and leaves the picture as it is. Also switchable in the " +
-            "game while debug mode is on.",
-            "Веса берутся из пакета .mlrnn, в приложение они не входят. Без пакета тест скорости гоняет сеть на " +
-            "случайных весах, картинку не меняя. В игре тоже переключается, пока включён режим отладки.",
-            "Ваги беруться з пакета .mlrnn, до застосунку вони не входять. Без пакета тест швидкості ганяє мережу на " +
-            "випадкових вагах, не змінюючи картинку. У грі теж перемикається, поки увімкнено режим налагодження."), Ui.DIM, 11f))
-        return p
-    }
-
-    /** Repaints the FSR 4 package line after a package was installed. */
-    private var fsr4PackageChanged: () -> Unit = {}
 
     private fun refreshTuDebug() {
         if (!::tuDebugExtra.isInitialized) return
@@ -2734,8 +2630,6 @@ class MainActivity : Activity() {
         if (splitDraws == MachlatorJni.SPLIT_DRAWS_ON) parts += tr("draw split on", "разбиение draw вкл", "розбиття draw увімк")
         if (splitDraws == MachlatorJni.SPLIT_DRAWS_OFF) parts += tr("draw split off", "разбиение draw выкл", "розбиття draw вимк")
         if (abFlags != 0) parts += "A/B 0x" + Integer.toHexString(abFlags)
-        if (live.mtlfxUpscaler == MtlfxUpscaler.FSR4) parts += "FSR 4"
-        if (live.fsr4Benchmark) parts += tr("FSR 4 speed test", "тест скорости FSR 4", "тест швидкості FSR 4")
         return parts.joinToString(" · ")
     }
 
@@ -3278,7 +3172,6 @@ class MainActivity : Activity() {
         if (resultCode != RESULT_OK || uri == null) return
         if (::saves.isInitialized && saves.onResult(requestCode, uri)) return
         when (requestCode) {
-            REQ_PICK_FSR4 -> Components.installFsr4Package(this, uri) { fsr4PackageChanged() }
             REQ_EXPORT_LAYOUT -> {
                 val text = layoutExportText ?: return
                 layoutExportText = null

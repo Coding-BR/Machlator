@@ -71,7 +71,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_LOG_PATH = "log_path"
         const val EXTRA_ALARM_SEC = "alarm_sec"
         const val EXTRA_DEBUG_LOG = "debug_log"
-        const val EXTRA_DEBUG_MODE = "debug_mode"             // the Debug tab's switch: Debug-only choices (FSR 4) apply
+        const val EXTRA_DEBUG_MODE = "debug_mode"             // the Debug tab's switch: Debug-only choices apply
         const val EXTRA_SHADER_DEBUG = "shader_debug"
         const val EXTRA_PSO_WARMUP_ONLY = "pso_warmup_only"
         const val EXTRA_RENDER_WIDTH = "render_width"
@@ -1022,11 +1022,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     private val liteState = IntArray(3)  // nativeGetFsr4Lite
 
-    /**
-     * Full-HUD FSR 4 row, every 0.5 s. With FSR 4 Lite chosen: MtlfxUpscaler.liteLine. With FSR 4: "FSR4 <path> <µs> мкс"
-     * while the network runs (path dot = OpSDot, plain = unpacked products; "calibrating" while both are measured), or why FSR 3.1
-     * runs alone.
-     */
+    /** Full-HUD FSR 4 Lite row, every 0.5 s, while it is chosen: MtlfxUpscaler.liteLine. */
     private fun updateFsr4Row(full: Boolean) {
         val fsr4Text = hud.fsr4
         if (full && MtlfxUpscaler.isLite(live.upscalerInUse())) {
@@ -1037,27 +1033,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             fsr4Text.visibility = android.view.View.VISIBLE
             return
         }
-        if (!full || live.upscalerInUse() != MtlfxUpscaler.FSR4) {
-            fsr4Text.visibility = android.view.View.GONE
-            return
-        }
-        MachlatorJni.nativeGetMtlfxState(mtlfxState)
-        val state = mtlfxState[6]
-        val us = mtlfxState[7]
-        val path = mtlfxState[8] and 15
-        val bench = if (mtlfxState[8] and 16 != 0) tr(" (speed test)", " (тест скорости)", " (тест швидкості)") else ""
-        val pathName = when (path) {
-            1 -> "dot"
-            2 -> "plain"
-            else -> tr("calibrating", "калибровка", "калібрування")
-        }
-        fsr4Text.text = when (state) {
-            1 -> if (us > 0) "FSR4 $pathName $us " + tr("µs", "мкс", "мкс") + bench else "FSR4 $pathName$bench"
-            2 -> "FSR4 → FSR 3.1: " + MachlatorJni.nativeGetFsr4Reason()
-            else -> tr("FSR4: waiting for the game's MetalFX upscaler", "FSR4: ждёт апскейлер MetalFX игры", "FSR4: чекає апскейлер MetalFX гри")
-        }
-        fsr4Text.setTextColor(if (state == 2) Ui.WARN else Ui.MUTED)
-        fsr4Text.visibility = android.view.View.VISIBLE
+        fsr4Text.visibility = android.view.View.GONE
     }
 
     /**
@@ -1126,7 +1102,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         abFlags = intent.getIntExtra(EXTRA_AB_FLAGS, 0)
         psoWarmupOnly = intent.getBooleanExtra(EXTRA_PSO_WARMUP_ONLY, false)
         live = LiveSettings.load(this)
-        live.debugMode = intent.getBooleanExtra(EXTRA_DEBUG_MODE, false)  // FSR 4 and its speed test are Debug-only
+        live.debugMode = intent.getBooleanExtra(EXTRA_DEBUG_MODE, false)  // Debug-only choices (waiting for shaders)
         mfxRan = GameLibrary.current?.let { MetalFxProbe.hasRun(GameLibrary.dataDir(this, it.id)) } == true
         activityManager =getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
 
@@ -1735,7 +1711,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetFrameGenEngine(if (psoWarmupOnly) LiveSettings.FG_ENGINE_LSFG else LiveSettings.effectiveFgEngine(live.fgEngine, mfxRan))
         MachlatorJni.nativeSetFsrUiFix(!psoWarmupOnly && live.fsrUiHudless, !psoWarmupOnly && live.fsrHudMask)
         MachlatorJni.nativeSetFsr3Options(live.fsrSharpness, live.fsrDeviceFilter, live.fsrHalfFlow)
-        // FSR 4 and its speed test apply only in debug mode (outside it a saved FSR 4 runs as FSR 3.1).
         MachlatorJni.nativeSetMtlfxUpscaler(live.upscalerInUse())
         // The spatial upscaler (a game that runs no MetalFX upscaler): the surface already has the screen's size for it.
         MachlatorJni.nativeSetPresentUpscaler(spatialUpscalerInUse(), live.spatialSharpness)
@@ -1743,8 +1718,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // FSR 4 Lite's way to the NPU: the set of Qualcomm's files in use, if the player installed any (Components).
         val npu = Components.npuPack(this)
         MachlatorJni.nativeSetNpuFiles(npu?.dir?.path ?: "", npu?.arch ?: "")
-        // FSR 4's network: the installed package (read and checked by the runtime now: MLR_FSR4 lines) and the speed test.
-        MachlatorJni.nativeSetFsr4(Components.fsr4Package(this).takeIf { it.isFile }?.absolutePath ?: "", live.fsr4BenchmarkInUse())
         MachlatorJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         MachlatorJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))
