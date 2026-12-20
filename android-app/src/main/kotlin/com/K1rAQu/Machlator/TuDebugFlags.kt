@@ -120,6 +120,11 @@ object TuDebugFlags {
         Flag("nopreamble", "No preamble: uniform loads stay in the shader body (tests the cost of a draw)",
             "Без preamble: uniform-загрузки остаются в теле шейдера (тест стоимости draw)"),
         Flag("noearlypreamble", "Late preamble only, no early one", "Preamble только поздний, без раннего"),
+        // BioSensor MK-V (a Turnip on which RE Village's new game is said not to crash) carries an
+        // alias_tex_no_gpr_reuse quirk that no other Turnip build has; this is Mesa's own way to keep alias.tex out.
+        // PS_Forward (RE Village's suspect): 472 alias.tex -> 0, 8679 -> 8505 instructions, no spills (PC check).
+        Flag("noaliastex", "No alias.tex: texture coordinates set up without register aliases (tests a GPU lost in big pixel shaders on Adreno 8xx)",
+            "Без alias.tex: координаты текстур без псевдонимов регистров (тест потери GPU в больших пиксельных шейдерах на Adreno 8xx)"),
         Flag("nodescprefetch", "No descriptor prefetch in the preamble", "Без предвыборки дескрипторов в preamble"),
         Flag("fullsync", "Wait after every memory and texture read (slower; tests a GPU that is lost at random)",
             "Ждать после каждого чтения памяти и текстур (медленнее; тест при случайной потере GPU)"),
