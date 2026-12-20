@@ -88,7 +88,51 @@ IoctlFn g_real_ioctl = nullptr;
 VkHookKgslContext g_kgsl_ctx[kVkHookMaxKgslContexts];
 int g_kgsl_ctx_count = 0;
 
+// ---- Chip id seen by a Turnip build (MACHLATOR_TURNIP_CHIP_ID=0x...) -------------------------------------------------
+// A Turnip without an entry for the phone's GPU refuses it ("device (chip_id = 44030000, ...) is unsupported": BioSensor
+// MK-V on the Adreno 825). Turnip takes the chip id from KGSL_PROP_DEVICE_INFO only (tu_knl_kgsl.cc), so the answer of
+// that one property is changed to the id asked for; every other ioctl and every other driver (Qualcomm's) is untouched.
+// A test aid: the driver then sets the GPU up as the other model.
+struct KgslDeviceGetProperty {
+    unsigned int type;
+    void* value;
+    size_t sizebytes;
+};
+constexpr unsigned int kIoctlDeviceGetProperty = _IOWR(0x09, 0x2, KgslDeviceGetProperty);
+constexpr unsigned int kKgslPropDeviceInfo = 0x1;
+constexpr size_t kDevinfoChipIdOffset = 4;  // struct kgsl_devinfo { device_id; chip_id; ... }
+unsigned int g_chip_id_override = 0;
+unsigned int g_chip_id_seen = 0;
+
+void read_chip_id_override() {
+    if (!strstr(g_driver_lib, "freedreno")) return;  // Turnip only
+    const char* v = getenv("MACHLATOR_TURNIP_CHIP_ID");
+    if (!v || !*v) return;
+    char* end = nullptr;
+    const unsigned long id = strtoul(v, &end, 0);
+    if (!end || *end || id == 0 || id > 0xFFFFFFFFul) {
+        note(ANDROID_LOG_WARN, "MACHLATOR_TURNIP_CHIP_ID=%s ignored (not a 32-bit number)", v);
+        return;
+    }
+    g_chip_id_override = static_cast<unsigned int>(id);
+}
+
 int driver_ioctl(int fd, int request, void* arg) {
+    if (g_chip_id_override && static_cast<unsigned int>(request) == kIoctlDeviceGetProperty && arg) {
+        auto* p = static_cast<KgslDeviceGetProperty*>(arg);
+        const int r = g_real_ioctl(fd, request, arg);
+        if (r == 0 && p->type == kKgslPropDeviceInfo && p->value && p->sizebytes >= kDevinfoChipIdOffset + 4) {
+            unsigned int* chip = reinterpret_cast<unsigned int*>(static_cast<char*>(p->value) + kDevinfoChipIdOffset);
+            if (*chip != g_chip_id_override) {
+                if (__atomic_exchange_n(&g_chip_id_seen, *chip, __ATOMIC_ACQ_REL) == 0) {
+                    note(ANDROID_LOG_INFO, "Turnip chip id: the GPU's 0x%08x shown to the driver as 0x%08x "
+                         "(MACHLATOR_TURNIP_CHIP_ID)", *chip, g_chip_id_override);
+                }
+                *chip = g_chip_id_override;
+            }
+        }
+        return r;
+    }
     if (static_cast<unsigned int>(request) != kIoctlDrawctxtCreate || !arg) return g_real_ioctl(fd, request, arg);
     auto* c = static_cast<KgslDrawctxtCreate*>(arg);
     const unsigned int want = c->flags;
@@ -341,6 +385,7 @@ void* load_custom_driver(const char* requested, int flags, android_namespace_t* 
         note(ANDROID_LOG_WARN, "driver image not found: no KGSL fault report, no heap of its own");
         return h;
     }
+    read_chip_id_override();
     redirect_driver_ioctl(im);
     if (g_params.driver_heap) redirect_driver_heap(im);
     return h;

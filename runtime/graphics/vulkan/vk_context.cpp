@@ -432,6 +432,12 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
 
     uint32_t gpu_count = 0;
     vkEnumeratePhysicalDevices(instance_, &gpu_count, nullptr);
+    // The chip id switch (vk_driver_hook.cpp) acts when the driver asks for the device: its line comes after the
+    // hook status line above, so it is repeated here.
+    const char* chip_switch = getenv("MACHLATOR_TURNIP_CHIP_ID");
+    if (chip_switch && *chip_switch) {
+        MLR_LOGI(kTag, "MACHLATOR_TURNIP_CHIP_ID=%s, hook status now: %s", chip_switch, custom_driver_status().c_str());
+    }
     if (gpu_count == 0) {
         MLR_LOGE(kTag, "No Vulkan physical devices");
         return false;

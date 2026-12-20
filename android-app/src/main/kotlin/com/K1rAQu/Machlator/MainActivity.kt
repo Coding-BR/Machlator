@@ -646,6 +646,19 @@ class MainActivity : Activity() {
                 "The stricter form of the test above, if the game is still lost with it: each core of the graphics chip works on one group of pixels at a time. Can be much slower.",
                 "Более строгая проверка, если с предыдущей галочкой видеокарта всё равно отваливается: каждое ядро видеокарты обрабатывает только одну группу пикселей за раз. Может быть намного медленнее.",
                 "Суворіша перевірка, якщо з попередньою позначкою відеокарта все одно відвалюється: кожне ядро відеокарти обробляє лише одну групу пікселів за раз. Може бути значно повільніше.")),
+            RuntimeSwitch("MACHLATOR_TURNIP_CHIP_ID", "0x44050001", tr(
+            "For a Turnip build that does not know this phone's GPU and starts no game (\"device ... is unsupported\" " +
+                "in the log, e.g. BioSensor MK-V on the Adreno 825): the driver is told the GPU is an Adreno 830 (the same " +
+                "generation) and sets it up as one. A test aid: wrong settings for the real chip may hang or draw wrongly. " +
+                "Qualcomm's driver is not affected.",
+            "Для сборки Turnip, которая не знает видеокарту этого телефона и не запускает игры (в логе \"device ... is " +
+                "unsupported\", например BioSensor MK-V на Adreno 825): драйверу сообщается, что это Adreno 830 (то же " +
+                "поколение), и он настраивает её как 830. Для проверок: чужие настройки могут привести к зависанию или " +
+                "ошибкам картинки. На драйвер Qualcomm не влияет.",
+            "Для збірки Turnip, яка не знає відеокарту цього телефона й не запускає ігри (у лозі \"device ... is " +
+                "unsupported\", наприклад BioSensor MK-V на Adreno 825): драйверу повідомляється, що це Adreno 830 (те саме " +
+                "покоління), і він налаштовує її як 830. Для перевірок: чужі налаштування можуть призвести до зависання або " +
+                "помилок картинки. На драйвер Qualcomm не впливає.")),
             RuntimeSwitch("MACHLATOR_TURNIP_NO_SCALAR_ALU", "1", tr(
                 "A test for games that lose the graphics chip on Turnip (Adreno 7xx / 8xx): the shader compiler keeps values that are the same for a whole group of pixels in ordinary registers, not in the group's shared ones. Shaders are compiled again into a cache of their own, and may run slower. No effect on Qualcomm's driver.",
                 "Проверка для игр, в которых на Turnip отваливается видеокарта (Adreno 7xx / 8xx): компилятор шейдеров держит значения, общие для всей группы пикселей, в обычных регистрах, а не в общих регистрах группы. Шейдеры собираются заново в отдельный кэш и могут работать медленнее. На драйвер Qualcomm не влияет.",
