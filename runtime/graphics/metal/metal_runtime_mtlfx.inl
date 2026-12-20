@@ -4268,6 +4268,21 @@ void set_dispatch_guard(const uint8_t hash[6], DispatchGuardFn fn) {
     g_dispatch_guard_fn = fn;
 }
 
+void set_working_set_answer(uint64_t bytes) {
+    g_working_set_answer.store(bytes, std::memory_order_relaxed);
+    MLR_LOGI(kTag, "recommendedMaxWorkingSetSize answers %llu MiB (asked for by the game's profile)",
+             static_cast<unsigned long long>(bytes >> 20));
+}
+
+void skip_texture_copy_waits() {
+    const char* v = std::getenv("MACHLATOR_SKIP_COPY_WAIT");
+    const bool off = v && *v == '0';
+    g_skip_copy_waits.store(!off, std::memory_order_relaxed);
+    MLR_LOGI(kTag, "waitUntilCompleted after texture copies: %s",
+             off ? "the game waits for the GPU (MACHLATOR_SKIP_COPY_WAIT=0)"
+                 : "returns at once (asked for by the game's profile)");
+}
+
 void set_split_pass(const SplitPass& pass) {
     const char* v = std::getenv("MACHLATOR_SPLIT_PASS");
     const bool off = v && *v == '0';

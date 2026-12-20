@@ -1040,7 +1040,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
     auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
     MLR_LOGI(kTag,
              "Frame pacing %.1fs: frames=%llu (%.2f fps, %.0f ms/frame) draws/frame=%.1f | GPU busy %.0f%% (%.1f ms/frame, "
-             "%llu cmdbufs, max submit->done %.1f ms) | CPU stalls: waitUntilCompleted %llu x %.1f ms, pipeline compile "
+             "%llu cmdbufs, max submit->done %.1f ms) | CPU stalls: waitUntilCompleted %llu x %.1f ms (and %llu left out, texture copies), pipeline compile "
              "%.0f ms (%llu new), AIR->SPIR-V %.0f ms | handlers: completed=%llu scheduled=%llu presented=%llu "
              "listeners=%llu event signals=%llu",
              secs, static_cast<unsigned long long>(cur.frames - prev.frames), static_cast<double>(cur.frames - prev.frames) / secs,
@@ -1049,6 +1049,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
              static_cast<unsigned long long>(cur.cbs - prev.cbs), ms(g_stat_max_latency_ns.exchange(0, std::memory_order_relaxed)),
              static_cast<unsigned long long>(cur.wc - prev.wc),
              (cur.wc > prev.wc) ? ms(cur.wc_ns - prev.wc_ns) / static_cast<double>(cur.wc - prev.wc) : 0.0,
+             static_cast<unsigned long long>(g_stat_copy_waits_left_out.exchange(0, std::memory_order_relaxed)),
              ms(cur.pipe_ns - prev.pipe_ns), static_cast<unsigned long long>(cur.pipes - prev.pipes), ms(cur.tr_ns - prev.tr_ns),
              static_cast<unsigned long long>(cur.h - prev.h), static_cast<unsigned long long>(cur.sh - prev.sh),
              static_cast<unsigned long long>(cur.ph - prev.ph), static_cast<unsigned long long>(cur.l - prev.l),

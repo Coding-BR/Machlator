@@ -737,6 +737,7 @@ extern "C" void darwin_log_memory_owners();  // darwin_memory.cpp: "Memory by ow
 
 uint64_t dev_max_working_set(MlrMTLDevice*, objc::SEL) {
     g_stat_q_working_set.fetch_add(1, std::memory_order_relaxed);  // "Memory queries" line (M5)
+    if (const uint64_t told = g_working_set_answer.load(std::memory_order_relaxed)) return told;  // the game's profile
     constexpr uint64_t kCap = 3ULL * 1024 * 1024 * 1024;  // 3 GiB cap so heaps stay <= 850 MiB (< Adreno 1 GiB maxAlloc)
     // With a reduced machine size the GPU share shrinks with it (3/8 of it, as 3 GiB is of an 8 GiB machine); the same
     // rule for a phone with less RAM than that (a 6 GB phone gets ~2.1 GiB; 12 GB phones keep the 3 GiB cap).

@@ -1231,6 +1231,7 @@ void* make_compute_encoder(MlrMTLCommandBuffer* cb, uint64_t dispatch_type) {
     enc->barrier_due = true;  // the object is calloc'ed
     hot_add(dispatch_type == 1 ? kHotComputeEncConcurrent : kHotComputeEncSerial);
     if (cb) ++cb->enc_since_rp;  // render pass statistics
+    note_other_work(cb);
     return adopt_cb_transient(cb, enc);
 }
 void* cb_compute_encoder(MlrMTLCommandBuffer* cb, objc::SEL) { return make_compute_encoder(cb, 0); }

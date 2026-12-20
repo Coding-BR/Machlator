@@ -630,6 +630,14 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // each kept alive until completion). Stamped with the submission number at commit (host_read_on_commit).
     std::vector<MlrMTLBuffer*> host_read_writes;
     std::atomic<uint32_t> status{0};
+    // What it holds, for copy_wait_needed: texture -> texture copies, and whether there is anything else. Anything else that
+    // goes into it, and everybody who is to be told when it is done, calls note_other_work.
+    std::atomic<uint32_t> tex_copies{0};
+    std::atomic<bool> other_work{false};
+    std::atomic<bool> wait_left_out{false};  // a -waitUntilCompleted returned early: the game is told it is completed
+    friend void note_other_work(MlrMTLCommandBuffer* cb) {
+        if (cb) cb->other_work.store(true, std::memory_order_relaxed);
+    }
     OpenCmdBufs::Entry open{};    // open_cmdbufs.hpp: released objects wait for it until it is committed
     uint64_t enqueue_serial = 0;  // its place in the queue's order: set by -enqueue, else by -commit (enqueue_order)
     const void* queue = nullptr;  // the MTLCommandQueue that made it (an address only: for the order above)

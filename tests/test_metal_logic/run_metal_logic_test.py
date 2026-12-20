@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = {
     "compile_governor": ["tests/test_metal_logic/compile_governor_test.cpp",
                          "runtime/graphics/metal/compile_governor.cpp"],
+    "copy_wait": ["tests/test_metal_logic/copy_wait_test.cpp"],
     "driver_heap": ["tests/test_metal_logic/driver_heap_test.cpp"],
     "function_index": ["tests/test_metal_logic/function_index_test.cpp"],
     "gpu_addresses": ["tests/test_metal_logic/gpu_addresses_test.cpp"],

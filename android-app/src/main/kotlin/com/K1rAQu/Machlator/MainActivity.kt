@@ -639,6 +639,10 @@ class MainActivity : Activity() {
                 "On by default. No Man's Sky: the map its reflections and ambient light come from is drawn by halves, one per frame, which is faster. Untick to draw it whole in every frame, as the game asks, and compare reflections and speed.",
                 "По умолчанию включено. No Man's Sky: карта, из которой берутся отражения и рассеянный свет, рисуется по половине за кадр, это быстрее. Снимите галочку, чтобы она рисовалась целиком в каждом кадре, как просит игра, и сравните отражения и скорость.",
                 "Типово увімкнено. No Man's Sky: карта, з якої беруться відображення й розсіяне світло, малюється по половині за кадр, це швидше. Зніміть позначку, щоб вона малювалася цілком у кожному кадрі, як просить гра, і порівняйте відображення й швидкість."), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_SKIP_COPY_WAIT", "0", tr(
+                "On by default. No Man's Sky: the game does not stop for the GPU after every texture it copies, so worlds load with fewer freezes. Untick to make it wait as before, if textures look wrong, and compare.",
+                "По умолчанию включено. No Man's Sky: игра не останавливается в ожидании видеокарты после каждой скопированной текстуры, поэтому мир грузится с меньшими фризами. Снимите галочку, чтобы она ждала, как раньше, если текстуры выглядят неправильно, и сравните.",
+                "Типово увімкнено. No Man's Sky: гра не зупиняється в очікуванні відеокарти після кожної скопійованої текстури, тому світ завантажується з меншими фризами. Зніміть позначку, щоб вона чекала, як раніше, якщо текстури виглядають неправильно, і порівняйте."), onByDefault = true),
             RuntimeSwitch("MACHLATOR_BINDLESS_FALLBACK", "magenta", tr(
                 "Textures the game samples but never gave show magenta instead of black.",
                 "Текстуры, которые игра читает, но не передала, видны пурпурными, а не чёрными.",

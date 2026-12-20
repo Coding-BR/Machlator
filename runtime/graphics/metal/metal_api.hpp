@@ -444,6 +444,15 @@ struct SplitPass {
 };
 void set_split_pass(const SplitPass& pass);
 
+// For a game's profile, before the game runs: what -[MTLDevice recommendedMaxWorkingSetSize] answers, instead of the 3/8 of
+// the memory the game sees (3 GiB at most) every other game gets. For a game that only picks a budget from it, and whose
+// smallest budget is for less than any Mac has.
+void set_working_set_answer(uint64_t bytes);
+
+// For a game's profile, before the game runs: -waitUntilCompleted of a command buffer that only copied textures into
+// textures returns at once (copy_wait.hpp). MACHLATOR_SKIP_COPY_WAIT=0 turns it off.
+void skip_texture_copy_waits();
+
 // Frame generation at present (for games without a frame generation of their own): which engine makes the frames
 // while framegen::set_live's multiplier is 2 or 3. Launcher / in-game panel, any thread, before or while the game runs.
 //   0 = LSFG (graphics/framegen/lsfg_host.hpp; needs the player's Lossless.dll at launch);

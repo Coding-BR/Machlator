@@ -11,6 +11,7 @@ void cb_present_drawable(MlrMTLCommandBuffer* cb, objc::SEL, MlrCAMetalDrawable*
                  static_cast<void*>(cb), static_cast<void*>(drw), static_cast<int>(gettid()));
     }
     if (!cb || !drw) return;
+    note_other_work(cb);
     objc::autorelease_frame_presented();  // this thread's frame pool (if an engine module switched them on) is renewed
     ExclusiveRec lock(g_vk_cmd_mtx, kExPresentDrawable);  // the drawable's acquire semaphore and swapchain image state
     if (MlrCAMetalDrawable* old = cb->pending_present; old && old != drw) {

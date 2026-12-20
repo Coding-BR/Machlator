@@ -2403,6 +2403,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     };
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, MlrMTLBuffer* src, uint64_t soff, MlrMTLBuffer* dst, uint64_t doff, uint64_t sz) {
+            if (be) note_other_work(be->cmd_buf);
             if (!src || !dst || sz == 0 || soff + sz > src->vk_buf.size || doff + sz > dst->vk_buf.size) {
                 static std::atomic<uint32_t> s_warn{0};
                 if (sz && s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
@@ -2436,6 +2437,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }));
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "fillBuffer:range:value:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, MlrMTLBuffer* buf, NSRange range, uint8_t val) {
+            if (be) note_other_work(be->cmd_buf);
             if (!buf || range.length == 0 || range.location + range.length > buf->vk_buf.size) return;
             if (!be || !be->cmd_buf || be->cmd_buf->cmd == VK_NULL_HANDLE || buf->vk_buf.buffer == VK_NULL_HANDLE) {
                 if (buf->vk_buf.mapped) std::memset(static_cast<uint8_t*>(buf->vk_buf.mapped) + range.location, val, range.length);
@@ -2479,6 +2481,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     // of `elems` elements over the backing buffer memory (Metal: origin.x / size.width in elements).
     static auto tbuf_copy = +[](ExtraMetalTypes::BlitEncoder* be, const char* what, VkBuffer src, uint64_t soff,
                                 uint64_t src_limit, VkBuffer dst, uint64_t doff, uint64_t dst_limit, uint64_t bytes) {
+        if (be) note_other_work(be->cmd_buf);
         if (!be || !be->cmd_buf || be->cmd_buf->cmd == VK_NULL_HANDLE || src == VK_NULL_HANDLE ||
             dst == VK_NULL_HANDLE || bytes == 0 || soff + bytes > src_limit || doff + bytes > dst_limit) {
             static std::atomic<uint32_t> s_warn{0};
@@ -2507,6 +2510,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         ExtraMetalTypes::BlitEncoder* be, MlrMTLBuffer* src, uint64_t soff, uint64_t sbpr, uint64_t sbpi,
         MTLSize ssize, MlrMTLTexture* dst, uint64_t dslice, uint64_t dlevel, MTLOrigin dorig,
         uint64_t options) {
+        if (be) note_other_work(be->cmd_buf);
         if (dst && dst->tbuf_vk != VK_NULL_HANDLE && src) {
             const uint64_t bpp = dst->tbuf_bpp ? dst->tbuf_bpp : 1;
             tbuf_copy(be, "copyFromBuffer->TexBuf", src->vk_buf.buffer, soff, src->vk_buf.size, dst->tbuf_vk,
@@ -2792,6 +2796,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     static auto blit_tex_to_buf = +[](
         ExtraMetalTypes::BlitEncoder* be, MlrMTLTexture* src, uint64_t sslice, uint64_t slevel, MTLOrigin sorig,
         MTLSize ssize, MlrMTLBuffer* dst, uint64_t doff, uint64_t dbpr, uint64_t dbpi, uint64_t options) {
+        if (be) note_other_work(be->cmd_buf);
         if (src && src->tbuf_vk != VK_NULL_HANDLE && dst) {
             const uint64_t bpp = src->tbuf_bpp ? src->tbuf_bpp : 1;
             tbuf_copy(be, "copyFromTexBuf->Buffer", src->tbuf_vk, src->tbuf_vk_off + sorig.x * bpp,
@@ -2979,6 +2984,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                          dst && dst->vk_img.image != VK_NULL_HANDLE ? 1 : 0, dst && dst->tbuf_vk ? 1 : 0);
             }
             return;
+        }
+        if (dst->is_swapchain_image || dst->fg_drawable || tex_cpu_shadow_wanted(dst)) {
+            note_other_work(be->cmd_buf);
+        } else {
+            be->cmd_buf->tex_copies.fetch_add(1, std::memory_order_relaxed);
         }
         if (src->mip_skip || dst->mip_skip) {
             // Levels one of the two images goes without (texture_mip_skip). With the same limit for both, a level is in
@@ -3352,6 +3362,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     // Mip chain by successive linear blits (each level from the previous one), like Metal's box filter.
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "generateMipmapsForTexture:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, MlrMTLTexture* t) {
+            if (be) note_other_work(be->cmd_buf);
             if (!be || !be->cmd_buf || be->cmd_buf->cmd == VK_NULL_HANDLE || !t || t->vk_img.image == VK_NULL_HANDLE) return;
             const auto& img = t->vk_img;
             if (cube_trace::on(t) && cube_trace::take_for(reinterpret_cast<const void*>(img.image), cube_trace::kWrite,

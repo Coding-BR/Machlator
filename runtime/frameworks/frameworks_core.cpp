@@ -6261,10 +6261,13 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }));
         objc::register_method(item_cls, "setPreferredForwardBufferDuration:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, double) {}));
         objc::register_method(item_cls, "isPlaybackLikelyToKeepUp", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
-        // Rates above 2 and below 0 are not played (Unreal Engine asks before it offers them).
-        for (const char* sel : {"canPlayFastForward", "canPlayFastReverse"}) {
-            objc::register_method(item_cls, sel, reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return false; }));
-        }
+        // YES for a file on a Mac, and Unreal Engine 4 needs it for the normal speed too: without it the rates it supports
+        // are [0, 0) (FAvfMediaPlayer::GetSupportedRates), its facade refuses rate 1.0 and keeps 0, and then takes only
+        // the picture of this very moment from its queue. One picture missed in a long frame blocked the queue, and every
+        // later one stayed with its texture (Dead Island 2, logs 2026-12-20: 8 MiB a picture, 30 a second, up to 5.5 GiB).
+        objc::register_method(item_cls, "canPlayFastForward", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
+        // Nothing is played backwards here.
+        objc::register_method(item_cls, "canPlayFastReverse", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return false; }));
         objc::register_method(player_cls, "currentItem", reinterpret_cast<objc::IMP>(+[](PlayerObj* p, objc::SEL) -> void* { return p ? p->item : nullptr; }));
         objc::register_method(player_cls, "play", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) {
             MLR_AV_TRACE("-[AVPlayer play]");

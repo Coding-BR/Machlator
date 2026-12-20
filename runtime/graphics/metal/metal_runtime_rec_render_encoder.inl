@@ -396,6 +396,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     enc->active_sig = RtSignature{};
     enc->vs_args_dirty = true;
     enc->fs_args_dirty = true;
+    note_other_work(cb);
     if (!cb || cb->cmd == VK_NULL_HANDLE || !rpd || !g_vk) return enc;
     enc->vis_buf = static_cast<MlrMTLBuffer*>(rpd->visibility_buffer);
     {
