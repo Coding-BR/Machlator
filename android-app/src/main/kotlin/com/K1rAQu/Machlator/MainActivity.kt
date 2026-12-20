@@ -668,6 +668,10 @@ class MainActivity : Activity() {
                 "On by default: our fast allocator for Turnip's small memory blocks, which builds shaders and pipelines faster. Untick it if the game crashes, to compare. No effect on Qualcomm's driver: it always uses Android's own.",
                 "По умолчанию включено: наш быстрый распределитель мелких блоков памяти для Turnip, он ускоряет сборку шейдеров и пайплайнов. Снимите галочку для сравнения, если игра вылетает. На драйвер Qualcomm не влияет: он всегда берёт память у системы.",
                 "Типово увімкнено: наш швидкий розподілювач дрібних блоків пам'яті для Turnip, він пришвидшує збирання шейдерів і пайплайнів. Зніміть позначку для порівняння, якщо гра вилітає. На драйвер Qualcomm не впливає: він завжди бере пам'ять у системи."), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_ENGINE_OBJECTS", "0", tr(
+                "On by default. Unreal Engine 4 and 5: the engine's own graphics objects are freed as on a Mac, so it knows how much memory its textures take and keeps them sharp. Untick if a game began to crash, and compare.",
+                "По умолчанию включено. Unreal Engine 4 и 5: собственные графические объекты движка освобождаются, как на Mac, поэтому он знает, сколько памяти занимают текстуры, и оставляет их чёткими. Снимите галочку, если игра начала вылетать, и сравните.",
+                "Типово увімкнено. Unreal Engine 4 і 5: власні графічні об'єкти рушія звільняються, як на Mac, тому він знає, скільки пам'яті займають текстури, і лишає їх чіткими. Зніміть позначку, якщо гра почала вилітати, і порівняйте."), onByDefault = true),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", tr(
                 "Every ~30 s logs how much of the game's placement heaps holds data (which parts could stay without memory). Costs a short pause each time.",
                 "Примерно раз в 30 с пишет в лог, какая часть куч размещения игры заполнена данными (какие части могли бы обойтись без памяти). Каждый раз даёт короткую паузу.",

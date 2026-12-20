@@ -482,7 +482,15 @@ public:
             MLR_LOGI(kTag, "Frame autorelease pools: on (renewed after each presentDrawable:, nested in the "
                      "game's pools)");
         } else {
-            MLR_LOGW(kTag, "Frame autorelease pools: off (machlator_no_objc_lifecycle exists)");
+            MLR_LOGI(kTag, "Frame autorelease pools: off (they come with the object life cycle, which is off)");
+        }
+        // The engine's Metal objects live in memory of its own allocator, and the -dealloc of one of them
+        // (FMetalDeferredStats) counts the memory of freed textures down for the texture streamer.
+        if (const char* v = std::getenv("MACHLATOR_ENGINE_OBJECTS"); v && std::strcmp(v, "0") == 0) {
+            MLR_LOGW(kTag, "The engine's own Objective-C objects are not freed (MACHLATOR_ENGINE_OBJECTS=0): its texture "
+                     "streamer counts freed textures as taken");
+        } else {
+            objc::add_game_memory_root("FApplePlatformObject");
         }
         // ADPF: Unreal builds a frame on GameThread, "RenderThread N" and RHIThread. The core's list has GameThread and
         // the committing thread (the RHI thread); without this the render thread got no hint.
