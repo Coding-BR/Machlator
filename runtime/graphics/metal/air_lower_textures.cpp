@@ -53,8 +53,8 @@ uint32_t AirLowering::wave_first_u32(uint32_t v) {
 }
 
 // The slot of the texture / sampler `handle` (an AIR value), decorated NonUniform unless the handle is the same in every
-// invocation (uniform_value). In a fragment shader with fs_wave_slots() (Turnip, Adreno 8xx) an unproven slot is the wave's
-// first active invocation's instead (metal_shaders.hpp set_fs_wave_slots).
+// invocation (uniform_value). With wave_slots() (Turnip, Adreno 8xx) an unproven slot is the wave's first active
+// invocation's instead (metal_shaders.hpp set_wave_slots).
 uint32_t AirLowering::emit_handle_slot(uint32_t handle, uint64_t base) {
     uint32_t slot = emit_slot32(get_val(handle), base);
     if (uniform_value(handle, 0)) {
@@ -1724,7 +1724,7 @@ bool AirLowering::call_texture_buffer_width(const AirInst& inst, const std::stri
     }
     uint32_t slot = emit_texbuf_slot64(get_val(inst.args[0]));
     if (!uniform_value(inst.args[0], 0)) {
-        if (wave_slots()) {  // the wave's first active invocation's slot (set_fs_wave_slots); slots are below 2^32
+        if (wave_slots()) {  // the wave's first active invocation's slot (set_wave_slots); slots are below 2^32
             const uint32_t lo = spv.alloc_id(), wide = spv.alloc_id();
             spv.emit_op(113 /* OpUConvert */, {t_u32, lo, slot});
             spv.emit_op(113 /* OpUConvert */, {t_u64, wide, wave_first_u32(lo)});
@@ -1814,7 +1814,7 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
     // Table entry.
     uint32_t slot = emit_texbuf_slot64(get_val(inst.args[0]));
     if (!uniform_value(inst.args[0], 0)) {
-        if (wave_slots()) {  // the wave's first active invocation's slot (set_fs_wave_slots); slots are below 2^32
+        if (wave_slots()) {  // the wave's first active invocation's slot (set_wave_slots); slots are below 2^32
             const uint32_t lo = spv.alloc_id(), wide = spv.alloc_id();
             spv.emit_op(113 /* OpUConvert */, {t_u32, lo, slot});
             spv.emit_op(113 /* OpUConvert */, {t_u64, wide, wave_first_u32(lo)});

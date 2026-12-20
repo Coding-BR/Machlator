@@ -260,10 +260,13 @@ bool texel_read_check();
 // ARMSX2) on the 825 and the 830, and BioSensor MK-V passes it only with its own tex_s2en_helpers_quirk, which makes
 // every such read of that shader s2en.uniform (its driver code with and without it, logs 012320 / 012218). Metal games
 // index their argument-buffer textures by values the same for a whole draw, so a wave reads the texture its pixels ask
-// for. MACHLATOR_TURNIP_WAVE_TEX=0 (launcher Debug, Runtime switches, on by default) keeps the per-thread form. A cache variant of
-// its own (_q16384). Set before the first shader.
-void set_fs_wave_slots(bool on);
-bool fs_wave_slots();
+// for. MACHLATOR_TURNIP_WAVE_TEX=0 (launcher Debug, Runtime switches, on by default) keeps the per-thread form;
+// MACHLATOR_TURNIP_WAVE_TEX=all does it in every stage (vertex, compute), a test: with the pixel shaders alone (0.5.41)
+// every draw of Resident Evil Village's suspect pass finished, and the GPU was lost after it (log 013656). Cache variants
+// of their own (_q16384 pixel shaders, _q32768 every stage). Set before the first shader.
+enum class WaveSlots : uint32_t { Off = 0, Fragment = 1, All = 2 };
+void set_wave_slots(WaveSlots mode);
+WaveSlots wave_slots_mode();
 // Texture-buffer kinds of the signed 8- / 16-bit formats (metal_runtime texture_buffer_layout): stored as their unsigned
 // twins (kinds 4, 6, 8), sign-extended when read.
 constexpr uint32_t kTexBufKindR8Sint = 23, kTexBufKindRGBA8Sint = 24, kTexBufKindR16Sint = 25;
