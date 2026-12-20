@@ -494,6 +494,10 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                      static_cast<int>(sub_res), sub_res == VK_ERROR_DEVICE_LOST ? " (DEVICE_LOST)" : "",
                      static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(g_pipelines_created.load(std::memory_order_relaxed)));
+            const vk::PipelineDestroys gone = vk::pipeline_destroys();
+            MLR_LOGE(kTag, "Pipelines destroyed this run: %llu%s, the last one %.0f ms ago",
+                     static_cast<unsigned long long>(gone.count), gone.kept ? " (kept alive: MACHLATOR_KEEP_PIPELINES)" : "",
+                     gone.last_ns ? static_cast<double>(steady_now_ns() - gone.last_ns) * 1e-6 : 0.0);
             dump_recent_submits();
             dump_breadcrumbs();
             if (sub_res == VK_ERROR_DEVICE_LOST && g_vk) {

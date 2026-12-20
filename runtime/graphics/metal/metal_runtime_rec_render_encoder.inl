@@ -67,9 +67,22 @@ void render_encoder_dtor(objc::ObjcObject* o) {
     enc->vis_slots = nullptr;
 }
 
+// MACHLATOR_OCCLUSION_QUERIES=0 (launcher's runtime switches, for comparing): no pass gets a query pool, so no query is
+// reset, begun, ended or waited for on the GPU, and every slot is written "visible". For games whose GPU hangs.
+bool occlusion_queries_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_OCCLUSION_QUERIES");
+        const bool off = v && std::strcmp(v, "0") == 0;
+        if (off) MLR_LOGW(kTag, "Occlusion queries: off (MACHLATOR_OCCLUSION_QUERIES=0), every result says \"visible\"");
+        return !off;
+    }();
+    return on;
+}
+
 // Before the pass of `enc` begins (outside it, under cb's recording lock; enc->att_hash set): reserve and reset the
 // queries the pass is expected to begin, from cb's query pool.
 void vis_pool_begin_locked(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer* cb) {
+    if (!occlusion_queries_on()) return;
     if (!enc->vis_buf || enc->vis_buf->vk_buf.buffer == VK_NULL_HANDLE || cb->cmd == VK_NULL_HANDLE) return;
     VisQueryPool* p = cb->vis_pool;
     uint32_t reserve = 0;

@@ -363,25 +363,18 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /**
-     * What the start screen's steps said (the store's sign-in). The runtime's log is not open while they run, so up to
-     * 0.3.59 these lines reached logcat only, and a log of a start that needed "Try again" did not say why
-     * (2026-12-13). They are kept here and written with the run's first facts ([logStartFacts]).
+     * What the start screen's steps said (the store's sign-in). The log file is not open while they run: the runtime
+     * keeps such lines and puts them at the top of the file (logger.cpp).
      */
-    private val startNotes = java.util.concurrent.ConcurrentLinkedQueue<String>()
-    private fun startNote(line: String) {
-        startNotes += line
-        MachlatorJni.nativeLogLine(line)
-    }
+    private fun startNote(line: String) = MachlatorJni.nativeLogLine("Before the game started: $line")
 
     /** Sensor value in degrees C (sysfs reports millidegrees on Qualcomm, degrees on some sensors). */
     /**
-     * Once per run, into the runtime log: the launcher's game file check that let this start through, and how the
-     * previous game process ended. A log that stops without a crash report (friends' logs 2026-11-30 and 2026-12-03:
+     * Once per run, into the runtime log: how the previous game process ended. A log that stops without a crash report (friends' logs 2026-11-30 and 2026-12-03:
      * the first intro frames, then back to the launcher) can be an outside kill, the game's own exit or a lost tail;
      * the system keeps the reason (ApplicationExitInfo), so the next run's log says which it was.
      */
     private fun logStartFacts() {
-        while (true) MachlatorJni.nativeLogLine("Before the game started: " + (startNotes.poll() ?: break))
         try {
             val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
             val me = android.os.Process.myPid()

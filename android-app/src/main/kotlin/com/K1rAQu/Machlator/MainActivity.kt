@@ -626,6 +626,14 @@ class MainActivity : Activity() {
                 "Builds every pipeline the game makes at once, as before. Without this, those it never drew with in earlier runs wait until it draws with them. To compare loading time and new things that appear late.",
                 "Собирает сразу все пайплайны, которые создаёт игра, как раньше. Без этого те, которыми она в прошлых запусках не рисовала, ждут, пока понадобятся. Чтобы сравнить время загрузки и то, не появляются ли новые объекты с опозданием.",
                 "Збирає одразу всі пайплайни, які створює гра, як раніше. Без цього ті, якими вона в минулих запусках не малювала, чекають, доки знадобляться. Щоб порівняти час завантаження й те, чи не з'являються нові об'єкти із запізненням.")),
+            RuntimeSwitch("MACHLATOR_OCCLUSION_QUERIES", "0", tr(
+                "On by default: the graphics chip tells the game which objects are hidden behind others, so it does not draw them. Untick to compare if the graphics chip hangs; the game then draws more and may run slower.",
+                "По умолчанию включено: видеокарта сообщает игре, какие объекты закрыты другими, и та их не рисует. Снимите галочку для сравнения, если видеокарта зависает; игра тогда рисует больше и может идти медленнее.",
+                "Типово увімкнено: відеокарта повідомляє грі, які об'єкти закриті іншими, і та їх не малює. Зніміть позначку для порівняння, якщо відеокарта зависає; гра тоді малює більше й може йти повільніше."), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_KEEP_PIPELINES", "1", tr(
+                "A test for games that end with a lost graphics chip on Turnip: pipelines the game no longer needs are never destroyed, so the driver does not put new shader code in their place. Takes more memory the longer the game runs.",
+                "Проверка для игр, в которых на Turnip отваливается видеокарта: ненужные игре пайплайны никогда не удаляются, и драйвер не кладёт на их место код новых шейдеров. Чем дольше идёт игра, тем больше занимает памяти.",
+                "Перевірка для ігор, у яких на Turnip відвалюється відеокарта: непотрібні грі пайплайни ніколи не видаляються, і драйвер не кладе на їхнє місце код нових шейдерів. Що довше йде гра, то більше займає пам'яті.")),
             RuntimeSwitch("MACHLATOR_TEXBUF_CHECK", "1", tr(
                 "Turnip: shaders check the range of every read from a buffer texture themselves, as before, although the driver does it too. Slower; if models are torn or stretched, turn it on to compare. Shaders are translated anew once.",
                 "Turnip: шейдеры сами проверяют границы при каждом чтении из буферной текстуры, как раньше, хотя это делает и драйвер. Медленнее; если модели рваные или вытянутые, включите для сравнения. Шейдеры один раз переведутся заново.",
