@@ -616,6 +616,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // GPU completion tracking (see "GPU completion tracking"): submission sequence number (0 = never
     // submitted), MTLCommandBufferStatus and CLOCK_MONOTONIC submit / completion times.
     uint64_t submit_seq = 0;
+    uint32_t trail_id = 0;  // draw trail: its number there (0 = it has no render pass, or the trail is off)
     std::atomic<bool> cube_traced{false};  // cube_trace logged work of this command buffer: its commit is logged too
     // staging_check (diagnostic, metal_runtime_mem_resources.inl): buffer -> texture uploads of this command buffer
     // whose source bytes are hashed again at commit and once the GPU has finished. Appended while recording (under

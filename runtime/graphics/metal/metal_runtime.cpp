@@ -4,6 +4,7 @@
 #include "spirv_relaxed.hpp"
 #include "metal_tess.hpp"
 #include "constexpr_sampler.hpp"
+#include "draw_trail.hpp"
 #include "indexed_draw_split.hpp"
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
@@ -144,6 +145,9 @@ vk::VkContext* g_vk = nullptr;
 
 // Recording guards and shared runtime state: metal_runtime_core_state.inl
 #include "metal_runtime_core_state.inl"
+
+// Draw trail: the draw a lost GPU stopped in: metal_runtime_diag_trail.inl
+#include "metal_runtime_diag_trail.inl"
 
 // Texture write history (diagnostic a game profile turns on): metal_runtime_diag_texhist.inl
 #include "metal_runtime_diag_texhist.inl"

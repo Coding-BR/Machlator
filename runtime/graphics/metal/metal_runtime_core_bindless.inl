@@ -542,6 +542,7 @@ bool ensure_bindless_infra() {
         g_tbuf_table_bda = g_null_bda;
         MLR_LOGW(kTag, "Texture-buffer table unavailable: texture_buffer shader access reads zero (table -> null buffer)");
     }
+    trail::init();
     if (!g_vk->create_buffer(kBcSlots * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                              g_breadcrumb_buf) || !g_breadcrumb_buf.mapped) {

@@ -626,6 +626,10 @@ class MainActivity : Activity() {
                 "Builds every pipeline the game makes at once, as before. Without this, those it never drew with in earlier runs wait until it draws with them. To compare loading time and new things that appear late.",
                 "Собирает сразу все пайплайны, которые создаёт игра, как раньше. Без этого те, которыми она в прошлых запусках не рисовала, ждут, пока понадобятся. Чтобы сравнить время загрузки и то, не появляются ли новые объекты с опозданием.",
                 "Збирає одразу всі пайплайни, які створює гра, як раніше. Без цього ті, якими вона в минулих запусках не малювала, чекають, доки знадобляться. Щоб порівняти час завантаження й те, чи не з'являються нові об'єкти із запізненням.")),
+            RuntimeSwitch("MACHLATOR_DRAW_TRAIL", "1", tr(
+                "A test for games that end because the graphics chip hangs: the log then names the object it stopped at. Leave \"GPU breadcrumbs\" off. Fewer frames per second.",
+                "Проверка для игр, которые закрываются из-за зависания видеокарты: в логе будет объект, на котором она остановилась. «GPU breadcrumbs» не включайте. Кадров в секунду меньше.",
+                "Перевірка для ігор, які закриваються через зависання відеокарти: у лозі буде об'єкт, на якому вона зупинилася. «GPU breadcrumbs» не вмикайте. Кадрів за секунду менше.")),
             RuntimeSwitch("MACHLATOR_OCCLUSION_QUERIES", "0", tr(
                 "On by default: the graphics chip tells the game which objects are hidden behind others, so it does not draw them. Untick to compare if the graphics chip hangs; the game then draws more and may run slower.",
                 "По умолчанию включено: видеокарта сообщает игре, какие объекты закрыты другими, и та их не рисует. Снимите галочку для сравнения, если видеокарта зависает; игра тогда рисует больше и может идти медленнее.",

@@ -956,6 +956,7 @@ void completion_thread_main() {
                         if (!s_hang_dumped.exchange(true)) {
                             dump_unfinished_submits(3);
                             dump_breadcrumbs(true);
+                            trail::dump();
                             // A hang does not always end in DEVICE_LOST: the player closes the game, or the
                             // system kills it (Frostpunk 2, 0.1.84: command buffer #6103 hung, no device loss, no
                             // tombstone). Point at the Debug switch here as well, as the DEVICE_LOST path does.

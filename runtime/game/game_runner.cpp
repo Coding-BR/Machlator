@@ -1948,6 +1948,12 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
             }
         }
     }
+    // The draw trail names the draw a GPU hangs in only if the GPU finishes one draw before the next begins.
+    if (const char* trail = std::getenv("MACHLATOR_DRAW_TRAIL");
+        turnip && trail && std::strcmp(trail, "1") == 0 && tu_debug.find("syncdraw") == std::string::npos) {
+        tu_debug += tu_debug.empty() ? "syncdraw" : ",syncdraw";
+        MLR_LOGW(kTag, "Turnip: the GPU finishes every draw before the next (TU_DEBUG +syncdraw, for MACHLATOR_DRAW_TRAIL)");
+    }
     // Mesa's own cache of compiled shaders, one entry per shader in a few files: off by default on Android. With it the
     // driver reads only the shaders a run uses and writes each one as it is compiled, so nothing is lost when the process
     // is killed. Our one VkPipelineCache file is read into memory whole and written whole (RoboCop, 0.4.14: 300 MiB, three

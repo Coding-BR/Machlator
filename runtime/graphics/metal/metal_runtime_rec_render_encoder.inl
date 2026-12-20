@@ -1187,6 +1187,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     sync_test::full_barrier(cb->cmd, sync_test::kRpBegin);
     vkCmdBeginRenderPass(cb->cmd, &rpbi, parallel ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
     enc->in_render_pass = true;
+    trail::on_pass(enc, cb);
     if (enc->probe_pass || bc_wanted(cb)) {
         // Attachment summary for the GPU breadcrumb of this pass (PSO tags are appended by setRenderPipelineState).
         // Read only by the breadcrumb / frame probe at endEncoding, so unprofiled passes skip it.
@@ -1435,6 +1436,7 @@ void enc_set_vertex_stride(MlrMTLRenderCommandEncoder* enc, uint64_t stride, uin
 void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
     EncoderRasterState& r = enc->raster;
     VkCommandBuffer cmd = enc->rec->cmd;
+    if (__builtin_expect(trail::g_on, 0)) trail::before_draw_locked(enc);  // every draw comes by here
     const bool owner_changed = (enc->rec->raster_owner != enc);
     uint32_t calls = 0;  // dynamic-state commands (kHotDynCalls)
     if (owner_changed) {

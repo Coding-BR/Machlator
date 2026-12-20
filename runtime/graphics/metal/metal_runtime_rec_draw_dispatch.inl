@@ -11,6 +11,9 @@
 void draw_breadcrumb_locked(MlrMTLRenderCommandEncoder* enc, const char* kind, uint64_t count, uint64_t inst,
                             int64_t base_vertex, uint64_t first, const MlrMTLBuffer* ib, uint64_t ib_off,
                             uint32_t ib_type_bytes, uint64_t indirect_addr = 0) {
+    if (__builtin_expect(trail::g_on, 0)) {
+        trail::mark_locked(enc, kind, count, inst, first, base_vertex, ib, ib_off, ib_type_bytes, indirect_addr);
+    }
     if (!g_draw_bc_on || !enc->cmd_buf || !bc_wanted(enc->cmd_buf)) return;
     const PFN_vkCmdWriteBufferMarkerAMD mark = g_vk->write_buffer_marker();
     if (!mark && !g_draw_bc_record_only) return;  // Mali: records without the GPU marker (g_draw_bc_record_only)

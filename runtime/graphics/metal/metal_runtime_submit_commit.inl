@@ -284,6 +284,7 @@ void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
     if (g_vk) g_vk->note_submit(cb->submit_seq);
     g_last_submitted_seq.store(cb->submit_seq, std::memory_order_release);
     g_open_cbs.close(cb->open);  // g_last_submitted_seq covers it now
+    trail::on_commit(cb);
     enqueue_order::on_commit(cb);
     ev_order::on_commit(cb, cb->submit_seq);
     cb->submit_ns = mono_now_ns();
@@ -500,6 +501,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                      gone.last_ns ? static_cast<double>(steady_now_ns() - gone.last_ns) * 1e-6 : 0.0);
             dump_recent_submits();
             dump_breadcrumbs();
+            trail::dump();
             if (sub_res == VK_ERROR_DEVICE_LOST && g_vk) {
                 g_gpu_device_lost.store(true, std::memory_order_relaxed);
                 if (g_perf_diag && g_vk->supports_executable_stats()) note_lost_pipelines(lost_pipelines());
