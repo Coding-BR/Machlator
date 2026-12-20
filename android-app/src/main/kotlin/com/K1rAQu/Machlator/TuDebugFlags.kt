@@ -112,7 +112,8 @@ object TuDebugFlags {
     /**
      * IR3_SHADER_DEBUG values (shader_debug_options in src/freedreno/ir3/ir3_compiler.c) worth an A/B test. Unknown
      * names are ignored by Mesa. A non-empty value makes the runtime use its own pipeline cache file (cold compile on
-     * the first launch), so binaries built without the flag are not reused.
+     * the first launch), so binaries built without the flag are not reused. 0.5.26 also had "spillall": one frame took
+     * 1.2 s with it (RE Village did not get to its menu), so it tested nothing; a saved one is dropped at the load.
      */
     val IR3_DEBUG_OPTIONS: List<Flag> = listOf(
         Flag("", "Not set (normal compilation)", "Не задано (обычная компиляция)"),
@@ -124,8 +125,6 @@ object TuDebugFlags {
             "Ждать после каждого чтения памяти и текстур (медленнее; тест при случайной потере GPU)"),
         Flag("fullnop", "Pauses before every instruction (much slower; the same test, for the order of instructions)",
             "Паузы перед каждой инструкцией (намного медленнее; тот же тест, порядок инструкций)"),
-        Flag("spillall", "As few registers as possible (much slower; tests a GPU lost in one large shader)",
-            "Как можно меньше регистров (намного медленнее; тест при потере GPU в одном большом шейдере)"),
     )
 
     fun ir3DebugLabel(value: String): String =

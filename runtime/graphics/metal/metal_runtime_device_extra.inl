@@ -281,8 +281,8 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     // Textures: where a view starts in its parent, where a buffer's texture starts in the buffer.
     objc::register_method(g_cls_texture, "parentRelativeLevel", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->view_base_mip : 0; }));
     objc::register_method(g_cls_texture, "parentRelativeSlice", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->view_base_layer : 0; }));
-    objc::register_method(g_cls_texture, "bufferOffset", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->tbuf_vk_off : 0; }));
-    objc::register_method(g_cls_texture, "bufferBytesPerRow", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->tbuf_bytes : 0; }));
+    objc::register_method(g_cls_texture, "bufferOffset", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->buf_off : 0; }));
+    objc::register_method(g_cls_texture, "bufferBytesPerRow", reinterpret_cast<IMP>(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->buf_bpr : 0; }));
     for (const char* s : {"iosurface", "remoteStorageTexture"}) {
         objc::register_method(g_cls_texture, s, reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
     }

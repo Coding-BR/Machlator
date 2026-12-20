@@ -128,6 +128,14 @@ struct MlrMTLTexture : objc::ObjcObject {
     // The MTLBuffer whose memory the texture buffer uses (Metal's texture.buffer, a strong reference): the one
     // -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:] was called on, or the one newTexture created for it.
     MlrMTLBuffer* tbuf_backing = nullptr;
+    // -[MTLTexture bufferOffset] / -[MTLTexture bufferBytesPerRow]: what -[MTLBuffer newTextureWithDescriptor:offset:
+    // bytesPerRow:] was given, for texture buffers and 2D textures over a buffer alike. Unreal binds the buffer behind a
+    // 2D texture at this offset for the atomics of its shaders. Up to 0.5.26 a 2D texture answered 0 for both: an atomic
+    // counter that was not at the start of its (shared) buffer was counted in somebody else's memory. Dead Island 2's
+    // sits at the start after launch and elsewhere once the graphics settings change: its average albedo, and with it
+    // the exposure, went wrong, the world was white.
+    uint64_t buf_off = 0;
+    uint64_t buf_bpr = 0;
     // -[MTLTexture heapOffset]: the offset given to -[MTLHeap newTextureWithDescriptor:offset:] (0 otherwise). The
     // texture may have memory of its own (heapmem::place_fixed_locked), the game still gets the offset it chose.
     uint64_t heap_offset = 0;

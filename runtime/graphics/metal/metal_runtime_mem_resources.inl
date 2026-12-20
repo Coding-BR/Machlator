@@ -1724,6 +1724,8 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
             tex->own_mask |= kTexOwnTbufBacking;
             tex->tbuf_vk = backing->vk_buf.buffer;
             tex->tbuf_vk_off = off;
+            tex->buf_off = off;
+            tex->buf_bpr = t_tbuf_backing ? t_tbuf_backing_bpr : backing->vk_buf.size;
             register_texture_buffer(tex, backing->vk_buf.device_address + off,
                                     backing->vk_buf.mapped ? static_cast<uint8_t*>(backing->vk_buf.mapped) + off : nullptr,
                                     backing->vk_buf.size - off);
@@ -1948,6 +1950,8 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
             tex->tbuf_backing = alias_buf;  // Metal's texture.buffer: a strong reference, dropped in mtl_texture_dtor
             objc::retain_object(alias_buf);
             tex->own_mask |= kTexOwnTbufBacking;
+            tex->buf_off = t_tbuf_backing_off;
+            tex->buf_bpr = t_tbuf_backing_bpr;
         }
         const auto create = [&] {
             return g_vk->create_image(
@@ -2499,6 +2503,10 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         // above) are deduplicated when the image is destroyed.
         image_owner_add_view(v, {v->vk_img.view, v->array_view, v->storage_view, v->cube_view, v->r64_view});
         v->own_mask |= kTexOwnSlot;
+        if (v->tbuf_backing) {  // a view of a 2D texture over a buffer: the same memory, so it holds the buffer too
+            objc::retain_object(v->tbuf_backing);
+            v->own_mask |= kTexOwnTbufBacking;
+        }
         // Level views of 32-bit float textures with levels (depth pyramids, written level by level through these):
         // the first 64, with whether they can be written (Death Stranding's culling pyramid stays zero, 0.4.31).
         if (t->vk_img.format == VK_FORMAT_R32_SFLOAT && t->vk_img.mip_levels > 1) {
