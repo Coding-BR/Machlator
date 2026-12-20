@@ -606,6 +606,12 @@ class MainActivity : Activity() {
     // turns it off (owner, 2026-12-20: before, a tick turned such a thing off).
     private class RuntimeSwitch(val name: String, val value: String, val hint: String, val onByDefault: Boolean = false)
 
+    /** One of BioSensor MK-V's own fixes, turned off for a test (the runtime's MACHLATOR_FD_FEATURE_* / MACHLATOR_DRICONF_*). */
+    private fun mkvFixOff(name: String, value: String, en: String, ru: String, uk: String) = RuntimeSwitch(name, value, tr(
+        "A test with the BioSensor MK-V driver, which passes games other Turnip builds lose the graphics chip in: turns off one of its own fixes ($en). A build without it leaves the switch out with a line in the log. Shaders are compiled again into a cache of their own.",
+        "Проверка с драйвером BioSensor MK-V, на котором идут игры, где в других сборках Turnip отваливается видеокарта: отключает одно из его собственных исправлений ($ru). Сборка без него пропускает галочку и пишет об этом в лог. Шейдеры собираются заново в отдельный кэш.",
+        "Перевірка з драйвером BioSensor MK-V, на якому йдуть ігри, де в інших збірках Turnip відвалюється відеокарта: вимикає одне з його власних виправлень ($uk). Збірка без нього пропускає позначку й пише про це в лог. Шейдери збираються заново в окремий кеш."))
+
     private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = listOf(
         tr("Saves", "Сохранения", "Збереження") to listOf(
             RuntimeSwitch("MACHLATOR_CLOUD_SAVES", "off", tr(
@@ -679,6 +685,45 @@ class MainActivity : Activity() {
                 "The game's compute work runs strictly one after another, as before, also where the game allows it side by side. If the picture flickers or has noise, turn it on to compare.",
                 "Вычислительные задачи игры идут строго одна за другой, как раньше, даже там, где игра разрешает выполнять их одновременно. Если картинка мерцает или в ней шум, включите для сравнения.",
                 "Обчислювальні завдання гри йдуть суворо одне за одним, як раніше, навіть там, де гра дозволяє виконувати їх одночасно. Якщо картинка мерехтить або в ній шум, увімкніть для порівняння."))),
+        // BioSensor MK-V passes Resident Evil Village's new game where v27 and DD-Turnip lose the GPU (2026-12-21); these
+        // turn its own fixes off one at a time to find the one that does it. What each does is read from its name only.
+        tr("Turnip: BioSensor MK-V fixes (test)", "Turnip: исправления BioSensor MK-V (проверка)", "Turnip: виправлення BioSensor MK-V (перевірка)") to listOf(
+            mkvFixOff("MACHLATOR_FD_FEATURE_tex_s2en_helpers_quirk", "0",
+                "texture reads whose texture is chosen per pixel, in helper pixels",
+                "чтение текстур, выбираемых для каждого пикселя, во вспомогательных пикселях",
+                "читання текстур, що вибираються для кожного пікселя, у допоміжних пікселях"),
+            mkvFixOff("MACHLATOR_FD_FEATURE_non_fs_descriptor_prefetch_quirk", "0",
+                "descriptor prefetch outside pixel shaders",
+                "предзагрузка дескрипторов вне пиксельных шейдеров",
+                "попереднє завантаження дескрипторів поза піксельними шейдерами"),
+            mkvFixOff("MACHLATOR_FD_FEATURE_alias_tex_no_gpr_reuse_quirk", "0",
+                "registers of texture coordinates given by alias.tex are not reused",
+                "регистры координат текстур из alias.tex не используются повторно",
+                "регістри координат текстур з alias.tex не використовуються повторно"),
+            mkvFixOff("MACHLATOR_FD_FEATURE_early_preamble_branch_quirk", "0",
+                "branches in a shader's early preamble",
+                "переходы в ранней преамбуле шейдера",
+                "переходи в ранній преамбулі шейдера"),
+            mkvFixOff("MACHLATOR_FD_FEATURE_cached_coherent_internal_bos", "0",
+                "the driver's own buffers in cached coherent memory",
+                "собственные буферы драйвера в кэшируемой согласованной памяти",
+                "власні буфери драйвера в кешованій узгодженій пам'яті"),
+            mkvFixOff("MACHLATOR_FD_FEATURE_ubwc_same_layout_compatible", "0",
+                "compressed (UBWC) images read in another format of the same layout",
+                "сжатые (UBWC) изображения, читаемые в другом формате той же раскладки",
+                "стиснені (UBWC) зображення, що читаються в іншому форматі того самого розкладу"),
+            mkvFixOff("MACHLATOR_DRICONF_tu_fix_a2_alpha_precision", "false",
+                "exact 2-bit alpha of 10:10:10:2 textures, Mesa MR 45973",
+                "точная 2-битная альфа текстур 10:10:10:2, Mesa MR 45973",
+                "точна 2-бітна альфа текстур 10:10:10:2, Mesa MR 45973"),
+            mkvFixOff("MACHLATOR_DRICONF_tu_global_addr_nuw", "false",
+                "memory addresses computed without wrap-around",
+                "адреса памяти считаются без переполнения",
+                "адреси пам'яті рахуються без переповнення"),
+            mkvFixOff("MACHLATOR_DRICONF_tu_heap_global_spec", "false",
+                "descriptor heap specialisation",
+                "специализация кучи дескрипторов",
+                "спеціалізація купи дескрипторів")),
         tr("Picture checks", "Проверка картинки", "Перевірка картинки") to listOf(
             RuntimeSwitch("MACHLATOR_SPLIT_PASS", "0", tr(
                 "On by default. No Man's Sky: the map its reflections and ambient light come from is drawn by halves, one per frame, which is faster. Untick to draw it whole in every frame, as the game asks, and compare reflections and speed.",
