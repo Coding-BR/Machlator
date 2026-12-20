@@ -1654,6 +1654,21 @@ constexpr int kDarwinFGetPath = 50;
 constexpr int kDarwinFFullFsync = 51;
 constexpr int kDarwinFDupFdCloexec = 67;
 constexpr int kDarwinFBarrierFsync = 85;
+// Record locks. The OFD ones belong to the open file instead of the process.
+constexpr int kDarwinFGetLk = 7;
+constexpr int kDarwinFSetLk = 8;
+constexpr int kDarwinFSetLkW = 9;
+constexpr int kDarwinFOfdSetLk = 90;
+constexpr int kDarwinFOfdSetLkW = 91;
+constexpr int kDarwinFOfdGetLk = 92;
+struct DarwinFlock {  // <sys/fcntl.h>: other order of the fields and other type numbers than Linux
+    int64_t l_start;
+    int64_t l_len;
+    int32_t l_pid;
+    int16_t l_type;  // 1 F_RDLCK, 2 F_UNLCK, 3 F_WRLCK
+    int16_t l_whence;
+};
+static_assert(sizeof(DarwinFlock) == 24);
 constexpr size_t kDarwinMaxPathLen = 1024;  // MAXPATHLEN: F_GETPATH's buffer size
 
 struct DarwinRadvisory {  // struct radvisory (F_RDADVISE)
@@ -2029,6 +2044,69 @@ extern "C" int darwin_close(int fd) {
     return r;
 }
 
+// Record locks of a file. Until 0.5.21 they were answered "done" without being made, and F_GETLK left the caller's
+// structure as it was: "could this write lock be had?" came back as "a write lock is there". SQLite asks that before it
+// opens the shared memory of a database in WAL mode and tried again every second for good (Dead Island 2's telemetry
+// library, on the game thread: no frame after the second start, log 20261220_074955).
+static int record_lock(int fd, int cmd, DarwinFlock* dl) {
+    if (!dl) {
+        g_darwin_errno = kDarwinEFAULT;
+        return -1;
+    }
+    const bool query = cmd == kDarwinFGetLk || cmd == kDarwinFOfdGetLk;
+    const bool ofd = cmd >= kDarwinFOfdSetLk;
+    if (dl->l_type < 1 || dl->l_type > 3) {
+        errno = EINVAL;
+        sync_darwin_errno_from_host();
+        return -1;
+    }
+    struct flock hl{};
+    hl.l_type = static_cast<short>(dl->l_type == 1 ? F_RDLCK : dl->l_type == 3 ? F_WRLCK : F_UNLCK);
+    hl.l_whence = dl->l_whence;
+    hl.l_start = static_cast<off_t>(dl->l_start);
+    hl.l_len = static_cast<off_t>(dl->l_len);
+    hl.l_pid = 0;  // the OFD commands refuse anything else
+    const int hcmd = query ? (ofd ? F_OFD_GETLK : F_GETLK)
+                     : cmd == kDarwinFSetLk || cmd == kDarwinFOfdSetLk ? (ofd ? F_OFD_SETLK : F_SETLK)
+                                                                       : (ofd ? F_OFD_SETLKW : F_SETLKW);
+    int r;
+    do {
+        r = ::fcntl(fd, hcmd, &hl);
+    } while (r < 0 && errno == EINTR);  // a signal of the runtime's own
+    const int err = r < 0 ? errno : 0;
+    if (first_fcntl_use(cmd)) {
+        MLR_LOGI(kTag, "fcntl record lock (cmd %d) first use: fd=%d '%s' type %d -> %s", cmd, fd, fd_host_path(fd).c_str(),
+                 dl->l_type, err ? std::strerror(err) : "done");
+    }
+    if (err == ENOLCK || err == ENOSYS || err == EOPNOTSUPP || (err == EINVAL && hl.l_start >= 0 && hl.l_len >= 0)) {
+        // A file system without locks: nobody else can hold one there, so the file is free and the lock is given.
+        static std::atomic<bool> s_told{false};
+        if (!s_told.exchange(true)) {
+            MLR_LOGW(kTag, "fcntl record lock on '%s': the file system has none (%s); answered as free", fd_host_path(fd).c_str(),
+                     std::strerror(err));
+        }
+        if (query) dl->l_type = 2;
+        return 0;
+    }
+    if (err) {
+        errno = err;
+        sync_darwin_errno_from_host();
+        return -1;
+    }
+    if (query) {
+        if (hl.l_type == F_UNLCK) {
+            dl->l_type = 2;  // the rest of the structure stays, as on Darwin
+        } else {
+            dl->l_type = hl.l_type == F_RDLCK ? 1 : 3;
+            dl->l_whence = hl.l_whence;
+            dl->l_start = hl.l_start;
+            dl->l_len = hl.l_len;
+            dl->l_pid = hl.l_pid;
+        }
+    }
+    return 0;
+}
+
 // Reached from mlr_darwin_fcntl (darwin_crt.cpp) by a tail branch, so the return address is the game's call site.
 extern "C" int darwin_fcntl_arg(int fd, int cmd, intptr_t arg) {
     switch (cmd) {
@@ -2134,6 +2212,13 @@ extern "C" int darwin_fcntl_arg(int fd, int cmd, intptr_t arg) {
             if (r < 0) sync_darwin_errno_from_host();
             return r;
         }
+        case kDarwinFGetLk:
+        case kDarwinFSetLk:
+        case kDarwinFSetLkW:
+        case kDarwinFOfdSetLk:
+        case kDarwinFOfdSetLkW:
+        case kDarwinFOfdGetLk:
+            return record_lock(fd, cmd, reinterpret_cast<DarwinFlock*>(arg));
         case kDarwinFDupFdCloexec: {
             int r = guest_fd_adopt(::fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
             if (r < 0) sync_darwin_errno_from_host();
