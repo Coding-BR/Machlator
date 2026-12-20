@@ -718,9 +718,13 @@ class MainActivity : Activity() {
                 "При сбое видеодрайвера лог называет картинку или буфер, которые он читал, в том числе уже удалённые. Без GPU breadcrumbs: их лишние ожидания могут скрыть сбой. Для игр, которые вылетают с потерей видеокарты.",
                 "Під час збою відеодрайвера лог називає картинку або буфер, які він читав, зокрема вже видалені. Без GPU breadcrumbs: їхні зайві очікування можуть приховати збій. Для ігор, які вилітають із втратою відеокарти.")),
             RuntimeSwitch("MACHLATOR_INDIRECT_PLAIN", "1", tr(
-                "Turnip: draws whose size the graphics chip works out itself are given to it as they are, also empty ones, as before. The empty ones are the likely cause of a hung chip; only to compare.",
-                "Turnip: отрисовки, размер которых видеокарта считает сама, передаются ей как есть, даже пустые, как раньше. Пустые — вероятная причина зависания видеокарты; только для сравнения.",
-                "Turnip: малювання, розмір яких відеокарта обчислює сама, передаються їй як є, навіть порожні, як раніше. Порожні — імовірна причина зависання відеокарти; лише для порівняння.")),
+                "Turnip: draws whose size the graphics chip works out itself are given to it as they are, also empty ones. Every game does so since 0.5.29 but Assassin's Creed Shadows; only to compare in that game.",
+                "Turnip: отрисовки, размер которых видеокарта считает сама, передаются ей как есть, даже пустые. С 0.5.29 так делают все игры, кроме Assassin's Creed Shadows; только для сравнения в этой игре.",
+                "Turnip: малювання, розмір яких відеокарта обчислює сама, передаються їй як є, навіть порожні. Від 0.5.29 так роблять усі ігри, крім Assassin's Creed Shadows; лише для порівняння в цій грі.")),
+            RuntimeSwitch("MACHLATOR_INDIRECT_COUNT", "1", tr(
+                "Turnip: the graphics chip leaves out the empty ones of the draws whose size it works out itself, as in 0.4.95 to 0.5.28. A test for games that end with a hung graphics chip.",
+                "Turnip: из отрисовок, размер которых видеокарта считает сама, пустые пропускаются, как в 0.4.95–0.5.28. Проверка для игр, которые вылетают из-за зависания видеокарты.",
+                "Turnip: з малювань, розмір яких відеокарта обчислює сама, порожні пропускаються, як у 0.4.95–0.5.28. Перевірка для ігор, які вилітають через зависання відеокарти.")),
             RuntimeSwitch("MACHLATOR_SCHEDULED_LATE", "1", tr(
                 "A game that shows its frame right after handing it to the graphics chip waits for the chip's earlier work again, as before 0.5.17. Only to compare (Unity games, Lies of P).",
                 "Игра, которая показывает кадр сразу после отправки видеокарте, снова ждёт её предыдущую работу, как до 0.5.17. Только для сравнения (игры на Unity, Lies of P).",

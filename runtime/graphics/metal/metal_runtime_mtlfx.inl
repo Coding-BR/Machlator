@@ -4263,6 +4263,8 @@ void fsr_note_pass_end(MlrMTLTexture* tex, bool was_load, uint32_t draws) {
 void fsr_note_copy_write(MlrMTLTexture* dst) { mtlfx::fsrfg::note_copy_write(dst); }
 }  // namespace
 
+void leave_out_empty_indirect_draws() { g_leave_out_empty_indirect.store(true, std::memory_order_release); }
+
 void set_dispatch_guard(const uint8_t hash[6], DispatchGuardFn fn) {
     std::memcpy(g_dispatch_guard_hash, hash, sizeof(g_dispatch_guard_hash));
     g_dispatch_guard_fn = fn;

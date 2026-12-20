@@ -408,6 +408,11 @@ void set_low_latency(bool on);
 // The other draws are put off to the end of their pass, which waits there for all the pipelines it lacks at once. Compute
 // dispatches wait. Any thread, before or while the game runs.
 void set_render_pipelines_no_wait(bool on);
+
+// For an engine whose shaders write indirect draws of 0 vertices with a huge instance count (Turnip hangs on them): the
+// GPU leaves out indirect draws without vertices. An engine module calls it before the first indirect draw
+// (skip_empty_indirect, metal_runtime_rec_draw_dispatch.inl; MACHLATOR_INDIRECT_PLAIN=1 overrules it).
+void leave_out_empty_indirect_draws();
 bool render_pipelines_no_wait();  // also asked by mvk/mvk_direct.cpp, for a game that calls Vulkan itself
 
 // The game's own frame generation (its "MetalFX" Frame Generation setting; docs/metalfx_frame_interpolation.md,

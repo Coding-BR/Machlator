@@ -4581,7 +4581,22 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     }
     reg("CoreVideo", "_CVPixelBufferGetTypeID", +[]() -> uint64_t { return av::kTypeIdPixelBuffer; });
     reg_str("CoreVideo", "_kCVPixelBufferIOSurfacePropertiesKey", "IOSurfaceProperties");
-    reg("CoreVideo", "_CVImageBufferGetEncodedSize", +[](void*) -> CGSizeD { return CGSizeD{}; });
+    // The picture's size. Until 0.5.28 the answer was always 0 x 0: Unreal's start-up movie player (UE 4.2x,
+    // FAVPlayerMovieStreamer) makes the texture of every picture with it, got none, and drew a white screen for as long
+    // as the movie ran (found in Dead Island 2's BootLogo.mp4: 11 s). The pictures here have no border and no pixel
+    // aspect, so the three sizes are one.
+    static auto image_size = +[](const void* ib) -> CGSizeD {
+        av::PixelBufferView v;
+        if (!av::pixel_buffer_view(ib, &v)) return CGSizeD{};
+        return CGSizeD{static_cast<double>(v.width), static_cast<double>(v.height)};
+    };
+    reg("CoreVideo", "_CVImageBufferGetEncodedSize", +[](const void* ib) -> CGSizeD { return image_size(ib); });
+    reg("CoreVideo", "_CVImageBufferGetDisplaySize", +[](const void* ib) -> CGSizeD { return image_size(ib); });
+    struct ImageRect { double x, y, w, h; };  // CGRect
+    reg("CoreVideo", "_CVImageBufferGetCleanRect", +[](const void* ib) -> ImageRect {
+        const CGSizeD s = image_size(ib);
+        return ImageRect{0.0, 0.0, s.w, s.h};
+    });
     for (const char* s : {"_NSURLErrorFailingURLPeerTrustErrorKey", "_NSURLErrorFailingURLStringErrorKey", "_NSURLErrorDomain",
                           "_NSUbiquityIdentityDidChangeNotification",
                           "_NSUbiquitousKeyValueStoreDidChangeExternallyNotification",
