@@ -958,12 +958,6 @@ private:
     std::vector<int32_t> uniform_def;   // the instruction that defines it, or -1
     std::unordered_set<uint32_t> uniform_slots;  // SPIR-V ids of emit_handle_slot made from such handles
     bool tb_slot_varies = false;  // a texture buffer whose handle is not: the shared functions decorate their slot
-    // wave_slots_mode() (metal_shaders.hpp): slots not proven uniform are taken from the wave's first active invocation.
-    bool wave_slots() const {
-        const WaveSlots m = wave_slots_mode();
-        return m == WaveSlots::All || (m == WaveSlots::Fragment && exec_model == 4 /* Fragment */);
-    }
-    uint32_t wave_first_u32(uint32_t v);
     bool is_rw_tex_read_2d(const AirInst& ins, const std::string& n);
     bool is_rw_tex_read_3d(const AirInst& ins, const std::string& n);
     Tex2DView tex2d_view_for(const std::string& callee);

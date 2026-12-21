@@ -606,12 +606,6 @@ class MainActivity : Activity() {
     // turns it off (owner, 2026-12-20: before, a tick turned such a thing off).
     private class RuntimeSwitch(val name: String, val value: String, val hint: String, val onByDefault: Boolean = false)
 
-    /** One of BioSensor MK-V's own fixes, turned off for a test (the runtime's MACHLATOR_FD_FEATURE_* / MACHLATOR_DRICONF_*). */
-    private fun mkvFixOff(name: String, value: String, en: String, ru: String, uk: String) = RuntimeSwitch(name, value, tr(
-        "A test with the BioSensor MK-V driver, which passes games other Turnip builds lose the graphics chip in: turns off one of its own fixes ($en). A build without it leaves the switch out with a line in the log. Shaders are compiled again into a cache of their own.",
-        "Проверка с драйвером BioSensor MK-V, на котором идут игры, где в других сборках Turnip отваливается видеокарта: отключает одно из его собственных исправлений ($ru). Сборка без него пропускает галочку и пишет об этом в лог. Шейдеры собираются заново в отдельный кэш.",
-        "Перевірка з драйвером BioSensor MK-V, на якому йдуть ігри, де в інших збірках Turnip відвалюється відеокарта: вимикає одне з його власних виправлень ($uk). Збірка без нього пропускає позначку й пише про це в лог. Шейдери збираються заново в окремий кеш."))
-
     private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = listOf(
         tr("Saves", "Сохранения", "Збереження") to listOf(
             RuntimeSwitch("MACHLATOR_CLOUD_SAVES", "off", tr(
@@ -653,26 +647,9 @@ class MainActivity : Activity() {
                 "Более строгая проверка, если с предыдущей галочкой видеокарта всё равно отваливается: каждое ядро видеокарты обрабатывает только одну группу пикселей за раз. Может быть намного медленнее.",
                 "Суворіша перевірка, якщо з попередньою позначкою відеокарта все одно відвалюється: кожне ядро відеокарти обробляє лише одну групу пікселів за раз. Може бути значно повільніше.")),
             RuntimeSwitch("MACHLATOR_TURNIP_HELPER_TEX", "0", tr(
-                "On by default (Turnip, Adreno 8xx): pixel shaders keep their helper pixels until after the last texture read. Stock Turnip ends them earlier and the graphics chip is lost on the reads after that (Resident Evil Village's new game); the BioSensor MK-V driver keeps them the same way. Untick to compare. Shaders are compiled again once. No effect on Qualcomm's driver.",
-                "По умолчанию включено (Turnip, Adreno 8xx): пиксельные шейдеры держат вспомогательные пиксели до последнего чтения текстуры. Стоковый Turnip отключает их раньше, и на чтениях после этого видеокарта падает (новая игра в Resident Evil Village); драйвер BioSensor MK-V держит их так же. Снимите галочку для сравнения. Шейдеры один раз соберутся заново. На драйвер Qualcomm не влияет.",
-                "Типово увімкнено (Turnip, Adreno 8xx): піксельні шейдери тримають допоміжні пікселі до останнього читання текстури. Стоковий Turnip вимикає їх раніше, і на читаннях після цього відеокарта падає (нова гра в Resident Evil Village); драйвер BioSensor MK-V тримає їх так само. Зніміть позначку для порівняння. Шейдери один раз зберуться заново. На драйвер Qualcomm не впливає."), onByDefault = true),
-            RuntimeSwitch("MACHLATOR_TURNIP_WAVE_TEX", "1", tr(
-                "Test (Turnip, Adreno 8xx): in pixel shaders a group of pixels reads its textures through the slot of its first pixel (the value all: in every shader stage). Textures may come out mixed up where a material really changes inside the group. Shaders are compiled again once.",
-                "Проверка (Turnip, Adreno 8xx): в пиксельных шейдерах группа пикселей читает текстуры по номеру первого пикселя (значение all: во всех стадиях шейдеров). Текстуры могут перепутаться там, где материал действительно меняется внутри группы. Шейдеры один раз соберутся заново.",
-                "Перевірка (Turnip, Adreno 8xx): у піксельних шейдерах група пікселів читає текстури за номером першого пікселя (значення all: в усіх стадіях шейдерів). Текстури можуть переплутатися там, де матеріал справді змінюється всередині групи. Шейдери один раз зберуться заново.")),
-            RuntimeSwitch("MACHLATOR_TURNIP_CHIP_ID", "0x44050001", tr(
-            "For a Turnip build that does not know this phone's GPU and starts no game (\"device ... is unsupported\" " +
-                "in the log, e.g. BioSensor MK-V on the Adreno 825): the driver is told the GPU is an Adreno 830 (the same " +
-                "generation) and sets it up as one. A test aid: wrong settings for the real chip may hang or draw wrongly. " +
-                "Qualcomm's driver is not affected.",
-            "Для сборки Turnip, которая не знает видеокарту этого телефона и не запускает игры (в логе \"device ... is " +
-                "unsupported\", например BioSensor MK-V на Adreno 825): драйверу сообщается, что это Adreno 830 (то же " +
-                "поколение), и он настраивает её как 830. Для проверок: чужие настройки могут привести к зависанию или " +
-                "ошибкам картинки. На драйвер Qualcomm не влияет.",
-            "Для збірки Turnip, яка не знає відеокарту цього телефона й не запускає ігри (у лозі \"device ... is " +
-                "unsupported\", наприклад BioSensor MK-V на Adreno 825): драйверу повідомляється, що це Adreno 830 (те саме " +
-                "покоління), і він налаштовує її як 830. Для перевірок: чужі налаштування можуть призвести до зависання або " +
-                "помилок картинки. На драйвер Qualcomm не впливає.")),
+                "On by default (Turnip, Adreno 8xx): pixel shaders keep their helper pixels until after the last texture read. Stock Turnip ends them earlier and the graphics chip is lost on the reads after that (Resident Evil Village's new game). Untick to compare. Shaders are compiled again once. No effect on Qualcomm's driver.",
+                "По умолчанию включено (Turnip, Adreno 8xx): пиксельные шейдеры держат вспомогательные пиксели до последнего чтения текстуры. Стоковый Turnip отключает их раньше, и на чтениях после этого видеокарта падает (новая игра в Resident Evil Village). Снимите галочку для сравнения. Шейдеры один раз соберутся заново. На драйвер Qualcomm не влияет.",
+                "Типово увімкнено (Turnip, Adreno 8xx): піксельні шейдери тримають допоміжні пікселі до останнього читання текстури. Стоковий Turnip вимикає їх раніше, і на читаннях після цього відеокарта падає (нова гра в Resident Evil Village). Зніміть позначку для порівняння. Шейдери один раз зберуться заново. На драйвер Qualcomm не впливає."), onByDefault = true),
             RuntimeSwitch("MACHLATOR_TURNIP_NO_SCALAR_ALU", "1", tr(
                 "A test for games that lose the graphics chip on Turnip (Adreno 7xx / 8xx): the shader compiler keeps values that are the same for a whole group of pixels in ordinary registers, not in the group's shared ones. Shaders are compiled again into a cache of their own, and may run slower. No effect on Qualcomm's driver.",
                 "Проверка для игр, в которых на Turnip отваливается видеокарта (Adreno 7xx / 8xx): компилятор шейдеров держит значения, общие для всей группы пикселей, в обычных регистрах, а не в общих регистрах группы. Шейдеры собираются заново в отдельный кэш и могут работать медленнее. На драйвер Qualcomm не влияет.",
@@ -693,49 +670,6 @@ class MainActivity : Activity() {
                 "The game's compute work runs strictly one after another, as before, also where the game allows it side by side. If the picture flickers or has noise, turn it on to compare.",
                 "Вычислительные задачи игры идут строго одна за другой, как раньше, даже там, где игра разрешает выполнять их одновременно. Если картинка мерцает или в ней шум, включите для сравнения.",
                 "Обчислювальні завдання гри йдуть суворо одне за одним, як раніше, навіть там, де гра дозволяє виконувати їх одночасно. Якщо картинка мерехтить або в ній шум, увімкніть для порівняння."))),
-        // BioSensor MK-V passes Resident Evil Village's new game where v27 and DD-Turnip lose the GPU (2026-12-21); these
-        // turn its own fixes off one at a time to find the one that does it. What each does is read from its name only.
-        tr("Turnip: BioSensor MK-V fixes (test)", "Turnip: исправления BioSensor MK-V (проверка)", "Turnip: виправлення BioSensor MK-V (перевірка)") to listOf(
-            mkvFixOff("MACHLATOR_FD_FEATURE_tex_s2en_helpers_quirk", "0",
-                "texture reads whose texture is chosen per pixel, in helper pixels",
-                "чтение текстур, выбираемых для каждого пикселя, во вспомогательных пикселях",
-                "читання текстур, що вибираються для кожного пікселя, у допоміжних пікселях"),
-            mkvFixOff("MACHLATOR_FD_FEATURE_non_fs_descriptor_prefetch_quirk", "0",
-                "descriptor prefetch outside pixel shaders",
-                "предзагрузка дескрипторов вне пиксельных шейдеров",
-                "попереднє завантаження дескрипторів поза піксельними шейдерами"),
-            mkvFixOff("MACHLATOR_FD_FEATURE_alias_tex_no_gpr_reuse_quirk", "0",
-                "registers of texture coordinates given by alias.tex are not reused",
-                "регистры координат текстур из alias.tex не используются повторно",
-                "регістри координат текстур з alias.tex не використовуються повторно"),
-            mkvFixOff("MACHLATOR_FD_FEATURE_early_preamble_branch_quirk", "0",
-                "branches in a shader's early preamble",
-                "переходы в ранней преамбуле шейдера",
-                "переходи в ранній преамбулі шейдера"),
-            mkvFixOff("MACHLATOR_FD_FEATURE_cached_coherent_internal_bos", "0",
-                "the driver's own buffers in cached coherent memory",
-                "собственные буферы драйвера в кэшируемой согласованной памяти",
-                "власні буфери драйвера в кешованій узгодженій пам'яті"),
-            mkvFixOff("MACHLATOR_FD_FEATURE_ubwc_same_layout_compatible", "0",
-                "compressed (UBWC) images read in another format of the same layout",
-                "сжатые (UBWC) изображения, читаемые в другом формате той же раскладки",
-                "стиснені (UBWC) зображення, що читаються в іншому форматі того самого розкладу"),
-            mkvFixOff("MACHLATOR_DRICONF_tu_fix_a2_alpha_precision", "false",
-                "exact 2-bit alpha of 10:10:10:2 textures, Mesa MR 45973",
-                "точная 2-битная альфа текстур 10:10:10:2, Mesa MR 45973",
-                "точна 2-бітна альфа текстур 10:10:10:2, Mesa MR 45973"),
-            mkvFixOff("MACHLATOR_DRICONF_tu_global_addr_nuw", "false",
-                "memory addresses computed without wrap-around",
-                "адреса памяти считаются без переполнения",
-                "адреси пам'яті рахуються без переповнення"),
-            mkvFixOff("MACHLATOR_DRICONF_tu_heap_global_spec", "false",
-                "descriptor heap specialisation",
-                "специализация кучи дескрипторов",
-                "спеціалізація купи дескрипторів"),
-            RuntimeSwitch("MACHLATOR_DUMP_PIPELINES", "vs:ba28b3c0d24d+fs:0d2d93a33070", tr(
-                "Resident Evil Village: the driver's code of the pixel shader the graphics chip is lost in (PS_Forward) goes into the log in every run, to compare drivers and the switches above. Needs Performance diagnostics on; reaching the main menu is enough.",
-                "Resident Evil Village: код драйвера для пиксельного шейдера, на котором отваливается видеокарта (PS_Forward), пишется в лог при каждом запуске, чтобы сравнить драйверы и галочки выше. Нужна включённая «Диагностика производительности»; достаточно дойти до главного меню.",
-                "Resident Evil Village: код драйвера для піксельного шейдера, на якому відвалюється відеокарта (PS_Forward), пишеться в лог під час кожного запуску, щоб порівняти драйвери й позначки вище. Потрібна увімкнена «Діагностика продуктивності»; достатньо дійти до головного меню."))),
         tr("Picture checks", "Проверка картинки", "Перевірка картинки") to listOf(
             RuntimeSwitch("MACHLATOR_SPLIT_PASS", "0", tr(
                 "On by default. No Man's Sky: the map its reflections and ambient light come from is drawn by halves, one per frame, which is faster. Untick to draw it whole in every frame, as the game asks, and compare reflections and speed.",

@@ -252,21 +252,6 @@ uint32_t texture_buffer_slots();
 // its own (_q8192). Set before the first shader.
 void set_texel_read_check(bool on);
 bool texel_read_check();
-// One texture slot per wave in fragment shaders (Turnip on Adreno 8xx, 2026-12-21): a slot not proven the same in every
-// invocation (uniform_value) is taken from the wave's first active invocation (OpGroupNonUniformBroadcastFirst) and is
-// not decorated NonUniform, so the driver samples with the "uniform" form of its bindless instruction (s2en.uniform)
-// instead of the per-thread one (s2en.nonuniform). On Adreno 8xx with KGSL the per-thread form in pixel shaders faults
-// the GPU at garbage addresses: Resident Evil Village's PS_Forward lost the GPU on every Turnip build (v27, DD-Turnip,
-// ARMSX2) on the 825 and the 830, and BioSensor MK-V passes it only with its own tex_s2en_helpers_quirk, which makes
-// every such read of that shader s2en.uniform (its driver code with and without it, logs 012320 / 012218). Metal games
-// index their argument-buffer textures by values the same for a whole draw, so a wave reads the texture its pixels ask
-// for. MACHLATOR_TURNIP_WAVE_TEX=0 (launcher Debug, Runtime switches, on by default) keeps the per-thread form;
-// MACHLATOR_TURNIP_WAVE_TEX=all does it in every stage (vertex, compute), a test: with the pixel shaders alone (0.5.41)
-// every draw of Resident Evil Village's suspect pass finished, and the GPU was lost after it (log 013656). Cache variants
-// of their own (_q16384 pixel shaders, _q32768 every stage). Set before the first shader.
-enum class WaveSlots : uint32_t { Off = 0, Fragment = 1, All = 2 };
-void set_wave_slots(WaveSlots mode);
-WaveSlots wave_slots_mode();
 // Helper invocations kept alive through every texel read of a fragment shader (Turnip on Adreno 8xx, 2026-12-21).
 // ir3 ends helper invocations ((eq)) after the last instruction that needs them, and a read with an explicit LOD or a
 // fetch does not: stock Turnip then runs the last bindless (s2en) reads of Resident Evil Village's PS_Forward with the

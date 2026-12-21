@@ -31,7 +31,6 @@
 #include <poll.h>
 #include <sstream>
 #include <string>
-#include <string_view>
 #include <time.h>
 #include <unordered_map>
 #include <sys/mman.h>
@@ -1804,59 +1803,6 @@ bool no_scalar_alu_wanted() {
     return v && std::strcmp(v, "1") == 0;
 }
 
-// The launcher's test switches "MACHLATOR_FD_FEATURE_<name>=<value>" (a field of Turnip's chip table, through Mesa's
-// FD_DEV_FEATURES) and "MACHLATOR_DRICONF_<name>=<value>" (a driconf option; Mesa takes an environment variable of
-// the option's name over its default). They turn a build's own fixes off one at a time, to find the one a game needs
-// (BioSensor MK-V passes Resident Evil Village's new game where other Turnip builds lose the GPU, 2026-12-21).
-struct DriverOverride {
-    std::string name, value;
-    bool feature;  // FD_DEV_FEATURES field; else a driconf option
-};
-
-std::vector<DriverOverride> driver_overrides() {
-    static constexpr char kFeature[] = "MACHLATOR_FD_FEATURE_";
-    static constexpr char kDriconf[] = "MACHLATOR_DRICONF_";
-    std::vector<DriverOverride> out;
-    for (char** e = environ; e && *e; ++e) {
-        std::string_view s(*e);
-        const bool feature = s.rfind(kFeature, 0) == 0;
-        if (!feature && s.rfind(kDriconf, 0) != 0) continue;
-        s.remove_prefix(feature ? sizeof(kFeature) - 1 : sizeof(kDriconf) - 1);
-        const size_t eq = s.find('=');
-        if (eq == std::string_view::npos || eq == 0 || eq + 1 == s.size()) continue;
-        out.push_back({std::string(s.substr(0, eq)), std::string(s.substr(eq + 1)), feature});
-    }
-    std::sort(out.begin(), out.end(), [](const DriverOverride& a, const DriverOverride& b) { return a.name < b.name; });
-    return out;
-}
-
-// Which of `texts` the file holds (one read in 1 MiB pieces that overlap by the longest text; all false if it cannot be
-// read).
-std::vector<bool> file_contains_each(const std::string& path, const std::vector<std::string>& texts) {
-    std::vector<bool> found(texts.size(), false);
-    size_t longest = 0;
-    for (const auto& t : texts) longest = std::max(longest, t.size());
-    FILE* f = longest ? std::fopen(path.c_str(), "rb") : nullptr;
-    if (!f) return found;
-    std::vector<char> buf((1u << 20) + longest);
-    size_t keep = 0;
-    for (;;) {
-        const size_t got = std::fread(buf.data() + keep, 1, buf.size() - keep, f);
-        if (got == 0) break;
-        const size_t have = keep + got;
-        const auto end = buf.begin() + static_cast<std::ptrdiff_t>(have);
-        for (size_t i = 0; i < texts.size(); ++i) {
-            if (!found[i] && !texts[i].empty() && std::search(buf.begin(), end, texts[i].begin(), texts[i].end()) != end) {
-                found[i] = true;
-            }
-        }
-        keep = std::min(have, longest - 1);
-        std::memmove(buf.data(), buf.data() + have - keep, keep);
-    }
-    std::fclose(f);
-    return found;
-}
-
 // Whether the file holds `text` (read in 1 MiB pieces that overlap by the text's length; false if it cannot be read).
 bool file_contains(const std::string& path, const std::string& text) {
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -1883,27 +1829,12 @@ bool file_contains(const std::string& path, const std::string& text) {
     return found;
 }
 
-// What changes the code Turnip's compiler makes beside the SPIR-V and is not surely in its cache keys: IR3_SHADER_DEBUG,
-// the switch without the scalar ALU and the chip table / driconf test switches (as a hash: their names are long).
-// Empty when none is set; otherwise part of the cache file / folder names.
+// What changes the code Turnip's compiler makes beside the SPIR-V and is not surely in its cache keys: IR3_SHADER_DEBUG
+// and the switch without the scalar ALU. Empty when neither is set; otherwise part of the cache file / folder names.
 std::string compiler_cache_tag(const RunnerConfig& cfg) {
     std::string tag;
     for (char c : cfg.ir3_shader_debug) tag.push_back(std::isalnum(static_cast<unsigned char>(c)) ? c : '-');
     if (is_turnip_driver(cfg) && no_scalar_alu_wanted()) tag += tag.empty() ? "noscalaralu" : "-noscalaralu";
-    if (is_turnip_driver(cfg)) {
-        if (const auto ovr = driver_overrides(); !ovr.empty()) {
-            uint32_t h = 2166136261u;  // FNV-1a over "name=value;" of each
-            for (const auto& o : ovr) {
-                for (const std::string* p : {&o.name, &o.value}) {
-                    for (char c : *p) h = (h ^ static_cast<unsigned char>(c)) * 16777619u;
-                    h = (h ^ static_cast<unsigned char>(p == &o.name ? '=' : ';')) * 16777619u;
-                }
-            }
-            char hex[16];
-            std::snprintf(hex, sizeof(hex), "drv%08x", h);
-            tag += tag.empty() ? hex : std::string("-") + hex;
-        }
-    }
     return tag;
 }
 
@@ -2091,42 +2022,6 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
             ::setenv("FD_DEV_FEATURES", features.c_str(), 1);
             MLR_LOGI(kTag, "Turnip: no scalar ALU (FD_DEV_FEATURES=%s, MACHLATOR_TURNIP_NO_SCALAR_ALU=1): values the same for "
                      "a whole wave stay in ordinary registers, not the shared ones; own shader caches", features.c_str());
-        }
-    }
-    // The chip table / driconf test switches (driver_overrides). Mesa ends the process on a chip table field it does not
-    // know, and a driconf option the build does not have would silently do nothing: each name is looked up in the driver
-    // file first and left out, with a line, if it is not there.
-    if (turnip) {
-        if (const auto ovr = driver_overrides(); !ovr.empty()) {
-            const std::string lib = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
-            std::vector<std::string> names{"FD_DEV_FEATURES"};
-            for (const auto& o : ovr) names.push_back(o.name);
-            const std::vector<bool> has = file_contains_each(lib, names);
-            std::string features;
-            if (const char* old = std::getenv("FD_DEV_FEATURES"); old && *old) features = old;
-            const size_t features_before = features.size();
-            for (size_t i = 0; i < ovr.size(); ++i) {
-                const DriverOverride& o = ovr[i];
-                if (!has[i + 1] || (o.feature && !has[0])) {
-                    MLR_LOGW(kTag, "Turnip: %s %s=%s left out: this driver (%s) does not have it",
-                             o.feature ? "chip table field" : "driconf option", o.name.c_str(), o.value.c_str(),
-                             cfg.vk_driver_lib.c_str());
-                    continue;
-                }
-                if (o.feature) {
-                    if (!features.empty()) features += ":";
-                    features += o.name + "=" + o.value;
-                } else {
-                    ::setenv(o.name.c_str(), o.value.c_str(), 1);
-                    MLR_LOGI(kTag, "Turnip: driconf option %s=%s (MACHLATOR_DRICONF_%s); own shader caches", o.name.c_str(),
-                             o.value.c_str(), o.name.c_str());
-                }
-            }
-            if (features.size() != features_before) {
-                ::setenv("FD_DEV_FEATURES", features.c_str(), 1);
-                MLR_LOGI(kTag, "Turnip: chip table changed (FD_DEV_FEATURES=%s, MACHLATOR_FD_FEATURE_*); own shader caches",
-                         features.c_str());
-            }
         }
     }
     // The draw trail names the draw a GPU hangs in only if the GPU finishes one draw before the next begins.
