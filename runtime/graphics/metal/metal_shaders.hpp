@@ -267,6 +267,16 @@ bool texel_read_check();
 enum class WaveSlots : uint32_t { Off = 0, Fragment = 1, All = 2 };
 void set_wave_slots(WaveSlots mode);
 WaveSlots wave_slots_mode();
+// Helper invocations kept alive through every texel read of a fragment shader (Turnip on Adreno 8xx, 2026-12-21).
+// ir3 ends helper invocations ((eq)) after the last instruction that needs them, and a read with an explicit LOD or a
+// fetch does not: stock Turnip then runs the last bindless (s2en) reads of Resident Evil Village's PS_Forward with the
+// helpers gone, and the GPU faults on addresses that are pixel data. BioSensor MK-V's tex_s2en_helpers_quirk keeps them
+// until after the last s2en read (its dump: (eq) right after it; with the quirk off the game crashes there too).
+// SpirvBuilder::keep_helpers_through_texel_reads does the same from the shader: every read passes one component through
+// OpGroupNonUniformQuadBroadcast with the invocation's own quad index, an identity that ir3 counts as a use of helpers.
+// MACHLATOR_TURNIP_HELPER_TEX=0 (launcher Debug, Runtime switches, on by default) leaves it out. Cache variant _q65536.
+void set_helper_texel_reads(bool on);
+bool helper_texel_reads();
 // Texture-buffer kinds of the signed 8- / 16-bit formats (metal_runtime texture_buffer_layout): stored as their unsigned
 // twins (kinds 4, 6, 8), sign-extended when read.
 constexpr uint32_t kTexBufKindR8Sint = 23, kTexBufKindRGBA8Sint = 24, kTexBufKindR16Sint = 25;
@@ -744,6 +754,11 @@ public:
     void add_execution_mode(uint32_t fn_id, uint32_t mode, std::initializer_list<uint32_t> params = {});
     void add_decorate(uint32_t target, uint32_t decoration, std::initializer_list<uint32_t> params = {});
     void add_member_decorate(uint32_t struct_type, uint32_t member, uint32_t decoration, std::initializer_list<uint32_t> params = {});
+    // From here on every OpImageSample* / OpImageFetch / OpImageGather / OpImageDrefGather / OpImageRead with a 32-bit
+    // result passes one component through OpGroupNonUniformQuadBroadcast with the invocation's own quad index (an
+    // identity), so the driver keeps helper invocations until after the read (set_helper_texel_reads). lane_var: the
+    // fragment shader's SubgroupLocalInvocationId input, already in the entry point's interface.
+    void keep_helpers_through_texel_reads(uint32_t lane_var);
 
     uint32_t type_void();
     uint32_t type_bool();
@@ -814,6 +829,8 @@ private:
     static void push_joined(std::vector<uint32_t>& out, uint16_t opcode, std::initializer_list<uint32_t> head, std::span<const uint32_t> tail);
     static void push_str(std::vector<uint32_t>& out, const char* s);
     void note_result_type(uint16_t opcode, const uint32_t* operands, size_t count);
+    bool emit_texel_read_kept(uint16_t opcode, const uint32_t* operands, size_t count);
+    uint32_t helper_lane_var_ = 0;  // keep_helpers_through_texel_reads
 
     uint32_t next_id_ = 1;
     uint32_t blocks_begun_ = 0;

@@ -220,23 +220,29 @@ bool ensure_bindless_infra() {
         set_texel_buffer_level(complete, g_texel_writes_on);
         const char* tc = std::getenv("MACHLATOR_TEXBUF_CHECK");
         set_texel_read_check(!g_vk->is_mesa_turnip() || (tc != nullptr && std::strcmp(tc, "1") == 0));
-        // One texture slot per wave on Turnip / Adreno 8xx (metal_shaders.hpp set_wave_slots).
+        // Turnip / Adreno 8xx: helper pixels kept through texel reads (set_helper_texel_reads, on by default) and, as a
+        // test, one texture slot per wave (set_wave_slots, MACHLATOR_TURNIP_WAVE_TEX=1 / all; off since 0.5.43: with the
+        // slots alone the GPU was still lost, logs 013656 and 015115, and a slot that really varies would be read wrong).
         {
             VkPhysicalDeviceProperties props{};
             vkGetPhysicalDeviceProperties(g_vk->physical_device(), &props);
-            const bool a8xx = (props.deviceID & 0xff000000u) == 0x44000000u;
+            const bool a8xx = g_vk->is_mesa_turnip() && (props.deviceID & 0xff000000u) == 0x44000000u;
             const char* wt = std::getenv("MACHLATOR_TURNIP_WAVE_TEX");
-            const bool keep = wt != nullptr && std::strcmp(wt, "0") == 0;
             const bool all = wt != nullptr && std::strcmp(wt, "all") == 0;
-            const bool on = g_vk->is_mesa_turnip() && a8xx && !keep;
-            set_wave_slots(!on ? WaveSlots::Off : all ? WaveSlots::All : WaveSlots::Fragment);
-            if (g_vk->is_mesa_turnip() && a8xx) {
-                MLR_LOGI(kTag, "Textures in %s: %s (Turnip, Adreno 8xx, chip 0x%08x)",
-                         all ? "every shader stage" : "pixel shaders",
-                         keep ? "the slot per pixel, as the game asks (MACHLATOR_TURNIP_WAVE_TEX=0)"
-                              : "one slot per wave, from its first active invocation (s2en.uniform: the per-thread form "
-                                "faults the GPU on Adreno 8xx with KGSL)",
-                         props.deviceID);
+            const bool fs = wt != nullptr && std::strcmp(wt, "1") == 0;
+            set_wave_slots(!a8xx ? WaveSlots::Off : all ? WaveSlots::All : fs ? WaveSlots::Fragment : WaveSlots::Off);
+            const char* ht = std::getenv("MACHLATOR_TURNIP_HELPER_TEX");
+            const bool no_helpers = ht != nullptr && std::strcmp(ht, "0") == 0;
+            set_helper_texel_reads(a8xx && !no_helpers);
+            if (a8xx) {
+                MLR_LOGI(kTag, "Texture reads in pixel shaders (Turnip, Adreno 8xx, chip 0x%08x): helper pixels %s; %s",
+                         props.deviceID,
+                         no_helpers ? "end where the driver puts it (MACHLATOR_TURNIP_HELPER_TEX=0)"
+                                    : "kept until after the last read (stock Turnip ends them before the last bindless "
+                                      "reads, and the GPU faults there on Adreno 8xx)",
+                         all  ? "one texture slot per wave in every stage (MACHLATOR_TURNIP_WAVE_TEX=all)"
+                         : fs ? "one texture slot per wave (MACHLATOR_TURNIP_WAVE_TEX=1)"
+                              : "the texture slot per pixel");
             }
         }
         if (complete) {

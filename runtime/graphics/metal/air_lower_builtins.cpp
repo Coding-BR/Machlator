@@ -3181,6 +3181,16 @@ void AirLowering::declare_subgroup_and_demote() {
         }
         fs_helper_query = uses_helper && fn.stage == ShaderStage::Fragment;
     }
+    if (fn.stage == ShaderStage::Fragment && helper_texel_reads()) {  // metal_shaders.hpp set_helper_texel_reads
+        if (var_sg_lane == 0) {
+            spv.add_capability(61 /* GroupNonUniform */);
+            var_sg_lane = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
+            spv.add_decorate(var_sg_lane, kSpvDecBuiltIn, {41 /* SubgroupLocalInvocationId */});
+            spv.add_decorate(var_sg_lane, 14 /* Flat */);
+            iface_vars.push_back(var_sg_lane);
+        }
+        spv.keep_helpers_through_texel_reads(var_sg_lane);
+    }
     if (fn.stage == ShaderStage::Fragment) {
         for (const auto& ins : mod.insts) {
             if (ins.rec_code == 34 /* CALL */ && ins.callee_val_idx < mod.values.size() &&

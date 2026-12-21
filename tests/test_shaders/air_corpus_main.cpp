@@ -264,6 +264,8 @@ int main(int argc, char** argv) {
     if (std::getenv("MLR_CORPUS_SG_ACTIVE_SOURCE")) machlator::gfx::metal::set_subgroup_inactive_source_unsafe(true);
     // MLR_CORPUS_CLIP_EMUL=1: clip distances emulated (driver without shaderClipDistance, Mali).
     if (std::getenv("MLR_CORPUS_CLIP_EMUL")) machlator::gfx::metal::set_clip_distance_emulated(true);
+    // Helper pixels kept through texel reads (Turnip on Adreno 8xx, metal_shaders.hpp set_helper_texel_reads).
+    if (std::getenv("MLR_CORPUS_HELPER_TEX")) machlator::gfx::metal::set_helper_texel_reads(true);
     // MLR_CORPUS_UBO=1: `constant` [[buffer(0..7)]] read as push-descriptor uniform blocks (kUboSet), as the runtime
     // does where VkContext::ubo_cbuffers() is on.
     if (std::getenv("MLR_CORPUS_UBO")) machlator::gfx::metal::set_ubo_cbuffers(true);

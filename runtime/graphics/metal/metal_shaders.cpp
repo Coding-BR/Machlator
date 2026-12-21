@@ -1225,6 +1225,7 @@ std::atomic<bool> g_image_atomic64{true};
 std::atomic<uint32_t> g_texbuf_slots{kMaxTexBufSlots};  // set_texture_buffer_slots
 std::atomic<bool> g_texel_read_check{false};
 std::atomic<uint32_t> g_wave_slots{0};  // set_wave_slots (WaveSlots)
+std::atomic<bool> g_helper_texel_reads{false};  // set_helper_texel_reads
 std::atomic<uint32_t> g_translator_ab{0};  // kTranslatorAb* bits (machlator_translator_ab)
 
 // The cache variant suffix of this run ("" for Turnip without developer switches), see disk_cache_file.
@@ -1238,7 +1239,7 @@ std::string disk_cache_variant_suffix() {
     // (image_atomic64, 2026-12-15), 4096 = kSmallTexBufSlots texture-buffer slots (2026-12-20), 8192 = reads through
     // texel buffer views check the range themselves (texel_read_check, 2026-12-20), 16384 = one texture slot per wave
     // in fragment shaders (wave_slots_mode() Fragment, Turnip on Adreno 8xx, 2026-12-21), 32768 = the same in every stage
-    // (WaveSlots::All).
+    // (WaveSlots::All), 65536 = helper invocations kept through texel reads (helper_texel_reads, 2026-12-21).
     // No suffix = none of them (Turnip on Adreno 6xx / 7xx).
     // "_e<mask>": translator_env_switches() (developer environment switches; none in a normal run).
     const int quirks = (g_subgroup_clustered.load(std::memory_order_relaxed) ? 0 : 1) |
@@ -1255,7 +1256,8 @@ std::string disk_cache_variant_suffix() {
                        (texture_buffer_slots() == kMaxTexBufSlots ? 0 : 4096) |
                        (texel_views_complete() && texel_read_check() ? 8192 : 0) |
                        (wave_slots_mode() == WaveSlots::Fragment ? 16384 : 0) |
-                       (wave_slots_mode() == WaveSlots::All ? 32768 : 0);
+                       (wave_slots_mode() == WaveSlots::All ? 32768 : 0) |
+                       (helper_texel_reads() ? 65536 : 0);
     // "_a<mask>": translator A/B switches (kTranslatorAb*, marker machlator_translator_ab).
     const uint32_t env = translator_env_switches();
     const uint32_t ab = g_translator_ab.load(std::memory_order_relaxed) & kTranslatorAbCacheBits;
@@ -1665,6 +1667,10 @@ bool texel_read_check() { return g_texel_read_check.load(std::memory_order_relax
 void set_wave_slots(WaveSlots mode) { g_wave_slots.store(static_cast<uint32_t>(mode), std::memory_order_relaxed); }
 
 WaveSlots wave_slots_mode() { return static_cast<WaveSlots>(g_wave_slots.load(std::memory_order_relaxed)); }
+
+void set_helper_texel_reads(bool on) { g_helper_texel_reads.store(on, std::memory_order_relaxed); }
+
+bool helper_texel_reads() { return g_helper_texel_reads.load(std::memory_order_relaxed); }
 
 void set_texel_buffer_views(bool on) { g_texel_views.store(on, std::memory_order_relaxed); }
 
@@ -2618,13 +2624,58 @@ void SpirvBuilder::note_result_type(uint16_t opcode, const uint32_t* operands, s
 }
 
 void SpirvBuilder::emit_op(uint16_t opcode, std::span<const uint32_t> operands) {
+    if (helper_lane_var_ != 0 && opcode >= 87 && opcode <= 98 &&
+        emit_texel_read_kept(opcode, operands.data(), operands.size())) {
+        return;
+    }
     note_result_type(opcode, operands.data(), operands.size());
     push_words(functions_, opcode, operands.data(), operands.size());
 }
 
 void SpirvBuilder::emit_op(uint16_t opcode, std::initializer_list<uint32_t> operands) {
+    if (helper_lane_var_ != 0 && opcode >= 87 && opcode <= 98 &&
+        emit_texel_read_kept(opcode, operands.begin(), operands.size())) {
+        return;
+    }
     note_result_type(opcode, operands.begin(), operands.size());
     push_words(functions_, opcode, operands.begin(), operands.size());
+}
+
+void SpirvBuilder::keep_helpers_through_texel_reads(uint32_t lane_var) {
+    add_capability(61 /* GroupNonUniform */);
+    add_capability(68 /* GroupNonUniformQuad */);
+    helper_lane_var_ = lane_var;
+}
+
+// Opcodes 87..98: OpImageSample* (87-94), OpImageFetch (95), OpImageGather (96), OpImageDrefGather (97), OpImageRead
+// (98), all <result type, result id, ...>. The read gets a new id; the caller's id is the read with one component sent
+// through a quad broadcast from the invocation itself (keep_helpers_through_texel_reads). False: written as it is.
+bool SpirvBuilder::emit_texel_read_kept(uint16_t opcode, const uint32_t* operands, size_t count) {
+    if (count < 2) return false;
+    const uint32_t rt = operands[0], id = operands[1];
+    uint32_t comp = rt;
+    for (const auto& [key, vec] : t_vecs_) {
+        if (vec == rt) { comp = static_cast<uint32_t>(key >> 8); break; }
+    }
+    if (numeric_type_bits(comp) != 32) return false;  // 16-bit subgroup operations need an extra feature
+    const uint32_t raw = alloc_id();
+    std::vector<uint32_t> w(operands, operands + count);
+    w[1] = raw;
+    note_result_type(opcode, w.data(), w.size());
+    push_words(functions_, opcode, w.data(), w.size());
+    const uint32_t t_u32 = type_int(32, 0), c3 = const_u32(3);
+    const uint32_t lane = alloc_id(), quad = alloc_id();
+    emit_op(61 /* OpLoad */, {t_u32, lane, helper_lane_var_});
+    emit_op(199 /* OpBitwiseAnd */, {t_u32, quad, lane, c3});
+    if (comp == rt) {
+        emit_op(365 /* OpGroupNonUniformQuadBroadcast */, {rt, id, c3 /* Subgroup */, raw, quad});
+        return true;
+    }
+    const uint32_t x = alloc_id(), xb = alloc_id();
+    emit_op(81 /* OpCompositeExtract */, {comp, x, raw, 0u});
+    emit_op(365 /* OpGroupNonUniformQuadBroadcast */, {comp, xb, c3 /* Subgroup */, x, quad});
+    emit_op(82 /* OpCompositeInsert */, {rt, id, xb, raw, 0u});
+    return true;
 }
 
 void SpirvBuilder::insert_function_words(size_t pos, const std::vector<uint32_t>& words) {
