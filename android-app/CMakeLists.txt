@@ -51,6 +51,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/darwin/darwin_tsd.cpp"
     "${RUNTIME_DIR}/darwin/darwin_swift_support.cpp"
     "${RUNTIME_DIR}/darwin/freed_memory.cpp"
+    "${RUNTIME_DIR}/darwin/guest_locale.cpp"
     "${RUNTIME_DIR}/darwin/darwin_mach_host.cpp"
     "${RUNTIME_DIR}/darwin/darwin_commoncrypto.cpp"
     "${RUNTIME_DIR}/darwin/darwin_libsystem_ext.cpp"

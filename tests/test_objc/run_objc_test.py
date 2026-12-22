@@ -65,6 +65,7 @@ def main() -> int:
         ROOT / "runtime" / "darwin" / "darwin_crt.cpp",
         ROOT / "runtime" / "darwin" / "darwin_tsd.cpp",
         ROOT / "runtime" / "darwin" / "freed_memory.cpp",
+        ROOT / "runtime" / "darwin" / "guest_locale.cpp",
         ROOT / "runtime" / "darwin" / "darwin_signals.cpp",
         ROOT / "tests" / "test_darwin" / "report_fault_stub.cpp",  # darwin_signals.cpp's crash report (game_runner.cpp)
         ROOT / "runtime" / "darwin" / "darwin_sync.cpp",
