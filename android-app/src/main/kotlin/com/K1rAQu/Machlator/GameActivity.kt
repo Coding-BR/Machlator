@@ -2046,6 +2046,18 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         applyGyro()
     }
 
+    // The game's screen is no longer visible (home, another app, the screen off): the game stands still and is silent
+    // until it is back. A shader warm-up run goes on: it is left to work in the background on purpose.
+    override fun onStop() {
+        super.onStop()
+        if (launched && !gameReturned && !psoWarmupOnly) MachlatorJni.nativeSetBackgroundPaused(true)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (launched) MachlatorJni.nativeSetBackgroundPaused(false)
+    }
+
     override fun onResume() {
         super.onResume()
         resumed = true

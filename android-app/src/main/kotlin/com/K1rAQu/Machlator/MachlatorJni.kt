@@ -433,6 +433,9 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetAppFocused(focused: Boolean)
 
+    /** The game's screen is hidden / back: while hidden its sound is silent and its frame loop waits (fork). */
+    external fun nativeSetBackgroundPaused(paused: Boolean)
+
     // Activity.onTrimMemory(level): the runtime gives back GPU memory it holds without using (returns at once).
     @JvmStatic
     external fun nativeTrimMemory(level: Int)

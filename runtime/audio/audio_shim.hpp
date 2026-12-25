@@ -43,6 +43,9 @@ void set_output_gain_percent(int percent);
 // A profile that applies the mode above to its game (cp2077: the Wwise sink's spatial gate) says what it did; `text` is a
 // literal, shown in the audio lines of the log.
 void note_output_mode(const char* text);
+// The game's screen is hidden / back (GameActivity.onStop / onStart): while hidden every output stream plays silence
+// and takes no sound from the game. Any thread.
+void set_background_paused(bool paused);
 
 // The app is ending and the game is about to free its audio engine: stop all game-visible audio callbacks and wait for
 // those in flight (called on the main thread before NSApplicationMain returns to the game). Idempotent.
