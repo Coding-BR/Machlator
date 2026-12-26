@@ -41,8 +41,6 @@ private:
     float refresh_hz_ = 60.0f;
     uint32_t delete_atom_ = 0;
     int xi_opcode_ = -1;  // XInput's major opcode once touch events are selected, else -1
-    bool touch_down_ = false;
-    uint32_t touch_id_ = 0;
     // Frame rate limit (gamescope GAMESCOPE_FPS_LIMIT / MLR_FPS_LIMIT).
     std::atomic<uint32_t> fps_limit_{0};
     bool fps_limit_locked_ = false;  // MLR_FPS_LIMIT: the root property is not watched

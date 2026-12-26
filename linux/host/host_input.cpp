@@ -1,6 +1,8 @@
 #include "host_input.hpp"
+#include "touch_click.hpp"
 
 #include <dlfcn.h>
+#include <poll.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
 #include <xcb/xinput.h>
@@ -275,12 +277,27 @@ void HostWindow::start_input_thread() {
     std::thread([this] { input_loop(); }).detach();
 }
 
+static xcb_generic_event_t* next_event(xcb_connection_t* c, TouchClick& touch) {
+    while (touch.waiting()) {
+        const auto now = std::chrono::steady_clock::now();
+        touch.tick(now);
+        if (auto* ev = xcb_poll_for_event(c)) return ev;
+        if (xcb_connection_has_error(c)) return nullptr;
+        if (!touch.waiting()) break;
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(touch.due() - now);
+        pollfd ready{xcb_get_file_descriptor(c), POLLIN, 0};
+        poll(&ready, 1, static_cast<int>(left.count()));
+    }
+    return xcb_wait_for_event(c);
+}
+
 void HostWindow::input_loop() {
     auto* c = static_cast<xcb_connection_t*>(native_.xcb_connection);
     int last_x = -1, last_y = -1;
     xcb_generic_event_t* pending = nullptr;
+    TouchClick touch(fw::push_mouse_move_absolute, [](bool down) { fw::push_mouse_button(fw::kMouseLeft, down); });
     for (;;) {
-        xcb_generic_event_t* ev = pending ? pending : xcb_wait_for_event(c);
+        xcb_generic_event_t* ev = pending ? pending : next_event(c, touch);
         pending = nullptr;
         if (!ev) break;
         switch (ev->response_type & 0x7F) {
@@ -358,24 +375,18 @@ void HostWindow::input_loop() {
             }
             case XCB_GE_GENERIC: {
                 // The first finger is the mouse, as the Android launcher does it: it moves the pointer to where it
-                // touches and holds the left button until it lifts. Other fingers are ignored.
+                // touches, presses the left button a moment later and holds it until it lifts, so the game sees the
+                // pointer there before the click. Other fingers are ignored.
                 auto* ge = reinterpret_cast<xcb_ge_generic_event_t*>(ev);
                 if (xi_opcode_ < 0 || ge->extension != xi_opcode_) break;
                 auto* t = reinterpret_cast<xcb_input_touch_begin_event_t*>(ev);
                 const float nx = static_cast<float>(t->event_x) / 65536.0f / static_cast<float>(width_);
                 const float ny = static_cast<float>(t->event_y) / 65536.0f / static_cast<float>(height_);
-                if (ge->event_type == XCB_INPUT_TOUCH_BEGIN && !touch_down_) {
-                    touch_down_ = true;
-                    touch_id_ = t->detail;
-                    fw::push_mouse_move_absolute(nx, ny);
-                    fw::push_mouse_button(fw::kMouseLeft, true);
-                } else if (touch_down_ && t->detail == touch_id_) {
-                    fw::push_mouse_move_absolute(nx, ny);
-                    if (ge->event_type == XCB_INPUT_TOUCH_END) {
-                        fw::push_mouse_button(fw::kMouseLeft, false);
-                        touch_down_ = false;
-                    }
-                }
+                const auto now = std::chrono::steady_clock::now();
+                touch.tick(now);
+                if (ge->event_type == XCB_INPUT_TOUCH_BEGIN) touch.down(t->detail, nx, ny, now);
+                else if (ge->event_type == XCB_INPUT_TOUCH_END) touch.up(t->detail, nx, ny);
+                else touch.move(t->detail, nx, ny);
                 break;
             }
             case XCB_FOCUS_IN: fw::set_app_focused(true); break;
