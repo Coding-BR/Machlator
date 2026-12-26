@@ -2360,29 +2360,52 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    /** Called by the runtime (steam_cloud.cpp) after it changed Valve's Remote Storage copy: a fresh host reads it. */
+    /**
+     * The runtime wrote files into Valve's Remote Storage copy (steam_cloud.cpp, on the game's thread before its main()): the
+     * host reads its list of them only as it starts, so it is started anew. The game's own libsteam_api is in place by now,
+     * so it cannot go on without Steam: when the host does not come back, the player chooses to try again or to close.
+     * False: closed, the process ends.
+     */
     private fun restartSteamHostForCloud(app: Int, hostLog: String?): Boolean {
-        return try {
-            startNote("Steam Cloud: restarting the Steam client to read the changed Remote Storage files")
+        val title = LoadingView.signInTitle("Steam")
+        startNote("Steam Cloud: the Steam client is started anew to read the changed Remote Storage files")
+        runOnUiThread {
+            front?.let { a ->
+                a.storeSigningIn = true
+                if (!a.isDestroyed) a.loadingView.translationZ = 1000f
+            }
+        }
+        SteamHost.letGo(this)
+        while (true) {
+            showSignIn(title, str(R.string.starting_the_steam_client), str(R.string.the_steam_account_of_the_stores))
+            val t0 = SystemClock.elapsedRealtime()
             SteamHost.stop(this)
-            val until = SystemClock.elapsedRealtime() + 10_000
-            while (SteamHost.alive(this) && SystemClock.elapsedRealtime() < until) Thread.sleep(100)
-            if (SteamHost.alive(this)) {
-                startNote("Steam Cloud: the Steam client did not stop: not restarted")
-                return false
+            while (SteamHost.alive(this) && SystemClock.elapsedRealtime() - t0 < 10_000) Thread.sleep(100)
+            val why = if (SteamHost.alive(this)) SteamHost.describe(this)
+                else runCatching { SteamHost.start(this, app, hostLog) ?: SteamHost.waitReady(applicationContext, 60_000) }
+                    .getOrElse { it.toString() }
+            val s = (SystemClock.elapsedRealtime() - t0) / 1000
+            if (why == null) {
+                val held = SteamHost.holdForGame(this) {
+                    MachlatorJni.nativeLogLine("Steam host process is gone while the game runs: Valve's client in the game ends the game on this")
+                }
+                startNote("Steam Cloud: the Steam client is ready again after $s s (held at the game's priority: $held)")
+                runOnUiThread {
+                    val a = front ?: return@runOnUiThread
+                    a.storeSigningIn = false
+                    if (a.isDestroyed || a.quitting) return@runOnUiThread
+                    a.loadingView.translationZ = 0f
+                    a.loadingView.signedIn()
+                }
+                return true
             }
-            val cannot = SteamHost.start(this, app, hostLog)
-            if (cannot != null) { startNote("Steam Cloud: Steam client restart failed: $cannot"); return false }
-            val failed = SteamHost.waitReady(applicationContext, 60_000)
-            if (failed != null) { startNote("Steam Cloud: Steam client not ready after restart: $failed"); return false }
-            val held = SteamHost.holdForGame(this) {
-                MachlatorJni.nativeLogLine("Steam host process is gone while the game runs: Valve's client in the game ends the game on this")
-            }
-            startNote("Steam Cloud: Steam client restarted (held $held), reading the new Remote Storage files")
-            true
-        } catch (t: Throwable) {
-            startNote("Steam Cloud: Steam client restart failed: $t")
-            false
+            startNote("Steam Cloud: the Steam client did not come back in $s s: $why")
+            if (askOnStartScreen(str(R.string.could_not_sign_in_to_steam), why, "",
+                    listOf(str(R.string.try_again) to StoreAnswer.RETRY, str(R.string.close) to StoreAnswer.CLOSE)) == StoreAnswer.RETRY) continue
+            GameKeepAliveService.stop(this)
+            runOnUiThread { finish(); Process.killProcess(Process.myPid()) }
+            Thread.sleep(10_000)  // the game must not begin in the moment that takes
+            return false
         }
     }
 
