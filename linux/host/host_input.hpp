@@ -6,6 +6,10 @@
 
 #include "core/host_window.hpp"
 
+namespace machlator::game {
+class GameProfile;
+}
+
 namespace machlator::linux_host {
 
 // The game's X11 window (through xcb) and its keyboard / mouse input. Under gamescope it is shown full screen as the
@@ -51,6 +55,6 @@ private:
 };
 
 // Controllers through SDL2's game controller API (opened at run time; without it there is no controller input).
-void start_gamepad_thread();
+void start_gamepad_thread(game::GameProfile* profile);
 
 }  // namespace machlator::linux_host

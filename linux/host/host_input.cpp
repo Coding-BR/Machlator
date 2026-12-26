@@ -14,6 +14,7 @@
 #include <thread>
 
 #include "frameworks/frameworks_core.hpp"
+#include "game/game_profile.hpp"
 
 namespace machlator::linux_host {
 namespace {
@@ -473,7 +474,7 @@ void rumble(int left, int right, int duration_ms) {
     }
 }
 
-void gamepad_loop() {
+void gamepad_loop(game::GameProfile* profile) {
     // SDL button index -> VirtualGamepadButton.
     static const int kMap[][2] = {
         {0, fw::kVgpA}, {1, fw::kVgpB}, {2, fw::kVgpX}, {3, fw::kVgpY},
@@ -491,6 +492,7 @@ void gamepad_loop() {
             std::lock_guard lock(g_pad_mtx);
             g_sdl.GameControllerClose(g_pad);
             g_pad = nullptr;
+            if (profile) profile->set_own_gamepad(false);
         }
         if (!g_pad && now >= next_scan) {
             next_scan = now + std::chrono::seconds(1);
@@ -500,6 +502,7 @@ void gamepad_loop() {
                 std::lock_guard lock(g_pad_mtx);
                 g_pad = pad;
             }
+            if (g_pad && profile) profile->set_own_gamepad(true);
         }
         fw::VirtualGamepadState st{};
         if (g_pad) {
@@ -524,19 +527,19 @@ void gamepad_loop() {
 
 }  // namespace
 
-void start_gamepad_thread() {
+void start_gamepad_thread(game::GameProfile* profile) {
     if (!load_sdl(g_sdl)) {
         std::fprintf(stderr, "machlator: libSDL2-2.0.so.0 not found: no controller input\n");
         return;
     }
-    std::thread([] {
+    std::thread([profile] {
         // SDL's events are pumped by the thread that started it.
         if (g_sdl.Init(kSdlInitGameController | kSdlInitEvents) != 0) {
             std::fprintf(stderr, "machlator: SDL_Init(GAMECONTROLLER) failed: no controller input\n");
             return;
         }
         fw::set_haptics_sink(rumble);
-        gamepad_loop();
+        gamepad_loop(profile);
     }).detach();
 }
 
