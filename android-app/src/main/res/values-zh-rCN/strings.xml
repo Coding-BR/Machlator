@@ -4,7 +4,7 @@
     <string name="a_disk_image_is_here">这里有一个磁盘镜像</string>
     <string name="a_dot_will_remind">“%1$s”上的小圆点会提醒你</string>
     <string name="a_download_into_this_folder_is">此文件夹中有一项下载正在进行（%1$s）。请先停止它。</string>
-    <string name="a_faster_response_without_frame_generation">无需帧生成，响应更快；瓶颈在 GPU 时约损失 6 fps。</string>
+    <string name="a_faster_response_without_frame_generation">不使用帧生成，响应更快；瓶颈在 GPU 时约损失 6 fps。</string>
     <string name="a_few_seconds_after_the_start">启动几秒后，通过 Zink 创建一次 OpenGL 上下文，并把它的具体情况记入日志（适用于任何游戏，包括不使用 OpenGL 的游戏）。</string>
     <string name="a_full_gpu_barrier_at_every">在每次 blit／复制以及每个渲染通道开始时都插入完整的 GPU 屏障。如果某个画面瑕疵因此消失，说明原因是缺少同步。</string>
     <string name="a_full_gpu_barrier_at_every_2">在每个渲染通道的开始和结束、每次计算调度以及每次复制时都插入完整的 GPU 屏障。速度会慢得多。</string>
@@ -17,7 +17,7 @@
     <string name="a_game_is_running_close_it">有游戏正在运行。请先关闭它。</string>
     <string name="a_game_protected_by_steam_s">受 Steam 的 DRM 封装层保护的游戏会下载完成，但无法启动；该封装层不会被移除。</string>
     <string name="a_game_thread_that_waits_for">一个通过反复读取时钟来等待下一帧的游戏线程，会像以前一样占满一个核心；不开启此项时，它会以较短的间隔休眠。用于比较负载和流畅度。</string>
-    <string name="a_large_game_takes_a_minute">大型游戏需要一两分钟才能启动。</string>
+    <string name="a_large_game_takes_a_minute">大型游戏可能需要一两分钟才能启动。</string>
     <string name="a_reset_brings_them_back_if">重置会让它们恢复；如果某个着色器确实导致 GPU 崩溃，它会在两次故障后被再次禁用。\n%1$s</string>
     <string name="a_simple_upscaler">简单的超分器</string>
     <string name="a_speed_test_for_turnip_len">Turnip 的速度测试（《Len\'s Island》的草地）：着色器在循环中读取的常量数组来自图形芯片的常量缓存，而不是内存。只针对这些缓冲区，并且只在 Turnip 上生效。着色器会重新编译到单独的缓存中。请对比开启和关闭时的帧时间。对 Qualcomm 的驱动没有影响。</string>
@@ -30,7 +30,7 @@
     <string name="a_user_ini_from_an_old">发现了旧版本留下的 user.ini：它会在每次启动时生效，可能与预设冲突。</string>
     <string name="a_windows_game_in_a_wrapper">使用 %1$s 封装层（eON、Cider 或 Wine）的 Windows 游戏：Machlator 不会运行它。</string>
     <string name="a_windows_game_in_an_eon">运行在自带 arm64 转译器的 eON 封装层中的 Windows 游戏。它可能可以运行，但对这类游戏的支持仍属实验性。</string>
-    <string name="a_windows_game_in_an_wrapper">使用 %1$s 封装层（或 Cider、Wine）的 Windows 游戏：Machlator 不会运行它。发现：%2$s</string>
+    <string name="a_windows_game_in_an_wrapper">使用 %1$s 封装层（或 Cider、Wine）的 Windows 游戏：Machlator 不能运行它。发现：%2$s</string>
     <string name="about">关于</string>
     <string name="about_left">" · 约剩 %1$s"</string>
     <string name="about_section_note">手机、许可证、GitHub</string>
@@ -60,8 +60,8 @@
     <string name="add_from_pc_note">无需复制到手机即可游玩</string>
     <string name="add_from_store">从商店添加</string>
     <string name="add_game">添加游戏</string>
-    <string name="add_ons">追加内容（DLC）</string>
-    <string name="add_ons_and_language_steam">追加内容与语言包（Steam）</string>
+    <string name="add_ons">DLC</string>
+    <string name="add_ons_and_language_steam">DLC与语言包（Steam）</string>
     <string name="add_to_library">添加到游戏库</string>
     <string name="add_your_first_game">添加你的第一个游戏</string>
     <string name="added">已添加 %1$s</string>
@@ -452,7 +452,7 @@
     <string name="easu_edge_aware_scaling_then_rcas">%1$s×%2$s → %3$s×%4$s：先用 EASU 进行边缘感知缩放，再用 RCAS 锐化。</string>
     <string name="eco">节能</string>
     <string name="edit_layout">编辑布局</string>
-    <string name="effects">特效</string>
+    <string name="effects">仅特效</string>
     <string name="empties_the_field_and_puts_every">清空输入框，并将所有开关恢复默认：默认开启的会重新勾选，其余的则不勾选。</string>
     <string name="empty_layout">空布局</string>
     <string name="empty_layout_note">仅含设置按钮和键盘按键</string>
@@ -1006,7 +1006,7 @@
     <string name="mmb">中键</string>
     <string name="more">更多</string>
     <string name="more_changes">更多更改：%1$d</string>
-    <string name="more_fps_slower_controls_the_picture">更高帧率：该网络在 NPU 上与 GPU 并行运行。它生成的画面会晚一帧就绪，并被移动到新帧中物体所在的位置；自身没有运动的特效（烟雾、火花）会滞后一帧。NPU 尚未就绪时，由 GPU 承担这部分工作。</string>
+    <string name="more_fps_slower_controls_the_picture">帧率更高：该网络在 NPU 上与 GPU 并行运行。它生成的画面会晚一帧就绪，并被移动到新帧中物体所在的位置；自身没有运动的特效（烟雾、火花）会滞后一帧。NPU 尚未就绪时，由 GPU 承担这部分工作。</string>
     <string name="more_fps_slower_controls_the_picture_2">更高帧率。画面晚一帧就绪，并被移动到新帧中物体所在的位置；烟雾和火花会滞后一帧。关闭：在 GPU 上运行 FSR 4 Lite，没有上述效果。</string>
     <string name="more_n">还有 %1$d 项</string>
     <string name="more_waiting">" · 另有 %1$s 个等待中"</string>
