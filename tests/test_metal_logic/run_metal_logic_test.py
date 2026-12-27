@@ -26,6 +26,8 @@ TESTS = {
     "constant_limit": ["tests/test_metal_logic/constant_limit_test.cpp"],
     "copy_wait": ["tests/test_metal_logic/copy_wait_test.cpp"],
     "cpu_copy": ["tests/test_metal_logic/cpu_copy_test.cpp"],
+    "draw_merge_ids": ["tests/test_metal_logic/draw_merge_ids_test.cpp",
+                       "runtime/graphics/metal/spirv_draw_merge.cpp"],
     "draw_trail": ["tests/test_metal_logic/draw_trail_test.cpp"],
     "enc_state": ["tests/test_metal_logic/enc_state_test.cpp"],
     "lost_pipelines": ["tests/test_metal_logic/lost_pipelines_test.cpp"],

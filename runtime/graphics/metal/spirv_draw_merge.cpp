@@ -222,6 +222,7 @@ bool spirv_make_draw_merge(const Words& in, uint32_t table_offset, uint32_t attr
         // The table's address may only be used as address + constant: anything else could reach buffer 8's slot.
         for (uint16_t k = 1; k < i.wc; ++k) {
             if (i.op == kLoad && k == 2) continue;
+            if (i.op == kExtInst && k == 4) continue;  // the function's number (Fma is 50, as the table's address can be)
             if (!args.count(p[k])) continue;  // what comes before the functions names none of them
             if (i.op == kExtract) continue;   // literals
             const auto c = i.op == kIAdd && i.wc == 5 ? m.ulongs.find(p[k == 3 ? 4 : 3]) : m.ulongs.end();
