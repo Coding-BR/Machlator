@@ -76,7 +76,7 @@ struct ObjcClass {
     std::atomic<bool> pool_managed{false};
     // For a class that is not pool-managed: an instance the game autoreleases becomes owed to the pool, as one a
     // convenience constructor made (autorelease_owed): released with the pool once a use that keeps no pointer vouched
-    // for it, left as before otherwise. NSString and NSMutableString (set_owed_on_autorelease).
+    // for it, left as before otherwise. NSString, NSData, their mutable kinds and NSDictionary (set_owed_on_autorelease).
     std::atomic<bool> owed_on_autorelease{false};
     // Classes of the game's images (register_macho_objc_metadata): their own .cxx_construct / .cxx_destruct and
     // -dealloc (the compiler's C++ / ARC ivar constructors and destructors, the class's own clean-up), and whether
@@ -281,7 +281,8 @@ ObjcObject* retain_autorelease(ObjcObject* obj, const void* ra);
 // vouched for it in the meantime (vouch_unkept). Otherwise it stays, as every such object did before 0.3.65. Nothing
 // happens on a thread with no pool open, with autorelease off or on the legacy paths. Returns obj.
 ObjcObject* autorelease_owed(ObjcObject* obj);
-// Called by a host method that reads `obj` and keeps no pointer to it (-setLabel: on a Metal object). Any pointer.
+// Called by a host method that reads `obj` and keeps no pointer to it (-setLabel: on a Metal object, -[NSData bytes]). Any
+// pointer.
 void vouch_unkept(void* obj);
 // Called where host code stores `obj` by plain pointer, without a reference of its own: it is not released by its pool.
 void keep_owed(void* obj);

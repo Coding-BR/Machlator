@@ -650,6 +650,7 @@ void register_property_lists(loader::SymbolResolver& resolver) {
     resolver.register_host_symbol("_OBJC_METACLASS_$_NSPropertyListSerialization", c->isa);
     CM(c, "propertyListWithData:options:format:error:",MLR_READING_CONTAINERS(
        +[](ObjcClass*, SEL, CFDataObj* data, uint64_t options, uint64_t* format, void** error) -> void* {
+        objc::vouch_unkept(data);
         if (error) *error = nullptr;
         const std::string bytes = data ? std::string(data->bytes.begin(), data->bytes.end()) : std::string();
         std::string why;

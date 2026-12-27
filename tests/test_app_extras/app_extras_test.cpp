@@ -26,9 +26,12 @@
 #include <tuple>
 #include <vector>
 
+#include "audio/audio_abi.hpp"
 #include "audio/audio_shim.hpp"
+#include "audio/av_graph.hpp"
 #include "core/logger.hpp"
 #include "darwin/darwin_abi.hpp"
+#include "darwin/darwin_libsystem_ext.hpp"
 #include "frameworks/frameworks_core.hpp"
 #include "frameworks/host_net.hpp"
 #include "frameworks/image_decode.hpp"
@@ -107,12 +110,45 @@ void add_guest_fault_range(uintptr_t start, uintptr_t end) { g_fault_ranges.empl
 void set_dlsym_hook(const std::string& image, DlsymHookFn fn) { g_dlsym_hooks.emplace_back(image, fn); }
 std::string remap_darwin_path(const char* p) { return p ? p : ""; }
 int* darwin_errno_ptr() { return &errno; }
+void apply_runtime_thread_policy(const char*) {}
+const SystemLocale& system_locale() {
+    static const SystemLocale l{"zh", "TW", "zh_TW", "zh-Hant-TW", "TWD", "$", ".", ",", true};
+    return l;
+}
 const char* system_version_plist() {
     return "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>ProductVersion</key><string>15.5</string></dict></plist>";
 }
 }  // namespace darwin
 namespace audio {
-ChannelLayoutDesc default_channel_layout(uint32_t) { return {}; }
+// The channels in the order of the tags the test uses: mono, stereo, L R C LFE Ls Rs.
+ChannelLayoutDesc default_channel_layout(uint32_t n) {
+    ChannelLayoutDesc d;
+    d.channels = n;
+    for (uint32_t i = 0; i < n; ++i) d.labels.push_back(n == 1 ? 42 : i + 1);
+    d.known = true;
+    return d;
+}
+ChannelLayoutDesc describe_channel_layout_tag(uint32_t tag) {
+    ChannelLayoutDesc d = default_channel_layout(tag & 0xFFFF);
+    d.tag = tag;
+    return d;
+}
+// The engine without a sound device: only what the nodes are told.
+static void* g_running_engine = nullptr;
+void av_source_forget(void*) {}
+void av_engine_attach(void*, void*) {}
+void av_engine_detach(void*, void*) {}
+void av_engine_set_connected(void*, void*, bool) {}
+void av_engine_start(void* engine) {
+    g_running_engine = engine;
+    node_graph().set_running(engine, true);
+}
+void av_engine_stop(void* engine) {
+    if (g_running_engine == engine) g_running_engine = nullptr;
+    node_graph().set_running(engine, false);
+}
+void av_engine_forget(void* engine) { node_graph().forget_engine(engine); }
+bool av_engine_is_running(void* engine) { return engine && engine == g_running_engine; }
 }  // namespace audio
 namespace frameworks {
 void hid_gamepad_feed(const VirtualGamepadState&) {}
@@ -1194,6 +1230,27 @@ static ObjcClass* game_class(const char* name, const char* super) {
 static int g_app_made = 0, g_app_events = 0;
 static IMP g_plain_send_event = nullptr;
 static void* ns_app() { return *static_cast<void**>(g_resolver.resolve("AppKit", "_NSApp", true)); }
+// What the program hears of its own launch and activation, in this order.
+static std::string g_life;
+static void observe_application(const char* note, void (*fn)(void*, void*)) {
+    void* const name = constant("AppKit", note);
+    CHECK(name != nullptr);
+    msg(msg(cls("NSNotificationCenter"), "defaultCenter"), "addObserverForName:object:queue:usingBlock:", name, static_cast<void*>(nullptr),
+        static_cast<void*>(nullptr), static_cast<void*>(new Block{.invoke = reinterpret_cast<void*>(fn)}));
+}
+// The program's classes load before its main: Path of Exile 2 begins to observe there.
+static void observe_application_events() {
+    observe_application("_NSApplicationWillFinishLaunchingNotification", +[](void*, void*) { g_life += "will-launch "; });
+    observe_application("_NSApplicationDidFinishLaunchingNotification", +[](void*, void* n) {
+        g_life += msg(n, "object") == ns_app() ? "launched " : "launched-by-nobody ";
+    });
+    observe_application("_NSApplicationWillBecomeActiveNotification", +[](void*, void*) { g_life += "will-be-active "; });
+    observe_application("_NSApplicationDidBecomeActiveNotification", +[](void*, void*) { g_life += "active "; });
+    observe_application("_NSWindowDidBecomeKeyNotification", +[](void*, void*) { g_life += "key "; });
+    observe_application("_NSApplicationWillResignActiveNotification", +[](void*, void*) { g_life += "will-resign "; });
+    observe_application("_NSApplicationDidResignActiveNotification", +[](void*, void*) { g_life += "resigned "; });
+    observe_application("_NSWindowDidResignKeyNotification", +[](void*, void*) { g_life += "not-key "; });
+}
 static void make_game_classes() {
     void* plain = ns_app();
     CHECK(plain && std::string(objc::object_class(plain)->name) == "NSApplication");  // there before anybody asks
@@ -1205,7 +1262,16 @@ static void make_game_classes() {
         reinterpret_cast<void (*)(void*, SEL, void*)>(g_plain_send_event)(self, s, e);
     }));
     ObjcClass* app = game_class("AppDelegate", "NSObject");
-    objc::register_method(app, "applicationDidFinishLaunching:", reinterpret_cast<IMP>(+[](void*, SEL, void*) { ++g_launched; g_events += "launched "; }));
+    objc::register_method(app, "applicationDidFinishLaunching:", reinterpret_cast<IMP>(+[](void*, SEL, void*) {
+        ++g_launched;
+        g_events += "launched ";
+        g_life += "delegate-launched ";
+        observe_application("_NSApplicationDidFinishLaunchingNotification", +[](void*, void*) { g_life += "too-late "; });
+    }));
+    objc::register_method(app, "applicationWillBecomeActive:", reinterpret_cast<IMP>(+[](void*, SEL, void* n) {
+        g_life += text(msg(n, "name")) == "NSApplicationWillBecomeActiveNotification" ? "delegate-will-be-active " : "delegate-what ";
+    }));
+    objc::register_method(app, "applicationDidBecomeActive:", reinterpret_cast<IMP>(+[](void*, SEL, void*) { g_life += "delegate-active "; }));
     game_class("GameWindow", "NSWindow");
     game_class("LoginPanel", "NSView");
     ObjcClass* vc = game_class("ClientViewController", "NSViewController");
@@ -1245,6 +1311,7 @@ static void tick(int n) {
 }
 static void test_storyboard() {
     make_game_classes();
+    observe_application_events();
     fw::set_run_loop_max_ms(60);
     g_log.clear();
     const auto app_main = sym<int (*)(int, const char**)>("AppKit", "_NSApplicationMain");
@@ -1253,6 +1320,15 @@ static void test_storyboard() {
     fw::push_key(0, false);
     app_main(1, argv);
     CHECK(std::string(objc::object_class(ns_app())->name) == "GameApplication" && g_app_made == 1);
+    CHECK_TEXT(g_life, "will-launch delegate-launched launched delegate-will-be-active will-be-active key delegate-active active ");
+    // The player leaves and comes back: the windows lose the key state, the application stays active.
+    g_life.clear();
+    fw::set_app_focused(false);
+    fw::main_run_loop_tick();
+    fw::set_app_focused(true);
+    fw::main_run_loop_tick();
+    CHECK_TEXT(g_life, "not-key key ");
+    CHECK(msg<bool>(ns_app(), "isActive"));
     CHECK(msg(cls("NSApplication"), "sharedApplication") == ns_app() && msg(cls("GameApplication"), "sharedApplication") == ns_app());
     CHECK(g_app_events >= 2);  // -run sends them as messages
     CHECK(g_launched == 1 && g_loaded == 1 && g_appeared == 1);
@@ -1684,6 +1760,34 @@ static void test_protocols() {
     CHECK(same(&texture, &texture2) && !same(&texture, &resource));
     const auto adopts = sym<bool (*)(const void*, const void*)>("libobjc", "_protocol_conformsToProtocol");
     CHECK(adopts(&texture, &resource) && !adopts(&resource, &texture));
+}
+
+// Sniper Elite 4 reads the pad each frame and names no player; its handler is on the keyboard. Up to 0.6.47 that one held the
+// pad back.
+static void test_polled_pad() {
+    static Block key{.invoke = reinterpret_cast<void*>(+[](void*, void*, void*, int64_t, bool) {})};
+    void* const keys = msg(msg(cls("GCKeyboard"), "coalescedKeyboard"), "keyboardInput");
+    CHECK(keys != nullptr);
+    msg<void>(keys, "setKeyChangedHandler:", &key);
+    const auto turns = [](const fw::VirtualGamepadState& st) {
+        fw::set_virtual_gamepad_state(st);
+        for (int i = 0; i < 60; ++i) {
+            objc::AutoreleasePoolScope pool;
+            fw::main_run_loop_tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    };
+    const auto pad = [] { return msg(msg(cls("GCController"), "current"), "extendedGamepad"); };
+    fw::VirtualGamepadState st{};
+    st.buttons = 1u << fw::kVgpA;
+    st.lx = 0.5f;
+    turns(st);
+    CHECK(pad() != nullptr && msg<int64_t>(msg(cls("GCController"), "current"), "playerIndex") == -1);
+    CHECK(msg<bool>(msg(pad(), "buttonA"), "isPressed") && !msg<bool>(msg(pad(), "buttonB"), "isPressed"));
+    CHECK(msg<float>(msg(msg(pad(), "leftThumbstick"), "xAxis"), "value") == 0.5f);
+    turns({});
+    CHECK(!msg<bool>(msg(pad(), "buttonA"), "isPressed"));
+    msg<void>(keys, "setKeyChangedHandler:", static_cast<void*>(nullptr));
 }
 
 // The pad through -[GCController input] (macOS 14), as NX2Apple's front end takes it: no player index until a press has come,
@@ -2615,6 +2719,310 @@ static void test_bitmap_pool() {
     msg<void>(image, "release");
 }
 
+// NSFileHandle as Swift and newer programs use it: the methods with an error.
+static void test_file_handles(const std::string& dir) {
+    const std::string path = dir + "/handle.bin";
+    std::string want;
+    for (int i = 0; i < 200000; ++i) want += static_cast<char>(i * 7 + i / 256);
+    FILE* f = std::fopen(path.c_str(), "wb");
+    std::fwrite(want.data(), 1, want.size(), f);
+    std::fclose(f);
+    const auto bytes = [](void* d) { return std::string(msg<const char*>(d, "bytes") ? msg<const char*>(d, "bytes") : "", msg<size_t>(d, "length")); };
+    void* error = reinterpret_cast<void*>(1);
+    void* url = msg(cls("NSURL"), "fileURLWithPath:", str(path));
+    void* h = msg(cls("NSFileHandle"), "fileHandleForReadingFromURL:error:", url, &error);
+    CHECK(h && !error);
+    uint64_t at = 0;
+    error = reinterpret_cast<void*>(1);
+    CHECK(msg<bool>(h, "seekToEndReturningOffset:error:", &at, &error) && at == want.size() && !error);
+    CHECK(msg<bool>(h, "seekToEndReturningOffset:error:", static_cast<uint64_t*>(nullptr), static_cast<void**>(nullptr)));
+    void* rest = msg(h, "readDataUpToLength:error:", uint64_t{16}, &error);
+    CHECK(rest && msg<size_t>(rest, "length") == 0 && !error);  // the end is not an error
+    CHECK(msg<bool>(h, "seekToOffset:error:", uint64_t{100}, &error) && !error);
+    CHECK(bytes(msg(h, "readDataUpToLength:error:", uint64_t{33}, &error)) == want.substr(100, 33));
+    CHECK(msg<bool>(h, "getOffset:error:", &at, &error) && at == 133);
+    CHECK(bytes(msg(h, "readDataUpToLength:error:", uint64_t{150000}, &error)) == want.substr(133, 150000));
+    CHECK(bytes(msg(h, "readDataToEndOfFileAndReturnError:", &error)) == want.substr(150133));
+    msg<void>(h, "seekToFileOffset:", uint64_t{199990});
+    CHECK(bytes(msg(h, "readDataOfLength:", uint64_t{1000})) == want.substr(199990));
+    CHECK(!msg<bool>(h, "writeData:error:", data_of("x"), &error) && error && msg<int64_t>(error, "code") != 0);
+    CHECK(text(msg(error, "localizedDescription")).find("couldn\u2019t be saved") != std::string::npos);
+    CHECK(msg<bool>(h, "closeAndReturnError:", &error) && !error);
+    CHECK(!msg(h, "readDataUpToLength:error:", uint64_t{4}, &error) && error);
+    CHECK(!msg<bool>(h, "seekToOffset:error:", uint64_t{0}, &error) && error);
+
+    h = msg(cls("NSFileHandle"), "fileHandleForUpdatingURL:error:", url, &error);
+    CHECK(h && msg<bool>(h, "truncateAtOffset:error:", uint64_t{4}, &error) && msg<bool>(h, "writeData:error:", data_of("tail"), &error));
+    CHECK(msg<bool>(h, "synchronizeAndReturnError:", &error) && !error);
+    CHECK(file_text(path) == want.substr(0, 4) + "tail");
+    msg<void>(h, "truncateFileAtOffset:", uint64_t{2});
+    CHECK(file_text(path) == want.substr(0, 2));
+    error = nullptr;
+    CHECK(!msg(cls("NSFileHandle"), "fileHandleForReadingFromURL:error:", msg(cls("NSURL"), "fileURLWithPath:", str(dir + "/none")), &error) && error);
+    ::unlink(path.c_str());
+
+    void* locale = msg(msg(cls("NSLocale"), "alloc"), "initWithLocaleIdentifier:", str("zh-Hant_TW"));
+    CHECK(locale && msg<bool>(msg(locale, "scriptCode"), "isEqualToString:", str("Hant")));
+}
+
+// What a game reads from a file inside a pool goes with the pool, and the file is closed, as on a Mac (Sniper Elite 4 read 2 GB
+// of files this way, and all of it stayed). What it holds itself stays.
+static int open_files() {
+    int n = 0;
+    if (DIR* d = ::opendir("/proc/self/fd")) {
+        while (::readdir(d)) ++n;
+        ::closedir(d);
+    }
+    return n;
+}
+static void test_data_goes_with_its_pool(const std::string& dir) {
+    const std::string path = dir + "/pieces.bin";
+    std::string want;
+    for (int i = 0; i < 65536; ++i) want += static_cast<char>(i * 5 + i / 256);
+    FILE* f = std::fopen(path.c_str(), "wb");
+    std::fwrite(want.data(), 1, want.size(), f);
+    std::fclose(f);
+    void* const name = str(path);
+    void* const words = str("caf\u00e9");
+    const auto round = [&](int way) {
+        objc::AutoreleasePoolScope pool;
+        char copy[4096] = {};
+        void* const h = msg(cls("NSFileHandle"), way % 2 ? "fileHandleForReadingAtPath:" : "fileHandleForUpdatingAtPath:", name);
+        void** const no_error = nullptr;
+        CHECK(h && msg<bool>(h, "seekToOffset:error:", uint64_t{4096}, no_error));
+        void* d = nullptr;
+        switch (way) {
+            case 0: d = msg(h, "readDataUpToLength:error:", uint64_t{4096}, no_error); break;
+            case 1: d = msg(h, "readDataOfLength:", uint64_t{4096}); break;
+            case 2: d = msg(h, "readDataToEndOfFile"); break;
+            case 3: d = msg(h, "readDataToEndOfFileAndReturnError:", no_error); break;
+            case 4: d = msg(h, "availableData"); break;
+            // Made by the game and given to the pool by it.
+            case 5: d = msg(msg(msg(cls("NSData"), "alloc"), "initWithBytes:length:", want.data() + 4096, uint64_t{4096}), "autorelease"); break;
+            case 6: d = msg(msg(cls("NSData"), "dataWithContentsOfFile:", name), "subdataWithRange:", uint64_t{4096}, uint64_t{4096}); break;
+            default: d = msg(msg(msg(cls("NSMutableData"), "alloc"), "initWithBytes:length:", want.data() + 4096, uint64_t{4096}), "autorelease"); break;
+        }
+        CHECK(d && msg<size_t>(d, "length") >= 4096);
+        switch (way % 4) {
+            case 0: msg<void>(d, "getBytes:length:", copy, uint64_t{4096}); break;
+            case 1: std::memcpy(copy, msg<const void*>(d, "bytes"), 4096); break;
+            case 2: msg<void>(d, "getBytes:range:", copy, uint64_t{0}, uint64_t{4096}); break;
+            default:
+                std::memcpy(copy, sym<const void* (*)(void*)>("CoreFoundation", "_CFDataGetBytePtr")(d), 4096);
+                if (way == 7) CHECK(msg<const void*>(d, "mutableBytes") == msg<const void*>(d, "bytes"));
+        }
+        CHECK(std::memcmp(copy, want.data() + 4096, 4096) == 0);
+        // The bytes of a text, and a C string that needs a place of its own.
+        CHECK(std::memcmp(msg<const void*>(msg(words, "dataUsingEncoding:", uint64_t{4}), "bytes"), "caf\xc3\xa9", 5) == 0);
+        const auto* wide = msg<const uint16_t*>(words, "cStringUsingEncoding:", uint64_t{10});
+        CHECK(wide && wide[0] == 'c' && wide[3] == 0xe9 && wide[4] == 0);
+        // A read that fails leaves nothing.
+        msg<void>(h, "closeFile");
+        if (way % 2 == 0) CHECK(!msg(h, "readDataUpToLength:error:", uint64_t{4}, no_error));
+    };
+    for (int way = 0; way < 8; ++way) round(way);
+    for (int way = 0; way < 8; ++way) {
+        const int64_t before = live_objects();
+        for (int i = 0; i < 20; ++i) round(way);
+        const int64_t left = live_objects() - before;
+        if (left != 0) std::printf("way %d: %lld objects left after 20 rounds\n", way, static_cast<long long>(left));
+        CHECK(left == 0);
+    }
+    // A handle nobody closed.
+    const int files = open_files();
+    void* held = nullptr;
+    void* kept = nullptr;
+    void* const list = msg(msg(cls("NSMutableArray"), "alloc"), "init");
+    void* const table = msg(msg(cls("NSMutableDictionary"), "alloc"), "init");
+    {
+        objc::AutoreleasePoolScope pool;
+        for (int i = 0; i < 10; ++i) CHECK(msg(cls("NSFileHandle"), "fileHandleForReadingAtPath:", name));
+        void* const h = msg(cls("NSFileHandle"), "fileHandleForReadingAtPath:", name);
+        kept = msg(h, "retain");
+        CHECK(open_files() == files + 11);
+        const auto read = [&] {
+            void* const d = msg(h, "readDataOfLength:", uint64_t{16});
+            CHECK(msg<const void*>(d, "bytes") != nullptr);
+            return d;
+        };
+        held = msg(read(), "retain");
+        msg<void>(list, "addObject:", read());
+        msg<void>(table, "setObject:forKey:", read(), words);
+    }
+    CHECK(open_files() == files + 1);
+    CHECK(std::memcmp(msg<const void*>(held, "bytes"), want.data(), 16) == 0);
+    CHECK(std::memcmp(msg<const void*>(msg(list, "objectAtIndex:", uint64_t{0}), "bytes"), want.data() + 16, 16) == 0);
+    CHECK(std::memcmp(msg<const void*>(msg(table, "objectForKey:", words), "bytes"), want.data() + 32, 16) == 0);
+    {
+        objc::AutoreleasePoolScope pool;
+        CHECK(std::memcmp(msg<const void*>(msg(kept, "readDataOfLength:", uint64_t{16}), "bytes"), want.data() + 48, 16) == 0);
+    }
+    for (void* o : {held, kept, list, table, name, words}) msg<void>(o, "release");
+    CHECK(open_files() == files);
+    ::unlink(path.c_str());
+}
+
+// A game's own audio unit behind a mixer, player nodes that are fed by their completion handlers: how the Asura engine plays.
+struct UnitDescription {
+    uint32_t type, sub_type, manufacturer, flags, mask;
+};
+using UnitCallback = void (*)(float** channels, uint32_t frames, uint32_t count);
+static struct {
+    std::atomic<int> renders{0}, handled{0};
+    std::atomic<bool> feed{true};
+    void *unit = nullptr, *busses_in = nullptr, *busses_out = nullptr;
+    UnitCallback callback = nullptr;
+    int allocated = 0;
+} g_unit;
+static int32_t unit_render(void*, uint32_t* flags, const machlator::audio::AudioTimeStamp* ts, uint32_t frames, int64_t bus,
+                           machlator::audio::AudioBufferList* out, const void*, void* pull) {
+    using Pull = int32_t (*)(void*, uint32_t*, const machlator::audio::AudioTimeStamp*, uint32_t, int64_t, machlator::audio::AudioBufferList*);
+    if (bus != 0) return -1;
+    const int32_t rc = reinterpret_cast<Pull>(static_cast<Block*>(pull)->invoke)(pull, flags, ts, frames, 0, out);
+    if (rc) return rc;
+    float* channels[8];
+    for (uint32_t i = 0; i < out->mNumberBuffers; ++i) channels[i] = static_cast<float*>(out->mBuffers[i].mData);
+    if (g_unit.callback) g_unit.callback(channels, frames, out->mNumberBuffers);
+    ++g_unit.renders;
+    return 0;
+}
+static Block g_unit_block{nullptr, 0, 0, reinterpret_cast<void*>(&unit_render), nullptr};
+
+static void test_sound_nodes() {
+    namespace audio = machlator::audio;
+    objc::AutoreleasePoolScope pool;
+    const auto format = [](uint64_t kind, double rate, uint32_t channels, bool interleaved) {
+        return msg(msg(cls("AVAudioFormat"), "alloc"), "initWithCommonFormat:sampleRate:channels:interleaved:", kind, rate, channels, interleaved);
+    };
+    // Buffers: the two lists of one buffer, the channels' addresses.
+    void* planar = msg(msg(cls("AVAudioPCMBuffer"), "alloc"), "initWithPCMFormat:frameCapacity:", format(1, 48000, 2, false), 1024u);
+    CHECK(planar && msg<uint32_t>(planar, "frameCapacity") == 1024 && msg<uint32_t>(planar, "frameLength") == 0);
+    auto** lr = msg<float**>(planar, "floatChannelData");
+    CHECK(lr && lr[0] != lr[1] && !msg(planar, "int16ChannelData") && msg<uint64_t>(planar, "stride") == 1);
+    msg<void>(planar, "setFrameLength:", 100u);
+    const auto* now = msg<const audio::AudioBufferList*>(planar, "audioBufferList");
+    const auto* all = msg<const audio::AudioBufferList*>(planar, "mutableAudioBufferList");
+    CHECK(now->mNumberBuffers == 2 && now->mBuffers[1].mDataByteSize == 400 && now->mBuffers[1].mData == lr[1]);
+    CHECK(all->mBuffers[0].mDataByteSize == 4096 && all->mBuffers[0].mData == lr[0]);
+    msg<void>(planar, "setFrameLength:", 5000u);
+    CHECK(msg<uint32_t>(planar, "frameLength") == 1024);
+
+    // 16-bit samples side by side into planes of floats, at once and through a block.
+    void* side = msg(msg(cls("AVAudioPCMBuffer"), "alloc"), "initWithPCMFormat:frameCapacity:", format(3, 48000, 2, true), 1024u);
+    auto** s = msg<int16_t**>(side, "int16ChannelData");
+    CHECK(s && s[1] == s[0] + 1 && msg<uint64_t>(side, "stride") == 2 && msg<const audio::AudioBufferList*>(side, "audioBufferList")->mNumberBuffers == 1);
+    for (int i = 0; i < 1024; ++i) {
+        s[0][2 * i] = static_cast<int16_t>(16 * i);
+        s[0][2 * i + 1] = static_cast<int16_t>(-16384);
+    }
+    msg<void>(side, "setFrameLength:", 1024u);
+    void* conv = msg(msg(cls("AVAudioConverter"), "alloc"), "initFromFormat:toFormat:", msg(side, "format"), msg(planar, "format"));
+    void* error = reinterpret_cast<void*>(1);
+    CHECK(conv && msg<bool>(conv, "convertToBuffer:fromBuffer:error:", planar, side, &error) && !error);
+    CHECK(msg<uint32_t>(planar, "frameLength") == 1024 && lr[0][512] == 0.25f && lr[1][1023] == -0.5f);
+    void* small = msg(msg(cls("AVAudioPCMBuffer"), "alloc"), "initWithPCMFormat:frameCapacity:", msg(planar, "format"), 10u);
+    CHECK(!msg<bool>(conv, "convertToBuffer:fromBuffer:error:", small, side, &error) && error);
+    static void* s_side;
+    static int s_asked;
+    s_side = side;
+    s_asked = 0;
+    static Block input{nullptr, 0, 0, reinterpret_cast<void*>(+[](void*, uint32_t, int64_t* status) -> void* {
+                           *status = s_asked++ ? 2 : 0;
+                           return *status ? nullptr : s_side;
+                       }), nullptr};
+    msg<void>(conv, "reset");
+    std::memset(lr[0], 0, 4096);
+    CHECK(msg<int64_t>(conv, "convertToBuffer:error:withInputFromBlock:", planar, &error, &input) == 0);
+    CHECK(msg<uint32_t>(planar, "frameLength") == 1024 && lr[0][512] == 0.25f);
+
+    // The unit: a subclass that brings its busses and its render block.
+    auto* own = objc::register_class("TestAudioUnit", static_cast<ObjcClass*>(cls("AUAudioUnit")));
+    objc::register_method(own, "allocateRenderResourcesAndReturnError:", reinterpret_cast<IMP>(+[](void*, SEL, void**) -> bool { return ++g_unit.allocated; }));
+    objc::register_method(own, "internalRenderBlock", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return &g_unit_block; }));
+    objc::register_method(own, "inputBusses", reinterpret_cast<IMP>(+[](void*, SEL) { return g_unit.busses_in; }));
+    objc::register_method(own, "outputBusses", reinterpret_cast<IMP>(+[](void*, SEL) { return g_unit.busses_out; }));
+    const UnitDescription d{0x61756678, 0x706d6678, 0x52626c6e, 2, 0};
+    msg<void>(cls("AUAudioUnit"), "registerSubclass:asComponentDescription:name:version:", static_cast<void*>(own), d, str("Mastering"), 1u);
+    void* effect = msg(msg(cls("AVAudioUnitEffect"), "alloc"), "initWithAudioComponentDescription:", d);
+    g_unit.unit = msg(effect, "AUAudioUnit");
+    CHECK(g_unit.unit && msg<bool>(g_unit.unit, "isKindOfClass:", static_cast<void*>(own)));
+    void* layout = msg(cls("AVAudioChannelLayout"), "layoutWithLayoutTag:", 0x790006u);
+    void* six = msg(msg(cls("AVAudioFormat"), "alloc"), "initWithCommonFormat:sampleRate:interleaved:channelLayout:", uint64_t{1}, 48000.0, false, layout);
+    CHECK(msg<uint32_t>(six, "channelCount") == 6);
+    for (void** at : {&g_unit.busses_in, &g_unit.busses_out}) {
+        void* bus = msg(msg(cls("AUAudioUnitBus"), "alloc"), "initWithFormat:error:", msg(planar, "format"), &error);
+        void* list = msg(cls("NSArray"), "arrayWithObject:", bus);
+        *at = msg(msg(cls("AUAudioUnitBusArray"), "alloc"), "initWithAudioUnit:busType:busses:", g_unit.unit, int64_t{1}, list);
+        CHECK(msg<uint64_t>(*at, "count") == 1 && msg(*at, "objectAtIndexedSubscript:", uint64_t{0}) == bus);
+    }
+    g_unit.callback = +[](float** channels, uint32_t frames, uint32_t count) {
+        for (uint32_t c = 0; c < count; ++c) {
+            for (uint32_t i = 0; i < frames; ++i) channels[c][i] *= 0.5f;
+        }
+    };
+
+    void* engine = msg(msg(cls("AVAudioEngine"), "alloc"), "init");
+    void* mixer = msg(msg(cls("AVAudioMixerNode"), "alloc"), "init");
+    void* player = msg(msg(cls("AVAudioPlayerNode"), "alloc"), "init");
+    for (void* n : {effect, mixer, player}) msg<void>(engine, "attachNode:", n);
+    CHECK(msg(player, "engine") == engine);
+    msg<void>(engine, "connect:to:format:", effect, msg(engine, "outputNode"), six);
+    msg<void>(engine, "connect:to:format:", mixer, effect, six);
+    msg<void>(engine, "connect:to:format:", player, mixer, msg(planar, "format"));
+    CHECK(msg(msg(g_unit.busses_in, "objectAtIndexedSubscript:", uint64_t{0}), "format") == six);
+    CHECK(msg(player, "outputFormatForBus:", uint64_t{0}) == msg(planar, "format"));
+    error = reinterpret_cast<void*>(1);
+    CHECK(msg<bool>(engine, "startAndReturnError:", &error) && !error && g_unit.allocated == 1 && msg<bool>(engine, "isRunning"));
+    for (int i = 0; i < 1024; ++i) lr[0][i] = 0.5f, lr[1][i] = 0.25f;
+
+    static void *s_player, *s_buffer;
+    s_player = player;
+    s_buffer = planar;
+    static Block again{nullptr, 0, 0, reinterpret_cast<void*>(+[](void* self, int64_t type) {
+                           if (type != 1) return;
+                           ++g_unit.handled;
+                           if (g_unit.feed) msg<void>(s_player, "scheduleBuffer:completionCallbackType:completionHandler:", s_buffer, int64_t{1}, self);
+                       }), nullptr};
+    for (int i = 0; i < 2; ++i) msg<void>(player, "scheduleBuffer:completionCallbackType:completionHandler:", planar, int64_t{1}, &again);
+    CHECK(!msg<bool>(player, "isPlaying"));
+    msg<void>(player, "play");
+    CHECK(msg<bool>(player, "isPlaying"));
+    auto& graph = audio::node_graph();
+    std::vector<float> out(2 * 480);
+    int wrong = 0;
+    for (int i = 0; i < 40; ++i) {
+        std::fill(out.begin(), out.end(), 0.0f);
+        graph.render(out.data(), 480, 48000);
+        wrong += out[0] != 0.25f || out[1] != 0.125f || out[958] != 0.25f;
+        // Two buffers are 42 ms of sound: the handler has that long to bring the next one.
+        for (int w = 0; w < 200 && g_unit.handled < (i + 1) * 480 / 1024; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(wrong == 0 && g_unit.renders == 40 && g_unit.handled == 40 * 480 / 1024);
+    msg<void>(player, "setVolume:", 0.5f);
+    std::fill(out.begin(), out.end(), 0.0f);
+    graph.render(out.data(), 480, 48000);
+    CHECK(out[0] == 0.125f && msg<float>(player, "volume") == 0.5f);
+    msg<void>(effect, "setBypass:", true);
+    std::fill(out.begin(), out.end(), 0.0f);
+    graph.render(out.data(), 480, 48000);
+    CHECK(out[0] == 0.25f && g_unit.renders == 41);
+    // A stop hands both buffers back, and the handler that is running may schedule more: those wait for the next play.
+    g_unit.feed = false;
+    const int handled = g_unit.handled;
+    msg<void>(player, "stop");
+    for (int w = 0; w < 500 && g_unit.handled < handled + 2; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(g_unit.handled == handled + 2);
+    msg<void>(engine, "stop");
+    CHECK(!graph.active() && !msg<bool>(engine, "isRunning"));
+    msg<void>(engine, "detachNode:", player);
+    msg<void>(player, "release");
+    msg<void>(engine, "release");
+    CHECK(graph.count(engine).players == 0 && !graph.has(player) && graph.has(effect));
+    msg<void>(effect, "release");
+    msg<void>(mixer, "release");
+    CHECK(!graph.has(effect) && !graph.has(mixer));
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -2651,6 +3059,7 @@ int main(int argc, char** argv) {
     test_app_delegate(std::string(argv[1]) + "/..");
     test_no_capture();
     test_quick_clicks();
+    test_polled_pad();
     test_live_pad_input();
     test_controller_plugin(std::string(argv[1]) + "/..");
     test_cloudkit();
@@ -2668,6 +3077,9 @@ int main(int argc, char** argv) {
     test_steered_rumble();
     g_log.clear();
     test_forms();
+    test_file_handles(std::string(argv[1]) + "/..");
+    test_data_goes_with_its_pool(std::string(argv[1]) + "/..");
+    test_sound_nodes();
     test_bitmap_data();
     test_bitmap_pool();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

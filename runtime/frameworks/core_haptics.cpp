@@ -515,6 +515,8 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
     M(g_cls_engine, "stoppedHandler", +[](EngineObj* e, SEL) -> void* { return e ? e->stopped_handler : nullptr; });
     M(g_cls_engine, "setResetHandler:", +[](EngineObj* e, SEL, void* blk) { if (e) s_set_block(&e->reset_handler, blk); });
     M(g_cls_engine, "resetHandler", +[](EngineObj* e, SEL) -> void* { return e ? e->reset_handler : nullptr; });
+    // The handler says whether the engine may stop once nothing plays; ours costs nothing while it is silent.
+    M(g_cls_engine, "notifyWhenPlayersFinished:", +[](EngineObj*, SEL, void*) {});
     M(g_cls_engine, "setPlaysHapticsOnly:", +[](EngineObj* e, SEL, bool v) { if (e) e->haptics_only = v; });
     M(g_cls_engine, "playsHapticsOnly", +[](EngineObj* e, SEL) -> bool { return e && e->haptics_only; });
     M(g_cls_engine, "setPlaysAudioOnly:", +[](EngineObj*, SEL, bool) {});

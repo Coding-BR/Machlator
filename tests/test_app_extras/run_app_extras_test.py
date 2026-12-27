@@ -163,6 +163,7 @@ def main() -> int:
     sources = (TEST_DIR / "app_extras_test.cpp", rt / "objc" / "objc_runtime.cpp", TEST_DIR / "frameworks_core_pc.cpp",
                rt / "frameworks" / "frameworks_ext.cpp", rt / "frameworks" / "host_net_util.cpp",
                rt / "frameworks" / "secure_transport.cpp", rt / "frameworks" / "core_haptics.cpp", rt / "loader" / "symbol_resolver.cpp",
+               rt / "frameworks" / "av_audio_nodes.cpp", rt / "audio" / "audio_converter.cpp",
                rt / "frameworks" / "image_decode.cpp",
                rt / "loader" / "macho_parser.cpp", rt / "loader" / "macho_mapper.cpp", rt / "loader" / "dyld_compat.cpp",
                rt / "engines" / "unity" / "apple_gamecontroller_plugin.cpp", rt / "engines" / "dotnet" / "native_aot.cpp")

@@ -1708,6 +1708,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return str_init(self, c ? utf16_to_utf8(c, n) : std::string());
     });
     M(s, "initWithData:encoding:", +[](void* self, SEL, void* data, uint64_t enc) -> void* {
+        objc::vouch_unkept(data);
         std::string out;
         if (data && cf_kind_of(data) == CfKind::kData) {
             const Readable<CFDataObj> d(data);
@@ -1772,7 +1773,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         new (&d->bytes) std::vector<uint8_t>(out.begin(), out.end());
         objc::set_object_dtor(d, &cf_data_obj_dtor);
         d->bytes.resize(d->bytes.size() + unit, 0);
-        objc::autorelease_object(reinterpret_cast<objc::ObjcObject*>(d));
+        objc::autorelease_object(d);
+        objc::vouch_unkept(d);  // the text is there until the pool closes, as on a Mac
         return reinterpret_cast<const char*>(d->bytes.data());
     });
     M(s, "lengthOfBytesUsingEncoding:", +[](void* self, SEL, uint64_t enc) -> uint64_t {
@@ -1964,7 +1966,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         auto* d = static_cast<CFDataObj*>(objc::alloc_object(g_cls_nsdata, sizeof(CFDataObj)));
         new (&d->bytes) std::vector<uint8_t>(out.begin(), out.end());
         objc::set_object_dtor(d, &cf_data_obj_dtor);
-        return d;
+        return objc::autorelease_fresh(d);  // up to 0.6.46 with a reference that was nobody's: each stayed
     });
     M(s, "canBeConvertedToEncoding:", +[](void*, SEL, uint64_t) -> bool { return true; });
 
@@ -2838,6 +2840,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     CM(loc, "systemLocale", +[](ObjcClass* c, SEL) -> void* { return fw_msg(c, "currentLocale"); });
     CM(loc, "autoupdatingCurrentLocale", +[](ObjcClass* c, SEL) -> void* { return fw_msg(c, "currentLocale"); });
     CM(loc, "localeWithLocaleIdentifier:", +[](ObjcClass* c, SEL, void*) -> void* { return fw_msg(c, "currentLocale"); });
+    M(loc, "initWithLocaleIdentifier:", +[](void* self, SEL, void*) -> void* { return self; });
     // The phone's language and region (darwin::system_locale: the launcher's MACHLATOR_LOCALE).
     CM(loc, "preferredLanguages", +[](ObjcClass*, SEL) -> void* {
         auto* r = new_array();
@@ -2904,6 +2907,18 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     });
     M(loc, "languageCode", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().language); });
     M(loc, "countryCode", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().country); });
+    // How the language is written, where it is more than one way (nil otherwise): games ask it to tell the two Chinese apart.
+    static const auto s_script = [](void) -> void* {
+        const darwin::SystemLocale& l = darwin::system_locale();
+        for (size_t a = 0; a < l.tag.size();) {
+            const size_t b = std::min(l.tag.find('-', a), l.tag.size());
+            if (a && b - a == 4) return make_nsstring(l.tag.substr(a, 4));
+            a = b + 1;
+        }
+        if (l.language != "zh") return nullptr;
+        return make_nsstring(l.country == "TW" || l.country == "HK" || l.country == "MO" ? "Hant" : "Hans");
+    };
+    M(loc, "scriptCode", +[](void*, SEL) -> void* { return s_script(); });
     // languageIdentifier (macOS 13+): the language with its script / region parts, BCP 47 ("en-US"). Control asks it.
     M(loc, "languageIdentifier", +[](void*, SEL) -> void* {
         const auto& l = darwin::system_locale();
@@ -2920,6 +2935,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         const darwin::SystemLocale& l = darwin::system_locale();
         if (k == "kCFLocaleLanguageCodeKey" || k == "languageCode") return make_nsstring(l.language);
         if (k == "kCFLocaleCountryCodeKey" || k == "countryCode") return make_nsstring(l.country);
+        if (k == "kCFLocaleScriptCodeKey") return s_script();
         if (k == "currency") return make_nsstring(l.currency);
         if (k == "currencySymbol") return make_nsstring(l.currency_symbol);
         if (k == "decimal") return make_nsstring(l.decimal_separator);
@@ -4207,6 +4223,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                    objects_equal(self, other);
         });
         M(g_cls_nsdata, "base64EncodedStringWithOptions:", +[](CFDataObj* self, SEL, uint64_t opts) -> void* {
+            objc::vouch_unkept(self);
             static constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
             if (!self || self->bytes.empty()) return objc::autorelease_object(static_cast<ObjcObject*>(make_nsstring("")));
             const size_t line_len = (opts & 1u) ? 64u : ((opts & 2u) ? 76u : 0u);
@@ -4310,6 +4327,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             return init_data_buf(self, 0, cap);
         });
         M(g_cls_nsmutable_data, "mutableBytes", +[](CFDataObj* self, SEL) -> void* {
+            objc::vouch_unkept(self);  // as -bytes
             return (self && !self->bytes.empty()) ? self->bytes.data() : nullptr;
         });
         M(g_cls_nsmutable_data, "setLength:", +[](CFDataObj* self, SEL, size_t len) {
@@ -4321,6 +4339,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             self->bytes.insert(self->bytes.end(), p, p + len);
         });
         M(g_cls_nsmutable_data, "appendData:", +[](CFDataObj* self, SEL, CFDataObj* other) {
+            objc::vouch_unkept(other);
             if (!self || !other || cf_kind_of(other) != CfKind::kData || other->bytes.empty()) return;
             if (other == self) {
                 std::vector<uint8_t> copy = self->bytes;
@@ -4664,6 +4683,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             return objc::autorelease_fresh(d);
         });
         M(g_cls_nsdata, "subdataWithRange:", +[](CFDataObj* self, SEL, uint64_t loc, uint64_t len) -> void* {
+            objc::vouch_unkept(self);
             auto* d = static_cast<CFDataObj*>(objc::alloc_object(g_cls_nsdata, sizeof(CFDataObj)));
             new (&d->bytes) std::vector<uint8_t>();
             objc::set_object_dtor(d, &cf_data_obj_dtor);

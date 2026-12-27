@@ -167,6 +167,7 @@ R tell(const void* obj, const char* sel, A... args) {
 }
 const uint8_t* cf_data_get_ptr(CFMutableData* d) {
     if (cf_is_foreign(d, CfKind::kData)) return tell<const uint8_t*>(d, "bytes");
+    objc::vouch_unkept(d);  // as -[NSData bytes]
     return (d && !d->bytes.empty()) ? d->bytes.data() : nullptr;
 }
 long cf_data_get_len(CFMutableData* d) {
@@ -918,7 +919,8 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
              // Until 0.1.65 these were registered by the UE4 module as new strings unrelated to the notifications the
              // runtime posts: UE5 never saw its window enter fullscreen or resize (Palworld rendered its scene 8x8).
              "_NSApplicationDidBecomeActiveNotification", "_NSApplicationWillBecomeActiveNotification",
-             "_NSApplicationWillResignActiveNotification",
+             "_NSApplicationWillResignActiveNotification", "_NSApplicationWillFinishLaunchingNotification",
+             "_NSApplicationDidFinishLaunchingNotification",
              "_NSViewBoundsDidChangeNotification", "_NSViewFrameDidChangeNotification",
              "_NSWindowDidEndLiveResizeNotification", "_NSWindowDidEnterFullScreenNotification",
              "_NSWindowDidExitFullScreenNotification", "_NSWindowDidMoveNotification", "_NSWindowWillMoveNotification",

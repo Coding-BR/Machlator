@@ -37,8 +37,10 @@
 #include "../media/game_recorder.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "audio_abi.hpp"
+#include "audio_channels.hpp"
 #include "audio_converter.hpp"
 #include "audio_mixer.hpp"
+#include "av_graph.hpp"
 #include "pi_mutex.hpp"
 
 namespace machlator::frameworks {
@@ -884,6 +886,15 @@ AVAudioState& av_audio_state() {
     return s;
 }
 
+bool stream_open(const AVAudioState& st) {
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
+    return st.stream != nullptr;
+#else
+    (void)st;
+    return false;
+#endif
+}
+
 // --- Output mode and the cost of the audio path (runtime audit O2, audio_shim.hpp) ---------------------------------
 std::atomic<bool> g_legacy_spatial{false};
 
@@ -1379,25 +1390,6 @@ int32_t aq_dispose(void* aq, bool /*immediate*/) {
 constexpr int32_t kAvFramesPerCallback = 512;
 
 // --- AudioChannelLayout -> labels -> stereo downmix ---------------------------------------------------------------
-// kAudioChannelLabel_* (CoreAudioBaseTypes.h)
-enum : uint32_t {
-    kLblUnknown = 0xFFFFFFFFu,
-    kLblLeft = 1, kLblRight = 2, kLblCenter = 3, kLblLFE = 4, kLblLeftSurround = 5, kLblRightSurround = 6,
-    kLblLeftCenter = 7, kLblRightCenter = 8, kLblCenterSurround = 9, kLblLeftSurroundDirect = 10,
-    kLblRightSurroundDirect = 11, kLblTopCenterSurround = 12, kLblVerticalHeightLeft = 13,
-    kLblVerticalHeightCenter = 14, kLblVerticalHeightRight = 15, kLblTopBackLeft = 16, kLblTopBackCenter = 17,
-    kLblTopBackRight = 18, kLblRearSurroundLeft = 33, kLblRearSurroundRight = 34, kLblLeftWide = 35,
-    kLblRightWide = 36, kLblLFE2 = 37, kLblLeftTotal = 38, kLblRightTotal = 39, kLblMono = 42,
-    kLblLeftTopMiddle = 49, kLblRightTopMiddle = 51, kLblLeftTopRear = 52, kLblCenterTopRear = 53,
-    kLblRightTopRear = 54, kLblAmbisonicW = 200, kLblAmbisonicX = 201, kLblAmbisonicY = 202,
-    kLblAmbisonicZ = 203, kLblHeadphonesLeft = 301, kLblHeadphonesRight = 302,
-    kLblHoaAcn0 = 2u << 16,  // kAudioChannelLabel_HOA_ACN_0 (| ACN index)
-};
-constexpr uint32_t kTagUseChannelDescriptions = 0;
-constexpr uint32_t kTagUseChannelBitmap = 1u << 16;
-constexpr uint32_t kTagHoaAcnSn3d = 190u << 16;
-constexpr uint32_t kTagHoaAcnN3d = 191u << 16;
-
 struct TagLabels {
     uint32_t tag_hi;  // tag >> 16
     std::vector<uint32_t> labels;
@@ -1465,47 +1457,6 @@ void warn_unknown_layout_once(const char* what, uint32_t value) {
         seen.push_back(key);
     }
     MLR_LOGW(kTag, "AudioChannelLayout: %s 0x%08x not decoded; its channels are mixed to the centre", what, value);
-}
-
-// Stereo downmix of one labelled channel: front channels at unity on their side, centre / surround / rear / height
-// channels at -3 dB, LFE dropped (the AVAudioEngine mixer's downmix of a multichannel bed to a stereo device).
-void label_gains(uint32_t label, uint32_t tag, float& gl, float& gr) {
-    constexpr float k = 0.70710678f;
-    switch (label) {
-        case kLblLeft: case kLblLeftCenter: case kLblLeftWide: case kLblLeftTotal: case kLblHeadphonesLeft:
-            gl = 1.0f; gr = 0.0f; return;
-        case kLblRight: case kLblRightCenter: case kLblRightWide: case kLblRightTotal: case kLblHeadphonesRight:
-            gl = 0.0f; gr = 1.0f; return;
-        case kLblLeftSurround: case kLblLeftSurroundDirect: case kLblRearSurroundLeft: case kLblVerticalHeightLeft:
-        case kLblTopBackLeft: case kLblLeftTopMiddle: case kLblLeftTopRear:
-            gl = k; gr = 0.0f; return;
-        case kLblRightSurround: case kLblRightSurroundDirect: case kLblRearSurroundRight: case kLblVerticalHeightRight:
-        case kLblTopBackRight: case kLblRightTopMiddle: case kLblRightTopRear:
-            gl = 0.0f; gr = k; return;
-        case kLblCenter: case kLblCenterSurround: case kLblTopCenterSurround: case kLblVerticalHeightCenter:
-        case kLblTopBackCenter: case kLblCenterTopRear: case kLblMono:
-            gl = k; gr = k; return;
-        case kLblLFE: case kLblLFE2:
-            gl = 0.0f; gr = 0.0f; return;
-        // First-order B-format (FuMa: W carries -3 dB, so it gets +3 dB here to match the ACN/SN3D decode below).
-        case kLblAmbisonicW: gl = 1.0f; gr = 1.0f; return;
-        case kLblAmbisonicY: gl = 0.5f; gr = -0.5f; return;
-        case kLblAmbisonicX: case kLblAmbisonicZ: gl = 0.0f; gr = 0.0f; return;
-        default: break;
-    }
-    // Higher-order ambisonics, ACN channel order (Wwise ambisonic bed: AmbiX = ACN + SN3D). Stereo decode from the
-    // first-order components: L/R = 0.707*W +- 0.5*Y (Y, ACN 1, points left). A source straight ahead lands at
-    // -3 dB per side like a centre channel, a source at 90 degrees mostly on its side. Orders >= 2 only sharpen the
-    // image on a speaker array; a two-channel decode does not use them. N3D scales order 1 by sqrt(3).
-    if ((label & 0xFFFF0000u) == kLblHoaAcn0) {
-        const uint32_t acn = label & 0xFFFFu;
-        const float y_scale = (tag & 0xFFFF0000u) == kTagHoaAcnN3d ? 0.57735027f : 1.0f;
-        if (acn == 0) { gl = k; gr = k; return; }
-        if (acn == 1) { gl = 0.5f * y_scale; gr = -0.5f * y_scale; return; }
-        gl = 0.0f; gr = 0.0f;
-        return;
-    }
-    gl = k; gr = k;
 }
 
 // Equal-power pan of a mono AVAudio3DMixing point source. AVAudioEnvironmentNode coordinates: listener at the
@@ -1641,6 +1592,7 @@ aaudio_data_callback_result_t av_aaudio_callback(
                 }
             }
         }
+        if (node_graph().active()) node_graph().render(dst, chunk, st.sample_rate);
         offset += chunk;
         remaining -= chunk;
     }
@@ -2138,8 +2090,16 @@ void av_engine_start(void* engine) {
                  "voices (%zu connected); audio output mode %s, %s",
                  engine, attached, connected, busses.c_str(), mono, mono_connected, output_mode_text(),
                  g_mode_note.load(std::memory_order_relaxed));
+        if (const NodeGraph::Count c = node_graph().count(engine); c.players + c.mixers + c.effects) {
+            const double rate = node_graph().rate_of(engine);
+            MLR_LOGI(kTag, "AVAudioEngine %p: %zu player nodes, %zu mixers, %zu effects at %.0f Hz", engine, c.players,
+                     c.mixers, c.effects, rate);
+            // The stream runs at the rate of the source nodes; without any, at the players'.
+            if (attached == 0 && !stream_open(st) && rate >= 8000.0 && rate <= 192000.0) st.sample_rate = static_cast<uint32_t>(rate);
+        }
     }
     en.running = true;
+    node_graph().set_running(engine, true);
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     open_av_stream_locked(st);
 #endif
@@ -2149,10 +2109,12 @@ void av_engine_stop(void* engine) {
     auto& st = av_audio_state();
     std::lock_guard lock(st.mtx);
     engine_entry(st, engine).running = false;
+    node_graph().set_running(engine, false);
     MLR_LOGI(kTag, "AVAudioEngine %p stop", engine);
 }
 
 void av_engine_forget(void* engine) {
+    node_graph().forget_engine(engine);
     auto& st = av_audio_state();
     std::lock_guard lock(st.mtx);
     for (auto& s : st.sources) {
@@ -2339,6 +2301,7 @@ int32_t audio_unit_get_property_info(AUGraphInstance* u, uint32_t prop, uint32_t
 void audio_shutdown_for_exit() {
     if (g_audio_exit.exchange(true, std::memory_order_acq_rel)) return;
     MLR_LOGI(kTag, "Audio shutdown for exit: stopping output callbacks before the game frees its audio engine");
+    if (void (*stop)() = node_graph().on_exit.load()) stop();
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     {
         std::vector<AUGraphInstance*> graphs;

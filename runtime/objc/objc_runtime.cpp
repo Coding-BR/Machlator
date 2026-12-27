@@ -2260,8 +2260,8 @@ void log_object_stats(double secs, uint64_t frames) {
     // Objects owed to a pool (autorelease_owed): how many the constructors handed out, how many a use that keeps no
     // pointer vouched for, how many the closing pool released, how many stayed because nobody vouched, and how many
     // were kept (keep_owed: put in a container that does not retain, or kept by the runtime) - those stay for good.
-    MLR_LOGI(kTag, "Objects owed to a pool %.1fs (strings from +stringWith... and strings the game autoreleased): "
-             "%.1f/frame made (%.1f of them autoreleased by the game), %.1f/frame used as a Metal label or debug group, "
+    MLR_LOGI(kTag, "Objects owed to a pool %.1fs (strings and data our methods made or the game autoreleased): "
+             "%.1f/frame made (%.1f of them autoreleased by the game), %.1f/frame read or used as a Metal label, "
              "%.1f/frame released when their pool closed, %.1f/frame left (no such use), %.1f/frame with no pool open "
              "(left), %.1f/frame kept by a container that does not retain or by the runtime (left)",
              secs, pf(kStOwedMade), pf(kStOwedAutoreleased), pf(kStOwedVouched), pf(kStOwedReleased), pf(kStOwedLeft),

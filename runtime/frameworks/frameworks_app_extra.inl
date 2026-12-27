@@ -1393,6 +1393,7 @@ void register_app_extras(loader::SymbolResolver& resolver) {
     // --- NSJSONSerialization -------------------------------------------------------------------------------------
     ObjcClass* json = cls_or_new("NSJSONSerialization", nsobj);
     CM(json, "JSONObjectWithData:options:error:", MLR_READING_CONTAINERS(+[](ObjcClass*, SEL, CFDataObj* data, uint64_t options, void** error) -> void* {
+        objc::vouch_unkept(data);
         if (error) *error = nullptr;
         const std::string text = data ? std::string(data->bytes.begin(), data->bytes.end()) : std::string();
         std::string why;

@@ -1869,30 +1869,37 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             });
         }
         AM(d, "initWithData:", +[](void* self, SEL, CFDataObj* other) -> void* {
+            objc::vouch_unkept(other);
             return init_from(self, other ? other->bytes : std::vector<uint8_t>());
         });
         ACM(d, "dataWithData:", +[](ObjcClass*, SEL, CFDataObj* other) -> void* {
+            objc::vouch_unkept(other);
             return objc::autorelease_fresh(other ? new_data(other->bytes.data(), other->bytes.size()) : new_data(nullptr, 0));
         });
         for (const char* sel : {"writeToFile:atomically:", "writeToURL:atomically:"}) {
             AM(d, sel, +[](CFDataObj* self, SEL, void* where, bool atomic) -> bool {
+                objc::vouch_unkept(self);
                 return self && write_location(where, self->bytes.data(), self->bytes.size(), atomic, nullptr);
             });
         }
         for (const char* sel : {"writeToFile:options:error:", "writeToURL:options:error:"}) {
             AM(d, sel, +[](CFDataObj* self, SEL, void* where, uint64_t opts, void** error) -> bool {
+                objc::vouch_unkept(self);
                 return self && write_location(where, self->bytes.data(), self->bytes.size(), (opts & 1) != 0, error);
             });
         }
         AM(d, "getBytes:length:", +[](CFDataObj* self, SEL, void* out, uint64_t n) {
+            objc::vouch_unkept(self);  // read, as -bytes
             if (self && out) std::memcpy(out, self->bytes.data(), std::min<uint64_t>(n, self->bytes.size()));
         });
         AM(d, "getBytes:range:", +[](CFDataObj* self, SEL, void* out, uint64_t loc, uint64_t len) {
+            objc::vouch_unkept(self);
             if (!self || !out) return;
             const NsRange r = clamp_range({loc, len}, self->bytes.size());
             std::memcpy(out, self->bytes.data() + r.location, r.length);
         });
         AM(d, "getBytes:", +[](CFDataObj* self, SEL, void* out) {
+            objc::vouch_unkept(self);
             if (self && out) std::memcpy(out, self->bytes.data(), self->bytes.size());
         });
         AM(d, "enumerateByteRangesUsingBlock:", +[](CFDataObj* self, SEL, void* blk) {
@@ -2102,6 +2109,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             return objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, t)));
         });
         AM(fm, "createFileAtPath:contents:attributes:", MLR_READING_CONTAINERS(+[](void*, SEL, void* path, CFDataObj* data, void*) -> bool {
+            objc::vouch_unkept(data);
             const bool ok = write_location(path, data ? data->bytes.data() : nullptr, data ? data->bytes.size() : 0, true, nullptr);
             if (!ok) MLR_LOGW(kTag, "-[NSFileManager createFileAtPath:'%s'] failed", host_path(path).c_str());
             return ok;
@@ -2519,6 +2527,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         M(in, "initWithURL:", +[](InputStreamObj* self, SEL, void* url) -> void* { return file_stream(self, url); });
         M(in, "initWithFileAtPath:", +[](InputStreamObj* self, SEL, void* p) -> void* { return file_stream(self, p); });
         M(in, "initWithData:", MLR_READING_CONTAINERS(+[](InputStreamObj* self, SEL, CFDataObj* d) -> void* {
+            objc::vouch_unkept(d);
             if (self && d) self->data = d->bytes;
             return self;
         }));
@@ -2529,6 +2538,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             });
         }
         CM(in, "inputStreamWithData:", MLR_READING_CONTAINERS(+[](ObjcClass* c, SEL, CFDataObj* d) -> void* {
+            objc::vouch_unkept(d);
             auto* s = objc::make_object<InputStreamObj>(c);
             if (d) s->data = d->bytes;
             return objc::autorelease_object(s);

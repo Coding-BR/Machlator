@@ -94,6 +94,7 @@ def main() -> int:
         ROOT / "runtime" / "frameworks" / "carbon_keylayout.cpp",
         ROOT / "runtime" / "frameworks" / "code_signature.cpp",
         ROOT / "runtime" / "frameworks" / "core_haptics.cpp",
+        ROOT / "runtime" / "frameworks" / "av_audio_nodes.cpp",
         ROOT / "runtime" / "frameworks" / "curl_shims.cpp",
         ROOT / "runtime" / "frameworks" / "darwin_compat_shims.cpp",
         ROOT / "runtime" / "frameworks" / "frameworks_ext.cpp",
