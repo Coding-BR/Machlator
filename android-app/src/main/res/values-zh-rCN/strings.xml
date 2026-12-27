@@ -1617,7 +1617,7 @@
     <string name="the_game_s_compute_work_runs">游戏的计算工作仍像以前一样严格地依次执行，即使在游戏允许并行的地方也是如此。如果画面闪烁或有噪点，可以打开此项进行对比。</string>
     <string name="the_game_s_contents_info_plist">无法从电脑读取游戏的 Contents/Info.plist。</string>
     <string name="the_game_s_files_are_not">在 %1$s 处找不到游戏的文件</string>
-    <string name="the_game_s_files_have_a">游戏的文件带有 MetalFX 超分器，但目前尚未发现游戏使用过它。一旦游戏运行 MetalFX，这里就会出现 FSR 3.1 与 SGSR 2 之间的选择：如果游戏有该选项，请在游戏的图形设置中开启它。</string>
+    <string name="the_game_s_files_have_a">游戏的文件带有 MetalFX 超分器，但目前尚未发现游戏使用过它。一旦游戏运行 MetalFX，这里就会出现 FSR 3.1、SGSR 2 与 FSR 4 Lite 之间的选择：如果游戏有该选项，请在游戏的图形设置中开启它。</string>
     <string name="the_game_s_files_stay_on">游戏的文件会保留在手机上；之后可以重新添加游戏。</string>
     <string name="the_game_s_folder_could_not">无法写入游戏的文件夹%1$s。</string>
     <string name="the_game_s_folder_is_not">游戏的文件夹不存在</string>
