@@ -5,6 +5,7 @@
 #include "darwin_tsd.hpp"
 #include "darwin_va.hpp"
 #include "freed_memory.hpp"
+#include "guest_locale.hpp"
 #include "guest_pthread.hpp"
 #include "sd_reads.hpp"
 #include "thread_policy.hpp"
@@ -1487,7 +1488,10 @@ size_t mac_iconv(MacIconv& m, char** in, size_t* inleft, char** out, size_t* out
 
 // iconv: Bionic's (UTF-8 / 16 / 32, UCS-2 / 4, ASCII, Latin-1) plus UTF-8-MAC above; iconv_t is an opaque pointer in
 // both. A code set Bionic does not know is logged with its pair; errno values (EILSEQ 84 -> 92) are translated.
-void* darwin_iconv_open(const char* to, const char* from) {
+void* darwin_iconv_open(const char* guest_to, const char* guest_from) {
+    const std::string to_name = host_charset_name(guest_to), from_name = host_charset_name(guest_from);
+    const char* to = to_name.c_str();
+    const char* from = from_name.c_str();
     const bool to_mac = is_utf8_mac(to), from_mac = is_utf8_mac(from);
     if (to_mac || from_mac) {
         auto* m = new MacIconv();
@@ -2098,8 +2102,10 @@ void register_darwin_symbols(
     reg("_btowc", &std::btowc);
     reg("_ldiv", +[](long a, long b) -> std::ldiv_t { return std::ldiv(a, b); });
     reg("_fnmatch", &fnmatch);
-    reg("_setlocale", errno_synced<&setlocale, Fails::kNull>);
-    reg("_newlocale", errno_synced<&newlocale, Fails::kNull>);
+    init_guest_locale();
+    reg("_setlocale", errno_synced<&guest_setlocale, Fails::kNull>);
+    reg("_newlocale", errno_synced<&guest_newlocale, Fails::kNull>);
+    reg("_duplocale", errno_synced<&duplocale, Fails::kNull>);
     reg("_freelocale", &freelocale);
     reg("_uselocale", &uselocale);  // LC_GLOBAL_LOCALE is -1 in both systems
     reg("_localeconv", &localeconv);
@@ -2417,6 +2423,8 @@ void register_darwin_symbols(
     reg("_mbrtowc", errno_synced<&std::mbrtowc, Fails::kErrnoSet>);
     reg("_mbsrtowcs", +[](wchar_t* d, const char** s, size_t n, mbstate_t* ps) -> size_t { return std::mbsrtowcs(d, s, n, ps); });
     reg("_wcsrtombs", +[](char* d, const wchar_t** s, size_t n, mbstate_t* ps) -> size_t { return std::wcsrtombs(d, s, n, ps); });
+    reg("_mbsnrtowcs", errno_synced<&::mbsnrtowcs, Fails::kMinusOne>);
+    reg("_wcsnrtombs", errno_synced<&::wcsnrtombs, Fails::kMinusOne>);
     // Control (0.1.60 log 155322): called at start, each was a logging stub answering 0 without writing its result.
     // The game's pthread_t is the host's (darwin_threads), so a thread's id is its kernel tid.
     reg("_pthread_threadid_np", +[](pthread_t t, uint64_t* id) -> int {
