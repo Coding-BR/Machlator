@@ -28,6 +28,8 @@ import com.K1rAQu.Machlator.RunRecord
 import com.K1rAQu.Machlator.StoreInstalls
 import com.K1rAQu.Machlator.RunningGameNotice
 import com.K1rAQu.Machlator.RuntimeVars
+import com.K1rAQu.Machlator.TextTable
+import com.K1rAQu.Machlator.str
 import com.K1rAQu.Machlator.stringsLanguage
 
 private var failures = 0
@@ -942,7 +944,34 @@ private fun nxNativeTests() {
     root.deleteRecursively()
 }
 
-fun main() {
+/** The tables of assets/l10n against the texts themselves, every name in every language. */
+private fun textTableTests(folder: java.io.File) {
+    val names = com.K1rAQu.Machlator.R.string::class.java.declaredFields.filter { it.type == Int::class.javaPrimitiveType }
+    val counted = com.K1rAQu.Machlator.R.plurals::class.java.declaredFields.filter { it.type == Int::class.javaPrimitiveType }
+    val before = stringsLanguage
+    val files = folder.listFiles()!!.sorted()
+    eq("text tables: languages", files.map { it.name }, listOf("en", "es", "pt-BR", "ru", "uk", "zh-CN").map { "$it.txt" })
+    var broken = 0
+    for (f in files) {
+        val table = TextTable(f.readText())
+        stringsLanguage = f.name.substring(0, 2)
+        val other = names.filter { table.text(it.name) != str(it.getInt(null)) }.map { it.name }
+        check("text table ${f.name}: ${names.size} texts", names.size > 500 && other.isEmpty(), "$other")
+        eq("text table ${f.name}: says which language it is", table.text("language_tag"), f.name.removeSuffix(".txt"))
+        check("text table ${f.name}: ${counted.size} counted texts", counted.isNotEmpty() && counted.all { table.counted(it.name, "few") != null })
+        broken += names.count { '\n' in table.text(it.name)!! }
+    }
+    stringsLanguage = before
+    check("text tables: texts of several lines are among them", broken > 0)
+    val small = TextTable("a\tone\\ntwo\\\\n\\tthree\nb#one\t%1\$d file\nb#other\t%1\$d files\nno tab here\n")
+    eq("text table: line breaks and backslashes", small.text("a"), "one\ntwo\\n\tthree")
+    eq("text table: forms", listOf("one", "few", "other").map { small.counted("b", it) }, listOf("%1\$d file", "%1\$d files", "%1\$d files"))
+    eq("text table: a name it does not have", listOf(small.text("c"), small.counted("c", "one")), listOf(null, null))
+    eq("text table: names", small.names, setOf("a", "b#one", "b#other"))
+}
+
+fun main(args: Array<String>) {
+    textTableTests(java.io.File(args[0]))
     nxNativeTests()
     processEndTests()
     runRecordTests()

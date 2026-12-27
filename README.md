@@ -58,6 +58,7 @@ and changes between versions.
 | NBA 2K26 Arcade Edition | Visual Concepts' own | **Supported** |
 | HITMAN World of Assassination | Glacier | **Supported** |
 | Gear.Club Stradale | Unity | **Supported** |
+| Sniper Elite 4 | Asura | **Supported** |
 | Stray | Unreal Engine 4 | Experimental |
 | Palworld | Unreal Engine 5 | Experimental |
 | Most other Unity games | Unity | Start without problems; performance not verified |

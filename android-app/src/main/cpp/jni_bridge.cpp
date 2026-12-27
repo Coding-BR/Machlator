@@ -36,6 +36,7 @@
 #include "graphics/vulkan/gpu_turbo.hpp"
 #include "graphics/vulkan/perf_hint.hpp"
 #include "graphics/vulkan/vk_context.hpp"
+#include "media/game_recorder.hpp"
 #include "vfs/net_crypto.hpp"
 #include "vfs/net_vfs.hpp"
 
@@ -908,6 +909,12 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetPerfStats(
     env->SetLongArrayRegion(out_stats, 0, n < 7 ? n : 7, vals);
 }
 
+// The HUD's GPU clock where the phone lets no app read it: MHz, 0 = not known (measured_gpu_clock_mhz).
+extern "C" JNIEXPORT jint JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeMeasuredGpuClock(JNIEnv* /*env*/, jclass /*clazz*/) {
+    return static_cast<jint>(machlator::gfx::metal::measured_gpu_clock_mhz());
+}
+
 // Full-HUD "Pipelines" row: numbers into out (layout in MachlatorJni.nativeGetPipelineStats), the name of the last
 // pipeline compiled from scratch as the result.
 extern "C" JNIEXPORT jstring JNICALL
@@ -1189,16 +1196,19 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetReportedMemoryMb(JNIEnv* /*env*/
     darwin_set_reported_memory(mb > 0 ? static_cast<uint64_t>(mb) << 20 : 0);
 }
 
-// The screen recorder (gfx::metal::start_recording). short_side: rows of the video, 0 = as on the screen.
+// The screen recorder (gfx::metal::start_recording). short_side: rows of the video, 0 = as on the screen. on_processor:
+// Android's own encoder, else the phone's.
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeStartRecording(JNIEnv* env, jclass /*clazz*/, jstring path, jint short_side,
-                                                            jint quality, jboolean hevc, jboolean microphone) {
+                                                            jint quality, jboolean on_processor, jboolean hevc,
+                                                            jboolean microphone) {
     machlator::gfx::metal::RecordOptions o;
     o.path = jstring_to_std(env, path);
     o.short_side = static_cast<uint32_t>(std::max<jint>(0, short_side));
     o.quality = static_cast<uint32_t>(std::clamp<jint>(quality, 0, 2));
     o.hevc = hevc == JNI_TRUE;
     o.microphone = microphone == JNI_TRUE;
+    machlator::media::recorder::g_on_processor.store(on_processor == JNI_TRUE, std::memory_order_relaxed);
     return machlator::gfx::metal::start_recording(o) ? JNI_TRUE : JNI_FALSE;
 }
 

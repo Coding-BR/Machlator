@@ -606,12 +606,16 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             if (hud.shows(HudItem.RAM) || hud.shows(HudItem.GAME_RAM)) activityManager.getMemoryInfo(memInfo)
             val ram = if (hud.shows(HudItem.RAM)) HudItem.share(memInfo.totalMem - memInfo.availMem, memInfo.totalMem) else null
             val gameRam = if (hud.shows(HudItem.GAME_RAM)) HudItem.share(readProcessRss(), memInfo.totalMem) else null
+            val mhz = if (!hud.shows(HudItem.GPU_CLOCK)) null
+                else if (GpuClock.phone.readable) GpuClock.phone.look() else MachlatorJni.nativeMeasuredGpuClock().takeIf { it > 0 }
+            val gpuMhz = mhz?.let { str(R.string.hud_mhz, it) }
             runOnUiThread {
                 hud.put(HudItem.CPU_LOAD, "$cpuPct%")
                 // The busiest thread's share of one core: a game held back by one thread (its main or render thread at
                 // 100 %) shows a low load of the whole CPU.
                 hud.put(HudItem.THREAD, if (topThreadPct >= 0) "$topThreadPct%" else null)
                 hud.put(HudItem.GPU_LOAD, "$gpuPct%")
+                hud.put(HudItem.GPU_CLOCK, gpuMhz)
                 hud.put(HudItem.RAM, ram)
                 hud.put(HudItem.GAME_RAM, gameRam)
                 hud.render()
@@ -1605,7 +1609,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (::keyMouse.isInitialized && !quitting) {
-            if (keyMouse.onPointer(ev)) return true
+            if (keyMouse.onPointer(ev) || keyMouse.onStylusTouch(ev)) return true
             if (gameTakesInput()) {
                 lastFingerMs = SystemClock.uptimeMillis()
                 if (ev.actionMasked == MotionEvent.ACTION_DOWN) {

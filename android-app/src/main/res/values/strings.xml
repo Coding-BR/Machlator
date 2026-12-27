@@ -191,7 +191,8 @@
     <string name="switch_draw_merge">A speed test for the fog of Unreal Engine 5: its many small layers go to the graphics chip as a few large draws, which saves processor time. If fog or light in it looks wrong, turn it off. The game\'s shaders are compiled once more after switching.</string>
     <string name="switch_keep_memory">A speed test for games that load textures all the time: graphics memory that was just released is kept for up to a minute (832 MB at most) and used again, so there are fewer short stops. It is given back when the phone runs low on memory.</string>
     <string name="switch_heap_ranges">On by default, matters only where a game\'s memory is given where it is used (MACHLATOR_SPARSE_HEAPS, or that setting of the game; Turnip): each of the game\'s heaps keeps one address on the GPU, and the phone\'s kernel puts memory under it directly. Without the tick every buffer and texture of a heap is bound one by one through the GPU\'s queue, as up to 0.6.10. For comparing the frame rate, or if the picture breaks.</string>
-    <string name="switch_heap_reserve">A test for games that stop for a moment when a new area loads: up to two large blocks of graphics memory are made ahead. Needs a phone with a lot of memory; with less than 1.5 GB free the blocks are given back.</string>
+    <string name="switch_heap_pieces">On by default in Unreal Engine games and in Sniper Elite 4: their graphics memory is taken only where the game keeps something, not for a whole heap at once. Cronos: The New Dawn makes heaps of 1 GB, uses a small part of each, and the phone ran out of memory. Untick to take whole heaps, as up to 0.6.44, if the picture breaks, and compare.</string>
+    <string name="switch_heap_reserve">A test for games that stop for a moment when a new area loads: up to two large blocks of graphics memory are made ahead. Needs a phone with a lot of memory; with less than 1.5 GB free the blocks are given back. Does nothing while MACHLATOR_HEAP_PIECES is on (Unreal Engine games).</string>
     <string name="switch_clock_starved">A speed test: the graphics chip may run at a higher clock also when it is waiting for the processor. The phone gets warmer and the battery drains faster.</string>
     <string name="switch_on_with_turnip">On by itself for this game with the Turnip driver (measured on one device with an Adreno 830). Untick to compare.</string>
     <string name="switch_on_with_turnip_830">On by itself for this game with the Turnip driver on an Adreno 830, and only there. Untick to compare.</string>
@@ -201,6 +202,8 @@
     <string name="switch_bc_decode">A picture test for phones with Adreno: the game\'s textures are converted as they are on Mali, into the formats a Mali reads. For seeing on this phone whether they look right there. Loading takes longer. On Mali it is always so.</string>
     <string name="switch_arm_fixes">On by default on Mali with the phone\'s own driver: known mistakes of that driver are worked around, in drawing, in waiting for the graphics chip and in shaders. Try it when a game got worse with 0.6.41. The next start builds the shaders anew. Has no effect on other graphics chips.</string>
     <string name="switch_uncached_atomics">On by default on phones with Xclipse, and with Mali and other chips whose graphics memory the processor sees without its cache: locks and counters a game keeps there are worked with in a safe way. Off, NBA 2K games and others may close or restart the phone, as up to 0.6.42. Try it only when a game got slower with 0.6.43. Has no effect on Snapdragon.</string>
+    <string name="switch_cpu_copy">A test for games that are slow on phones with Xclipse or Mali, where the processor sees graphics memory without its cache: a game\'s large shared buffers (32 MB and more) lie in ordinary memory, and only what changed in them goes to the graphics chip. Takes up to twice the size of the buffers in memory. A game whose shaders write into such a buffer may go wrong.</string>
+    <string name="switch_cpu_copy_on">On by default in NBA 2K on phones without Snapdragon where the processor sees graphics memory without its cache: the game\'s objects lie in ordinary memory, and only what changed goes to the graphics chip. Off, the game works in graphics memory, as up to 0.6.43.</string>
     <string name="switch_mali_counters">Only for Mali: the load and the clock of the graphics chip go into the log, read from its own counters. Few phones allow it; the log says when one does not. Has no effect on other graphics chips.</string>
     <string name="switch_mali_const_hoist">A speed test for Mali with the phone\'s own driver. Shaders read their constants where they are used, not all at the start; with PanVK it is always so. Compare the FPS in the same place with it and without it. The first start with it builds the shaders anew.</string>
     <string name="blue">Blue</string>
@@ -725,6 +728,7 @@
     <string name="gpu_problem_no_bindless">This graphics driver lacks functions the games cannot do without: the picture may stay black.</string>
     <string name="gpu_problem_no_device">The graphics driver did not start.</string>
     <string name="gpu_problem_no_int64">This graphics driver has no 64-bit integers in shaders: the picture may stay black.</string>
+    <string name="gpu_problem_no_window">The chosen graphics driver cannot show a picture on this phone: the game runs on the phone\'s own driver.</string>
     <string name="gpu_problem_old_vulkan">This graphics driver is older than Vulkan 1.3: the picture will be wrong.</string>
     <string name="gpu_breadcrumbs">GPU breadcrumbs</string>
     <string name="gpu_diagnostics">GPU diagnostics</string>
@@ -791,8 +795,10 @@
     <string name="hud_from_the_charger">charger</string>
     <string name="hud_game_ram">Game\'s memory</string>
     <string name="hud_generated">With generated frames</string>
+    <string name="hud_gpu_clock">GPU clock</string>
     <string name="hud_gpu_load">GPU load</string>
     <string name="hud_gpu_temp">GPU temperature</string>
+    <string name="hud_mhz">%1$d\u00A0MHz</string>
     <string name="hud_in_the_video">HUD in the video</string>
     <string name="hud_last_one">At least one stays. To hide the HUD, turn it off in the panel, “HUD” section.</string>
     <string name="hud_layout">Layout</string>
@@ -923,6 +929,8 @@
     <string name="keyboard_button">Keyboard button</string>
     <string name="kind_of_run">Kind of run</string>
     <string name="language">Language</string>
+    <!-- Which language these texts are in (L10n.kt compares it with the one it asked for; also the name of the table in assets/l10n). -->
+    <string name="language_tag">en</string>
     <string name="language_pack">Language pack</string>
     <string name="last">last</string>
     <string name="last_5_s_waits">Last 5 s: waits</string>
@@ -1880,6 +1888,8 @@
     <string name="version_of_day">Version of %1$s</string>
     <string name="version_of_the_npu">Version of the NPU</string>
     <string name="vibration_on_a_press">Vibration on a press</string>
+    <string name="video_encoder">Video encoding</string>
+    <string name="video_encoder_about">CPU: Android\'s own encoder, H.264 only, at most 2048 pixels on the long side. GPU: the phone\'s video encoder. It does not load the processor, but frames can be missing from the video when the game keeps the graphics chip busy.</string>
     <string name="video_format">Video format</string>
     <string name="video_quality">Video quality</string>
     <string name="video_recording_the_old_way">Video recording as before 0.5.72: the phone\'s encoder turns the colours itself. With a busy graphics chip most frames were missing from the video. Only to compare.</string>

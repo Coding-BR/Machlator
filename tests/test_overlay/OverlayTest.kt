@@ -194,7 +194,7 @@ private fun testHudItems() {
     eq(HudItem.share(12 * gb, 11 * gb), "100%", "nor more than all of it")
     eq(HudItem.share(0, 11 * gb), null, "not read")
     eq(HudItem.share(gb, 0), null, "the phone's memory is not known")
-    val usualGame = HudItem.offered(false, false)
+    val usualGame = HudItem.offered(false, false, false)
     eq(HudItem.switched(setOf(HudItem.FPS), HudItem.FPS, false, usualGame), setOf(HudItem.FPS), "the last one stays")
     eq(HudItem.switched(setOf(HudItem.FPS), HudItem.RAM, true, usualGame), setOf(HudItem.FPS, HudItem.RAM), "one more")
     // One set for all games: what this one has nothing of is kept for the others and does not count as the last one here.
@@ -202,16 +202,58 @@ private fun testHudItems() {
     eq(HudItem.here(fromPc, usualGame), setOf(HudItem.FPS), "the PC's row is not in a game of the phone")
     eq(HudItem.switched(fromPc, HudItem.FPS, false, usualGame), fromPc, "the last one of this game stays")
     eq(HudItem.switched(fromPc, HudItem.CLOCK, true, usualGame), fromPc + HudItem.CLOCK, "the PC's row stays chosen")
-    eq(HudItem.switched(fromPc, HudItem.FPS, false, HudItem.offered(true, false)), setOf(HudItem.NET), "the PC's row alone in a game from it")
+    eq(HudItem.switched(fromPc, HudItem.FPS, false, HudItem.offered(true, false, false)), setOf(HudItem.NET), "the PC's row alone in a game from it")
     eq(HudItem.here(setOf(HudItem.NET), usualGame), setOf(HudItem.FPS), "never an empty card")
     eq(HudItem.switched(setOf(HudItem.NET), HudItem.CLOCK, true, usualGame), setOf(HudItem.NET, HudItem.FPS, HudItem.CLOCK), "what is shown is what is switched")
     eq(HudItem.switched(setOf(HudItem.NET), HudItem.FPS, false, usualGame), setOf(HudItem.NET), "and it cannot be emptied either")
-    check(HudItem.NET !in HudItem.offered(false, true) && HudItem.FSR4 in HudItem.offered(false, true), "no PC, no row of it")
-    check(HudItem.NET in HudItem.offered(true, false) && HudItem.FSR4 !in HudItem.offered(true, false), "no FSR 4 Lite, no row of it")
+    check(HudItem.NET !in HudItem.offered(false, true, false) && HudItem.FSR4 in HudItem.offered(false, true, false), "no PC, no row of it")
+    check(HudItem.NET in HudItem.offered(true, false, false) && HudItem.FSR4 !in HudItem.offered(true, false, false), "no FSR 4 Lite, no row of it")
+    check(HudItem.GPU_CLOCK !in usualGame && HudItem.GPU_CLOCK in HudItem.offered(false, false, true), "the GPU's clock only where it can be read")
+    check(HudItem.GPU_CLOCK !in HudItem.DETAILED && HudGroup.of(HudItem.GPU_CLOCK) == HudGroup.GPU, "the clock stands with the GPU, for who asks for it")
     val some = setOf(HudItem.CPU_TEMP, HudItem.THREAD, HudItem.FRAME_TIME)
     eq(HudGroup.CPU.shown { it in some }, listOf(HudLabel.CPU to listOf(HudItem.CPU_TEMP), HudLabel.THREAD to listOf(HudItem.THREAD)), "a temperature without the load")
     eq(HudGroup.GPU.shown { it in some }, emptyList(), "nothing of the GPU")
     eq(HudGroup.FRAMES.shown { it in some }, listOf(HudLabel.NONE to listOf(HudItem.FRAME_TIME)), "the frame time alone")
+}
+
+/** The GPU's clock (GpuClock.kt), from files as the kernels write them. */
+private fun testGpuClock() {
+    fun phone(vararg files: Pair<String, String>): File {
+        val root = java.nio.file.Files.createTempDirectory("clock").toFile()
+        root.deleteOnExit()
+        for ((name, text) in files) File(root, name).apply { parentFile.mkdirs(); writeText(text) }
+        return root
+    }
+    val k = "sys/class/kgsl/kgsl-3d0"
+    val closed = GpuClock(phone())
+    check(!closed.readable && closed.look() == null, "a phone that lets nothing be read")
+    check(!closed.offered, "nor an Adreno: not offered")
+    val adreno825 = GpuClock(phone("dev/kgsl-3d0" to "", "$k/gpu_model" to "Adreno825\n"))
+    check(!adreno825.readable && adreno825.offered, "an Adreno 825 with closed files: the runtime measures it")
+    check(GpuClock(phone("dev/kgsl-3d0" to "")).offered, "an Adreno that does not say which: the runtime finds out")
+    check(!GpuClock(phone("dev/kgsl-3d0" to "", "$k/gpu_model" to "Adreno740v2\n")).offered, "not measured on others")
+    check(!GpuClock(phone("$k/devfreq/max_freq" to "840000000\n", "$k/freq_table_mhz" to "840 550 \n")).readable, "the highest clock is not the clock")
+    // Adreno with the kernel's books: the mean while it worked; at the first look and when it did nothing the moment's.
+    val books = phone("$k/clock_mhz" to "160\n", "$k/freq_table_mhz" to "1200 826 160 \n", "$k/gpu_clock_stats" to "1000 2000 3000 \n")
+    val adreno = GpuClock(books)
+    eq(listOf(adreno.readable, adreno.offered, adreno.look()), listOf<Any?>(true, true, 160), "the first look")
+    File(books, "$k/gpu_clock_stats").writeText("4000 3000 3000 \n")
+    eq(adreno.look(), 1107, "three parts at 1200, one at 826")
+    eq(adreno.look(), 160, "it did not work since")
+    File(books, "$k/gpu_clock_stats").writeText("10 0 0 \n")
+    eq(adreno.look(), 160, "the kernel began to count anew")
+    File(books, "$k/gpu_clock_stats").writeText("10 90 \n")
+    eq(adreno.look(), 160, "books that do not go with the levels")
+    eq(GpuClock(phone("$k/gpuclk" to "680000000\n")).look(), 680, "in Hz")
+    eq(GpuClock(phone("$k/gpuclk" to "0\n", "$k/devfreq/cur_freq" to "719000000")).look(), 719, "a sleeping one is passed over")
+    val asleep = GpuClock(phone("$k/gpuclk" to "0\n"))
+    check(asleep.readable && asleep.look() == null, "asleep: readable, nothing to say")
+    eq(GpuClock(phone("sys/kernel/gpu/gpu_clock" to "1095\n")).look(), 1095, "Samsung's")
+    val common = GpuClock(phone("sys/class/devfreq/13000000.mali/cur_freq" to "955000000\n", "sys/class/devfreq/10012000.ufs/cur_freq" to "300000000\n"))
+    eq(listOf(common.readable, common.look()), listOf<Any?>(true, 955), "a Mali under its own name, not the storage beside it")
+    eq(listOf(1_300_000L, 0L, 7L, 99_000_000_000L).map { GpuClock.mhz(it) }, listOf(1300, null, null, null), "kHz, and what is no clock")
+    eq(listOf(false, true).map { russian = it; str(R.string.hud_mhz, 826) }, listOf("826\u00A0MHz", "826\u00A0МГц"), "written")
+    russian = false
 }
 
 /** One HUD for all games (HudSettings.kt). */
@@ -256,7 +298,7 @@ private fun testHudSettings() {
     eq(File(dir, "hud_settings.properties").readText(), before, "nothing changed, nothing written")
     game.items = setOf(HudItem.NET); game.save(dir)
     eq(HudSettings.load(dir).items, setOf(HudItem.NET), "chosen in a game from the PC")
-    eq(HudSettings.load(dir).look(HudItem.offered(false, false)).items, setOf(HudItem.FPS), "a game with nothing of that shows the frame rate")
+    eq(HudSettings.load(dir).look(HudItem.offered(false, false, false)).items, setOf(HudItem.FPS), "a game with nothing of that shows the frame rate")
     val every = HudSettings.load(dir)
     every.on = false; every.items = all.toSet(); every.line = true; every.background = false; every.locked = true; every.pipelines = true
     every.save(dir)
@@ -538,6 +580,7 @@ fun main() {
     testChoices()
     testHudPlace()
     testHudItems()
+    testGpuClock()
     testHudSettings()
     testHudPower()
     testHudApart()

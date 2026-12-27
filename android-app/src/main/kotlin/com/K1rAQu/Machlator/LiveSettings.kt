@@ -113,7 +113,7 @@ class LiveSettings {
     var hud = HudSettings()
         private set
     /** What this game's HUD can say. */
-    fun hudOffered(): List<HudItem> = HudItem.offered(GameLibrary.current?.isNet == true, MtlfxUpscaler.isLite(upscalerInUse()))
+    fun hudOffered(): List<HudItem> = HudItem.offered(GameLibrary.current?.isNet == true, MtlfxUpscaler.isLite(upscalerInUse()), GpuClock.phone.offered)
     fun hudLook(): HudLook = hud.look(hudOffered())
     /**
      * Frame generation (LSFG, needs the player's Lossless.dll): 0 = off, 2 = x2, 3 = x3; LSFG's flow scale in percent;
@@ -197,9 +197,11 @@ class LiveSettings {
      */
     var aspectMode = ASPECT_16_9
 
-    /** The video recorder: the video's rows (RECORD_SIZES, 0 = as on the screen), its quality (0..2), H.265, the microphone, the HUD. */
+    /** The video recorder: the video's rows (RECORD_SIZES, 0 = as on the screen), its quality (0..2), the
+     *  phone's encoder instead of the one on the processor, H.265 (that one only), the microphone, the HUD. */
     var recordSize = 0
     var recordQuality = 1
+    var recordOnGpu = false
     var recordHevc = false
     var recordMic = false
     var recordHud = true
@@ -326,6 +328,7 @@ class LiveSettings {
         p.setProperty(K_STRETCH, fullScreenStretch.toString())
         p.setProperty(K_REC_SIZE, recordSize.toString())
         p.setProperty(K_REC_QUALITY, recordQuality.toString())
+        p.setProperty(K_REC_ON_GPU, recordOnGpu.toString())
         p.setProperty(K_REC_HEVC, recordHevc.toString())
         p.setProperty(K_REC_MIC, recordMic.toString())
         p.setProperty(K_REC_HUD, recordHud.toString())
@@ -509,6 +512,7 @@ class LiveSettings {
         private const val K_STRETCH = "full_screen_stretch"
         private const val K_REC_SIZE = "record_size"
         private const val K_REC_QUALITY = "record_quality"
+        private const val K_REC_ON_GPU = "record_on_gpu"
         private const val K_REC_HEVC = "record_hevc"
         private const val K_REC_MIC = "record_microphone"
         private const val K_REC_HUD = "record_hud"
@@ -673,6 +677,7 @@ class LiveSettings {
             s.fullScreenStretch = bool(K_STRETCH, s.fullScreenStretch)
             s.recordSize = p.getProperty(K_REC_SIZE)?.trim()?.toIntOrNull()?.takeIf { it in RECORD_SIZES } ?: 0
             s.recordQuality = (p.getProperty(K_REC_QUALITY)?.trim()?.toIntOrNull() ?: 1).coerceIn(0, 2)
+            s.recordOnGpu = bool(K_REC_ON_GPU, s.recordOnGpu)
             s.recordHevc = bool(K_REC_HEVC, s.recordHevc)
             s.recordMic = bool(K_REC_MIC, s.recordMic)
             s.recordHud = bool(K_REC_HUD, s.recordHud)

@@ -281,9 +281,9 @@ object GameLibrary {
      * Civilization VI; 2026-12-14: the others; 2026-12-15: Path of Exile, Fallout: New Vegas; 2026-12-16: Resident
      * Evil Village; 2026-12-17: Death Stranding; 2026-12-20: No Man's Sky, Valheim, RoboCop: Rogue City, Dead Island 2;
      * 2026-12-23: Path of Exile 2; 2026-12-24: Baldur's Gate 3, Frostpunk 2, NBA 2K26 Arcade; 2026-12-26: HITMAN World of
-     * Assassination, Gear.Club Stradale), by bundle id, whatever store the copy is from ([LibraryIds.withoutStore]); Cyberpunk
-     * 2077 in its GOG copy. Cronos: The New Dawn was not played by them: a contributor plays and measured it (pull request 143,
-     * 2026-12-22, AYN Odin 3 with Turnip).
+     * Assassination, Gear.Club Stradale; 2026-12-28: Sniper Elite 4), by bundle id, whatever store the copy is from
+     * ([LibraryIds.withoutStore]); Cyberpunk 2077 in its GOG copy. Cronos: The New Dawn was not played by them: a contributor
+     * plays and measured it (pull request 143, 2026-12-22, AYN Odin 3 with Turnip).
      * The README's table names the same games. Others are shown as experimental.
      */
     val CONFIRMED: Set<String> = setOf(
@@ -313,6 +313,7 @@ object GameLibrary {
         "com.2ksports.nba2k26arcadeedition", // NBA 2K26 Arcade Edition
         "dk.ioi.ios.hitman",            // HITMAN World of Assassination
         "com.edengames.stradale",       // Gear.Club Stradale
+        "com.rebellioninteractive.sniperelite4",
     )
 
     private val CONFIRMED_ANYWHERE: Set<String> = CONFIRMED.mapTo(HashSet()) { LibraryIds.withoutStore(it) }

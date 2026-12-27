@@ -331,6 +331,13 @@ object MachlatorJni {
     external fun nativeGetPerfStats(outStats: LongArray)
 
     /**
+     * The graphics chip's clock in MHz, measured by the runtime while this is asked for once a second; 0 when it is not known.
+     * For phones that let no app read it ([GpuClock.readable]).
+     */
+    @JvmStatic
+    external fun nativeMeasuredGpuClock(): Int
+
+    /**
      * Full-HUD "Pipelines" row. out (13): [0] graphics compiles running, [1] compute compiles running, [2] urgent queue,
      * [3] background queue, [4] done from the driver's cache, [5] compiled from scratch, [6] AIR->SPIR-V translations,
      * [7] waits of game threads, [8] their time in ns, [9] draws left out, [10] last compile time in 0.1 ms, [11] game
@@ -542,9 +549,10 @@ object MachlatorJni {
     external fun nativeSetDisplaySize(width: Int, height: Int)
 
     // The screen recorder: every picture as it is shown (generated frames too) and the game's sound into the MP4 at [path].
-    // [shortSide]: rows of the video, 0 = as on the screen. False: one is under way, or the game has no GPU device yet.
+    // [shortSide]: rows of the video, 0 = as on the screen. [onProcessor]: Android's own H.264 encoder, else the phone's. False: one is under way, or the game has no GPU device yet.
     @JvmStatic
-    external fun nativeStartRecording(path: String, shortSide: Int, quality: Int, hevc: Boolean, microphone: Boolean): Boolean
+    external fun nativeStartRecording(path: String, shortSide: Int, quality: Int, onProcessor: Boolean, hevc: Boolean,
+        microphone: Boolean): Boolean
 
     // Ends it; waits up to [waitMs] for the file to be complete.
     @JvmStatic

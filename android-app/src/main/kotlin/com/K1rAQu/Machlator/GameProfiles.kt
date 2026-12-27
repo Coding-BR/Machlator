@@ -149,6 +149,12 @@ object GameProfiles {
     /** Death Stranding: its main thread waits for work in a command queue of its own (MACHLATOR_QUEUE_AHEAD, on by its profile). */
     fun isDeathStranding(bundleId: String): Boolean = bundleId.startsWith("com.505games.deathstranding", ignoreCase = true)
 
+    /**
+     * NBA 2K Arcade of any year: where the CPU sees graphics memory without its cache (no Snapdragon does), its profile
+     * (runtime/profiles/nba2k) gives the game's large buffer ordinary memory.
+     */
+    fun isNba2k(bundleId: String): Boolean = bundleId.startsWith("com.2ksports.nba2k", ignoreCase = true)
+
     /** Cronos: The New Dawn: with Turnip its profile (runtime/profiles/cronos) turns some of the Debug switches on. */
     fun isCronos(bundleId: String): Boolean = bundleId.equals("com.bloober.Cronos", ignoreCase = true)
 

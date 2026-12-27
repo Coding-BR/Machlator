@@ -189,7 +189,8 @@
     <string name="switch_draw_merge">Prueba de velocidad para la niebla de Unreal Engine 5: sus muchas capas pequeñas llegan al chip gráfico como unos pocos dibujos grandes, lo que ahorra tiempo de procesador. Si la niebla o la luz en ella se ven mal, desactívela. Los sombreadores del juego se compilan una vez más tras el cambio.</string>
     <string name="switch_keep_memory">Prueba de velocidad para juegos que cargan texturas sin parar: la memoria gráfica recién liberada se guarda hasta un minuto (832 MB como máximo) y se vuelve a usar, así hay menos pausas breves. Se devuelve cuando al teléfono le queda poca memoria.</string>
     <string name="switch_heap_ranges">Activado por defecto; solo cuenta cuando la memoria de un juego se da donde se usa (MACHLATOR_SPARSE_HEAPS, o ese ajuste del juego; Turnip): cada montón del juego conserva una sola dirección en la GPU y el núcleo del teléfono le pone la memoria debajo directamente. Sin la marca, cada búfer y textura del montón se enlaza uno por uno a través de la cola de la GPU, como hasta la 0.6.10. Para comparar los fotogramas por segundo, o si la imagen se rompe.</string>
-    <string name="switch_heap_reserve">Prueba para juegos que se detienen un momento al cargar una zona nueva: se preparan por adelantado hasta dos bloques grandes de memoria gráfica. Necesita un teléfono con mucha memoria; con menos de 1,5 GB libres, los bloques se devuelven.</string>
+    <string name="switch_heap_pieces">Activado por defecto en los juegos de Unreal Engine y en Sniper Elite 4: la memoria gráfica se toma solo donde el juego guarda algo, no para todo el montón de una vez. Cronos: The New Dawn crea montones de 1 GB, usa una pequeña parte de cada uno, y el teléfono se quedaba sin memoria. Desmarque para tomar los montones enteros, como hasta la 0.6.44, si la imagen se rompe, y compare.</string>
+    <string name="switch_heap_reserve">Prueba para juegos que se detienen un momento al cargar una zona nueva: se preparan por adelantado hasta dos bloques grandes de memoria gráfica. Necesita un teléfono con mucha memoria; con menos de 1,5 GB libres, los bloques se devuelven. No hace nada mientras MACHLATOR_HEAP_PIECES esté activado (juegos de Unreal Engine).</string>
     <string name="switch_clock_starved">Prueba de velocidad: el chip gráfico puede funcionar a mayor frecuencia también cuando espera al procesador. El teléfono se calienta más y la batería se gasta antes.</string>
     <string name="switch_on_with_turnip">Activado por sí solo para este juego con el controlador Turnip (medido en un dispositivo con Adreno 830). Desmarque para comparar.</string>
     <string name="switch_on_with_turnip_830">Activado por sí solo para este juego con el controlador Turnip en un Adreno 830, y solo ahí. Desmarque para comparar.</string>
@@ -199,6 +200,8 @@
     <string name="switch_bc_decode">Prueba de imagen para teléfonos con Adreno: las texturas del juego se convierten como en Mali, a los formatos que lee un Mali. Sirve para ver en este teléfono si allí se ven bien. La carga tarda más. En Mali siempre es así.</string>
     <string name="switch_arm_fixes">Activado por defecto en Mali con el controlador del propio teléfono: se evitan errores conocidos de ese controlador al dibujar, al esperar al chip gráfico y en los shaders. Pruébelo si un juego empeoró con la 0.6.41. El siguiente inicio vuelve a crear los shaders. No tiene efecto en otros chips gráficos.</string>
     <string name="switch_uncached_atomics">Activado por defecto en teléfonos con Xclipse, y con Mali y otros chips cuya memoria gráfica el procesador ve sin su caché: los bloqueos y contadores que un juego guarda allí se manejan de forma segura. Desactivado, los juegos NBA 2K y otros pueden cerrarse o reiniciar el teléfono, como hasta la 0.6.42. Pruébalo solo si un juego va más lento desde la 0.6.43. No tiene efecto en Snapdragon.</string>
+    <string name="switch_cpu_copy">Prueba para juegos que van lentos en teléfonos con Xclipse o Mali, donde el procesador ve la memoria gráfica sin su caché: los búferes compartidos grandes del juego (32 MB o más) están en memoria normal y al chip gráfico solo le llega lo que cambió. Ocupa en memoria hasta el doble del tamaño de esos búferes. Un juego cuyos shaders escriben en un búfer así puede fallar.</string>
+    <string name="switch_cpu_copy_on">Activado por defecto en NBA 2K en teléfonos sin Snapdragon donde el procesador ve la memoria gráfica sin su caché: los objetos del juego están en memoria normal y al chip gráfico solo le llega lo que cambió. Desactivado, el juego trabaja en la memoria gráfica, como hasta la 0.6.43.</string>
     <string name="switch_mali_counters">Solo para Mali: la carga y la frecuencia del chip gráfico se anotan en el registro, leídas de sus propios contadores. Pocos teléfonos lo permiten; si no es posible, el registro lo dice. No tiene efecto en otros chips gráficos.</string>
     <string name="switch_mali_const_hoist">Prueba de velocidad para Mali con el controlador del propio teléfono. Los shaders leen sus constantes donde se usan, no todas al principio; con PanVK siempre es así. Compare los FPS en el mismo lugar con ella y sin ella. El primer inicio con ella vuelve a crear los shaders.</string>
     <string name="blue">Azul</string>
@@ -705,6 +708,7 @@
     <string name="gpu_problem_no_bindless">A este controlador gráfico le faltan funciones imprescindibles para los juegos: la imagen puede quedarse en negro.</string>
     <string name="gpu_problem_no_device">El controlador gráfico no se inició.</string>
     <string name="gpu_problem_no_int64">Este controlador gráfico no tiene enteros de 64 bits en los shaders: la imagen puede quedarse en negro.</string>
+    <string name="gpu_problem_no_window">El controlador gráfico elegido no puede mostrar la imagen en este teléfono: el juego usa el controlador del propio teléfono.</string>
     <string name="gpu_problem_old_vulkan">Este controlador gráfico es anterior a Vulkan 1.3: la imagen será incorrecta.</string>
     <string name="gpu_breadcrumbs">Marcas de GPU</string>
     <string name="gpu_diagnostics">Diagnóstico de GPU</string>
@@ -770,8 +774,10 @@
     <string name="hud_from_the_charger">cargador</string>
     <string name="hud_game_ram">Memoria del juego</string>
     <string name="hud_generated">Con fotogramas generados</string>
+    <string name="hud_gpu_clock">Frecuencia de la GPU</string>
     <string name="hud_gpu_load">Uso de la GPU</string>
     <string name="hud_gpu_temp">Temperatura de la GPU</string>
+    <string name="hud_mhz">%1$d\u00A0MHz</string>
     <string name="hud_in_the_video">HUD en el vídeo</string>
     <string name="hud_last_one">Al menos uno se queda. Para ocultar el HUD, desactívalo en el panel, sección «HUD».</string>
     <string name="hud_layout">Formato</string>
@@ -902,6 +908,7 @@
     <string name="keyboard_button">Botón del teclado</string>
     <string name="kind_of_run">Tipo de carrera</string>
     <string name="language">Idioma</string>
+    <string name="language_tag">es</string>
     <string name="language_pack">Paquete de idiomas</string>
     <string name="last">último</string>
     <string name="last_5_s_waits">Últimos 5 s: esperas</string>
@@ -1838,6 +1845,8 @@
     <string name="version_of_day">Versión del %1$s</string>
     <string name="version_of_the_npu">Versión de la NPU</string>
     <string name="vibration_on_a_press">Vibración al pulsar</string>
+    <string name="video_encoder">Codificación de vídeo</string>
+    <string name="video_encoder_about">CPU: el codificador propio de Android, solo H.264, con un máximo de 2048 píxeles en el lado largo. GPU: el codificador de vídeo del teléfono. No carga el procesador, pero al vídeo pueden faltarle fotogramas cuando el juego ocupa todo el chip gráfico.</string>
     <string name="video_format">Formato de vídeo</string>
     <string name="video_quality">Calidad de vídeo</string>
     <string name="video_recording_the_old_way">Grabación de vídeo como antes de la 0.5.72: el codificador del teléfono convierte los colores por su cuenta. Con el chip gráfico ocupado, faltaba la mayoría de los fotogramas en el vídeo. Solo para comparar.</string>

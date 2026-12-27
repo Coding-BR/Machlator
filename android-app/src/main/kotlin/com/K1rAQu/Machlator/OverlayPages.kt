@@ -137,12 +137,20 @@ internal object GamePage {
             live.recordQuality = i
             h.save()
         }
-        h.selectRow(str(R.string.video_format),
+        lateinit var format: OverlayRow
+        h.selectRow(str(R.string.video_encoder), str(R.string.video_encoder_about),
+            listOf("CPU", "GPU"), if (live.recordOnGpu) 1 else 0) { i ->
+            live.recordOnGpu = i == 1
+            format.shown = live.recordOnGpu
+            h.save()
+        }
+        format = h.selectRow(str(R.string.video_format),
             str(R.string.h_264_plays_everywhere_h_265),
             listOf("H.264", "H.265"), if (live.recordHevc) 1 else 0) { i ->
             live.recordHevc = i == 1
             h.save()
-        }
+        }.row
+        format.shown = live.recordOnGpu
         // This one also works while a recording runs (GameRecorder.showHud reads it every time).
         h.switchRow(str(R.string.hud_in_the_video),
             str(R.string.the_frame_rate_card_as_it), live.recordHud) { on ->

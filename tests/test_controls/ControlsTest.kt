@@ -1829,6 +1829,17 @@ private fun testTicks() {
     check(!e.busy && rec.pad[1] > 0.9f, "a held stick asks for no ticks")
 }
 
+/** A stylus's side buttons as a mouse's (MotionEvent's bits: 1 the tip, 2 secondary, 32 and 64 the stylus's two). */
+fun testStylus() {
+    check(MouseLogic.stylusButtons(0) == 0, "a stylus in the air presses nothing")
+    check(MouseLogic.stylusButtons(1) == 0, "the tip is no side button")
+    check(MouseLogic.stylusButtons(32) == 2, "the first side button is the right one")
+    check(MouseLogic.stylusButtons(2) == 2, "the first side button of a tablet that calls it secondary")
+    check(MouseLogic.stylusButtons(32 or 2) == 2, "both names of one button are one button")
+    check(MouseLogic.stylusButtons(64) == 4, "the second side button is the middle one")
+    check(MouseLogic.stylusButtons(32 or 64) == 6, "two side buttons are two buttons")
+}
+
 fun main() {
     testLook()
     testApart()
@@ -1860,6 +1871,7 @@ fun main() {
     testKeyboard()
     testMouse()
     testPointerSources()
+    testStylus()
     testTouchpad()
     testNintendoSigns()
     println("controls test: $passed checks passed, $failed failed")
