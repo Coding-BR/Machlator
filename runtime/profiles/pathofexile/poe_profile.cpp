@@ -74,14 +74,16 @@ DeviceList devices(void* /*driver*/) {
     return DeviceList(one);
 }
 
-bool connected(void* /*driver*/, const uint32_t* id) { return g_on.load(std::memory_order_acquire) && id && *id == kDeviceId; }
+bool present(const uint32_t* id) { return g_on.load(std::memory_order_acquire) && id && *id == kDeviceId; }
+
+bool connected(void* /*driver*/, const uint32_t* id) { return present(id) && !frameworks::pointer_is_newest_input(); }
 
 // std::optional<uint32_t>: the kind of controller for the pictures of its buttons. Not told: the game then shows those of
 // an Xbox controller, which is what the buttons here are called.
 uint64_t device_type(void* /*driver*/, const uint32_t* /*id*/) { return 0; }
 
 PadState state(void* /*driver*/, const uint32_t* id) {
-    if (!connected(nullptr, id)) return {};
+    if (!present(id)) return {};
     const frameworks::VirtualGamepadState s = frameworks::current_virtual_gamepad_state();
     const PadState out = pad_state(s.buttons, s.lx, s.ly, s.rx, s.ry, s.lt, s.rt);
     if (out.any_button()) {

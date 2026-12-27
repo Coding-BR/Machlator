@@ -60,6 +60,7 @@
 #include "av_objects.hpp"
 #include "host_net.hpp"
 #include "host_net_util.hpp"
+#include "newest_input.hpp"
 #include "pad_tap_logic.hpp"
 #include "responder_logic.hpp"
 #include "secure_transport.hpp"
@@ -689,7 +690,14 @@ uint64_t move_type_locked() {
     return kEvMouseMoved;
 }
 
+std::mutex g_newest_input_mtx;
+NewestInput g_newest_input;
+
 void enqueue_move_locked(double dx, double dy) {
+    {
+        std::lock_guard lock(g_newest_input_mtx);
+        g_newest_input.pointer_moved(dx, dy);
+    }
     g_last_delta_x += dx;
     g_last_delta_y += dy;
     PendingInputEvent e;
@@ -4552,13 +4560,21 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st) {
         g_polled_lt.feed(st.lt);
         g_polled_rt.feed(st.rt);
         constexpr float kMoved = 0.3f;
-        g_pad_used = g_pad_used || st.buttons != 0 || st.lt > kMoved || st.rt > kMoved || std::fabs(st.lx) > kMoved ||
-                     std::fabs(st.ly) > kMoved || std::fabs(st.rx) > kMoved || std::fabs(st.ry) > kMoved;
+        const bool in_use = st.buttons != 0 || st.lt > kMoved || st.rt > kMoved || std::fabs(st.lx) > kMoved ||
+                            std::fabs(st.ly) > kMoved || std::fabs(st.rx) > kMoved || std::fabs(st.ry) > kMoved;
+        g_pad_used = g_pad_used || in_use;
+        std::lock_guard newest_lock(g_newest_input_mtx);
+        g_newest_input.pad(in_use);
     }
     g_gp_seq.fetch_add(1, std::memory_order_release);
     // The main run loop shows it to the game: as a GameController pad (pump_virtual_gamepad) and as a HID game pad
     // (pump_hid_gamepad), for games that look for it there.
     wake_main_run_loop();
+}
+
+bool pointer_is_newest_input() {
+    std::lock_guard lock(g_newest_input_mtx);
+    return g_newest_input.pointer();
 }
 
 bool gc_gamepad_read_by_game() { return g_gc_pad_read.load(std::memory_order_acquire); }
@@ -4671,6 +4687,10 @@ void push_mouse_button(int button, bool down) {
         const uint32_t bit = 1u << button;
         if (((g_mouse_buttons & bit) != 0) == down) return;
         g_mouse_buttons = down ? (g_mouse_buttons | bit) : (g_mouse_buttons & ~bit);
+        if (down) {
+            std::lock_guard newest_lock(g_newest_input_mtx);
+            g_newest_input.pointer_pressed();
+        }
         PendingInputEvent e;
         static constexpr uint64_t kDown[3] = {kEvLeftMouseDown, kEvRightMouseDown, kEvOtherMouseDown};
         static constexpr uint64_t kUp[3] = {kEvLeftMouseUp, kEvRightMouseUp, kEvOtherMouseUp};

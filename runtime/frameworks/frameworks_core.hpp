@@ -98,6 +98,7 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st);
 // The state last set (any thread): what the player holds now, whether or not the game has read it yet. Used by the
 // game frame generation (metal_runtime_mtlfx.inl), which must not continue a camera turn the player has let go of.
 VirtualGamepadState current_virtual_gamepad_state();
+bool pointer_is_newest_input();
 
 // What an engine module tells the frameworks about its engine, from an image hook (engine_module.hpp) when its library is
 // mapped, before the game's first frame. The core knows no engine's names.
