@@ -19,7 +19,7 @@
     <string name="a_game_thread_that_waits_for">一个通过反复读取时钟来等待下一帧的游戏线程，会像以前一样占满一个核心；不开启此项时，它会以较短的间隔休眠。用于比较负载和流畅度。</string>
     <string name="a_large_game_takes_a_minute">大型游戏可能需要一两分钟才能启动。</string>
     <string name="a_reset_brings_them_back_if">重置会让它们恢复；如果某个着色器确实导致 GPU 崩溃，它会在两次故障后被再次禁用。\n%1$s</string>
-    <string name="a_simple_upscaler">简单的超分器</string>
+    <string name="a_simple_upscaler">简单的超分辨率</string>
     <string name="a_speed_test_for_turnip_len">Turnip 的速度测试（《Len\'s Island》的草地）：着色器在循环中读取的常量数组来自图形芯片的常量缓存，而不是内存。只针对这些缓冲区，并且只在 Turnip 上生效。着色器会重新编译到单独的缓存中。请对比开启和关闭时的帧时间。对 Qualcomm 的驱动没有影响。</string>
     <string name="a_tap_hides_every_control_but">点一下会隐藏除功能按钮外的所有控件，再点一下即可恢复。视角滑动和光标仍可正常使用。</string>
     <string name="a_tap_presses_and_holds_it">点一下会按下并按住，再点一下松开（奔跑、瞄准、蹲下）。</string>
@@ -162,7 +162,7 @@
     <string name="switch_mesh_shaders">默认开启：游戏用网格着色器绘制的内容（某些游戏中的草、树叶、地面）会交给图形驱动自带的网格着色器处理，前提是驱动支持 VK_EXT_mesh_shader。“0” = 改用计算着色器实现，与不支持网格着色器的驱动上的做法相同（参见 MACHLATOR_MESH_FALLBACK）。</string>
     <string name="switch_mesh_fallback">默认开启：如果图形驱动没有网格着色器（VK_EXT_mesh_shader），或 MACHLATOR_MESH_SHADERS 为“0”，游戏用网格着色器绘制的内容会在渲染通道之前由计算着色器实现。“0” = 这些绘制会被略去，与 0.6.10 及更早版本相同。</string>
     <string name="switch_metal4_scaler">由 nxnative 打包、且设置中要求使用 MetalFX 的游戏：画面由 MetalFX 放大。“0” = 游戏找不到 MetalFX，会用自己的方式放大画面。</string>
-    <string name="switch_metal4_dlss">由 nxnative 打包、使用 DLSS 的 Switch 2 游戏：画面由所选的超分器（FSR、SGSR）放大。“0” = 简单拉伸，画面模糊但开销更低。</string>
+    <string name="switch_metal4_dlss">由 nxnative 打包、使用 DLSS 的 Switch 2 游戏：画面由所选的超分辨率（FSR、SGSR）放大。“0” = 简单拉伸，画面模糊但开销更低。</string>
     <string name="switch_memory_twice">由 nxnative 打包的游戏：同一块内存可以同时出现在两个位置，分别供游戏和图形芯片使用，而无需复制。许多使用流式纹理的游戏需要它。“0” = 这类请求会被拒绝。</string>
     <string name="switch_mem_reserve">适用于内存耗尽时会关闭的游戏：当剩余空闲 RAM 将少于这么多 MiB 时，它就不会再获得图形内存。少数游戏会以更少的纹理继续运行，多数游戏则会退出。默认关闭：Android 会自行腾出空间。</string>
     <string name="switch_join_passes">速度测试：当游戏在新的步骤中继续向同一张画面绘制时，图形芯片会留在同一个渲染通道中，而不是把画面写入内存再读回来。《流放之路 2》每帧大约会这样做十次。请在同一个场景分别开启和关闭此项，比较 FPS，并留意烟雾、雾气和水的边缘。</string>
@@ -531,7 +531,7 @@
     <string name="frame_probe">帧探测</string>
     <string name="frames_between_the_game_s_own">在游戏自身帧之间插入的帧：动作更流畅，延迟增加一个游戏帧。</string>
     <string name="frames_go_to_the_screen_without">帧会直接送到屏幕，不等待屏幕刷新（无垂直同步，无撕裂）。</string>
-    <string name="frames_inserted_between_the_game_s">在游戏帧之间插入的帧，由两种引擎之一生成。LSFG（Lossless Scaling 3.1）：其着色器来自你自己的 Lossless.dll（位于通过 Steam 安装的 Lossless Scaling 程序文件夹中），该文件不包含在本应用内。FSR 3.1（AMD）：内置，不需要文件，但只有在游戏使用 MetalFX 超分时才能工作（它的运动矢量正是来自那里）。</string>
+    <string name="frames_inserted_between_the_game_s">在游戏帧之间插入的帧，由两种引擎之一生成。LSFG（Lossless Scaling 3.1）：其着色器来自你自己的 Lossless.dll（位于通过 Steam 安装的 Lossless Scaling 程序文件夹中），该文件不包含在本应用内。FSR 3.1（AMD）：内置，不需要文件，但只有在游戏使用 MetalFX 超分辨率时才能工作（它的运动矢量正是来自那里）。</string>
     <string name="free">可用空间：</string>
     <string name="free_2">" · 可用："</string>
     <string name="free_and_open_source_machlator_contains">免费且开源。Machlator 不包含任何游戏文件：你游玩的是自己拥有的游戏副本。</string>
@@ -543,12 +543,12 @@
     <string name="from_cache">来自缓存</string>
     <string name="fsr_3_1_and_sgsr_2">FSR 3.1 和 SGSR 2 会在游戏运行 MetalFX 后出现在这里：如果游戏的图形设置里有 MetalFX，请开启它。</string>
     <string name="fsr_3_1_frame_generation_gets">FSR 3.1 帧生成已获取到游戏的运动矢量，却没有生成任何帧：这是 Machlator 的故障，请发送日志。</string>
-    <string name="fsr_3_1_frame_generation_needs">FSR 3.1 帧生成需要游戏开启 MetalFX 超分器：请在游戏的图形设置中开启它。在此期间由 LSFG 生成帧。</string>
-    <string name="fsr_3_1_frame_generation_needs_2">FSR 3.1 帧生成需要游戏开启 MetalFX 超分器：请在游戏的图形设置中开启它。在此之前不会插入任何帧。</string>
+    <string name="fsr_3_1_frame_generation_needs">FSR 3.1 帧生成需要游戏开启 MetalFX 超分辨率：请在游戏的图形设置中开启它。在此期间由 LSFG 生成帧。</string>
+    <string name="fsr_3_1_frame_generation_needs_2">FSR 3.1 帧生成需要游戏开启 MetalFX 超分辨率：请在游戏的图形设置中开启它。在此之前不会插入任何帧。</string>
     <string name="fsr_3_1_mode">FSR 3.1 模式</string>
     <string name="fsr_3_1_mode_about">质量：每个像素使用更多采样，细小细节的闪烁更少，GPU 的工作量略多一些。渲染分辨率保持不变。</string>
     <string name="fsr_3_1_sharpness">FSR 3.1 锐度</string>
-    <string name="fsr_4_lite_is_an_upscaler">FSR 4 Lite 是供使用 MetalFX 的游戏使用的超分器。安装这些文件并在游戏页面的“画面”下或游戏内开启该选项后，它的神经网络会在手机的 NPU 上运行，而不是 GPU。这些文件由高通提供，不包含在应用内。可以安装多个版本，但同时只有一个在使用。从文件安装：包含 QNN 库的压缩包（.tzst、.tar、.zip、.aar），需对应你芯片的 NPU 版本；请仅从你信任的来源获取，其代码会在应用内运行。</string>
+    <string name="fsr_4_lite_is_an_upscaler">FSR 4 Lite 是供使用 MetalFX 的游戏使用的超分辨率。安装这些文件并在游戏页面的“画面”下或游戏内开启该选项后，它的神经网络会在手机的 NPU 上运行，而不是 GPU。这些文件由高通提供，不包含在应用内。可以安装多个版本，但同时只有一个在使用。从文件安装：包含 QNN 库的压缩包（.tzst、.tar、.zip、.aar），需对应你芯片的 NPU 版本；请仅从你信任的来源获取，其代码会在应用内运行。</string>
     <string name="fsr_4_lite_on_the_npu">在 NPU 上运行 FSR 4 Lite：高通库的所有消息都会写入日志，而不仅仅是警告。适用于 FSR 4 Lite 无法在 NPU 上启动的情况。</string>
     <string name="fsr_4_lite_on_the_npu_2">在 NPU 上运行 FSR 4 Lite</string>
     <string name="fsr_4_lite_runs_on_the">FSR 4 Lite 正在 GPU 上运行：本机芯片没有可供它使用的 NPU。</string>
@@ -617,7 +617,7 @@
     <string name="gfx_hint_grass_bushes_and_trees_cast">草、灌木和树不投射阴影</string>
     <string name="gfx_hint_half_a_mip_level_coarser_a">mip 级别粗半级：画面略柔和</string>
     <string name="gfx_hint_half_of_the_leaves">每丛灌木和每棵树的叶子只绘制一半</string>
-    <string name="gfx_hint_mips_that_fit_the_screen_without">与屏幕匹配的 mip：不采用游戏开启超分器时额外增加的锐化（最多把纹理调细 2-3 级）；未启用超分器时没有变化</string>
+    <string name="gfx_hint_mips_that_fit_the_screen_without">与屏幕匹配的 mip：不采用游戏开启超分辨率时额外增加的锐化（最多把纹理调细 2-3 级）；未启用超分辨率时没有变化</string>
     <string name="gfx_hint_no_ambient_occlusion_and_no_bounced">无环境光遮蔽，也无反弹光，画面扁平：约 −4.7 ms</string>
     <string name="gfx_hint_no_ambient_occlusion_ssao_about_2">无环境光遮蔽（SSAO）：约 −2.7 ms</string>
     <string name="gfx_hint_no_ambient_occlusion_ssao_and_no">无环境光遮蔽（SSAO），也无远处的反弹光：约 −3.2 ms</string>
@@ -642,7 +642,7 @@
     <string name="gfx_hint_sun_only_cascades_half_as_far">仅太阳光：级联范围减半，小物体不投射阴影，无过滤</string>
     <string name="gfx_hint_t_60_of_the_distance_small_plants">60% 距离，小型植物按掌机标准裁减</string>
     <string name="gfx_hint_t_80_of_the_distance">80% 距离</string>
-    <string name="gfx_hint_taa_without_the_game_s_sharpening">TAA 但不启用游戏自带的锐化通道：720p 下每帧约 −0.3 ms GPU 时间；锐化交给超分器</string>
+    <string name="gfx_hint_taa_without_the_game_s_sharpening">TAA 但不启用游戏自带的锐化通道：720p 下每帧约 −0.3 ms GPU 时间；锐化交给超分辨率</string>
     <string name="gfx_hint_textures_one_mip_level_coarser_than">纹理比屏幕所需粗一级 mip：内存传输量最小，近看明显更柔和</string>
     <string name="gfx_hint_the_game_s_temporal_anti_aliasing">游戏自带的 TAA（时域抗锯齿）及其锐化（游戏内没有其他抗锯齿模式可选）</string>
     <string name="gfx_hint_the_models_own_distances">模型自身的距离</string>
@@ -804,7 +804,7 @@
     <string name="in_menus">菜单内</string>
     <string name="in_one_pass_made_for_phone">%1$s×%2$s → %3$s×%4$s，单通道完成，专为手机 GPU 打造。</string>
     <string name="in_the_background">后台</string>
-    <string name="in_the_game_graphics_resolution_scaling">游戏内：图形 → 分辨率缩放 = AMD FSR 3，然后帧生成 = FSR 3。若使用 MetalFX 或 FSR 2 超分，帧生成器拿不到帧尺寸，它生成的额外帧只会是重复帧。游戏会自行控制这两帧的节奏。只要有帧生成在运行，系统允许时就会请求屏幕使用其最高刷新率。</string>
+    <string name="in_the_game_graphics_resolution_scaling">游戏内：图形 → 分辨率缩放 = AMD FSR 3，然后帧生成 = FSR 3。若使用 MetalFX 或 FSR 2 超分辨率，帧生成器拿不到帧尺寸，它生成的额外帧只会是重复帧。游戏会自行控制这两帧的节奏。只要有帧生成在运行，系统允许时就会请求屏幕使用其最高刷新率。</string>
     <string name="in_the_game_s_own_files">在游戏自己的文件中</string>
     <string name="in_this_image_is_built_for">此镜像中的 %1$s 仅为 %2$s 构建（搭载 Intel 处理器的 Mac）。Machlator 运行的是为 Apple Silicon（arm64）构建的游戏。此镜像未被改动。</string>
     <string name="in_use">使用中</string>
@@ -991,8 +991,8 @@
     <string name="menus_right_click">菜单：右键点击</string>
     <string name="menus_the_next_tap_is_a">菜单：下一次点按即右键点击</string>
     <string name="metalfx_in_the_game">游戏内 MetalFX</string>
-    <string name="metalfx_upscaler">MetalFX 超分器：</string>
-    <string name="metalfx_upscaler_game">MetalFX 超分器（游戏内）</string>
+    <string name="metalfx_upscaler">MetalFX 超分辨率：</string>
+    <string name="metalfx_upscaler_game">MetalFX 超分辨率（游戏内）</string>
     <string name="microphone">麦克风</string>
     <string name="min">%1$s 分钟</string>
     <string name="min_left">剩余 %1$s 分钟</string>
@@ -1108,7 +1108,7 @@
     <string name="now">当前：</string>
     <string name="now_2">当前：%1$s，%2$s</string>
     <string name="now_is_not_possible_here_see">当前：%1$s（此处不支持 %2$s，详见日志），%3$s</string>
-    <string name="now_no_upscaler_the_frame_is">当前：未启用超分器，仅放大画面，%1$s</string>
+    <string name="now_no_upscaler_the_frame_is">当前：未启用超分辨率，仅放大画面，%1$s</string>
     <string name="now_up_to_free_on_the">当前：最多 %1$s（手机剩余空间 %2$s）。缓存是应用存储空间中的普通文件：只保存实际读取过的内容，最多到此大小，并且无论如何都会留出 %3$s 的可用空间。缓存满时，最久未被读取的部分会让出空间；缓存越大，从电脑读取的次数就越少。</string>
     <string name="npu_files">NPU 文件</string>
     <string name="npu_for_fsr_4_lite">用于 FSR 4 Lite 的 NPU</string>
@@ -1607,7 +1607,7 @@
     <string name="the_game_is_starting">游戏正在启动</string>
     <string name="the_game_is_still_running_return">游戏仍在运行。请通过它的通知回到游戏，或稍后再试。</string>
     <string name="the_game_is_told_its_window">游戏会收到窗口失去焦点的通知；大多数游戏会暂停，有些只会静音。</string>
-    <string name="the_game_itself_draws_the_scene">游戏自身把场景画得更小：它使用了动态分辨率或自带的超分器。</string>
+    <string name="the_game_itself_draws_the_scene">游戏自身把场景画得更小：它使用了动态分辨率或自带的超分辨率。</string>
     <string name="the_game_may_turn_the_screen">如果手机支持，游戏可以将屏幕切换到 HDR10。在部分手机上，画面会变成没有色彩的深灰色；这时请关闭此选项。关闭：游戏的 HDR 画面会被转换为普通（SDR）画面。</string>
     <string name="the_game_needs_an_ordinary_file">游戏会自行打开该文件，因此它必须是手机存储、存储卡或 U 盘中的普通文件。请在文件选择器中打开存储设备本身，而不是“下载”或“最近”，并在其中选择文件。</string>
     <string name="the_game_reads_gamepads_and_gets">游戏会读取手柄，你的手柄会原样传给游戏，屏幕上的手柄也一样。</string>
@@ -1617,7 +1617,7 @@
     <string name="the_game_s_compute_work_runs">游戏的计算工作仍像以前一样严格地依次执行，即使在游戏允许并行的地方也是如此。如果画面闪烁或有噪点，可以打开此项进行对比。</string>
     <string name="the_game_s_contents_info_plist">无法从电脑读取游戏的 Contents/Info.plist。</string>
     <string name="the_game_s_files_are_not">在 %1$s 处找不到游戏的文件</string>
-    <string name="the_game_s_files_have_a">游戏的文件带有 MetalFX 超分器，但目前尚未发现游戏使用过它。一旦游戏运行 MetalFX，这里就会出现 FSR 3.1、SGSR 2 与 FSR 4 Lite 之间的选择：如果游戏有该选项，请在游戏的图形设置中开启它。</string>
+    <string name="the_game_s_files_have_a">游戏的文件带有 MetalFX 超分辨率，但目前尚未发现游戏使用过它。一旦游戏运行 MetalFX，这里就会出现 FSR 3.1、SGSR 2 与 FSR 4 Lite 之间的选择：如果游戏有该选项，请在游戏的图形设置中开启它。</string>
     <string name="the_game_s_files_stay_on">游戏的文件会保留在手机上；之后可以重新添加游戏。</string>
     <string name="the_game_s_folder_could_not">无法写入游戏的文件夹%1$s。</string>
     <string name="the_game_s_folder_is_not">游戏的文件夹不存在</string>
@@ -1829,9 +1829,9 @@
     <string name="updated">" · 已更新"</string>
     <string name="updating_2">"正在更新 "</string>
     <string name="uploading_your_saves_to_steam">正在将存档上传到 Steam 云：%1$s / %2$s</string>
-    <string name="upscaler">超分器</string>
-    <string name="upscaler_2">超分器</string>
-    <string name="upscaler_in_the_files_never_run">超分器（存在于文件中，从未运行）</string>
+    <string name="upscaler">超分辨率</string>
+    <string name="upscaler_2">超分辨率</string>
+    <string name="upscaler_in_the_files_never_run">超分辨率（存在于文件中，从未运行）</string>
     <string name="use">使用</string>
     <string name="use_2">使用</string>
     <string name="use_the_image_up_while_unpacking">解包时消耗镜像（需要 %1$s 可用空间）</string>
@@ -1843,7 +1843,7 @@
     <string name="version_and_updates">版本与更新</string>
     <string name="version_of_day">版本日期：%1$s</string>
     <string name="version_of_the_npu">NPU 版本</string>
-    <string name="vibration_on_a_press">按下时振动</string>
+    <string name="vibration_on_a_press">按下时振动强度</string>
     <string name="video_format">视频格式</string>
     <string name="video_quality">视频质量</string>
     <string name="video_recording_the_old_way">沿用 0.5.72 之前的视频录制方式：由手机编码器自行转换颜色。图形芯片繁忙时，视频中会丢失大部分帧。仅用于对比。</string>
@@ -1856,7 +1856,7 @@
     <string name="wait_for_shader_compiles">等待着色器编译</string>
     <string name="wait_for_wi_fi">等待 Wi‑Fi</string>
     <string name="wait_until_the_update_in_progress">请等待正在进行的更新完成。</string>
-    <string name="waiting_for_the_game_s_metalfx">正在等待游戏的 MetalFX 超分器</string>
+    <string name="waiting_for_the_game_s_metalfx">正在等待游戏的 MetalFX 超分辨率</string>
     <string name="waiting_for_the_store">正在等待商店</string>
     <string name="waiting_for_the_store_s_servers">正在等待商店服务器；重试时间：</string>
     <string name="waiting_for_the_store_s_servers_2">正在等待商店服务器</string>
@@ -1884,7 +1884,7 @@
     <string name="wheel_2">滚轮 ↓</string>
     <string name="wheel_3">滚轮</string>
     <string name="when_it_is_shown">何时显示</string>
-    <string name="when_metalfx_is_the_upscaler_chosen">在游戏图形菜单中选择 MetalFX 作为超分器时。FSR 3.1：AMD FidelityFX Super Resolution 3.1，画质更高、负载也更重，带锐化。SGSR 2：Snapdragon Game Super Resolution 2（高通），专为手机 GPU 打造，负载更轻，不带锐化。FSR 4 Lite：AMD 的 FSR 4 神经网络轻量版，三者中画面最稳定，计算量也最大；适用于较新的骁龙芯片。关闭：仅放大画面，更柔和，负载最小。也可在游戏内切换。</string>
+    <string name="when_metalfx_is_the_upscaler_chosen">在游戏图形菜单中选择 MetalFX 作为超分辨率时。FSR 3.1：AMD FidelityFX Super Resolution 3.1，画质更高、负载也更重，带锐化。SGSR 2：Snapdragon Game Super Resolution 2（高通），专为手机 GPU 打造，负载更轻，不带锐化。FSR 4 Lite：AMD 的 FSR 4 神经网络轻量版，三者中画面最稳定，计算量也最大；适用于较新的骁龙芯片。关闭：仅放大画面，更柔和，负载最小。也可在游戏内切换。</string>
     <string name="when_the_graphics_driver_fails_the">当图形驱动发生故障时，日志会指出它当时正在读取哪个画面或缓冲区，包括已经释放的。此功能不依赖 GPU 调试标记（breadcrumbs），因为后者带来的额外等待可能会掩盖故障。适用于最终丢失图形设备的游戏。</string>
     <string name="when_the_phone_is_about_to">当手机即将过热时，游戏会被限制在 30 fps，直到手机稍微降温。</string>
     <string name="where_free_there">位置：%1$s\n可用空间：%2$s</string>
@@ -1910,8 +1910,8 @@
     <string name="without_pipeline_precaching">不使用管线预缓存</string>
     <string name="without_steam_the_game_starts_offline">没有 Steam 时，游戏会以离线模式启动：没有成就、好友或在线游玩。</string>
     <string name="works_under_suspicion">可用，但有疑点</string>
-    <string name="works_when_graphics_frame_generation_metalfx">当游戏中选择图形 → 帧生成 → MetalFX 时生效。生成的帧不含界面，位于两个真实帧之间，并在新帧之前显示（与 MetalFX 的做法一致）；界面由游戏自己绘制在其上。MetalFX：按游戏的设计意图生成——有 MetalFX 超分器时，使用游戏的运动矢量和深度信息；没有时，依据视角运动。视角：仅依据视角运动（移动的物体会静止不动）。LSFG：在不含界面的帧上生成（需要 Lossless.dll）；上方的倍率可以保持关闭。FSR 3.1：AMD 的帧生成，作用于不含界面的帧，结合游戏的运动矢量和深度信息以及光流生成（使用 MetalFX 超分器时；否则与 MetalFX 相同）。也可在游戏内切换。</string>
-    <string name="works_when_metalfx_is_the_upscaler">当游戏图形菜单中选择 MetalFX 作为超分器时生效；当前未使用。</string>
+    <string name="works_when_graphics_frame_generation_metalfx">当游戏中选择图形 → 帧生成 → MetalFX 时生效。生成的帧不含界面，位于两个真实帧之间，并在新帧之前显示（与 MetalFX 的做法一致）；界面由游戏自己绘制在其上。MetalFX：按游戏的设计意图生成——有 MetalFX 超分辨率时，使用游戏的运动矢量和深度信息；没有时，依据视角运动。视角：仅依据视角运动（移动的物体会静止不动）。LSFG：在不含界面的帧上生成（需要 Lossless.dll）；上方的倍率可以保持关闭。FSR 3.1：AMD 的帧生成，作用于不含界面的帧，结合游戏的运动矢量和深度信息以及光流生成（使用 MetalFX 超分辨率时；否则与 MetalFX 相同）。也可在游戏内切换。</string>
+    <string name="works_when_metalfx_is_the_upscaler">当游戏图形菜单中选择 MetalFX 作为超分辨率时生效；当前未使用。</string>
     <string name="writes_to_the_log_every_10">每 10 秒向日志记录游戏、驱动和 Machlator 中哪些函数占用了 CPU 时间，按线程逐一列出。请留在同一场景游玩约一分钟，然后发送日志。会多占用几个百分点的 CPU。</string>
     <string name="writes_what_every_pass_of_the">把下一帧每个渲染通道绘制和读取的内容写入日志（PROBE / PROBETEX 行），用于排查黑屏或画面异常。面板会关闭；画面会卡顿几秒。</string>
     <string name="yes">确定</string>
