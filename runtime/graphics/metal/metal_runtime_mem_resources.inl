@@ -55,6 +55,7 @@ struct DeferredRelease {
     uint32_t rbuf_slot = 0;  // read-only view slot of a released buffer (rbuf_slot_of), 0 = none
     std::vector<vk::VkContext::HeapPiece> chunks;  // sparse heap memory (heapmem::give_back_chunks)
     std::vector<VkPipeline> pipelines;  // of a released render / compute PSO (its variants included)
+    std::shared_ptr<BufferMirror> mirror;  // of `buf`: the reports still read the game's side of it
 };
 std::mutex g_release_mtx;  // guards everything below
 std::unordered_map<VkImage, ImageOwner> g_image_owners;
@@ -253,6 +254,7 @@ void mtl_buffer_dtor(objc::ObjcObject* obj) {
         }
     }
     DeferredRelease d;
+    d.mirror = mirrors::detach(b->vk_buf);
     d.ticket = make_retire_ticket();
     d.buf = b->vk_buf;
     const uint32_t rv = b->rview.load(std::memory_order_acquire);
@@ -263,6 +265,7 @@ void mtl_buffer_dtor(objc::ObjcObject* obj) {
 
 void mtl_texture_dtor(objc::ObjcObject* obj) {
     auto* t = static_cast<MlrMTLTexture*>(obj);
+    if (t->listed_heap) heapmem::listed_texture_gone(t);
     heap_use::gone(t);
     stage0::resource_gone(t);
     if (t->storage) frame_probe::watch_remove(t);
@@ -476,6 +479,7 @@ void forget(VkImage img);
 // (g_init_mtx). Several threads may run it at once.
 void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return;
+    heapmem::give_back_pieces(false);
     {
         // Sparse heaps: memory whose textures are gone, unbound now, freed once the GPU is past that.
         DeferredRelease d;
@@ -928,6 +932,7 @@ std::string game_callers() {
 bool retry_after_freeing(const char* what, uint64_t bytes, const std::function<bool()>& again) {
     for (int i = 0; i < 4; ++i) {
         reap_released_resources();
+        heapmem::give_back_pieces(true);
         g_vk->trim_memory();  // done by the allocator's thread
         std::this_thread::sleep_for(std::chrono::milliseconds(i == 0 ? 5 : 30));
         if (again()) {
@@ -1060,8 +1065,13 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
                             static_cast<size_t>(len - zero_from));
             }
         }
+        // The game's CPU works in the default cache mode's buffers; those of heaps and of its own memory stay where they are.
+        if (storage <= 1 && wc == 0 && !share && !heapmem::t_heap) mirrors::attach(buf->vk_buf, zero_from);
         std::string label = "MTLBuffer(len=" + std::to_string(len) + ")";
-        if (len >= kBigBufferCallerBytes) {
+        // One in a heap takes no memory of its own, and a game may make it anew every frame (Unity: 25 000 lines in 14 minutes of
+        // Sniper Elite 4): only the first ones are told.
+        static std::atomic<uint32_t> s_in_heaps{0};
+        if (len >= kBigBufferCallerBytes && (!heapmem::t_heap || s_in_heaps.fetch_add(1, std::memory_order_relaxed) < 16)) {
             // Who in the game asks for this much (docs/memory-8gb.md): the game's return addresses on this stack.
             label += " from " + game_callers();
             MLR_LOGI(kTag, "Large buffer: %.1f MiB, storage mode %u%s, %s", static_cast<double>(len) / (1 << 20),
@@ -2423,7 +2433,7 @@ std::mutex g_cpu_shadow_mtx;  // a leaf: creation of cpu_shadow
 std::atomic<uint64_t> g_stat_cpu_shadow_copies{0}, g_stat_get_bytes_ok{0}, g_stat_get_bytes_miss{0}, g_stat_get_bytes_gpu{0};
 MlrMTLBuffer* tex_cpu_shadow(MlrMTLTexture* t) {
     if (!t || t->is_swapchain_image || t->vk_img.image == VK_NULL_HANDLE || t->view_base_mip || t->view_base_layer ||
-        t->view_levels || t->view_layers || t->img_3d) {
+        t->view_levels || t->view_layers || t->img_3d || t->heap_twin) {
         return nullptr;
     }
     if (((t->resource_options >> 4) & 0xF) > 1) return nullptr;  // Private / Memoryless: no CPU access in Metal either
@@ -2620,6 +2630,8 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         v->texture_type = type ? type : t->texture_type;
         v->pending_acquire_sem = VK_NULL_HANDLE;  // owned by the parent swapchain texture
         v->own_mask = 0;  // copied from the parent: ownership is recomputed below
+        v->listed_heap = nullptr;
+        v->heap_twin = false;
         v->cpu_shadow = nullptr;  // the parent's
         v->cpu_shadow_bpp = 0;
         // Up to 0.5.63 a view had no parent. A program that keeps what it knows of a texture (written, in use, its
@@ -2813,6 +2825,30 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
                  v->view_layers);
     }
     return v;
+}
+// -[MTLHeap newTextureWithDescriptor:offset:] where a texture with the same layout is alive (heapmem::g_twins; `d` differs
+// from its descriptor in the usage or the sRGB twin of the format at the most): a texture object of its own with that one's image, which it
+// holds. Everything the GPU knows it by is that one's, unless its format is the other of the pair: then it is a view.
+MlrMTLTexture* heap_twin_of(MlrMTLTexture* live, const MlrMTLTextureDescriptor* d) {
+    MlrMTLTexture* t = nullptr;
+    if (d->pixel_format != live->mtl_pixel_format) {
+        t = static_cast<MlrMTLTexture*>(tex_new_view(live, nullptr, d->pixel_format, d->texture_type, {}, {}));
+    } else {
+        t = static_cast<MlrMTLTexture*>(objc::alloc_object(g_cls_texture, sizeof(MlrMTLTexture)));
+        *t = *live;
+        t->own_mask = 0;
+        t->cpu_shadow = nullptr;  // that one's
+        t->cpu_shadow_bpp = 0;
+        t->listed_heap = nullptr;
+        objc::retain_object(live);
+        t->parent = live;
+        t->parent_level = t->parent_slice = 0;
+        objc::set_object_dtor(t, &mtl_texture_dtor);
+    }
+    t->heap_twin = true;
+    t->usage = d->usage;
+    t->resource_options = d->resource_options;
+    return t;
 }
 void* tex_new_view_fmt(MlrMTLTexture* t, objc::SEL, uint64_t fmt) {
     return tex_new_view(t, nullptr, fmt, t ? t->texture_type : 2, {}, {});

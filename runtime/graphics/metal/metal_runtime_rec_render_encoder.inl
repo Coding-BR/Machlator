@@ -1130,7 +1130,12 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
         (rpd->depth_attachment && rpd->depth_attachment->texture) ? rpd->depth_attachment : nullptr;
     MlrMTLRenderPassColorAttachment* sa =
         (rpd->stencil_attachment && rpd->stencil_attachment->texture) ? rpd->stencil_attachment : nullptr;
-    if (da && sa && sa->texture != da->texture) {
+    // Two texture objects may be one image: a view, or the same texture made twice in a heap (heap_twin_of).
+    const auto same_texels = [](const MlrMTLTexture* a, const MlrMTLTexture* b) {
+        return a == b || (a && b && a->vk_img.image != VK_NULL_HANDLE && a->vk_img.image == b->vk_img.image &&
+                          a->view_base_mip == b->view_base_mip && a->view_base_layer == b->view_base_layer);
+    };
+    if (da && sa && !same_texels(sa->texture, da->texture)) {
         static std::atomic<uint32_t> s_warn{0};
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
             MLR_LOGW(kTag, "Render pass with separate depth (id=0x%llx) and stencil (id=0x%llx) textures: Vulkan has one "
@@ -1524,7 +1529,7 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
             r.layers = fb_layers;
             r.filter = static_cast<uint32_t>(da->depth_resolve_filter);
             r.action = da->store_action;
-            r.stencil = sa && sa->resolve_texture == da->resolve_texture;
+            r.stencil = sa && same_texels(sa->resolve_texture, da->resolve_texture);
             r.stencil_action = sa ? sa->store_action : 0;
             enc->resolves[enc->resolve_n++] = r;
         }

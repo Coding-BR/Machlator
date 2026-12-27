@@ -565,6 +565,7 @@ std::vector<uint64_t> read_sysfs_numbers(const char* path) {
     std::fclose(f);
     return got ? machlator::gfx::metal::readings::numbers(line) : std::vector<uint64_t>{};
 }
+namespace gpu_clock { std::string for_log(); }  // metal_runtime_gpu_clock.inl
 void log_device_thermal_state() {
     using AcquireFn = void* (*)();
     using StatusFn = int (*)(void*);
@@ -603,6 +604,9 @@ void log_device_thermal_state() {
                                       read_sysfs_numbers("/sys/class/kgsl/kgsl-3d0/freq_table_mhz"));
         m > 0.0) {
         std::snprintf(mean, sizeof(mean), ", mean while busy %.0f MHz", m);
+    }
+    if (const std::string own = cur <= 0 && g_perf_diag ? gpu_clock::for_log() : std::string(); !own.empty()) {
+        std::snprintf(mean, sizeof(mean), ", %s", own.c_str());
     }
     MLR_LOGI(kTag, "Device state: thermal status %s, headroom %s | GPU clock %s (cap %s)%s%s%s",
              st >= 0 && st <= 6 ? kStatus[st] : "n/a", hb, clk, capb, mean, watts.empty() ? "" : " | ", watts.c_str());

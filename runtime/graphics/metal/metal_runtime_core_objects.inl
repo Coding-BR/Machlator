@@ -151,6 +151,10 @@ struct MlrMTLTexture : objc::ObjcObject {
     // -[MTLTexture heapOffset]: the offset given to -[MTLHeap newTextureWithDescriptor:offset:] (0 otherwise). The
     // texture may have memory of its own (heapmem::place_fixed_locked), the game still gets the offset it chose.
     uint64_t heap_offset = 0;
+    // The placement heap whose list names this texture as the image at heap_offset (heapmem::g_twins), or nullptr; and: this
+    // is such a texture once more, the image is `parent`'s (heap_twin_of). To the game that one is not its parent.
+    const void* listed_heap = nullptr;
+    bool heap_twin = false;
     // CPU copy of level 0 / layer 0 of a Shared or Managed texture (Metal: the CPU reads it with getBytes:): filled in
     // the command buffer of every blit copy into the texture, tightly packed rows of cpu_shadow_bpp-byte texels. Created
     // at the first such copy (under g_cpu_shadow_mtx: copies are recorded on several threads), released with the

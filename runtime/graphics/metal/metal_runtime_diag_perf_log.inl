@@ -1446,6 +1446,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  static_cast<unsigned long long>(g_stat_buf_heap_stale.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_buf_came_zeroed.load(std::memory_order_relaxed)),
                  static_cast<double>(g_stat_buf_came_zeroed_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
+        mirrors::log_window(secs);
         // Run totals of the game's memory queries (docs/runtime-audit.md, M2 / M5 / M8).
         auto pst = [](uint32_t k, char* out, size_t n) {
             auto q = [k](uint32_t s) {

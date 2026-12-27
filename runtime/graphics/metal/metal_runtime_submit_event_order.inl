@@ -130,7 +130,9 @@ void encode_wait(MlrMTLCommandBuffer* cb, void* event, uint64_t value, bool in_f
         }
     }
     objc::retain_object(ev);
-    const EventUse use{&ev->value, value, in_front ? 0 : cb->chunk_n, true, ev};
+    // Not cut: the chunk waits as a whole, and with it the compute work it draws the results of. Their memory is everybody's, and
+    // what goes in between may write there (mesh_fallback). No event was encoded between the two, the pass was open.
+    const EventUse use{&ev->value, value, in_front ? 0 : mesh_fallback::first_chunk(cb), true, ev};
     uses.insert(in_front ? uses.begin() : uses.end(), use);
 }
 

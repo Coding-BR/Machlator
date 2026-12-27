@@ -15,6 +15,7 @@
 #include "compile_governor.hpp"
 #include "metal_bg3fx.hpp"
 #include "metal_runtime_begun_pipelines.hpp"
+#include "metal_runtime_buffer_mirror.hpp"
 #include "metal_runtime_compute_run.hpp"
 #include "metal_runtime_constant_limit.hpp"
 #include "metal_runtime_cpu_copy.hpp"
@@ -33,7 +34,9 @@
 #include "metal_runtime_loop_search.hpp"
 #include "metal_runtime_group_size.hpp"
 #include "metal_runtime_heap_faults.hpp"
+#include "metal_runtime_heap_pieces.hpp"
 #include "metal_runtime_heap_rules.hpp"
+#include "metal_runtime_heap_twins.hpp"
 #include "metal_runtime_icb_batches.hpp"
 #include "metal_runtime_memory_views.hpp"
 #include "metal_runtime_mesh_compute.hpp"
@@ -124,6 +127,7 @@
 #include "../../core/logger.hpp"
 #include "../../core/memory_fault_hook.hpp"
 #include "../../core/thread_annotations.hpp"
+#include "../../core/uncached_memory.hpp"
 #include "../../game/memory_holders.hpp"
 #include "../../darwin/cold_memory.hpp"
 #include "../../darwin/darwin_abi.hpp"
@@ -134,6 +138,7 @@
 #include "../../frameworks/frameworks_core.hpp"
 #include "../../frameworks/vsync_pacer.hpp"
 #include "../../media/game_recorder.hpp"
+#include "../../media/recorder_picture.hpp"
 #include "../../media/recorder_time.hpp"
 #include "../framegen/lsfg_host.hpp"
 #include "../fsr4lite/fsr4lite_host.hpp"
@@ -244,6 +249,9 @@ vk::VkContext* g_vk = nullptr;
 // The program's own memory as GPU memory: metal_runtime_shared_memory.inl
 #include "metal_runtime_shared_memory.inl"
 
+// Large buffers that are ordinary memory for the game's CPU: metal_runtime_buffer_mirrors.inl
+#include "metal_runtime_buffer_mirrors.inl"
+
 // Resource lifetime, MTLDevice / MTLBuffer / MTLTexture: metal_runtime_mem_resources.inl
 #include "metal_runtime_mem_resources.inl"
 
@@ -322,6 +330,9 @@ vk::VkContext* g_vk = nullptr;
 
 // Present brightness probe (performance diagnostics): metal_runtime_flash_probe.inl
 #include "metal_runtime_flash_probe.inl"
+
+// The graphics chip's clock on phones that let no app read it: metal_runtime_gpu_clock.inl
+#include "metal_runtime_gpu_clock.inl"
 
 // presentDrawable:, commit and present pacing: metal_runtime_submit_commit.inl
 #include "metal_runtime_recorder.inl"
@@ -642,6 +653,8 @@ void get_perf_stats(MetalPerfStats& out) {
     out.generated_frames = framegen::stats().generated;
     out.gpu_fault_stubs = gpu_fault_stub_count();
 }
+
+uint32_t measured_gpu_clock_mhz() { return gpu_clock::for_hud(); }
 
 uint32_t pipelines_left_by_start() { return g_hud_q_later.load(std::memory_order_relaxed); }
 

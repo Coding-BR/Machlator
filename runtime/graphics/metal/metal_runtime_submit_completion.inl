@@ -391,6 +391,7 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
     g_open_cbs.close(cb->open);
     if (cb->bg3) bg3fx::drop(cb);
     enqueue_order::forget(cb);
+    mirrors::dropped(cb);
     host_read_drop(cb);  // before the keeps below go: never committed, its copies for the CPU never happen
     vis_check_on_complete(cb, false);  // uncommitted: the slots were never written
     args_release_refs(cb);
@@ -1124,8 +1125,9 @@ void completion_thread_main() {
                      static_cast<unsigned long long>(pc.seq));
         }
         const int64_t wait_start = mono_now_ns();
+        long long resets = -1;  // gpu_resets() after the first 100 ms
         if (pc.fence != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {
-            bool warned = false, slow = false;
+            bool warned = false, slow = false, looked = false;
             for (;;) {
                 const VkResult r = vkWaitForFences(g_vk->device(), 1, &pc.fence, VK_TRUE, 100000000ULL);
                 bc_sample_landings();  // forensic mode: landing times of the breadcrumbs (dump_breadcrumbs)
@@ -1136,6 +1138,10 @@ void completion_thread_main() {
                     break;
                 }
                 if (r == VK_TIMEOUT) {
+                    if (!looked) {
+                        looked = true;
+                        resets = gpu_resets();
+                    }
                     if (const int64_t waited = mono_now_ns() - wait_start;
                         !slow && waited > 250'000'000 && show_marks::g_on.load(std::memory_order_acquire)) {
                         slow = true;
@@ -1180,6 +1186,7 @@ void completion_thread_main() {
             loops::tick();
             g_finished_ok_seq.store(pc.seq, std::memory_order_release);
             look_for_survived_faults(pc.seq);
+            if (done_ns - wait_start >= kLongStandNs) name_long_stand(pc.seq, done_ns - wait_start, resets);
             gpu_timing_collect(pc.seq);
         }
         if (pc.cb) {
@@ -1206,6 +1213,7 @@ void completion_thread_main() {
             dt.ns.store(done_ns, std::memory_order_relaxed);
             dt.seq.store(pc.seq, std::memory_order_release);
         }
+        mirrors::on_done(pc.seq);  // before anything says that the GPU is done
         std::vector<LateSignal> late_signals;
         bool wanted = false;
         {

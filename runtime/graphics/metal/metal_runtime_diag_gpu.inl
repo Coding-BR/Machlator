@@ -1968,8 +1968,40 @@ void look_for_survived_faults(uint64_t seq) {
     if (g_vk) g_vk->log_recent_binds(seq - 1);
     dump_breadcrumbs(BcDump::kWentOn);
 }
+
+// How often the kernel started an Adreno anew: after a hang, and when it wakes from sleep. -1: the phone does not say.
+long long read_sysfs_ll(const char* path);  // metal_runtime_core_state.inl
+long long gpu_resets() { return read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/reset_count"); }
+
+// Completion thread: command buffer `seq` was waited for this long. Slow work, or a hang that the kernel ended with a reset?
+// The driver hears of a reset only when the kernel knows whose work hung, and look_for_survived_faults hears it from the
+// driver. Control on an Adreno 740 (issue 222): fifteen pauses of 0.6 - 0.7 s with next to nothing for the GPU to do, a black
+// picture at three of them, and no fault told of. `resets_before`: read while the work already stood, so the GPU did not sleep.
+constexpr int64_t kLongStandNs = 400'000'000;
+void name_long_stand(uint64_t seq, int64_t stood_ns, long long resets_before) {
+    static uint32_t s_named = 0;
+    if (++s_named > 24) return;
+    const long long now = gpu_resets();
+    std::string kernel = "whether the kernel reset the GPU meanwhile is not known, this phone does not say";
+    if (resets_before >= 0 && now >= 0) {
+        kernel = now > resets_before ? "the kernel reset the GPU meanwhile: a hang, not slow work"
+                                     : "the kernel did not reset the GPU meanwhile: slow work, or a wait";
+    }
+    const std::string place = vk::kernel_fault_place();
+    MLR_LOGW(kTag, "Command buffer #%llu took %.0f ms: %s%s%s", static_cast<unsigned long long>(seq),
+             static_cast<double>(stood_ns) / 1e6, kernel.c_str(), place.empty() ? "" : " | faults by the kernel's count: ",
+             place.c_str());
+    if (s_named > 6) return;
+    std::lock_guard lock(g_trace_mtx);
+    for (const RecentSubmit& r : g_recent_submits) {
+        if (r.seq == seq) log_submit(r);
+    }
+}
 #else
 void look_for_survived_faults(uint64_t) {}
+long long gpu_resets() { return -1; }
+constexpr int64_t kLongStandNs = INT64_MAX;
+void name_long_stand(uint64_t, int64_t, long long) {}
 #endif
 
 void dump_recent_submits() {

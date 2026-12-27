@@ -3042,11 +3042,24 @@ int run_game(const RunnerConfig& cfg) {
         prepare_for_swift();
     }
 
-    auto world = std::make_unique<GameWorld>();
-    gfx::vk::VkContext& vk_ctx = world->vk_ctx;
-    if (other_first) vk_ctx.set_placed_maps_requested(first.gpu_in_game_memory);
+    std::unique_ptr<GameWorld> world;
+    const auto start_vulkan = [&](const gfx::vk::VkDriverConfig& driver) {
+        world.reset();  // first: a window belongs to one device at a time
+        world = std::make_unique<GameWorld>();
+        if (other_first) world->vk_ctx.set_placed_maps_requested(first.gpu_in_game_memory);
+        return init_vulkan(cfg, markers, driver, paths, world->vk_ctx);
+    };
     if (other_first && first.honest_nan) gfx::metal::keep_honest_nan();
-    if (!init_vulkan(cfg, markers, vk_driver, paths, vk_ctx)) return 1;
+    if (!start_vulkan(vk_driver)) {
+        // As with a driver that does not load (VkContext::create_instance): better the phone's own than no game. The caches
+        // are told apart by the driver's id, and what configure_driver set only Mesa reads.
+        if (vk_driver.driver_lib.empty() || !world->vk_ctx.window_refused()) return 1;
+        MLR_LOGE(kTag, "The driver %s cannot draw into the game's window on this phone: the game starts on the phone's own "
+                 "driver. Another build of the chosen one may do it", vk_driver.driver_dir.c_str());
+        if (!start_vulkan({})) return 1;
+        gfx::vk::note_window_refused();
+    }
+    gfx::vk::VkContext& vk_ctx = world->vk_ctx;
 
     TrampolinePool& trampolines = world->trampolines;
     loader::SymbolResolver& resolver = world->resolver;

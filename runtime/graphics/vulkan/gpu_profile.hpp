@@ -501,6 +501,7 @@ enum class GpuProblem : uint32_t {
     kNoInt64 = 2,       // no 64-bit integers in shaders
     kNoBindless = 3,    // no buffer addresses or descriptor arrays, 8- or 16-bit integers
     kOldVulkan = 4,     // below 1.3: no dynamic depth, stencil and culling state
+    kNoWindow = 5,      // the chosen driver cannot draw into the game's window: the phone's own is in use
 };
 
 // What the player can do about it, in the launcher's numbers.

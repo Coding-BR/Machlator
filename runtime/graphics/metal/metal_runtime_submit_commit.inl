@@ -236,6 +236,7 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
 void cb_commit(MlrMTLCommandBuffer* cb, objc::SEL) {
     if (!cb || !g_vk || cb->committed.exchange(true, std::memory_order_acq_rel)) return;
     cb->commit_call_ns = mono_now_ns();
+    mirrors::flush();
     cb->status.store(2, std::memory_order_release);  // MTLCommandBufferStatusCommitted, also while it is held below
     // Behind a buffer the game enqueued earlier and has not committed yet: submitted when that one is (enqueue_order).
     const bool held = enqueue_order::hold(cb) || !cb_commit_now(cb);
@@ -311,6 +312,7 @@ void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
     enqueue_order::on_commit(cb);
     ev_order::on_commit(cb, cb->submit_seq);
     cb->submit_ns = mono_now_ns();
+    mirrors::on_commit(cb, cb->submit_seq);
     host_read_on_commit(cb);  // its copies for the CPU now carry this number (getBytes: waits for it)
     low_latency::note_commit(cb->submit_seq, cb->submit_ns, cb->pending_present != nullptr);
     queue_ahead::on_number(cb);
@@ -490,7 +492,10 @@ void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_fra
             if (closely && nth < 200) store_log();  // before the GPU gets it
         }
     }
-    if (cb->pending_present) flash_probe::record_locked(cb, present_sync);
+    if (cb->pending_present) {
+        flash_probe::record_locked(cb, present_sync);
+        gpu_clock::record_locked(cb);
+    }
 }
 
 // Does what the game recorded write a swapchain image? Else only the present's own work at the end of the buffer does.

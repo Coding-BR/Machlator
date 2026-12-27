@@ -1074,6 +1074,7 @@ void resolve_visibility_results_locked(MlrMTLRenderCommandEncoder* enc) {
                 } else {
                     const uint64_t v = s[j - 1].mode == 2 /* Counting */ ? 65536ull : 1ull;
                     vkCmdUpdateBuffer(cmd, b->vk_buf.buffer, off, sizeof(v), &v);
+                    mirrors::gpu_writes(enc->cmd_buf, b->vk_buf.buffer, off, sizeof(v));
                     ++visible;
                     shared += j - i > 1;
                 }
@@ -1091,6 +1092,7 @@ void resolve_visibility_results_locked(MlrMTLRenderCommandEncoder* enc) {
                 vkCmdCopyQueryPoolResults(cmd, p->pool, single[i].query, static_cast<uint32_t>(n), b->vk_buf.buffer,
                                           single[i].offset, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
             }
+            mirrors::gpu_writes(enc->cmd_buf, b->vk_buf.buffer, single[i].offset, uint64_t{8} * n);
             copied += static_cast<uint32_t>(n);
             ++copies;
             i += n;

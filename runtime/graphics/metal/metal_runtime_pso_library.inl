@@ -1444,6 +1444,7 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
     sig.samples = ms_samples(desc->sample_count);
     BlendStates blend{};
     static std::atomic<uint32_t> s_odd_pso_logs{0};
+    uint32_t colours_left_alone = 0;
     for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
         auto* ca = desc->color_attachments ? desc->color_attachments->atts[i] : nullptr;
         VkPipelineColorBlendAttachmentState& cba = blend[i];
@@ -1454,6 +1455,10 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
         if (sig.color[i] == VK_FORMAT_UNDEFINED) {
             MLR_LOGW(kTag, "Render PSO color[%u]: pixel format %llu has no Vulkan format, slot dropped (fs=%s)", i,
                      static_cast<unsigned long long>(ca->pixel_format), fn_name_or(desc->fragment_fn, "none"));
+            continue;
+        }
+        if (!desc->fragment_fn) {  // no colour comes out of it, whatever the slot's mask says (no_colours_without_fragment)
+            ++colours_left_alone;
             continue;
         }
         cba.colorWriteMask = mtl_write_mask_to_vk(ca->write_mask);
@@ -1471,6 +1476,14 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
             cba.srcAlphaBlendFactor = mtl_blend_factor_to_vk(ca->src_alpha);
             cba.dstAlphaBlendFactor = mtl_blend_factor_to_vk(ca->dst_alpha);
             cba.alphaBlendOp = mtl_blend_op_to_vk(ca->alpha_blend_op);
+        }
+    }
+    if (colours_left_alone && desc->rasterization_enabled) {
+        static std::atomic<uint64_t> s_n{0};
+        const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & (n - 1)) == 0) {
+            MLR_LOGI(kTag, "Render PSO #%llu without a fragment function for a pass with colours (%u): it leaves them as they are (vs=%s)",
+                     static_cast<unsigned long long>(n), colours_left_alone, fn_name_or(desc->vertex_fn, "none"));
         }
     }
     // Depth and stencil share one Vulkan attachment: a combined format, or whichever of the two is set.
@@ -2266,6 +2279,14 @@ bool parse_warm_vin(const char* rest, WarmState& s) {
     return true;
 }
 
+// A pipeline without a fragment function gives the colours no value. Metal leaves them as they are; in Vulkan they become
+// undefined, and with the stage that is put in the function's place (make_stub_spirv_bytes) the first one became 0. Sniper
+// Elite 4 marks the pixels it has lit in the stencil that way, at the end of the pass that lights them: up to 0.6.48 the
+// light of the ground, the people and the sky was gone. With nothing to write Turnip switches the stage off altogether.
+void no_colours_without_fragment(BlendStates& blend) {
+    for (VkPipelineColorBlendAttachmentState& c : blend) c = {};
+}
+
 bool parse_warm_state(const std::string& line, WarmState& s) {
     unsigned long long a = 0, b = 0;
     if (line[0] == 'U') {
@@ -2314,6 +2335,7 @@ bool parse_warm_state(const std::string& line, WarmState& s) {
             p += 3;
         }
         if (!parse_warm_vin(p, s)) return false;
+        if (!b) no_colours_without_fragment(s.blend);  // recorded up to 0.6.48: as the game will ask for it now
         s.fn0 = a;
         s.fn1 = b;
         s.raster = raster != 0;

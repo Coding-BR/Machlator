@@ -143,8 +143,15 @@ const char* result_name(VkResult r) {
         case VK_ERROR_SURFACE_LOST_KHR: return "VK_ERROR_SURFACE_LOST_KHR";
         case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: return "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR";
         case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR";
+        case VK_ERROR_INVALID_EXTERNAL_HANDLE: return "VK_ERROR_INVALID_EXTERNAL_HANDLE";
         default: return "other";
     }
+}
+
+// A swapchain refused for another reason than the driver: the window is gone or taken, or the memory is.
+bool not_the_drivers_fault(VkResult r) {
+    return r == VK_ERROR_SURFACE_LOST_KHR || r == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR || r == VK_ERROR_OUT_OF_HOST_MEMORY ||
+           r == VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
 // The kernel's MemAvailable in bytes: free RAM and what it can take back. 0: not readable.
@@ -477,6 +484,10 @@ GpuOffers query_offers(VkPhysicalDevice gpu) {
 }  // namespace
 
 uint32_t gpu_problem() { return g_gpu_problem.load(std::memory_order_acquire); }
+
+void note_window_refused() {
+    if (gpu_problem() == 0) set_gpu_problem(GpuProblem::kNoWindow, GpuAdvice::kOtherBuild);
+}
 
 bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, const VkDriverConfig* driver) {
     if (device_ != VK_NULL_HANDLE) return true;
@@ -1839,6 +1850,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
 
     if (surface_ != VK_NULL_HANDLE) {
         if (!create_swapchain(window, width, height)) {
+            if (window_refused_) set_gpu_problem(GpuProblem::kNoDevice, advice);
             return false;
         }
     }
@@ -2104,8 +2116,22 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     MLR_LOG_STEP(kTag, "a swapchain of %u images %ux%u, preTransform 0x%x, present mode %d is made next%s", img_cnt,
                  image_extent.width, image_extent.height, static_cast<unsigned>(swci.preTransform), static_cast<int>(present_mode),
                  replacing ? " in place of the one before" : "");
-    const VkResult sc_res = vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_);
+    VkResult sc_res = vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_);
     drop_old();  // retired by the call whatever it returned; the new one (if any) owns the window now
+    // A PanVK build on a Mali-G720 could not take the window's buffers, which the phone had made compressed (AFBC;
+    // VK_ERROR_INVALID_EXTERNAL_HANDLE, log 232258 of 2026-12-27). Asked for as pictures a shader writes too, a phone makes
+    // them uncompressed. Whether that is enough for such a driver is not known; nothing is lost by asking.
+    if (sc_res != VK_SUCCESS && !hdr_out && !not_the_drivers_fault(sc_res) &&
+        (caps.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT)) {
+        const VkResult first = sc_res;
+        swci.oldSwapchain = VK_NULL_HANDLE;
+        swci.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        swapchain_ = VK_NULL_HANDLE;
+        sc_res = vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_);
+        MLR_LOGW(kTag, "vkCreateSwapchainKHR failed: %s (%d); asked again for buffers a shader may write (uncompressed): %s (%d)",
+                 result_name(first), static_cast<int>(first), result_name(sc_res), static_cast<int>(sc_res));
+    }
+    window_refused_ = sc_res != VK_SUCCESS && !not_the_drivers_fault(sc_res);
     if (sc_res != VK_SUCCESS) {
         swapchain_ = VK_NULL_HANDLE;
         MLR_LOGE(kTag, "vkCreateSwapchainKHR failed: %s (%d)%s%s", result_name(sc_res), static_cast<int>(sc_res),
@@ -3793,6 +3819,71 @@ void VkContext::free_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped) {
     }
     free_memory(mem, size, kAllocBlock);
     mem_heaps_.fetch_sub(size, std::memory_order_relaxed);
+}
+
+bool VkContext::allocate_placed(const VkMemoryRequirements& req, uint32_t mem_type, bool map, PlacedMemory& out) {
+    out = {};
+    if (device_ == VK_NULL_HANDLE || mem_type >= mem_props_.memoryTypeCount) return false;
+    const auto count = [&] {
+        out.mem_type = mem_type;
+        mem_heaps_.fetch_add(out.bytes, std::memory_order_relaxed);
+        if (out.mapped) mem_heaps_mapped_.fetch_add(out.bytes, std::memory_order_relaxed);
+    };
+    if (allocator_) {
+        GpuAllocator::Allocation a;
+        if (allocator_->allocate(GpuAllocator::kLinear, mem_type, map, req, a)) {
+            if (!map || a.mapped) {
+                out.memory = a.memory;
+                out.offset = a.offset;
+                out.bytes = a.size;
+                out.mapped = map ? a.mapped : nullptr;
+                out.suballoc = a.handle;
+                mem_pool_used_.fetch_add(a.size, std::memory_order_relaxed);
+                count();
+                return true;
+            }
+            allocator_->release(a.handle);
+        }
+    }
+    VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = mem_type;
+    if (has_bda_) mai.pNext = &flags_info;
+    out.bytes = req.size;
+    // Half as much again as asked for at most, as for an automatic heap's buffer: the caller clears it whatever it held.
+    const bool reused = allocator_ && allocator_->reuse_buffer_memory(mem_type, req.size, req.size + req.size / 2, out.memory, out.bytes);
+    if (!reused && alloc_memory(mai, out.memory, kAllocBlock) != VK_SUCCESS) {
+        out = {};
+        return false;
+    }
+    if (map && (vkMapMemory(device_, out.memory, 0, VK_WHOLE_SIZE, 0, &out.mapped) != VK_SUCCESS || !out.mapped)) {
+        free_memory(out.memory, out.bytes, kAllocBlock);
+        out = {};
+        return false;
+    }
+    count();
+    return true;
+}
+
+void VkContext::free_placed(PlacedMemory& m) {
+    if (device_ == VK_NULL_HANDLE || m.memory == VK_NULL_HANDLE) return;
+    mem_heaps_.fetch_sub(m.bytes, std::memory_order_relaxed);
+    if (m.mapped) mem_heaps_mapped_.fetch_sub(m.bytes, std::memory_order_relaxed);
+    if (m.suballoc != 0) {
+        if (allocator_) allocator_->release(m.suballoc);
+        mem_pool_used_.fetch_sub(m.bytes, std::memory_order_relaxed);
+    } else {
+        if (m.mapped) vkUnmapMemory(device_, m.memory);
+        // Kept for the next large buffer or freed on the allocator's thread, as in destroy_buffer.
+        if (allocator_) {
+            allocator_->release_buffer_memory(m.memory, m.bytes, m.mem_type, kAllocBlock);
+        } else {
+            free_memory(m.memory, m.bytes, kAllocBlock);
+        }
+    }
+    m = {};
 }
 
 std::string VkContext::pipeline_executable_stats(VkPipeline pipe) {

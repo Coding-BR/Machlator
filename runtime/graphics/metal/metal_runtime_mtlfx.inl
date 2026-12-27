@@ -94,7 +94,7 @@ static_assert(sizeof(UpscalePush) == 80, "push constant block must match mtlfx_u
 struct RcasPush {
     int32_t out[2];
     float sharp;
-    float pad;
+    float srgb;
 };
 static_assert(sizeof(RcasPush) == 16, "push constant block must match mtlfx_rcas.comp");
 
@@ -2441,6 +2441,11 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     const uint32_t out_h = static_cast<uint32_t>(s->output->height);
 
     const bool direct_out = s->output->storage && s->output->storage_view != VK_NULL_HANDLE;
+    // The storage view of an sRGB texture is its UNORM twin, which stores what it is given: the linear result has to be
+    // encoded first. Up to 0.6.47 it was not, and the game, which decodes what it reads there, got a picture far too dark
+    // (Sniper Elite 4: the spatial scaler from RGBA8Unorm_sRGB to RGBA8Unorm_sRGB). The basic passes encode by themselves,
+    // the other upscalers go through a blit, which does.
+    const bool srgb_out = srgb_to_unorm(s->output->vk_img.format) != s->output->vk_img.format;
     if (!direct_out && !(vk_format_features(s->output->vk_img.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
         return fail("output is neither a storage image nor a blit destination");
     }
@@ -2555,8 +2560,9 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
             if (fsr && !use_depth) return "the game set no depth texture";
             if (fsr && mv_fullres) return "motion vectors at output resolution";
             bool nn_ran = false;
-            if (!(fsr ? fsr3::encode(s, cb, motion, depth, direct_out, icw, ich, out_w, out_h, which == kImplFsr4, &nn_ran)
-                      : sgsr2::encode(s, cb, motion, depth, direct_out, icw, ich, out_w, out_h))) {
+            const bool direct = direct_out && !srgb_out;
+            if (!(fsr ? fsr3::encode(s, cb, motion, depth, direct, icw, ich, out_w, out_h, which == kImplFsr4, &nn_ran)
+                      : sgsr2::encode(s, cb, motion, depth, direct, icw, ich, out_w, out_h))) {
                 return "pipeline or images unavailable, see above";
             }
             s->hist_valid = false;
@@ -2616,7 +2622,7 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     rpc.out[0] = static_cast<int32_t>(out_w);
     rpc.out[1] = static_cast<int32_t>(out_h);
     rpc.sharp = kRcasSharp;
-    rpc.pad = 0.0f;
+    rpc.srgb = direct_out && srgb_out ? 1.0f : 0.0f;
 
     const uint64_t n = s->encodes++;
     (s->temporal ? g_stat_mtlfx_temporal : g_stat_mtlfx_spatial).fetch_add(1, std::memory_order_relaxed);

@@ -258,10 +258,19 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             DepthStencilValues vals;
         };
         // frontFaceStencil / backFaceStencil: the descriptor owns its stencil descriptors (Metal copies on set;
-        // metal-cpp code also mutates the object the getter returns).
+        // metal-cpp code also mutates the object the getter returns). They go with it.
+        static void ds_desc_dtor(objc::ObjcObject* o) {
+            auto* d = static_cast<DepthStencilDesc*>(o);
+            for (StencilDesc** f : {&d->front, &d->back}) {
+                if (*f) objc::release_object(std::exchange(*f, nullptr));
+            }
+        }
         static StencilDesc* ds_desc_face(DepthStencilDesc* d, bool back) {
             StencilDesc*& f = back ? d->back : d->front;
-            if (!f) f = alloc_with_defaults<StencilDesc>(cls_stencil_desc());
+            if (!f) {
+                f = alloc_with_defaults<StencilDesc>(cls_stencil_desc());
+                objc::set_object_dtor(d, &ds_desc_dtor);
+            }
             return f;
         }
         static void ds_desc_set_face(DepthStencilDesc* d, bool back, const StencilDesc* src) {
@@ -346,6 +355,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             objc::set_object_dtor(h, +[](objc::ObjcObject* o) {
                 heap_use::heap_gone(o);
                 stage0::heap_gone(o);
+                heapmem::listed_heap_gone(o);
                 heapmem::heap_gone(o);
             });
             return h;
@@ -408,9 +418,39 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
             return t;
         }
+        // The texture asked for is alive already at that place of the heap (metal_runtime_heap_twins.hpp): once more, with
+        // the same image. nullptr: there is none like it.
+        static MlrMTLTexture* heap_twin(Heap* h, const MlrMTLTextureDescriptor* d, uint64_t off) {
+            if (!h || !d || h->type != 1) return nullptr;
+            const PlacedTexture made = heapmem::placed_texture(d);
+            const auto one_layout = [](uint64_t a, uint64_t b) {
+                return formats_view_compatible(mtl_image_format_to_vk(a), mtl_image_format_to_vk(b));
+            };
+            MlrMTLTexture* live = nullptr;
+            {
+                std::lock_guard lk(heapmem::g_twins_mtx);
+                live = heapmem::g_twins.find(h, off, [&](MlrMTLTexture* t, const PlacedTexture& what) {
+                    return same_placed_texture(what, made, one_layout) && (what.format == made.format || t->mutable_srgb) &&
+                           objc::try_retain_object(t);
+                });
+            }
+            if (!live) return nullptr;
+            MlrMTLTexture* const twin = heap_twin_of(live, d);
+            objc::release_object(live);  // the new one holds it
+            const uint64_t n = heapmem::g_twins_made.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 24 || (n & (n - 1)) == 0) {
+                MLR_LOGI(kTag, "Placement heap texture #%llu made again over a live one: %s %llux%llux%llu mips %llu usage 0x%llx "
+                         "at +0x%llx is the image of id=0x%llx, as on a Mac", static_cast<unsigned long long>(n),
+                         mtl_pixel_format_name(d->pixel_format), static_cast<unsigned long long>(made.w),
+                         static_cast<unsigned long long>(made.h), static_cast<unsigned long long>(made.d),
+                         static_cast<unsigned long long>(made.mips), static_cast<unsigned long long>(d->usage),
+                         static_cast<unsigned long long>(off), static_cast<unsigned long long>(live->gpu_id));
+            }
+            return twin;
+        }
         // A texture buffer (MTLTextureTypeTextureBuffer) of a placement heap is linear memory the game may fill through
         // the buffer over the whole heap: its backing buffer goes at the game's offset like a buffer would. Other
-        // textures keep memory of their own (heapmem::place_fixed_locked).
+        // textures keep memory of their own (heapmem::place_fixed_locked), each place and descriptor one.
         static void* heap_new_tex_off(Heap* h, objc::SEL, void* td, uint64_t off) {
             const auto* d = static_cast<const MlrMTLTextureDescriptor*>(td);
             const bool tbuf = d && d->texture_type == 9;
@@ -436,6 +476,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 }
             }
             if (!tbuf) {
+                if (MlrMTLTexture* const twin = heap_twin(h, d, off)) return twin;
                 // Debug switch "Textures in the game's heap memory": the image goes at the game's offset in the
                 // heap's block, uncompressed, if it fits what the game was told (heapmem::place_fixed_tex_locked).
                 const bool in_heap = heapmem::tex_place_on() &&
@@ -468,7 +509,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                     heapmem::note_tex_span(h, heapmem::handle_of(tex->vk_img.image), off,
                                            heap_tex_size_and_align(d, false).size, hd);
                 }
-                if (nt) static_cast<MlrMTLTexture*>(nt)->heap_offset = off;
+                if (nt) {
+                    auto* const tex = static_cast<MlrMTLTexture*>(nt);
+                    tex->heap_offset = off;
+                    if (d && h->type == 1 && tex->vk_img.image != VK_NULL_HANDLE) heapmem::list_texture(h, off, tex, d);
+                }
                 return nt;
             }
             void* t = nullptr;
@@ -819,8 +864,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }
         // MTLStageInputOutputDescriptor -> the stage-in specialization words (metal_shaders.hpp kStageInSpecBase).
         // Every MTLAttributeFormat of 8-, 16- and 32-bit components (Unity's hull kernels fetch the mesh's own vertex
-        // streams: Half, UChar4Normalized and the like, UnityPlayer 6000.3.19 table at 0x18fdcf0); the packed
-        // 10-10-10-2 and BGRA formats are logged and read (0, 0, 0, 1). Until 0.3.55 only the 32-bit ones were read.
+        // streams: Half, UChar4Normalized and the like, UnityPlayer 6000.3.19 table at 0x18fdcf0), and of the packed ones
+        // 10-10-10-2 and BGRA. Until 0.3.55 only the 32-bit ones were read, up to 0.6.46 none of the packed ones, and an
+        // attribute that begins inside a word was read from the word's start (Sniper Elite 4: positions in halves, 22 bytes a vertex).
         static bool stage_in_spec_of(objc::ObjcObject* o, MlrMTLFunction* fn, uint32_t* out) {
             auto* d = static_cast<StageIODesc*>(o);
             if (!d->attributes || !d->layouts) return false;
@@ -844,6 +890,12 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                         kind = r.kind;
                     }
                 }
+                uint32_t packed = 0;  // kStageInPackedShift
+                if (a->format >= 40 && a->format <= 42) {  // Int1010102Normalized, UInt1010102Normalized, UChar4Normalized_BGRA
+                    n = 4;
+                    kind = 3;
+                    packed = a->format == 41 ? 1 : a->format == 40 ? 2 : 3;
+                }
                 if (n == 0) {
                     MLR_LOGW(kTag, "compute stage-in attribute %u of %s: MTLAttributeFormat %llu not translated (reads "
                              "0,0,0,1)", loc, fn_name_or(fn, "?"), static_cast<unsigned long long>(a->format));
@@ -858,13 +910,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                              "(thread position x used)", loc, fn_name_or(fn, "?"), step);
                 }
                 indexed |= step == 7 || step == 8;
-                if ((a->offset & 3) != 0 || (l && (l->stride & 3) != 0)) {
-                    MLR_LOGW(kTag, "compute stage-in attribute %u of %s: offset %llu / stride %llu not a multiple of 4: "
-                             "read from the 4-byte boundary below", loc, fn_name_or(fn, "?"),
-                             static_cast<unsigned long long>(a->offset),
-                             static_cast<unsigned long long>(l ? l->stride : 0));
-                }
-                out[loc * 4 + 0] = n | kind << 4;
+                const bool across = (a->offset & 3) != 0 || (l && (l->stride & 3) != 0);
+                out[loc * 4 + 0] = n | kind << 4 | (across ? kStageInAcross : 0u) | packed << kStageInPackedShift;
                 out[loc * 4 + 1] = static_cast<uint32_t>(a->offset);
                 out[loc * 4 + 2] = b | step << 8 | rate << 16;
                 out[loc * 4 + 3] = l ? static_cast<uint32_t>(l->stride) : 0u;
@@ -1072,6 +1119,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     }));
     objc::register_method(ExtraMetalTypes::cls_shared_event(), "setSignaledValue:", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::SharedEvent* e, objc::SEL, uint64_t v) {
         if (!e) return;
+        mirrors::flush();
         ev_order::on_cpu_signal(e, v);
         set_shared_event_value(e, &e->signaled_value, v);
     }));
@@ -1298,7 +1346,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     // Palworld (0.1.58 log 150915, RHIThread): texture.buffer is the MTLBuffer a texture buffer lives in. parentTexture:
     // nil for a texture that is not a view.
     objc::register_method(g_cls_texture, "buffer", reinterpret_cast<objc::IMP>(+[](MlrMTLTexture* t, objc::SEL) -> void* { return t ? t->tbuf_backing : nullptr; }));
-    objc::register_method(g_cls_texture, "parentTexture", reinterpret_cast<objc::IMP>(+[](MlrMTLTexture* t, objc::SEL) -> void* { return t ? t->parent : nullptr; }));
+    objc::register_method(g_cls_texture, "parentTexture", reinterpret_cast<objc::IMP>(+[](MlrMTLTexture* t, objc::SEL) -> void* { return t && !t->heap_twin ? t->parent : nullptr; }));
     objc::register_method(g_cls_texture, "textureType",reinterpret_cast<objc::IMP>(+[](MlrMTLTexture* t, objc::SEL) -> uint64_t { return t ? t->texture_type : 2; }));
     // A texture created with MTLTextureUsageUnknown (0) may be used in every way, and Metal reports it as
     // ShaderRead | ShaderWrite | RenderTarget | PixelFormatView (0x17). UE4's FMetalTexturePool keys a new texture's
@@ -1886,6 +1934,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_rp_desc, "tileWidth", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPassDescriptor* d, objc::SEL) -> uint64_t { return d ? d->tile_width : 0; }));
     objc::register_method(g_cls_rp_desc, "setTileHeight:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPassDescriptor* d, objc::SEL, uint64_t h) { if (d) d->tile_height = h; }));
     objc::register_method(g_cls_rp_desc, "tileHeight", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPassDescriptor* d, objc::SEL) -> uint64_t { return d ? d->tile_height : 0; }));
+    // Memory for tile functions, and none of those run here (their pipelines are refused).
+    objc::register_method(g_cls_rp_desc, "setThreadgroupMemoryLength:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPassDescriptor*, objc::SEL, uint64_t) {}));
     // Occlusion queries (UE4's FMetalQueryBuffer): the buffer is kept for the getter; the encoder's
     // setVisibilityResultMode:offset: is what would make the GPU write it.
     objc::register_method(g_cls_rp_desc, "setVisibilityResultBuffer:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPassDescriptor* d, objc::SEL, void* b) {
@@ -2551,6 +2601,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             xfer_begin_locked(be->cmd_buf, rb, re, wb, we);
             VkBufferCopy bc{soff, doff, sz};
             vkCmdCopyBuffer(be->cmd_buf->cmd, src->vk_buf.buffer, dst->vk_buf.buffer, 1, &bc);
+            mirrors::gpu_writes(be->cmd_buf, dst->vk_buf.buffer, doff, sz);
             trace_copy(be->cmd_buf, CopyKind::kBufCopy, sz, 1);
             keep_for_cb(be->cmd_buf, src);
             keep_for_cb(be->cmd_buf, dst);
@@ -2585,6 +2636,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             RecGuard rg(be->cmd_buf);  // recording mode: only this command buffer is touched
             VkCommandBuffer cmd = be->cmd_buf->cmd;
             xfer_begin_locked(be->cmd_buf, 0, 0, wb, we);  // the edge pattern buffer is never written after setup
+            mirrors::gpu_writes(be->cmd_buf, buf->vk_buf.buffer, begin, end - begin);
             if (a_end > a_begin) {
                 vkCmdFillBuffer(cmd, buf->vk_buf.buffer, a_begin, a_end - a_begin, 0x01010101u * val);
                 trace_copy(be->cmd_buf, CopyKind::kFill, a_end - a_begin, 1);
@@ -2624,6 +2676,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         transfer_barrier_in(be->cmd_buf->cmd);
         VkBufferCopy bc{soff, doff, bytes};
         vkCmdCopyBuffer(be->cmd_buf->cmd, src, dst, 1, &bc);
+        mirrors::gpu_writes(be->cmd_buf, dst, doff, bytes);
         trace_copy(be->cmd_buf, CopyKind::kBufCopy, bytes, 1);
         transfer_barrier_out(be->cmd_buf->cmd);
     };
@@ -3067,6 +3120,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             drawn->copied_out(reinterpret_cast<uint64_t>(src->vk_img.image), mip + (layer << 8),
                               reinterpret_cast<uint64_t>(dst->vk_buf.buffer), doff);
         }
+        mirrors::gpu_writes(be->cmd_buf, dst->vk_buf.buffer, doff, need - doff);
         trace_copy(be->cmd_buf, CopyKind::kReadback, bic.imageExtent.width, bic.imageExtent.height);
         keep_for_cb(be->cmd_buf, dst);  // the GPU writes it: its memory must not go to a new buffer meanwhile
         host_read_note_write(be->cmd_buf, dst);  // contents of it before this finishes is counted (0.2.15, log only)
@@ -3641,6 +3695,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         if (n > 1 && !s_warned.exchange(true)) MLR_LOGW(kTag, "setScissorRects:count: %llu: only the first rectangle is used", static_cast<unsigned long long>(n));
         if (r && n) enc_set_scissor(e, s, r[0]);
     }));
+    // Tile functions are not run (metal_runtime_device_extra.inl): nothing is kept of what they would get.
+    for (const char* sel : {"dispatchThreadsPerTile:", "setTileBytes:length:atIndex:", "setTileBuffer:offset:atIndex:",
+                            "setTileBufferOffset:atIndex:", "setTileBuffers:offsets:withRange:", "setTileTexture:atIndex:",
+                            "setTileTextures:withRange:", "setTileSamplerState:atIndex:", "setTileSamplerStates:withRange:",
+                            "setTileSamplerState:lodMinClamp:lodMaxClamp:atIndex:", "setThreadgroupMemoryLength:offset:atIndex:"}) {
+        objc::register_method(g_cls_render_enc, sel, MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder*, objc::SEL) {}));
+    }
     // Reading this pass's attachments as textures: no barrier can be recorded for it inside the pass here.
     objc::register_method(g_cls_render_enc, "textureBarrier", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder*, objc::SEL) {
         static std::atomic<bool> s_warned{false};

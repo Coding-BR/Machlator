@@ -244,6 +244,7 @@ void requirements() {
     check(advice_for(of(0x10005, 0, 13, "")) == GpuAdvice::kNone, "others: none");
     check(problem_code(GpuProblem::kNoInt64, GpuAdvice::kTurnip) == 0x102, "the launcher's number");
     check(problem_code(GpuProblem::kNone, GpuAdvice::kTurnip) == 0, "no problem, no advice");
+    check(problem_code(GpuProblem::kNoWindow, GpuAdvice::kOtherBuild) == 0x305, "the driver that refused the window");
 }
 }  // namespace
 

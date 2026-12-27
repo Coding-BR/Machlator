@@ -70,6 +70,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/frameworks/curl_shims.cpp"
     "${RUNTIME_DIR}/frameworks/carbon_keylayout.cpp"
     "${RUNTIME_DIR}/frameworks/core_haptics.cpp"
+    "${RUNTIME_DIR}/frameworks/av_audio_nodes.cpp"
     "${RUNTIME_DIR}/frameworks/iokit_hid.cpp"
     "${RUNTIME_DIR}/frameworks/steam_input.cpp"
     "${RUNTIME_DIR}/frameworks/av_media.cpp"
@@ -173,6 +174,8 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/profiles/deathstranding/deathstranding_profile.cpp"
     "${RUNTIME_DIR}/profiles/bg3/bg3_launch.cpp"
     "${RUNTIME_DIR}/profiles/bg3/bg3_profile.cpp"
+    "${RUNTIME_DIR}/profiles/nba2k/nba2k_profile.cpp"
+    "${RUNTIME_DIR}/profiles/sniperelite4/sniperelite4_profile.cpp"
 )
 
 target_include_directories(machlator PRIVATE "${RUNTIME_DIR}")
