@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <vector>
 
+#include <string>
+
 #include "../../runtime/graphics/metal/indexed_draw_split.hpp"
 
 namespace ds = machlator::gfx::metal::draw_split;
@@ -193,6 +195,11 @@ TEST(DrawSplit, DriverFixed) {
     EXPECT_TRUE(ds::driver_fixed("Mesa 27.0.0-devel (git-b6d490eaa1)"));
     EXPECT_TRUE(ds::driver_fixed("Mesa 27.0.0-devel (git-b6d490eaa1cbd28eed1432a4684b7064a423f099)"));
     EXPECT_TRUE(ds::driver_fixed("Mesa 27.0.0-devel (git-b6d490ea)"));
+    // The other builds players use; one from before the fix.
+    for (const char* hash : {"da3f9ea9b1", "dbfb907dbf", "856efacd5c", "3d8cf514ed", "ec5742c870", "874418e5f7", "3782594234"}) {
+        EXPECT_TRUE(ds::driver_fixed((std::string("Mesa 27.0.0-devel (git-") + hash + ")").c_str())) << hash;
+    }
+    EXPECT_FALSE(ds::driver_fixed("Mesa 27.0.0-devel (git-2648b2059f)"));
     // A short common prefix must not false-positive.
     EXPECT_FALSE(ds::driver_fixed("Mesa 27.0.0-devel (git-b6d490ff)"));
     // Garbage and absence are unfixed, never a crash.

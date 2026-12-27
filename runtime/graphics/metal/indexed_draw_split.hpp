@@ -120,10 +120,14 @@ constexpr bool str_eq_n(const char* a, const char* b, uint32_t n) {
 // Mesa main commits verified to descend from the fix of issue 17166 (e9532f4a; ancestry checked with the gitlab
 // merge_base api), as their hashes appear in driverInfo "(git-…)". Community driver builds name the exact Mesa main
 // commit they were built from, so a handful of entries covers the builds actually in use; an unknown hash falls back
-// to the version checks, exactly as before. Entries are additive only -- never remove one.
+// to the version checks, exactly as before. Entries are additive only -- never remove one. To check one more:
+// gh api repos/chaotic-cx/mesa-mirror/compare/e9532f4a...<hash> --jq .behind_by must answer 0.
 constexpr const char* kFixedMainCommits[] = {
-    // 2026-12-11, 13 h after the fix merged (Turnip-Peanuts-A8xx-Gen8 r37 and every Mesa main build of that day on).
+    // 2026-12-11, 13 h after the fix merged (Turnip-Peanuts-A8xx-Gen8 r37).
     "b6d490eaa1",
+    // The other builds seen in players' logs, of 2026-12-12, 13, 18, 20, 22, 23 and 24. (2648b2059f of 2026-11-07 is
+    // from before the fix.)
+    "da3f9ea9b1", "dbfb907dbf", "856efacd5c", "3d8cf514ed", "ec5742c870", "874418e5f7", "3782594234",
 };
 
 // True when the driverInfo string proves the driver carries the fix of issue 17166. Turnip's driverInfo looks like

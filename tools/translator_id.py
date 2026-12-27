@@ -7,8 +7,8 @@ runs this file:
     python3 tools/translator_id.py msl    Metal source -> AIR (MLR_MSL_TRANSLATOR_ID)
     python3 tools/translator_id.py mesh   the parts for mesh and object functions alone (MLR_MESH_TRANSLATOR_ID)
 
-The first counts everything in runtime/graphics/metal but the metal_runtime* files and the compiler for Metal source (msl_*):
-of that only the files the rest includes. When it changes, every shader is translated anew.
+The first counts everything in runtime/graphics/metal but the metal_runtime* files, those of RUNTIME_ONLY and the compiler for
+Metal source (msl_*): of that only the files the rest includes. When it changes, every shader is translated anew.
 
 The second counts the msl_* files and all they are made of: what they include, however far down, and the .cpp files beside
 those headers. A file both halves use is in both numbers. When only this one changes, the shaders of compiled libraries stay,
@@ -30,6 +30,9 @@ import sys
 from pathlib import Path
 
 METAL = Path(__file__).resolve().parents[1] / "runtime" / "graphics" / "metal"
+# Parts of the runtime without its name. Nothing they make is stored: how large draws are cut, and vertex functions rewritten
+# for merged draws, anew in every run.
+RUNTIME_ONLY = ("indexed_draw_split.hpp", "spirv_draw_merge.cpp", "spirv_draw_merge.hpp")
 
 
 def split_marked(text: bytes, name: str, what: str) -> tuple[bytes, bytes]:
@@ -61,7 +64,8 @@ MSL_ALSO = ("air_layout.cpp",)
 def sources() -> dict[str, bytes]:
     """The translator's files by name, line endings normalised, without the lines that count nowhere."""
     return {p.name: split_marked(p.read_bytes().replace(b"\r\n", b"\n"), p.name, "MLR_ADDR")[0] for p in sorted(METAL.iterdir())
-            if p.is_file() and p.suffix in (".cpp", ".hpp", ".inl", ".h") and not p.name.startswith("metal_runtime")}
+            if p.is_file() and p.suffix in (".cpp", ".hpp", ".inl", ".h") and not p.name.startswith("metal_runtime") and
+            p.name not in RUNTIME_ONLY}
 
 
 def includes(files: dict[str, bytes], name: str) -> set[str]:
