@@ -1,4 +1,5 @@
 #include "host_input.hpp"
+#include "pad_axis.hpp"
 #include "touch_click.hpp"
 
 #include <dlfcn.h>
@@ -471,8 +472,6 @@ bool load_sdl(Sdl& s) {
            (sym(s.GameControllerRumble, "SDL_GameControllerRumble") || true);
 }
 
-float axis(int16_t v) { return std::fmax(-1.0f, static_cast<float>(v) / 32767.0f); }
-
 Sdl g_sdl;
 std::mutex g_pad_mtx;  // the pad is closed on its thread, the game's threads shake it
 void* g_pad = nullptr;
@@ -521,12 +520,12 @@ void gamepad_loop(game::GameProfile* profile) {
             for (const auto& m : kMap) {
                 if (g_sdl.GameControllerGetButton(g_pad, m[0])) st.buttons |= 1u << m[1];
             }
-            st.lx = axis(g_sdl.GameControllerGetAxis(g_pad, 0));
-            st.ly = -axis(g_sdl.GameControllerGetAxis(g_pad, 1));
-            st.rx = axis(g_sdl.GameControllerGetAxis(g_pad, 2));
-            st.ry = -axis(g_sdl.GameControllerGetAxis(g_pad, 3));
-            st.lt = std::fmax(0.0f, axis(g_sdl.GameControllerGetAxis(g_pad, 4)));
-            st.rt = std::fmax(0.0f, axis(g_sdl.GameControllerGetAxis(g_pad, 5)));
+            st.lx = stick_axis(g_sdl.GameControllerGetAxis(g_pad, 0));
+            st.ly = 0.0f - stick_axis(g_sdl.GameControllerGetAxis(g_pad, 1));
+            st.rx = stick_axis(g_sdl.GameControllerGetAxis(g_pad, 2));
+            st.ry = 0.0f - stick_axis(g_sdl.GameControllerGetAxis(g_pad, 3));
+            st.lt = trigger_axis(g_sdl.GameControllerGetAxis(g_pad, 4));
+            st.rt = trigger_axis(g_sdl.GameControllerGetAxis(g_pad, 5));
         }
         if (std::memcmp(&st, &last, sizeof(st)) != 0) {
             fw::set_virtual_gamepad_state(st);
