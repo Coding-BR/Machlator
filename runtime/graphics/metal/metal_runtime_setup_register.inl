@@ -72,6 +72,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     key_pipeline_cache_by_driver();
     if (g_vk && !g_debug_opts.pipeline_cache_path.empty()) {
         open_pipeline_cache();
+        loops::open();
         open_function_index();
         open_known_sources();
         open_recent_functions();
@@ -656,6 +657,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 }
 
                 s->gpu_id = next_sampler_id().fetch_add(1, std::memory_order_relaxed);
+                // An anisotropic one gets no more than the player's setting allows, and is known to it from here on.
+                const bool limited = sci.anisotropyEnable == VK_TRUE;
+                sampler_limit::Info as_asked{sci, sci, false};
+                std::unique_lock<std::mutex> limit_lock(sampler_limit::g_mtx, std::defer_lock);
+                if (limited) {
+                    limit_lock.lock();
+                    sampler_limit::give(sci, sampler_limit::g_samplers.given(sampler_limit::asked(sci)));
+                }
                 if (vkCreateSampler(vk_dev, &sci, nullptr, &s->vk_sampler) == VK_SUCCESS &&
                     s->vk_sampler != VK_NULL_HANDLE) {
                     // Metal applies the sampler's compareFunction only in sample_compare; Vulkan needs a sampler
@@ -673,6 +682,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                             MLR_LOGW(kTag, "compare twin of sampler id=0x%llx failed; sample_compare uses the fallback",
                                      static_cast<unsigned long long>(s->gpu_id));
                         }
+                        as_asked.compare = cmp;
+                        as_asked.twin = s->vk_sampler_cmp != VK_NULL_HANDLE;
                     }
                     register_bindless_sampler_id(s->gpu_id, s->vk_sampler, s->vk_sampler_cmp);
                     CachedSampler winner{};
@@ -713,6 +724,12 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                         g_stat_samplers_reused.fetch_add(1, std::memory_order_relaxed);
                         return s;
                     }
+                    if (limited && s->gpu_id - 0x20000001ULL < kConstexprSamplerFirstSlot) {
+                        sampler_limit::g_samplers.add(static_cast<uint32_t>(s->gpu_id - 0x20000001ULL),
+                                                      sampler_limit::asked(as_asked.plain), as_asked,
+                                                      {s->vk_sampler, s->vk_sampler_cmp});
+                    }
+                    if (limited) limit_lock.unlock();
                     g_stat_samplers_unique.fetch_add(1, std::memory_order_relaxed);
                     {
                         std::lock_guard dlock(g_bindless_mtx);
@@ -783,6 +800,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 RecGuard rg(cb);
                 flush_compute_writes_locked(cb);  // a compute encoder that was never ended
                 ++cb->enc_since_rp;               // render pass statistics
+                note_beyond_compute(cb);
             }
             return adopt_cb_transient(cb, b);
         }
@@ -1383,7 +1401,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             // Planned with address 0 for the checks; the staging address is filled in below.
             const uint64_t out_bytes = bcn::plan(bk, 0, bytes_per_row, is3d ? bytes_per_image : 0, region.size.width,
                                                  region.size.height, dn, job, in_bytes);
-            const VkPipeline pipe = out_bytes ? bcn::pipeline() : VK_NULL_HANDLE;
+            const VkPipeline pipe = out_bytes ? bcn::pipeline(bk) : VK_NULL_HANDLE;
             if (pipe == VK_NULL_HANDLE) return;  // logged
             const uint64_t out_off = (in_bytes + 255) & ~uint64_t(255);
             vk::VkAllocatedBuffer staging{};
@@ -1428,11 +1446,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                       bcn::g_stat_replace.fetch_add(1, std::memory_order_relaxed) + 1);
             return;
         }
-        uint32_t blk_bytes = 4, blk_dim = 1;
-        vk_format_block_info(t->vk_img.format, blk_bytes, blk_dim);
-        uint64_t row_blocks = std::max<uint64_t>(1, (region.size.width + blk_dim - 1) / blk_dim);
-        uint64_t col_blocks = std::max<uint64_t>(1, (region.size.height + blk_dim - 1) / blk_dim);
-        uint64_t packed_bpr = row_blocks * blk_bytes;
+        const auto blk = vk_format_block_info(t->vk_img.format);
+        uint64_t col_blocks = blk.down(region.size.height);
+        uint64_t packed_bpr = blk.row_bytes(region.size.width);
         uint64_t bpr = bytes_per_row ? bytes_per_row : packed_bpr;
         // 3D textures: region.size.depth slices, each bytes_per_image apart.
         const bool is_3d_img = t->vk_img.depth > 1;
@@ -1450,11 +1466,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
 
         VkBufferImageCopy bic{};
         bic.bufferOffset = 0;
-        if (bpr >= packed_bpr && (bpr % blk_bytes) == 0) {
-            bic.bufferRowLength = static_cast<uint32_t>((bpr / blk_bytes) * blk_dim);
+        if (bpr >= packed_bpr && (bpr % blk.bytes) == 0) {
+            bic.bufferRowLength = static_cast<uint32_t>((bpr / blk.bytes) * blk.width);
         }
         if (depth_n > 1 && bpr > 0 && (img_stride % bpr) == 0) {
-            bic.bufferImageHeight = static_cast<uint32_t>((img_stride / bpr) * blk_dim);
+            bic.bufferImageHeight = static_cast<uint32_t>((img_stride / bpr) * blk.height);
         }
         // Level and slice are relative to `t`, which may be a view (until 0.1.184 they addressed its parent image).
         if (t->view_base_mip || t->view_base_layer) {
@@ -2397,7 +2413,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_cmd_buf, "enqueue", reinterpret_cast<objc::IMP>(+[](MlrMTLCommandBuffer* cb, objc::SEL) { enqueue_order::note(cb); }));
     objc::register_method(g_cls_cmd_buf, "commit", reinterpret_cast<objc::IMP>(&cb_commit));
     // -commit submits before it returns, so a committed buffer is scheduled already.
-    objc::register_method(g_cls_cmd_buf, "waitUntilScheduled", reinterpret_cast<objc::IMP>(+[](MlrMTLCommandBuffer* cb, objc::SEL) { enqueue_order::release_for(cb); }));
+    objc::register_method(g_cls_cmd_buf, "waitUntilScheduled", reinterpret_cast<objc::IMP>(+[](MlrMTLCommandBuffer* cb, objc::SEL) {
+        enqueue_order::release_for(cb);
+        queue_ahead::wait_for(cb);  // the game may show the drawable itself after this
+    }));
     objc::register_method(g_cls_cmd_buf, "waitUntilCompleted", reinterpret_cast<objc::IMP>(&cb_wait_completed));
     objc::register_method(g_cls_cmd_buf, "addCompletedHandler:", reinterpret_cast<objc::IMP>(&cb_add_completed_handler));
     objc::register_method(g_cls_cmd_buf, "addScheduledHandler:", reinterpret_cast<objc::IMP>(&cb_add_scheduled_handler));
@@ -2711,7 +2730,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 }
                 return;
             }
-            const VkPipeline pipe = bcn::pipeline();
+            const VkPipeline pipe = bcn::pipeline(bk);
             // Private, not zeroed (the shader writes every byte). zero_from != 0 keeps a host mapping (new_mtl_buffer);
             // on the phones this path is for (Mali) that memory type is device-local as well.
             MlrMTLBuffer* dec = pipe != VK_NULL_HANDLE ? new_mtl_buffer(dst->device, out_bytes, 0x20, out_bytes)
@@ -2735,28 +2754,26 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             sbpr = job.dst_row;
             sbpi = job.dst_slice;
         }
-        uint32_t blk_bytes = 4, blk_dim = 1;
-        vk_format_block_info(dst->vk_img.format, blk_bytes, blk_dim);
+        auto blk = vk_format_block_info(dst->vk_img.format);
         const VkImageAspectFlags copy_aspect = buffer_copy_aspect(dst->vk_img.format, options);
-        if (copy_aspect == VK_IMAGE_ASPECT_STENCIL_BIT) blk_bytes = 1;
-        uint64_t row_blocks = std::max<uint64_t>(1, (ssize.width + blk_dim - 1) / blk_dim);
-        uint64_t packed_bpr = row_blocks * blk_bytes;
+        if (copy_aspect == VK_IMAGE_ASPECT_STENCIL_BIT) blk.bytes = 1;
+        uint64_t packed_bpr = blk.row_bytes(ssize.width);
 
         VkBufferImageCopy bic{};
         bic.bufferOffset = soff;
-        if (sbpr >= packed_bpr && (sbpr % blk_bytes) == 0) {
-            bic.bufferRowLength = static_cast<uint32_t>((sbpr / blk_bytes) * blk_dim);
+        if (sbpr >= packed_bpr && (sbpr % blk.bytes) == 0) {
+            bic.bufferRowLength = static_cast<uint32_t>((sbpr / blk.bytes) * blk.width);
         }
         const bool is_3d_img = dst->vk_img.depth > 1;
         const uint32_t depth_n = is_3d_img ? static_cast<uint32_t>(std::max<uint64_t>(1, ssize.depth)) : 1u;
         if (depth_n > 1 && sbpr > 0 && sbpi > 0 && (sbpi % sbpr) == 0) {
-            bic.bufferImageHeight = static_cast<uint32_t>((sbpi / sbpr) * blk_dim);
+            bic.bufferImageHeight = static_cast<uint32_t>((sbpi / sbpr) * blk.height);
         }
         // A texture whose upload sources the engine rewrote while the copy was pending (staging_check::want_snapshot):
         // the copy reads the bytes as they are now, from a buffer of this command buffer's own.
         MlrMTLBuffer* snap = nullptr;
         if (!bc_decoded && src->vk_buf.mapped && staging_check::snapshot_wanted(dst->vk_img.image)) {
-            const uint64_t rows = std::max<uint64_t>(1, (ssize.height + blk_dim - 1) / blk_dim);
+            const uint64_t rows = blk.down(ssize.height);
             const uint64_t row_pitch = sbpr >= packed_bpr ? sbpr : packed_bpr;
             uint64_t len = row_pitch * (rows - 1) + packed_bpr;
             if (depth_n > 1) len += (sbpi >= row_pitch * rows ? sbpi : row_pitch * rows) * (depth_n - 1);
@@ -2798,7 +2815,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                              static_cast<unsigned long long>(sbpi), static_cast<unsigned long long>(ssize.width),
                              static_cast<unsigned long long>(ssize.height), static_cast<unsigned long long>(ssize.depth),
                              static_cast<unsigned long long>(dorig.x), static_cast<unsigned long long>(dorig.y),
-                             static_cast<unsigned long long>(dorig.z), blk_dim, blk_dim, blk_bytes, bic.bufferRowLength,
+                             static_cast<unsigned long long>(dorig.z), blk.width, blk.height, blk.bytes, bic.bufferRowLength,
                              bic.bufferImageHeight, bc_decoded ? " (BC decoded)" : "");
                 }
             }
@@ -2871,7 +2888,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
             if (!bc_decoded) {
                 // Bytes the copy reads: the last row (and image) only up to its packed size.
-                const uint64_t rows = std::max<uint64_t>(1, (ssize.height + blk_dim - 1) / blk_dim);
+                const uint64_t rows = blk.down(ssize.height);
                 const uint64_t row_pitch = sbpr >= packed_bpr ? sbpr : packed_bpr;
                 uint64_t len = row_pitch * (rows - 1) + packed_bpr;
                 if (depth_n > 1) len += (sbpi >= row_pitch * rows ? sbpi : row_pitch * rows) * (depth_n - 1);
@@ -2948,8 +2965,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                      static_cast<void*>(dst), static_cast<unsigned long long>(doff));
         }
         const VkFormat fmt = src->vk_img.format;
-        uint32_t blk_bytes = 4, blk_dim = 1;
-        vk_format_block_info(fmt, blk_bytes, blk_dim);
+        auto blk = vk_format_block_info(fmt);
         const VkImageAspectFlags aspect = buffer_copy_aspect(fmt, options);
         // Each kind of readback once (format, size, level, region, pitch, options): what a game reads back to the CPU
         // every frame, such as a depth it culls with (Death Stranding: 12 readbacks a frame, terrain blinking, 0.4.28).
@@ -2957,7 +2973,6 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         dst->rb_w = static_cast<uint32_t>(ssize.width);
         dst->rb_h = static_cast<uint32_t>(ssize.height);
         dst->rb_level = static_cast<uint32_t>(slevel);
-        rb_trace::on_readback(src, static_cast<int>(fmt), src->view_base_mip + static_cast<uint32_t>(slevel), be->cmd_buf);
         static std::atomic<uint32_t> s_kinds{0};
         if (s_kinds.load(std::memory_order_relaxed) < 40) {
             char key[192];
@@ -2980,13 +2995,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                          static_cast<unsigned long long>(dbpi), static_cast<unsigned long long>(options), static_cast<unsigned>(aspect));
             }
         }
-        if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) blk_bytes = 1;
-        const uint64_t row_blocks = std::max<uint64_t>(1, (ssize.width + blk_dim - 1) / blk_dim);
+        if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) blk.bytes = 1;
+        const uint64_t packed_bpr = blk.row_bytes(ssize.width);
         const bool is_3d_img = src->vk_img.depth > 1;
         const uint32_t depth_n = is_3d_img ? static_cast<uint32_t>(std::max<uint64_t>(1, ssize.depth)) : 1u;
-        const uint64_t rows = (ssize.height + blk_dim - 1) / blk_dim;
-        const uint64_t bpr = dbpr ? dbpr : row_blocks * blk_bytes;
-        const uint64_t need = doff + bpr * (rows - 1) + row_blocks * blk_bytes +
+        const uint64_t rows = blk.down(ssize.height);
+        const uint64_t bpr = dbpr ? dbpr : packed_bpr;
+        const uint64_t need = doff + bpr * (rows - 1) + packed_bpr +
                               (depth_n > 1 ? (dbpi ? dbpi : bpr * rows) * (depth_n - 1) : 0);
         if (need > dst->vk_buf.size) {
             MLR_LOGW(kTag, "blit copyFromTexture:toBuffer: destination too small (%llu > %llu), skipped "
@@ -3001,11 +3016,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }
         VkBufferImageCopy bic{};
         bic.bufferOffset = doff;
-        if (dbpr >= row_blocks * blk_bytes && (dbpr % blk_bytes) == 0) {
-            bic.bufferRowLength = static_cast<uint32_t>((dbpr / blk_bytes) * blk_dim);
+        if (dbpr >= packed_bpr && (dbpr % blk.bytes) == 0) {
+            bic.bufferRowLength = static_cast<uint32_t>((dbpr / blk.bytes) * blk.width);
         }
         if (depth_n > 1 && dbpr > 0 && dbpi > 0 && (dbpi % dbpr) == 0) {
-            bic.bufferImageHeight = static_cast<uint32_t>((dbpi / dbpr) * blk_dim);
+            bic.bufferImageHeight = static_cast<uint32_t>((dbpi / dbpr) * blk.height);
         }
         const uint32_t mip = src->view_base_mip + static_cast<uint32_t>(slevel);
         const uint32_t layer = src->view_base_layer + static_cast<uint32_t>(sslice);
@@ -3024,9 +3039,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         const VkImageLayout back = tex_home_layout(src);
         VkCommandBuffer cmd = be->cmd_buf->cmd;
         // Noted, and recorded with the ones that follow (readback_run_close_locked). By itself: a copy out of the screen's
-        // image, whose layout is not that of every command buffer, and out of an image a diagnostic reads right here.
-        const bool alone = src->is_swapchain_image ||
-                           rb_trace::g_img.load(std::memory_order_relaxed) == reinterpret_cast<uint64_t>(src->vk_img.image);
+        // image, whose layout is not that of every command buffer.
+        const bool alone = src->is_swapchain_image;
         if (!alone) {
             MlrMTLCommandBuffer* cb = be->cmd_buf;
             uint64_t begin = 0, end = 0;
@@ -3054,7 +3068,6 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                               reinterpret_cast<uint64_t>(dst->vk_buf.buffer), doff);
         }
         trace_copy(be->cmd_buf, CopyKind::kReadback, bic.imageExtent.width, bic.imageExtent.height);
-        if (alone) rb_trace::snap_record(cmd, src, be->cmd_buf);  // diagnostic: every level of a watched depth pyramid
         keep_for_cb(be->cmd_buf, dst);  // the GPU writes it: its memory must not go to a new buffer meanwhile
         host_read_note_write(be->cmd_buf, dst);  // contents of it before this finishes is counted (0.2.15, log only)
         if (alone) {
@@ -3266,9 +3279,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             g_stat_tex_copy[kTcSkipped].fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        uint32_t sbb = 4, sbd = 1, dbb = 4, dbd = 1;
-        vk_format_block_info(si.format, sbb, sbd);
-        vk_format_block_info(di.format, dbb, dbd);
+        const auto sblk = vk_format_block_info(si.format), dblk = vk_format_block_info(di.format);
         const bool s_depth = vk_format_is_depth(si.format), d_depth = vk_format_is_depth(di.format);
         // vkCmdCopyImage reinterprets size-compatible formats (Metal copies need the same format anyway).
         const bool blit_ok = !s_depth && !d_depth && si.samples == 1 &&
@@ -3276,7 +3287,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                              (vk_format_features(di.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT);
         const bool screen_convert = screen_copy_converts(src, si.format, dst, di.format, blit_ok);
         const bool copy_ok = !screen_convert &&
-                             (si.format == di.format || (sbb == dbb && sbd == dbd && !s_depth && !d_depth));
+                             (si.format == di.format || (sblk == dblk && !s_depth && !d_depth));
         const VkImageAspectFlags saspect = vk_attachment_aspect(si.format);
         const VkImageAspectFlags daspect = vk_attachment_aspect(di.format);
 
@@ -3352,10 +3363,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                     // Invalid in Metal; copy the overlap, in whole blocks for compressed formats.
                     g_stat_tex_copy[kTcSizeMismatch].fetch_add(1, std::memory_order_relaxed);
                     problem("levels of different size, overlap copied");
-                    if (sbd > 1 && (ic.extent.width % sbd || ic.extent.height % sbd)) {
-                        ic.extent.width -= ic.extent.width % sbd;
-                        ic.extent.height -= ic.extent.height % sbd;
-                    }
+                    ic.extent.width -= ic.extent.width % sblk.width;
+                    ic.extent.height -= ic.extent.height % sblk.height;
                     if (!ic.extent.width || !ic.extent.height) continue;
                 }
                 vkCmdCopyImage(cmd, si.image, src_xfer, di.image, dst_xfer, 1, &ic);
@@ -4064,6 +4073,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     g_cls_compute_enc = objc::register_class("MlrMTLComputeCommandEncoder", nsobj, sizeof(MlrEncoderObject));
     register_device_selector(g_cls_compute_enc);
     objc::register_method(g_cls_compute_enc, "setComputePipelineState:", MLR_ENC_IMP(&cenc_set_pso));
+    objc::register_method(g_cls_compute_enc, "useHeap:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder*, objc::SEL, void*) {}));
     objc::register_method(g_cls_compute_enc, "useHeaps:count:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder*, objc::SEL, const void*, uint64_t) {}));
     objc::register_method(g_cls_compute_enc, "useResource:usage:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder*, objc::SEL, void*, uint64_t) {}));
     objc::register_method(g_cls_compute_enc, "useResources:count:usage:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t) {}));
@@ -4114,6 +4124,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             cenc_set_table_word(enc, enc->cs_args.texture(idx),
                                 (tex && tex->gpu_id >= 0x10000001ULL) ? static_cast<uint32_t>(tex->gpu_id - 0x10000001ULL)
                                                                       : 0u);
+            if (tex) note_beyond_compute(enc->cmd_buf);
             cube_trace::note_bind("compute", enc->cmd_buf, enc, tex, idx);
             if (idx < 4) enc->cs_tex_obj[idx] = tex;
         }));
@@ -4126,6 +4137,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 cenc_set_table_word(enc, enc->cs_args.texture(r.location + i),
                                     (t && t->gpu_id >= 0x10000001ULL) ? static_cast<uint32_t>(t->gpu_id - 0x10000001ULL)
                                                                       : 0u);
+                if (t) note_beyond_compute(enc->cmd_buf);
                 cube_trace::note_bind("compute", enc->cmd_buf, enc, t, r.location + i);
                 if (r.location + i < 4) enc->cs_tex_obj[r.location + i] = t;
             }
@@ -4216,7 +4228,6 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 if (g_perf_diag) cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16],
                                           0, 0, 0);
             }
-            if (rb_trace::on()) rbt_dispatch(enc, 0, 0, 0, tg, "indirect ran");
             enc->cmd_buf->compute_finish_pending = true;
             diag_watch::after_dispatch(enc, 0, 0, 0);  // a game profile's scheduled watch
             if (g_bc_forensic) flush_compute_writes_locked(enc->cmd_buf);
@@ -4675,6 +4686,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         } else if (value) {
             const auto* p = static_cast<const uint8_t*>(value);
             v.bytes.assign(p, p + size);
+            lower_to_limit(g_constant_limit, name, v.type, v.bytes);  // a game's profile (metal_runtime_constant_limit.hpp)
         }
         auto& vals = *c->vals;
         auto same = std::find_if(vals.begin(), vals.end(), [&](const FunctionConstantValue& o) {

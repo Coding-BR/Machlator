@@ -470,6 +470,14 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetNpuFiles(dir: String, arch: String)
 
+    /** The network of the frame generator NFRU ([NfruFile.path]), "" = none. Before the game starts. */
+    @JvmStatic
+    external fun nativeSetNfruFile(path: String)
+
+    /** The folder with Swift's libraries for macOS, for Mac programs written in Swift. Before the game starts. */
+    @JvmStatic
+    external fun nativeSetSwiftLibraries(dir: String)
+
     // FSR 4 Lite: out (3): [0] MtlfxUpscaler.LITE_*, [1] / [2] its GPU / NPU time in µs (0 = not measured yet). Returns why it
     // cannot run, or what the NPU does.
     @JvmStatic
@@ -652,6 +660,11 @@ object MachlatorJni {
     // resolution in percent (25..100); the mode (performance or quality chain).
     @JvmStatic
     external fun nativeSetFrameGen(multiplier: Int, flowPercent: Int, performance: Boolean)
+
+    // Whether the runtime repairs the frames LSFG and FSR 3.1 make: fewer artifacts for more GPU load. Before the game starts
+    // or while it runs.
+    @JvmStatic
+    external fun nativeSetFrameGenRepair(on: Boolean)
 
     // Which engine makes those frames: 0 = LSFG, 1 = AMD FSR 3.1 (built in, no Lossless.dll; it works while the game
     // runs its MetalFX upscaler, makes one frame per game frame and treats x3 as x2). Before the game starts (the

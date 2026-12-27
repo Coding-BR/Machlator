@@ -5,6 +5,7 @@
 #include "engine_module.hpp"
 #include "game_profile.hpp"
 #include "program_image.hpp"
+#include "swift_program.hpp"
 #include "runner_markers.hpp"
 #include "turnip_options.hpp"
 #include "verified_patch.hpp"
@@ -1834,7 +1835,8 @@ struct GamePaths {
 // nested in the one the launcher named (Valheim: Contents/Game/valheim.app) is that bundle's, as on a Mac; `paths`
 // then names the nested one.
 void set_program_identity(GamePaths& paths, const RunnerConfig& cfg, GameProfile* profile) {
-    std::string bundle_id = profile ? profile->reported_bundle_id() : cfg.bundle_id;
+    std::string bundle_id = profile ? profile->reported_bundle_id() : "";
+    if (bundle_id.empty()) bundle_id = cfg.bundle_id;
     const std::string own = bundle_of_executable(paths.exe_path);
     if (!own.empty() && path_inside(own, paths.bundle_dir)) {
         MLR_LOGI(kTag, "The program belongs to a bundle inside %s: that one is the game's main bundle", paths.bundle_dir.c_str());
@@ -3023,9 +3025,17 @@ int run_game(const RunnerConfig& cfg) {
         }
     }
 
+    // Before the first class of ObjC is made: Swift compares the addresses of classes, a tagged one would never be equal.
+    const std::string swift_dir = swift_libraries_for(other_first ? first.path : paths.exe_path);
+    if (!swift_dir.empty()) {
+        disable_heap_pointer_tags();
+        prepare_for_swift();
+    }
+
     auto world = std::make_unique<GameWorld>();
     gfx::vk::VkContext& vk_ctx = world->vk_ctx;
     if (other_first) vk_ctx.set_placed_maps_requested(first.gpu_in_game_memory);
+    if (other_first && first.honest_nan) gfx::metal::keep_honest_nan();
     if (!init_vulkan(cfg, markers, vk_driver, paths, vk_ctx)) return 1;
 
     TrampolinePool& trampolines = world->trampolines;
@@ -3033,6 +3043,7 @@ int run_game(const RunnerConfig& cfg) {
     loader::DyldRuntime& dyld = world->dyld;
     g_dyld_for_crash = &dyld;
     dyld.set_library_path(g_library_path);
+    if (!swift_dir.empty()) use_swift_libraries(dyld, swift_dir);
     // When the world ends with this function, a late crash report must not read it.
     struct ClearDyld {
         const std::unique_ptr<GameWorld>& world;
@@ -3117,7 +3128,7 @@ int run_game(const RunnerConfig& cfg) {
                 return profile->intercept_export(image_basename, name, addr);
             });
     }
-    disable_heap_pointer_tags();
+    if (swift_dir.empty()) disable_heap_pointer_tags();
     install_crash_handlers(cfg.alarm_seconds);
     start_stall_sampler(cfg.perf_diagnostics);
     // SIGRTMIN + 7: the stall sampler; + 9, + 10: darwin_libsystem_ext.cpp.

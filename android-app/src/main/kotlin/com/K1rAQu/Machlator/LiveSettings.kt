@@ -122,10 +122,13 @@ class LiveSettings {
     var frameGen = 0
     var fgFlow = 50
     var fgPerformance = true
+    /** The frames LSFG and FSR 3.1 make are repaired by passes of the runtime: fewer artifacts for more GPU load. */
+    var fgRepair = true
     /**
      * Which engine makes those frames: FG_ENGINE_LSFG, or FG_ENGINE_FSR = AMD FSR 3.1 frame generation built into the
      * runtime (no Lossless.dll). FSR needs the game's motion vectors, which the runtime sees while the game runs its
-     * MetalFX upscaler; it makes one frame per game frame (x3 counts as x2).
+     * MetalFX upscaler; it makes one frame per game frame (x3 counts as x2). FG_ENGINE_NFRU = the same with a neural network
+     * on the phone's NPU for the last step (NfruFile).
      */
     var fgEngine = FG_ENGINE_LSFG
     /** LSFG's multiplier, kept while FSR 3.1 (which makes one frame, no multiplier) or "off" is chosen. */
@@ -302,6 +305,7 @@ class LiveSettings {
         p.setProperty(K_FRAME_GEN, frameGen.toString())
         p.setProperty(K_FG_FLOW, fgFlow.toString())
         p.setProperty(K_FG_PERF, fgPerformance.toString())
+        p.setProperty(K_FG_REPAIR, fgRepair.toString())
         p.setProperty(K_FG_ENGINE, fgEngine.toString())
         p.setProperty(K_FSR_UI_HUDLESS, fsrUiHudless.toString())
         p.setProperty(K_FSR_HUD_MASK, fsrHudMask.toString())
@@ -404,7 +408,7 @@ class LiveSettings {
         }
         const val FG_ENGINE_LSFG = 0
         const val FG_ENGINE_FSR = 1
-        val FG_ENGINE_LABELS get() = listOf("LSFG", "FSR 3.1")
+        const val FG_ENGINE_NFRU = 2
 
         /**
          * The engine that really runs: FSR 3.1 needs the motion vectors of the game's MetalFX upscaler, so a game that has
@@ -481,6 +485,7 @@ class LiveSettings {
         private const val K_FRAME_GEN = "frame_gen"
         private const val K_FG_FLOW = "fg_flow"
         private const val K_FG_PERF = "fg_performance"
+        private const val K_FG_REPAIR = "fg_repair"
         // ("fg_engine" and "game_fg_extrapolate2" of 0.1.202-0.1.234 are no longer read; the next save drops them.
         // The engine choice of 2026-12-08, LSFG or FSR 3.1, has a key of its own.)
         private const val K_FG_ENGINE = "fg_present_engine"
@@ -638,7 +643,8 @@ class LiveSettings {
             s.frameGen = int(K_FRAME_GEN, 0).let { if (it in FRAME_GEN_VALUES) it else 0 }
             s.fgFlow = int(K_FG_FLOW, 50).let { if (it in FG_FLOW_VALUES) it else 50 }
             s.fgPerformance = bool(K_FG_PERF, true)
-            s.fgEngine = if (int(K_FG_ENGINE, FG_ENGINE_LSFG) == FG_ENGINE_FSR) FG_ENGINE_FSR else FG_ENGINE_LSFG
+            s.fgRepair = bool(K_FG_REPAIR, true)
+            s.fgEngine = int(K_FG_ENGINE, FG_ENGINE_LSFG).let { if (it in FG_ENGINE_LSFG..FG_ENGINE_NFRU) it else FG_ENGINE_LSFG }
             // Before 0.2.x the multiplier was only frameGen: an LSFG run carries it over.
             s.lsfgMultiplier = int(K_LSFG_MULT, if (s.fgEngine == FG_ENGINE_LSFG && s.frameGen in LSFG_MULTIPLIERS) s.frameGen else 2)
                 .let { if (it in LSFG_MULTIPLIERS) it else 2 }

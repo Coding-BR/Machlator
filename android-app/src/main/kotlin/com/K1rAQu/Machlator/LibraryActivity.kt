@@ -1114,10 +1114,21 @@ class LibraryActivity : Activity(), TurnedScreen {
         }, ui.full(View(this), 14))
         fg.addView(ui.body(str(R.string.lsfg_lossless_scaling_3_1_inserts),
             Ui.DIM, 12f))
+        if (Components.npuPossible()) {
+            val there = NfruFile.installed(filesDir)
+            fg.addView(ui.divider())
+            fg.addView(componentRow("NFRU", if (there) str(R.string.installed_4) + sizeText(NfruFile.BYTES) else str(R.string.not_installed_nfru),
+                if (there && Components.npuPack(this) == null) str(R.string.nfru_needs_its_files) else null,
+                onDelete = if (there) ({ Components.confirmDeleteNfru(this) { showComponents() } }) else null))
+            if (!there) fg.addView(ui.ghost(str(R.string.download) + " · " + sizeText(NfruFile.BYTES)) {
+                Components.downloadNfru(this) { showComponents() }
+            }, ui.full(View(this), 14))
+            fg.addView(ui.body(str(R.string.nfru_in_short), Ui.DIM, 12f))
+        }
         col.addView(fg, ui.panelLp())
 
         val npu = ui.panel()
-        npu.addView(ui.header("", str(R.string.npu_for_fsr_4_lite), "QNN"))
+        npu.addView(ui.header("", str(R.string.npu_for_fsr_4_lite) + (if (Components.npuPossible()) " · NFRU" else ""), "QNN"))
         val npuArch = Components.npuArch()
         val packs = Components.npuPacks(this)
         val inUse = Components.npuPack(this)?.id

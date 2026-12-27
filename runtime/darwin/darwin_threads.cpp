@@ -514,6 +514,11 @@ extern "C" int darwin_pthread_attr_getstacksize(const DarwinPthreadAttr* attr, s
     return linux_errno_to_darwin(pthread_attr_getstacksize(native_attr(attr), sz));
 }
 
+extern "C" int darwin_pthread_attr_getstack(const DarwinPthreadAttr* attr, void** base, size_t* sz) {
+    if (!attr || !base || !sz) return kDarwinEINVAL;
+    return linux_errno_to_darwin(pthread_attr_getstack(native_attr(attr), base, sz));
+}
+
 extern "C" int darwin_pthread_attr_getdetachstate(const DarwinPthreadAttr* attr, int* state) {
     if (!attr || !state) return kDarwinEINVAL;
     int bstate = PTHREAD_CREATE_JOINABLE;
@@ -579,6 +584,12 @@ extern "C" int darwin_pthread_attr_setschedpolicy(DarwinPthreadAttr* attr, int p
                  static_cast<void*>(attr), pol, darwin_sched_policy_name(pol), name, __builtin_return_address(0),
                  kSchedLogLimit);
     }
+    return 0;
+}
+
+extern "C" int darwin_pthread_attr_getschedpolicy(const DarwinPthreadAttr* attr, int* pol) {
+    if (!attr || !pol) return kDarwinEINVAL;
+    *pol = attr_sched(attr).policy;
     return 0;
 }
 

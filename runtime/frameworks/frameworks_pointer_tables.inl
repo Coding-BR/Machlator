@@ -553,19 +553,18 @@ void register_pointer_tables() {
     M(v, "hash", +[](const ValueObj* s, SEL) -> uint64_t { return s ? std::hash<std::string>()(s->bytes) : 0; });
 
     // --- What NSFileManager says of a file, by name -----------------------------------------------------------------
-    AM(g_cls_nsdict, "fileSize", +[](CFDictObj* d, SEL) -> uint64_t {
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "fileSize", +[](CFDictObj* d, SEL) -> uint64_t {
         const auto it = d ? d->kv.find("NSFileSize") : DictStore::iterator();
         return d && it != d->kv.end() ? static_cast<uint64_t>(number_as_int(it->second)) : 0;
     });
-    const auto file_attribute = [&](const char* sel, IMP imp) { add_method(g_cls_nsdict, sel, imp); };
-    file_attribute("fileType", reinterpret_cast<IMP>(+[](CFDictObj* d, SEL) -> void* {
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "fileType", +[](CFDictObj* d, SEL) -> void* {
         const auto it = d ? d->kv.find("NSFileType") : DictStore::iterator();
         return d && it != d->kv.end() ? it->second : nullptr;
-    }));
-    file_attribute("fileModificationDate", reinterpret_cast<IMP>(+[](CFDictObj* d, SEL) -> void* {
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "fileModificationDate", +[](CFDictObj* d, SEL) -> void* {
         const auto it = d ? d->kv.find("NSFileModificationDate") : DictStore::iterator();
         return d && it != d->kv.end() ? it->second : nullptr;
-    }));
+    });
 #undef AM
 #undef CM
 #undef M

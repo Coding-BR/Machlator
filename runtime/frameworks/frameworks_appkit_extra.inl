@@ -601,15 +601,15 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
           bool planar, void* cs, int64_t bpr, int64_t bpp) -> void* {
           return bitmap_rep_init_planes(self, s, planes, w, h, bps, spp, alpha, planar, cs, 0, bpr, bpp);
       });
-    M(rep, "initWithData:", +[](BitmapRepObj* self, SEL, CFDataObj* d) -> void* {
+    M(rep, "initWithData:", MLR_READING_CONTAINERS(+[](BitmapRepObj* self, SEL, CFDataObj* d) -> void* {
         if (!d) { if (self) objc::release_object(self); return nullptr; }
         return bitmap_rep_init_encoded(self, d->bytes.data(), d->bytes.size(), "-[NSBitmapImageRep initWithData:]");
-    });
-    CM(rep, "imageRepWithData:", +[](ObjcClass*, SEL, CFDataObj* d) -> void* {
+    }));
+    CM(rep, "imageRepWithData:", MLR_READING_CONTAINERS(+[](ObjcClass*, SEL, CFDataObj* d) -> void* {
         if (!d) return nullptr;
         BitmapRepObj* r = new_bitmap_rep_from(d->bytes.data(), d->bytes.size(), "+[NSBitmapImageRep imageRepWithData:]");
         return r ? objc::autorelease_object(r) : nullptr;
-    });
+    }));
     M(rep, "bitmapData", +[](BitmapRepObj* r, SEL) -> void* { return bitmap_rep_pixels(r); });
     M(rep, "pixelsWide", +[](BitmapRepObj* r, SEL) -> int64_t { return r ? int64_t(r->width) : 0; });
     M(rep, "pixelsHigh", +[](BitmapRepObj* r, SEL) -> int64_t { return r ? int64_t(r->height) : 0; });
@@ -657,10 +657,10 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
         M(img, "initWithContentsOfURL:", +[](void* self, SEL, CFStringObj* url) -> void* {
             return image_init_with_file(self, url ? url->utf8 : std::string());
         });
-        M(img, "initWithData:", +[](void* self, SEL, CFDataObj* d) -> void* {
+        M(img, "initWithData:", MLR_READING_CONTAINERS(+[](void* self, SEL, CFDataObj* d) -> void* {
             if (!d) { if (self) objc::release_object(static_cast<ObjcObject*>(self)); return nullptr; }
             return image_init_with_bytes(self, d->bytes.data(), d->bytes.size(), "NSData");
-        });
+        }));
         M(img, "size", +[](void* self, SEL) -> NSSize {
             std::lock_guard lock(g_images_mtx);
             auto it = g_images.find(self);
@@ -779,7 +779,7 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
     M(fhc, "availableData", +[](FileHandleObj* fh, SEL) -> void* { return objc::autorelease_object(file_handle_read(fh, SIZE_MAX, true)); });
     M(fhc, "readDataToEndOfFile", +[](FileHandleObj* fh, SEL) -> void* { return objc::autorelease_object(file_handle_read(fh, SIZE_MAX, false)); });
     M(fhc, "readDataOfLength:", +[](FileHandleObj* fh, SEL, uint64_t n) -> void* { return objc::autorelease_object(file_handle_read(fh, n, false)); });
-    M(fhc, "writeData:", +[](FileHandleObj* fh, SEL, CFDataObj* d) {
+    M(fhc, "writeData:", MLR_READING_CONTAINERS(+[](FileHandleObj* fh, SEL, CFDataObj* d) {
         if (!fh || fh->fd < 0 || !d) return;
         size_t off = 0;
         while (off < d->bytes.size()) {
@@ -788,7 +788,7 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
             if (w <= 0) break;
             off += size_t(w);
         }
-    });
+    }));
     M(fhc, "closeFile", +[](FileHandleObj* fh, SEL) {
         if (fh && fh->fd >= 0) ::close(fh->fd);
         if (fh) fh->fd = -1;

@@ -23,8 +23,10 @@
 #include "frameworks/steam_cloud.hpp"
 #include "game/game_profile.hpp"
 #include "game/game_runner.hpp"
+#include "game/swift_program.hpp"
 #include "graphics/framegen/lsfg_host.hpp"
 #include "graphics/fsr4lite/fsr4lite_host.hpp"
+#include "graphics/nfru/nfru_host.hpp"
 #include "graphics/metal/compile_governor.hpp"
 #include "graphics/metal/metal_runtime_device_readings.hpp"
 #include "graphics/metal/metal_api.hpp"
@@ -1121,6 +1123,18 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetNpuFiles(JNIEnv* env, jclass /*c
     machlator::gfx::fsr4lite::set_npu_files(jstring_to_std(env, dir), jstring_to_std(env, arch));
 }
 
+// The file of the network of the frame generator NFRU (Components in the launcher), "" = none. Before the game starts.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetNfruFile(JNIEnv* env, jclass /*clazz*/, jstring path) {
+    machlator::gfx::nfru::set_file(jstring_to_std(env, path));
+}
+
+// The folder with Swift's libraries for macOS (game/swift_program.hpp). Before the game starts.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetSwiftLibraries(JNIEnv* env, jclass /*clazz*/, jstring dir) {
+    machlator::game::set_swift_library_dir(jstring_to_std(env, dir));
+}
+
 // FSR 4 Lite: out[0] = 0 not chosen, 1 runs on the GPU, 2 on the NPU, 3 being built (FSR 3.1 meanwhile), 4 cannot run
 // (FSR 3.1 instead); out[1] / out[2] = its GPU / NPU time in microseconds, 0 = not measured yet. Returns why it cannot
 // run, or what the NPU does.
@@ -1468,6 +1482,13 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFrameGen(JNIEnv* /*env*/, jclass
                                        performance == JNI_TRUE);
 }
 
+// Whether passes of our own repair the frames LSFG and FSR 3.1 make (gfx::framegen::set_repair). Before the game starts or
+// while it runs.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFrameGenRepair(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
+    machlator::gfx::framegen::set_repair(on == JNI_TRUE);
+}
+
 // The display's refresh rate changed while the game runs (the activity polls Display.refreshRate): frame pacing
 // (game frame generation, its battery saver, LSFG) follows it. The rate the game itself is told does not change.
 extern "C" JNIEXPORT void JNICALL
@@ -1484,11 +1505,11 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetDisplayHdr(JNIEnv* /*env*/, jcla
 }
 
 // Which engine makes the frames of frame generation at present (gfx::metal::set_present_fg_engine): 0 = LSFG, 1 = the
-// built-in AMD FSR 3.1 frame generation. Before the game starts (the runner then sizes the swapchain for it) or while
-// it runs.
+// built-in AMD FSR 3.1 frame generation, 2 = NFRU. Before the game starts (the runner then sizes the swapchain for it) or
+// while it runs.
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFrameGenEngine(JNIEnv* /*env*/, jclass /*clazz*/, jint engine) {
-    machlator::gfx::metal::set_present_fg_engine(engine == 1 ? 1u : 0u);
+    machlator::gfx::metal::set_present_fg_engine(engine == 1 || engine == 2 ? static_cast<uint32_t>(engine) : 0u);
 }
 
 extern "C" JNIEXPORT void JNICALL

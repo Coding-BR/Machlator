@@ -329,6 +329,7 @@ void log_uses(const MlrMTLCommandBuffer* cb, const std::vector<EventUse>* uses) 
 // now or once what it waits for is.
 bool admit(MlrMTLCommandBuffer* cb) {
     if (g_used.load(std::memory_order_acquire) == 0) return true;
+    queue_ahead::wait_empty();  // it holds nothing once events are used
     std::unique_ptr<std::vector<EventUse>> uses{std::exchange(cb->ev_uses, nullptr)};
     if (g_perf_diag) log_uses(cb, uses.get());
     // The present worker shows what was committed before, whichever queue that came from.

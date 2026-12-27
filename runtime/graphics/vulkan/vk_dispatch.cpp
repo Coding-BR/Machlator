@@ -6,8 +6,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
+#include <utility>
 
 #include "../../core/logger.hpp"
+#include "patient_waits.hpp"
 
 #define MLR_VK_DEFINE_PFN(name) __attribute__((visibility("hidden"))) PFN_##name name = nullptr;
 MLR_VK_FUNCTIONS(MLR_VK_DEFINE_PFN)
@@ -47,6 +50,42 @@ VKAPI_ATTR void VKAPI_CALL counted_destroy_pipeline(VkDevice device, VkPipeline 
     g_destroy_pipeline(device, pipeline, alloc);
 }
 
+// make_waits_patient(): the driver's functions, and what asks them.
+PFN_vkWaitForFences g_wait_fences = nullptr;
+PFN_vkGetFenceStatus g_fence_status = nullptr;
+PFN_vkQueueWaitIdle g_queue_idle = nullptr;
+PFN_vkDeviceWaitIdle g_device_idle = nullptr;
+patient_waits::State g_waits;
+
+int64_t wait_clock() { return std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1); }
+void wait_nap(int64_t ns) { std::this_thread::sleep_for(std::chrono::nanoseconds(ns)); }
+
+template <class Call>
+VkResult ask_again(uint64_t timeout, const char* what, Call&& call) {
+    const uint64_t before = g_waits.wrong.load(std::memory_order_relaxed);
+    const VkResult r = patient_waits::wait(g_waits, timeout, call, wait_clock, wait_nap);
+    const uint64_t now = g_waits.wrong.load(std::memory_order_relaxed);
+    static std::atomic<uint64_t> s_told{0};
+    if (now != before && now >= s_told.load(std::memory_order_relaxed)) {
+        s_told.store(now * 2, std::memory_order_relaxed);
+        MLR_LOGW(kTag, "%s was interrupted and answered with an error it may not give (%llu such answers so far): asked again, "
+                 "answer %d", what, static_cast<unsigned long long>(now), static_cast<int>(r));
+    }
+    return r;
+}
+VKAPI_ATTR VkResult VKAPI_CALL patient_wait_fences(VkDevice d, uint32_t n, const VkFence* f, VkBool32 all, uint64_t timeout) {
+    return ask_again(timeout, "vkWaitForFences", [&](uint64_t left) { return g_wait_fences(d, n, f, all, left); });
+}
+VKAPI_ATTR VkResult VKAPI_CALL patient_fence_status(VkDevice d, VkFence f) {
+    return patient_waits::poll(g_waits, [&] { return g_fence_status(d, f); }, wait_clock);
+}
+VKAPI_ATTR VkResult VKAPI_CALL patient_queue_idle(VkQueue q) {
+    return ask_again(UINT64_MAX, "vkQueueWaitIdle", [&](uint64_t) { return g_queue_idle(q); });
+}
+VKAPI_ATTR VkResult VKAPI_CALL patient_device_idle(VkDevice d) {
+    return ask_again(UINT64_MAX, "vkDeviceWaitIdle", [&](uint64_t) { return g_device_idle(d); });
+}
+
 void count_pipeline_destroys() {
     if (!vkDestroyPipeline || vkDestroyPipeline == &counted_destroy_pipeline) return;
     g_destroy_pipeline = vkDestroyPipeline;
@@ -56,6 +95,14 @@ void count_pipeline_destroys() {
 
 PipelineDestroys pipeline_destroys() {
     return {g_pipes_destroyed.load(std::memory_order_relaxed), g_pipe_destroyed_ns.load(std::memory_order_relaxed)};
+}
+
+void make_waits_patient() {
+    if (!vkWaitForFences || !vkGetFenceStatus || !vkQueueWaitIdle || !vkDeviceWaitIdle || vkWaitForFences == &patient_wait_fences) return;
+    g_wait_fences = std::exchange(vkWaitForFences, &patient_wait_fences);
+    g_fence_status = std::exchange(vkGetFenceStatus, &patient_fence_status);
+    g_queue_idle = std::exchange(vkQueueWaitIdle, &patient_queue_idle);
+    g_device_idle = std::exchange(vkDeviceWaitIdle, &patient_device_idle);
 }
 
 void set_device_dispatch(bool device_table) {

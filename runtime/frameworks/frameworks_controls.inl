@@ -516,7 +516,7 @@ std::string html_to_text(const std::string& html) {
 std::string document_text(const void* data) {
     std::string bytes;
     if (cf_kind_of(data) == CfKind::kData) {
-        const auto* d = static_cast<const CFDataObj*>(data);
+        const Readable<CFDataObj> d(data);
         bytes.assign(d->bytes.begin(), d->bytes.end());
     } else if (cf_is_string(data)) {
         bytes = cf_string_utf8(data);
@@ -3550,6 +3550,7 @@ void register_controls(loader::SymbolResolver& resolver) {
     for (const auto& [sym, text] : std::initializer_list<std::pair<const char*, const char*>>{
              {"_AVFileTypeQuickTimeMovie", "com.apple.quicktime-movie"}, {"_AVFileTypeMPEG4", "public.mpeg-4"},
              {"_AVVideoCodecKey", "AVVideoCodecKey"}, {"_AVVideoCodecTypeH264", "avc1"}, {"_AVVideoCodecTypeHEVC", "hvc1"},
+             {"_AVVideoCodecH264", "avc1"}, {"_AVVideoCodecHEVC", "hvc1"},
              {"_AVVideoWidthKey", "AVVideoWidthKey"}, {"_AVVideoHeightKey", "AVVideoHeightKey"},
              {"_AVVideoCompressionPropertiesKey", "AVVideoCompressionPropertiesKey"},
              {"_AVVideoAverageBitRateKey", "AverageBitRate"}, {"_AVVideoExpectedSourceFrameRateKey", "ExpectedFrameRate"},
@@ -3581,6 +3582,33 @@ void register_controls(loader::SymbolResolver& resolver) {
         M(player, "initWithContentsOfURL:error:", +[](ObjcObject* self, SEL, void* url, void** error) -> void* { return s_no_player(self, error, url_path(url)); });
         M(player, "initWithData:error:", +[](ObjcObject* self, SEL, void*, void** error) -> void* { return s_no_player(self, error, "data"); });
         M(player, "initWithContentsOfURL:fileTypeHint:error:", +[](ObjcObject* self, SEL, void* url, void*, void** error) -> void* { return s_no_player(self, error, url_path(url)); });
+    }
+    {
+        // No camera and no microphone: a program that lists them finds none, one that asks for the permission is refused
+        // (a Unity script waits for that answer before it goes on).
+        ObjcClass* device = cls_or_new("AVCaptureDevice", nsobj);
+        for (const char* s : {"devices", "devicesWithMediaType:"}) {
+            CM(device, s, +[](ObjcClass*, SEL, void*) -> void* { return objc::autorelease_object(new_array()); });
+        }
+        for (const char* s : {"defaultDeviceWithMediaType:", "deviceWithUniqueID:"}) {
+            CM(device, s, +[](ObjcClass*, SEL, void*) -> void* { return nullptr; });
+        }
+        CM(device, "authorizationStatusForMediaType:", +[](ObjcClass*, SEL, void*) -> int64_t { return 2; });  // denied
+        CM(device, "requestAccessForMediaType:completionHandler:", +[](ObjcClass*, SEL, void* type, void* blk) {
+            MLR_LOGI(kTag, "+[AVCaptureDevice requestAccessForMediaType:'%s']: refused, nothing is recorded here", cf_string_utf8(type).c_str());
+            if (!blk) return;
+            on_main_queue([copy = darwin_Block_copy(blk)] {
+                invoke_block(copy, int64_t{0});  // NO
+                darwin_Block_release(copy);
+            });
+        });
+        ObjcClass* input = cls_or_new("AVCaptureDeviceInput", nsobj);
+        CM(input, "deviceInputWithDevice:error:", +[](ObjcClass*, SEL, void*, void** error) -> void* {
+            set_cocoa_error(error, -11852 /* AVErrorApplicationIsNotAuthorizedToUseDevice */, "Cannot use the device.");
+            return nullptr;
+        });
+        cls_or_new("AVCaptureSession", nsobj);
+        cls_or_new("AVCaptureVideoDataOutput", nsobj);
     }
     resolver.register_host_library_symbol("CoreGraphics", "_CGBitmapContextCreateImage", reinterpret_cast<void*>(+[](void*) -> void* { return nullptr; }));
     resolver.register_host_library_symbol("CoreGraphics", "_CGImageRelease", reinterpret_cast<void*>(+[](void*) {}));

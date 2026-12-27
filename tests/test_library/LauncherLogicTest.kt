@@ -18,8 +18,10 @@ import com.K1rAQu.Machlator.RecordedHudPlace
 import com.K1rAQu.Machlator.LaunchScript
 import com.K1rAQu.Machlator.LibraryIds
 import com.K1rAQu.Machlator.LibraryOrder
+import com.K1rAQu.Machlator.NfruFile
 import com.K1rAQu.Machlator.NpuFiles
 import com.K1rAQu.Machlator.NpuPacks
+import com.K1rAQu.Machlator.NxNativeFiles
 import com.K1rAQu.Machlator.PadGeometry
 import com.K1rAQu.Machlator.ProcessEnd
 import com.K1rAQu.Machlator.RunRecord
@@ -553,6 +555,30 @@ private fun npuFilesTests() {
     root.deleteRecursively()
 }
 
+private fun nfruFileTests() {
+    val root = java.io.File(System.getProperty("java.io.tmpdir"), "mlr_nfru_${System.nanoTime()}")
+    val body = ByteArray(NfruFile.BYTES.toInt()) { (it * 7).toByte() }
+    val sum = java.security.MessageDigest.getInstance("SHA-256").digest(body).joinToString("") { "%02x".format(it) }
+    fun attempt(from: ByteArray, sha: String? = sum, cancelled: () -> Boolean = { false }) = runCatching {
+        if (sha != null) NfruFile.install(root, sha256 = sha, cancelled = cancelled, open = { from.inputStream() }) {}
+        else NfruFile.install(root, cancelled = cancelled, open = { from.inputStream() }) {}
+    }.exceptionOrNull()?.message ?: "done"
+    eq("nfru: nothing there yet", listOf(NfruFile.installed(root).toString(), NfruFile.path(root)), listOf("false", ""))
+    eq("nfru: only Arm's file is taken", attempt(body, null), "damaged on the way")
+    eq("nfru: one that ends early", attempt(body.copyOf(body.size - 1)), "the answer ends too early")
+    eq("nfru: a longer one", attempt(body + 1), "another file on the server")
+    eq("nfru: cancelled", attempt(body, sum) { true }, "cancelled")
+    check("nfru: nothing is left of all that", !NfruFile.installed(root) && java.io.File(root, "nfru").list()!!.isEmpty())
+    var last = 0f
+    NfruFile.install(root, sha256 = sum, cancelled = { false }, open = { body.inputStream() }) { last = it }
+    check("nfru: the right one is there, whole", last == 1f && java.io.File(NfruFile.path(root)).readBytes().contentEquals(body))
+    eq("nfru: a failure later leaves it", attempt(ByteArray(3)), "the answer ends too early")
+    check("nfru: as it was", NfruFile.installed(root))
+    NfruFile.delete(root)
+    check("nfru: deleted", !NfruFile.installed(root) && NfruFile.path(root) == "")
+    root.deleteRecursively()
+}
+
 /** An ELF header of [machine] and [text] after it: what a library of a set looks like to NpuPacks. */
 private fun elf(machine: Int, text: String): ByteArray {
     val h = ByteArray(64)
@@ -847,12 +873,83 @@ private fun runRecordTests() {
     eq("phone restart: the phone does not count its starts", RunRecord.cutByRestart(RunRecord.text(0, 5000L), 0, 0L), null)
 }
 
+/** Games made by NxNative: found, set and made ready to start. The files are made up here. */
+private fun nxNativeTests() {
+    val root = java.nio.file.Files.createTempDirectory("nxnative").toFile()
+    fun put(path: String, text: String) = java.io.File(root, path).apply { parentFile.mkdirs(); writeText(text) }
+    fun game(title: String, state: String = "ready"): java.io.File {
+        put("NxNative Games/${title}_build/nxnative-game.txt", "name=A game\nstate=$state\napp=$title.app\n")
+        put("NxNative Games/${title}_build/$title.app/Contents/Info.plist", "x")
+        put("NxNative Games/${title}_build/$title.app/Contents/MacOS/nxnative-game", "x")
+        return java.io.File(root, "NxNative Games/${title}_build/$title.app")
+    }
+    val nx = java.io.File(root, "NxNative/NxNative.app")
+    val a = game("01"); game("02", "unpacked"); put("NxNative Games/03_build/03.app/Contents/Info.plist", "x"); put("NxNative Games/unpack-log.txt", "x")
+    val dir = NxNativeFiles.gamesDir(nx)!!
+    eq("nxnative: the games that are ready", NxNativeFiles.games(dir).map { it.path }, listOf(a.path))
+    eq("nxnative: no folder of games", NxNativeFiles.games(java.io.File(root, "none")), emptyList<java.io.File>())
+    eq("nxnative: the game's folder", NxNativeFiles.folderOf(a)?.name, "01_build")
+    eq("nxnative: another bundle has none", NxNativeFiles.folderOf(nx), null)
+
+    eq("nxnative: no icon", NxNativeFiles.icon(a), null)
+    put("NxNative Games/01_build/extract/v1/icon.jpg", "1").setLastModified(1000)
+    put("NxNative Games/01_build/extract/v2/icon.jpg", "2")
+    eq("nxnative: the newest unpacked icon", NxNativeFiles.icon(a)?.readText(), "2")
+    put("NxNative Games/01_build/01.app/Contents/Resources/icon.jpg", "app")
+    eq("nxnative: the app's own icon", NxNativeFiles.icon(a)?.readText(), "app")
+
+    val env = put("NxNative Games/01_build/01.app/Contents/Resources/dm/env.txt",
+        "DM_NVN_RUNTIME_LIBRARY=/old\n# NxNative settings\nDM_FPS_TARGET=30\nDM_GONE=1\n# NxNative settings end\n# mine\nDM_LANG=ru")
+    val list = listOf("DM_FPS_TARGET\tchoice\tGame\t60\t\t\tFrame rate\t\t30=30 fps\t60=60 fps - default",
+        "DM_RUMBLE\ttoggle\tControls\t1\t\t\tRumble\tA note\t1=on\t0=off",
+        "DM_RUMBLE_GAIN\tchoice\tControls\t1\tDM_RUMBLE=1\t\tStrength\t\t0.5=50%\t1=100% - default",
+        "DM_LANG\tchoice\tGame\ten-US\t\t\tLanguage\t\ten-US=English\tru=Russian", "damaged\ttoggle").joinToString("\n", "# 0.1.25\n", "\n")
+    eq("nxnative: no list yet", NxNativeFiles.Settings(a, false).rows.size, 0)
+    put("NxNative Games/01_build/01.app/Contents/Resources/dm/nxnative-settings.en.tsv", list)
+    val s = NxNativeFiles.Settings(a, false)
+    val (fps, rumble, gain, lang) = s.rows
+    eq("nxnative: the settings", s.rows.map { it.name }, listOf("DM_FPS_TARGET", "DM_RUMBLE", "DM_RUMBLE_GAIN", "DM_LANG"))
+    eq("nxnative: values", s.rows.map { s.value(it) }, listOf("30", "1", "1", "ru"))
+    eq("nxnative: the player's own line counts", s.rows.map { s.fixed(it) }, listOf(false, false, false, true))
+    eq("nxnative: what was changed", s.changed().map { it.name }, listOf("DM_FPS_TARGET"))
+    check("nxnative: shown with its parent", s.shown(gain))
+    check("nxnative: a choice is written", s.choose(rumble, "0"))
+    check("nxnative: hidden with its parent", !s.shown(gain))
+    eq("nxnative: env.txt", env.readText(), "# NxNative settings\nDM_FPS_TARGET=30\nDM_RUMBLE=0\n# NxNative settings end\nDM_NVN_RUNTIME_LIBRARY=/old\n# mine\nDM_LANG=ru\n")
+    s.choose(fps, "60"); s.choose(rumble, "1")
+    eq("nxnative: nothing chosen, no lines", env.readText(), "DM_NVN_RUNTIME_LIBRARY=/old\n# mine\nDM_LANG=ru\n")
+    eq("nxnative: read again", NxNativeFiles.Settings(a, false).let { n -> n.rows.map { n.value(it) } }, listOf("60", "1", "1", "ru"))
+    s.choose(fps, "30")
+
+    var known: String? = null
+    val host = java.io.File(a, "Contents/MacOS/dmhost")
+    eq("nxnative: not installed", NxNativeFiles.ready(a, null, known) { known = it }, NxNativeFiles.Trouble.NO_NXNATIVE)
+    eq("nxnative: installed without its engine", NxNativeFiles.ready(a, nx, known) { known = it }, NxNativeFiles.Trouble.NO_NXNATIVE)
+    val engine = put("NxNative/NxNative.app/Contents/Resources/engine/dmhost", "engine 1".repeat(70000))
+    eq("nxnative: ready", NxNativeFiles.ready(a, nx, known) { known = it }, null)
+    check("nxnative: the engine is in the game", host.readText() == engine.readText())
+    eq("nxnative: where NxNative is", NxNativeFiles.toldNxNative(a)?.path, nx.path)
+    eq("nxnative: env.txt before the start", env.readText(), "DM_NVN_RUNTIME_LIBRARY=${java.io.File(nx, "Contents/Frameworks/libnxtranslate.dylib").path}\n" +
+        "# NxNative settings\nDM_FPS_TARGET=30\n# NxNative settings end\n# mine\nDM_LANG=ru\n")
+    var looked = false
+    NxNativeFiles.ready(a, nx, known) { looked = true }
+    check("nxnative: equal engines are not read again", !looked)
+    engine.writeText("engine 2".repeat(70000)); engine.setLastModified(5000)
+    NxNativeFiles.ready(a, nx, known) { known = it }
+    check("nxnative: a new engine of the same size", host.readText() == engine.readText())
+    check("nxnative: nothing half made stays", root.walk().none { it.name.endsWith(".part") })
+    eq("nxnative: a picture", listOf(NxNativeFiles.isJpeg(byteArrayOf(-1, -40, -1, -32)), NxNativeFiles.isJpeg("icns".toByteArray())), listOf(true, false))
+    root.deleteRecursively()
+}
+
 fun main() {
+    nxNativeTests()
     processEndTests()
     runRecordTests()
     gameOptionsTests()
     driverCachesTests()
     npuFilesTests()
+    nfruFileTests()
     httpsTests()
     npuPacksTests()
     launchOptionsTests()

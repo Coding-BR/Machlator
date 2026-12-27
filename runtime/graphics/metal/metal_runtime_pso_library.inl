@@ -64,7 +64,12 @@ BegunPipelines* g_psolib_begun = nullptr;        // set with g_psolib_loaded; ne
 // Of a driver that keeps its pipelines itself (open_pipeline_cache): what it has there, in a list of its own.
 std::string psolib_list_path() {
     const std::string& cache_path = g_debug_opts.pipeline_cache_path;
-    const char* const ext = g_vk && g_vk->driver_keeps_pipelines() ? ".ondisk.txt" : ".warmed.v2.txt";
+    // With a limit on the loops of pixel shaders those pipelines are other ones: a list of its own, so that they are built
+    // before the start and not in the middle of the game.
+    const bool limit = g_vk && loops::on();
+    const bool on_disk = g_vk && g_vk->driver_keeps_pipelines();
+    std::string ext = on_disk ? ".ondisk" : ".warmed";
+    ext += limit ? std::string(".") + loops::kForm + ".txt" : on_disk ? ".txt" : ".v2.txt";
     return cache_path.empty() ? std::string() : std::filesystem::path(cache_path).replace_extension(ext).string();
 }
 
@@ -359,7 +364,7 @@ VkShaderModule fn_module_for_compile(MlrMTLFunction* fn, std::vector<VkShaderMod
     if (fn->other_form.load(std::memory_order_acquire)) {
         std::vector<uint32_t> words;
         VkShaderModule m = VK_NULL_HANDLE;
-        if (refused_shader::other_words(fn, words) && make_translated_module(words, &m) == VK_SUCCESS) {
+        if (refused_shader::other_words(fn, words) && make_translated_module(words, &m, fn) == VK_SUCCESS) {
             temp.push_back(m);
             return m;
         }
@@ -370,7 +375,7 @@ VkShaderModule fn_module_for_compile(MlrMTLFunction* fn, std::vector<VkShaderMod
     const bool ok = fn_words_for_compile(fn, words);
     VkShaderModule m = VK_NULL_HANDLE;
     if (ok && !words.empty()) {
-        if (make_translated_module(words, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
+        if (make_translated_module(words, &m, fn) != VK_SUCCESS) m = VK_NULL_HANDLE;
     }
     if (m == VK_NULL_HANDLE) {
         if (g_stat_fn_module_failed.fetch_add(1, std::memory_order_relaxed) < 32) {
@@ -416,7 +421,8 @@ VkShaderModule fn_module_linked(MlrMTLFunction* fn, const VaryingLink& link, std
     const uint64_t n = g_stat_fn_moved.fetch_add(1, std::memory_order_relaxed) + 1;
     if ((n & (n - 1)) == 0) {
         MLR_LOGI(kTag, "Varyings: %u outputs of vertex function %s (%s) moved to where the fragment function reads them, "
-                 "%u it lacks added as (0, 0, 0, 1): %s (#%llu)", moved, fn_name_or(fn, "?"), trace_fn_tag(fn).c_str(), added, link.key().c_str(), static_cast<unsigned long long>(n));
+                 "%u it lacks added as (0, 0, 0, 1): %s (#%llu)", moved, fn_name_or(fn, "?"), trace_fn_tag(fn).c_str(),
+                 added, link.key().c_str(), static_cast<unsigned long long>(n));
     }
     return m;
 }
@@ -2411,12 +2417,12 @@ std::unique_ptr<MlrMTLFunction> load_warm_function(uint64_t key) {
     fn->is_passthrough = info.passthrough;
     fn->stage_in_linked = !fn->linked_keys.empty();
     if (!info.post_processed) fn->spv_hash = info.spirv_hash;
-    set_fn_trace_tag(fn.get());
     fn->lib_key = key;
+    set_fn_trace_tag(fn.get());
     particles::recognise(fn.get(), fn->meta);
     static_cast<ShaderFacts&>(*fn) =
         read_shader_facts(fn->spirv, fn->meta.stage, /*of_the_game=*/!fn->is_fallback && !fn->is_passthrough);
-    if (make_translated_module(fn->spirv, &fn->module) != VK_SUCCESS) return nullptr;
+    if (make_translated_module(fn->spirv, &fn->module, fn.get()) != VK_SUCCESS) return nullptr;
     std::vector<uint8_t>().swap(fn->meta.bitcode);  // only the module is needed from here on
     return fn;
 }

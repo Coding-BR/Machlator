@@ -915,8 +915,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 checkThermalGuard()
             }
             // LSFG stands in for FSR 3.1 while the game gives no motion vectors (fsrHint 1).
-            val fgName = if (LiveSettings.effectiveFgEngine(live.fgEngine, mfxRan) == LiveSettings.FG_ENGINE_FSR &&
-                fsrHint != FsrFgHint.NO_VECTORS_LSFG) "FSR" else "LSFG"
+            val fgName = when (if (fsrHint == FsrFgHint.NO_VECTORS_LSFG) LiveSettings.FG_ENGINE_LSFG else LiveSettings.effectiveFgEngine(live.fgEngine, mfxRan)) {
+                LiveSettings.FG_ENGINE_FSR -> "FSR"
+                LiveSettings.FG_ENGINE_NFRU -> "NFRU"
+                else -> "LSFG"
+            }
             val fgStr = if (fgRate > 0.5) String.format(Locale.US, str(R.string.t_1f_with, fgName), fpsX10 / 10.0 + fgRate) else ""
             // Temperatures (every 2 s) also when the HUD is off: their thermal-status log line keeps working.
             // The sensors and /proc are read on a thread of their own (up to 0.3.7 here: hundreds of small files on the
@@ -1291,6 +1294,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // LSFG can be switched on in a run that shows the game and got a Lossless.dll from the launcher. (The
             // built-in FSR 3.1 engine needs nothing from the launch: the frame generation card offers it in any run.)
             frameGenLaunched = !psoWarmupOnly && !intent.getStringExtra(EXTRA_LSFG_DLL).isNullOrEmpty(),
+            npu = Components.npuPossible(),
+            nfruReady = Components.npuPack(this) != null && NfruFile.installed(filesDir),
             warmupRun = psoWarmupOnly,
             renderWidth = gameWidth,
             renderHeight = gameHeight,
@@ -1846,6 +1851,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetGameFg(live.gameFgEngine)
         // The engine of frame generation at present, before the run: with the built-in FSR 3.1 chosen the swapchain is
         // made with the two extra images its generated frames need (LSFG gets them through its DLL).
+        MachlatorJni.nativeSetFrameGenRepair(live.fgRepair)
         MachlatorJni.nativeSetFrameGenEngine(if (psoWarmupOnly) LiveSettings.FG_ENGINE_LSFG else LiveSettings.effectiveFgEngine(live.fgEngine, mfxRan))
         MachlatorJni.nativeSetFsrUiFix(!psoWarmupOnly && live.fsrUiHudless, !psoWarmupOnly && live.fsrHudMask)
         MachlatorJni.nativeSetFsr3Options(live.fsrSharpness, live.fsrDeviceFilter, live.fsrHalfFlow, live.fsrQuality)
@@ -1856,6 +1862,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // FSR 4 Lite's way to the NPU: the set of Qualcomm's files in use, if the player installed any (Components).
         val npu = Components.npuPack(this)
         MachlatorJni.nativeSetNpuFiles(npu?.dir?.path ?: "", npu?.arch ?: "")
+        MachlatorJni.nativeSetNfruFile(NfruFile.path(filesDir))
+        MachlatorJni.nativeSetSwiftLibraries(File(filesDir, "swift/macosx").path)
         MachlatorJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         MachlatorJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))

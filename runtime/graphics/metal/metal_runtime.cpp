@@ -4,7 +4,7 @@
 #include "spirv_relaxed.hpp"
 #include "metal_tess.hpp"
 #include "constexpr_sampler.hpp"
-#include "draw_trail.hpp"
+#include "metal_runtime_draw_trail.hpp"
 #include "indexed_draw_split.hpp"
 #include "metal_runtime_msl_entries.hpp"
 #include "metal_runtime_msl_known.hpp"
@@ -16,15 +16,21 @@
 #include "metal_bg3fx.hpp"
 #include "metal_runtime_begun_pipelines.hpp"
 #include "metal_runtime_compute_run.hpp"
+#include "metal_runtime_constant_limit.hpp"
 #include "metal_runtime_cpu_copy.hpp"
 #include "metal_runtime_empty_fragment.hpp"
 #include "metal_runtime_fault_point.hpp"
 #include "metal_runtime_gpu_pauses.hpp"
 #include "metal_runtime_event_order.hpp"
+#include "metal_runtime_queue_ahead.hpp"
 #include "metal_runtime_flash_rule.hpp"
+#include "metal_runtime_white_patch_rule.hpp"
 #include "metal_runtime_group_join.hpp"
 #include "metal_runtime_group_loops.hpp"
+#include "metal_runtime_arm_rules.hpp"
 #include "metal_runtime_group_rules.hpp"
+#include "metal_runtime_loop_guard.hpp"
+#include "metal_runtime_loop_search.hpp"
 #include "metal_runtime_group_size.hpp"
 #include "metal_runtime_heap_faults.hpp"
 #include "metal_runtime_heap_rules.hpp"
@@ -41,6 +47,8 @@
 #include "metal_runtime_pso_wait.hpp"
 #include "metal_runtime_driver_crowd.hpp"
 #include "metal_runtime_format_rules.hpp"
+#include "metal_runtime_link_rule.hpp"
+#include "../vulkan/format_blocks.hpp"
 #include "metal_runtime_present_pacing.hpp"
 #include "metal_runtime_queued_uploads.hpp"
 #include "metal_runtime_readback_run.hpp"
@@ -56,6 +64,7 @@
 #include "metal4_tables.hpp"
 #include "metal_runtime_buffer_cover.hpp"
 #include "shared_memory_regions.hpp"
+#include "metal_runtime_sampler_limit.hpp"
 #include "metal_runtime_scene_detail.hpp"
 #include "metal_runtime_mtl4_buffers.hpp"
 #include "metal_runtime_second_view.hpp"
@@ -89,6 +98,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -127,6 +137,7 @@
 #include "../../media/recorder_time.hpp"
 #include "../framegen/lsfg_host.hpp"
 #include "../fsr4lite/fsr4lite_host.hpp"
+#include "../nfru/nfru_host.hpp"
 #include "../mvk/late_pipelines.hpp"
 #include "../mvk/mvk_direct.hpp"
 #include "../mvk/pipeline_book.hpp"
@@ -168,6 +179,10 @@ void audit_format_use(uint64_t mtl_fmt, uint32_t use, const char* where);
 void log_format_capabilities();
 // Are A8Unorm textures images that hold alpha here (else R8 with a swizzle)?
 bool a8_images();
+namespace bcn {  // metal_runtime_bcn.inl
+VkFormat volume_format(uint64_t mtl_fmt, VkFormat vk);
+VkFormat view_format(uint64_t mtl_fmt, VkFormat vk, VkFormat image);
+}  // namespace bcn
 
 // The Metal runtime is one translation unit: this file holds the public functions (metal_api.hpp) and includes the
 // parts below in a fixed order; each part sees everything before it. Split in 0.1.231 without changing the compiled
@@ -207,6 +222,9 @@ vk::VkContext* g_vk = nullptr;
 
 // Draw trail: the draw a lost GPU stopped in: metal_runtime_diag_trail.inl
 #include "metal_runtime_diag_trail.inl"
+
+// Loops of pixel shaders that end whatever their count says: metal_runtime_diag_loops.inl
+#include "metal_runtime_diag_loops.inl"
 
 // Texture write history (diagnostic a game profile turns on): metal_runtime_diag_texhist.inl
 #include "metal_runtime_diag_texhist.inl"
@@ -262,6 +280,9 @@ vk::VkContext* g_vk = nullptr;
 // Frame probe (per-frame CPU / GPU pacing diagnostics): metal_runtime_frame_probe.inl
 #include "metal_runtime_frame_probe.inl"
 
+// What chosen draws are fed, kept for the last frames (machlator_draw_inputs): metal_runtime_diag_draw_inputs.inl
+#include "metal_runtime_diag_draw_inputs.inl"
+
 // Scheduled shader-input watch a game profile sets up (DIAGWATCH lines): metal_runtime_diag_watch.inl
 #include "metal_runtime_diag_watch.inl"
 
@@ -273,6 +294,10 @@ vk::VkContext* g_vk = nullptr;
 
 // An encoder that goes on with the render pass of the one before it (a test switch): metal_runtime_rec_pass_join.inl
 #include "metal_runtime_rec_pass_join.inl"
+
+// A pass that draws the scene and the interface, ended between the two for the frame generation:
+// metal_runtime_rec_scene_split.inl
+#include "metal_runtime_rec_scene_split.inl"
 
 // Mesh pipelines without VK_EXT_mesh_shader, as compute work in front of the pass: metal_runtime_mesh_fallback.inl
 #include "metal_runtime_mesh_fallback.inl"
@@ -304,6 +329,9 @@ vk::VkContext* g_vk = nullptr;
 
 // MTLEvent and the submission order it asks for: metal_runtime_submit_event_order.inl
 #include "metal_runtime_submit_event_order.inl"
+
+// Compute work of a second MTLCommandQueue in front of a frame that is not begun: metal_runtime_submit_queue_ahead.inl
+#include "metal_runtime_submit_queue_ahead.inl"
 
 // Surface, swapchain and present of a game that calls Vulkan itself: metal_runtime_vk_direct.inl
 #include "metal_runtime_vk_direct.inl"
@@ -463,6 +491,7 @@ void surface_available(ANativeWindow* window) {
 
 void report_pipelines_in_flight(int crash_tid, const char* dump_dir, void (*emit)(const char*)) {
     char line[640];
+    note_link_crashed(crash_tid, emit);
     for (auto& s : g_inflight) {
         const int32_t tid = s.tid.load(std::memory_order_acquire);
         if (tid == 0) continue;
@@ -1091,6 +1120,10 @@ namespace {
 void offer_metal4(loader::SymbolResolver& resolver) { mtl4::turn_on(resolver); }
 void offer_metal4_scaler() { mtl4::turn_on_scaler(); }
 void offer_metal4_temporal_scaler() { mtl4::turn_on_temporal_scaler(); }
+void keep_honest_nan() {
+    g_debug_opts.translator_ab |= kTranslatorAbHonestNan;
+    set_translator_ab(g_debug_opts.translator_ab | (msaa_on() ? 0u : kTranslatorAbSingleSample));
+}
 void compile_shaders_ahead(bool on) { g_shaders_ahead_on.store(on, std::memory_order_relaxed); }
 void set_usual_thread_group(uint32_t x, uint32_t y, uint32_t z) { g_group_sizes.set_unsaid({x, y, z}); }
 void set_library_stand_in(LibraryStandIn ask) { g_library_stand_in = ask; }

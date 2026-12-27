@@ -83,6 +83,7 @@ def main() -> int:
         # What the files above call in the rest of the runtime.
         ROOT / "runtime" / "core" / "device_info.cpp",
         ROOT / "runtime" / "darwin" / "darwin_libsystem_ext.cpp",
+    ROOT / "runtime" / "darwin" / "darwin_swift_support.cpp",
         ROOT / "runtime" / "darwin" / "darwin_mach_host.cpp",
         ROOT / "runtime" / "darwin" / "darwin_sqlite.cpp",
         ROOT / "runtime" / "darwin" / "sd_reads.cpp",

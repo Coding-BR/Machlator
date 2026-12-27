@@ -457,6 +457,10 @@ std::string info_plist_string(const std::string& bytes, const std::string& key);
 // Kind of a host Foundation / CF object (CFGetTypeID).
 enum class CfKind { kNull, kString, kData, kArray, kDictionary, kNumber, kBoolean, kOther };
 CfKind cf_kind_of(const void* obj);
+// An array, a dictionary or data of a program's own class, which has nothing of the structures these files read (what
+// Swift hands over; frameworks_foreign.inl): it is asked by messages, or its contents are copied into one of ours, +1.
+bool cf_is_foreign_kind(const void* obj, CfKind kind);
+void* cf_copy_of_foreign(const void* obj);
 // Value of a number object: NSNumber, kCFBooleanTrue / False, the game's NSConstantIntegerNumber literals.
 struct CfNumberValue {
     int64_t i = 0;
@@ -492,6 +496,8 @@ void wake_main_run_loop_now();
 // tick), and a wait of up to wait_ms for a wake-up (or the next NSTimer).
 void main_run_loop_tick();
 void main_run_loop_wait(int64_t wait_ms);
+// From here on a block for the main queue ends that wait.
+void main_run_loop_wakes_for_blocks();
 
 // Foundation / CoreFoundation beyond the core's own set (frameworks_core_extra.inl): NSString formatting, NSNumber,
 // mutable arrays and dictionaries, NSFileManager, NSError, NSURL, NSLocale, NSUserDefaults, NSCondition, mutable

@@ -2310,6 +2310,27 @@ int32_t audio_unit_get_property(AUGraphInstance* u, uint32_t prop, uint32_t scop
     return 0;
 }
 
+// AudioUnitGetPropertyInfo: how large the answer above is, and whether the property can be set.
+int32_t audio_unit_get_property_info(AUGraphInstance* u, uint32_t prop, uint32_t scope, uint32_t elem, uint32_t* out_size,
+                                     uint8_t* out_writable) {
+    uint32_t size = 0;
+    int32_t r = 0;
+    if (prop == 23 /* kAudioUnitProperty_SetRenderCallback: only set */) {
+        size = 16;
+    } else {
+        uint8_t answer[64];
+        size = sizeof(answer);
+        r = audio_unit_get_property(u, prop, scope, elem, answer, &size);
+        if (r != 0) size = 0;
+    }
+    if (out_size) *out_size = size;
+    if (out_writable) {
+        *out_writable = r == 0 && (prop == 23 || prop == kAUPropStreamFormat || prop == kAUPropSampleRate || prop == kAUPropMaxFramesPerSlice ||
+                                   prop == kAUOutPropCurrentDevice || prop == kAUOutPropEnableIO);
+    }
+    return r;
+}
+
 // Called on the main thread when -[NSApplication run] returns to a quitting game. On a Mac NSApplicationMain never
 // returns: the process exits and CoreAudio callbacks stop before C++ destructors could free what they read. Here the
 // shim does return, so the game's main runs its teardown while the AAudio callback threads are still calling into the
@@ -2400,6 +2421,7 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     });
     reg_at("_AudioUnitSetProperty", &audio_unit_set_property);
     reg_at("_AudioUnitGetProperty", &audio_unit_get_property);
+    reg_at("_AudioUnitGetPropertyInfo", &audio_unit_get_property_info);
     reg_at("_AudioUnitInitialize", +[](void*) -> int32_t { return 0; });
     reg_at("_AudioUnitSetParameter", &audio_unit_set_parameter);
     reg_at("_AudioUnitGetParameter", &audio_unit_get_parameter);

@@ -201,9 +201,10 @@ void while_a_program_writes() {
         }
     });
     std::mt19937 rng(5);
-    int moves = 0;
+    int moves = 0, rounds = 0;
     size_t wrong = 0;
-    for (int round = 0; round < 400; ++round) {
+    // On a busy computer 400 rounds may be over before the writers have met the protection often enough.
+    for (; rounds < 400 || (g_faults.load() <= 100 && rounds < 20000); ++rounds) {
         const size_t first = (rng() % (kPages / 64)) * 64, n = 64;
         const uintptr_t lo = at + first * kPage, hi = lo + n * kPage;
         PageProtections p(lo, hi, kPage);
@@ -230,7 +231,7 @@ void while_a_program_writes() {
     for (auto& t : writers) t.join();
     protector.join();
     ::sigaction(SIGSEGV, &old, nullptr);
-    CHECK(moves == 400 && wrong == 0);
+    CHECK(moves == rounds && wrong == 0);
     CHECK(unseen.load() == 0);
     CHECK(missed.load() == 0);
     CHECK(g_faults.load() > 100);

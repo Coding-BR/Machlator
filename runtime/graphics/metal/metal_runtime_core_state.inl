@@ -427,6 +427,22 @@ void inflight_set_stage(InflightPipeline* s, int i, MlrMTLFunction* f) {
         s->spv_tag[i][0] = '\0';
     }
 }
+// A crash inside a link of a pipeline from its library parts leaves this file (links_crashed_before, metal_runtime_pso_gpl.inl;
+// empty: not known yet). Called from the crash handler: open, write and close only.
+#define kLinkInFlight "graphics linked from pipeline libraries "
+char g_link_crash_file[512] = {};
+void note_link_crashed(int crash_tid, void (*emit)(const char*)) {
+    if (!g_link_crash_file[0]) return;
+    for (auto& s : g_inflight) {
+        if (s.tid.load(std::memory_order_acquire) != crash_tid || std::strncmp(s.desc, kLinkInFlight, sizeof(kLinkInFlight) - 1) != 0) continue;
+        const int fd = ::open(g_link_crash_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0) return;
+        (void)!::write(fd, s.desc, strnlen(s.desc, sizeof(s.desc)));
+        ::close(fd);
+        emit("  The driver crashed while it linked a pipeline from its parts: from the next start on this game's pipelines are compiled whole\n");
+        return;
+    }
+}
 void inflight_end(InflightPipeline* s) {
     if (!s) return;
     std::atomic_signal_fence(std::memory_order_seq_cst);
@@ -1142,7 +1158,7 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
              static_cast<unsigned long long>(scanned >> 20),
              hits ? "" : " (the pointer was computed by a shader or lives in GPU-only memory)");
     lock.unlock();  // name_draws_holding takes g_draw_bc_mtx (dump_pass_draws nests g_buf_range_mtx inside it)
-    if (!hit_addrs.empty() && g_draw_bc_info && g_draw_bc_record_only) {  // Mali only for now (no Adreno change)
+    if (!hit_addrs.empty() && g_draw_bc_info && g_draw_bc_record_only) {  // Mali, and Qualcomm's driver
         MLR_LOGE("MLR_MTL", "  draws given those bad pointers (newest per-draw records whose bound buffers hold them; "
                  "+offset = the argument-buffer field):");
         for (uint64_t h : hit_addrs) name_draws_holding(h);
@@ -1249,6 +1265,12 @@ struct DynDepthStencilFns {
     bool ok = false;
 };
 DynDepthStencilFns g_dyn_ds;
+// What Arm's own driver loses or takes wrongly of it (vk::ArmDriverFixes); all false with every other driver.
+struct {
+    bool resend = false;           // everything again after a pipeline was bound
+    bool one_binding = false;      // one vertex buffer with a stride a call
+    bool no_cull_of_lines = false;
+} g_state_fix;
 // -setDepthTestMinBound:maxBound: is done by Vulkan's depth bounds test: the two bounds are dynamic state of every pipeline.
 // Only for a program that draws with Metal 4 (mtl4::turn_on), the one kind that can ask for it: for every other program the
 // pipelines stay what they were, and with them the driver's pipeline cache.
@@ -1273,6 +1295,10 @@ PFN_vkCmdSetFragmentShadingRateKHR g_pfn_set_shading_rate = nullptr;
 std::atomic<uint64_t> g_vrs_passes{0};  // passes begun with the coarse rate (vrs_rate_for_pass; the first is logged)
 
 void init_dynamic_topology() {
+    const vk::ArmDriverFixes& arm = g_vk->gpu().policy.arm;
+    g_state_fix.resend = arm.resend_state;
+    g_state_fix.one_binding = arm.single_vertex_bindings;
+    g_state_fix.no_cull_of_lines = arm.no_cull_of_lines;
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(g_vk->physical_device(), &props);
     if (props.apiVersion >= VK_API_VERSION_1_3) {

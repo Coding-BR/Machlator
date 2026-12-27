@@ -114,6 +114,7 @@
     X(vkWaitForFences)                            \
     X(vkResetFences)                              \
     X(vkCreateEvent)                              \
+    X(vkDestroyEvent)                             \
     X(vkGetEventStatus)                           \
     X(vkSetEvent)                                 \
     X(vkResetEvent)                               \
@@ -217,6 +218,10 @@ struct PipelineDestroys {
     int64_t last_ns = 0;  // steady clock, 0 = none yet
 };
 PipelineDestroys pipeline_destroys();
+
+// Behind load_vulkan_device_functions, for a driver whose waits answer with errors they may not give (patient_waits.hpp): the
+// table's vkWaitForFences, vkGetFenceStatus, vkQueueWaitIdle and vkDeviceWaitIdle ask again then.
+void make_waits_patient();
 
 // After vkCreateDevice with VK_KHR_acceleration_structure enabled: resolves MLR_VK_RT_FUNCTIONS through
 // vkGetDeviceProcAddr. false (every missing name logged) when the driver lacks one of them.

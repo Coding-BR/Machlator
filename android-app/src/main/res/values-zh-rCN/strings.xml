@@ -12,6 +12,7 @@
     <string name="a_game_installed_from_a_disk">从磁盘镜像（.dmg）安装的游戏会在这里拥有自己的文件夹：&lt;folder&gt;/&lt;Name&gt;/&lt;Name&gt;.app。标准文件夹是 %1$s。每次安装时，也可以在其对话框中选择其他文件夹。已在游戏库中的游戏仍留在原处。</string>
     <string name="a_game_is_already_running_return">已有游戏正在运行。请通过它的通知回到游戏，并先将其关闭。</string>
     <string name="a_game_is_still_open">游戏仍在运行</string>
+    <string name="arm_s_network_to_download">Arm 用于帧生成的神经网络（NFRU v1）：需下载 %1$s。\n\n它是 Arm 自己的作品，不属于本应用。文件来自 Arm 在 Hugging Face 上的页面（huggingface.co），适用 %2$s。下载即表示你接受该许可；许可全文在该页面上。</string>
     <string name="closing_it_here_loses">如果它的画面已经消失，说明它卡住了。在这里关闭会立即结束游戏：未保存的进度将会丢失。</string>
     <string name="close_the_game">关闭游戏</string>
     <string name="a_game_is_running_close_it">有游戏正在运行。请先关闭它。</string>
@@ -25,7 +26,7 @@
     <string name="a_tap_presses_and_holds_it">点一下会按下并按住，再点一下松开（奔跑、瞄准、蹲下）。</string>
     <string name="a_tap_puts_the_game_s">点一下会在屏幕上显示游戏的下一个布局（步行／驾驶、手柄／键盘）。</string>
     <string name="a_tap_switches_what_a_finger">在游戏显示光标时，点一下可切换键鼠布局中手指的作用：光标位于手指下方（触控），或由手指像笔记本触控板那样操控指针（鼠标）。</string>
-    <string name="a_test_for_games_that_end">针对因图形芯片卡死而结束的游戏的测试：日志会指出它停在了哪个对象上。请保持“GPU 调试标记”关闭。帧率会降低。</string>
+    <string name="a_test_for_games_that_end">针对因图形芯片卡死而结束的游戏的测试：日志会指出它停在了哪个对象上。使用 Turnip 时请保持“GPU 调试标记”关闭；使用高通驱动时请一并开启它。帧率会降低。</string>
     <string name="a_test_for_games_whose_frame">针对帧率受几何体限制的游戏（Unity）的测试：GPU 会绕过 CPU 缓存读取网格。请在同一个场景分别开启和关闭此项，对比帧率，并把两份日志都发来。会在 CPU 上回读缓冲区的游戏可能会变慢。</string>
     <string name="a_user_ini_from_an_old">发现了旧版本留下的 user.ini：它会在每次启动时生效，可能与预设冲突。</string>
     <string name="a_windows_game_in_a_wrapper">使用 %1$s 封装层（eON、Cider 或 Wine）的 Windows 游戏：Machlator 不会运行它。</string>
@@ -151,6 +152,13 @@
     <string name="best">最佳</string>
     <string name="beta">测试版</string>
     <string name="blending_off_a_draw_whose_alpha">关闭混合：alpha 为 0 的绘制仍会显示。</string>
+    <string name="delete_the_nfru_network">要删除 NFRU 网络吗？</string>
+    <string name="download_the_nfru_network">要下载 NFRU 网络吗？</string>
+    <string name="downloading_the_nfru_network">正在下载 NFRU 网络</string>
+    <string name="nfru_files_are_in_components">请在“设置 → 驱动与组件”中安装 NFRU 文件</string>
+    <string name="nfru_in_short">NFRU（测试）：与 FSR 3.1 类似，但由 Arm 的小型神经网络在手机的 NPU 上合成画面。需要游戏使用 MetalFX 超分器，并在“设置 → 驱动与组件”中安装该网络和 NPU 文件。</string>
+    <string name="nfru_needs_its_files">NFRU 需要先在启动器的“设置 → 驱动与组件”中安装其网络和 NPU 文件，然后才能启动游戏</string>
+    <string name="not_installed_nfru">未安装：无法使用 NFRU 帧生成</string>
     <string name="switch_movie_network">由 nxnative 打包的游戏：过场视频会经过逐帧修饰画面的神经网络处理，与主机上一致。在手机上很慢（每帧 30 ms 或更久）；不使用它时，解码后的视频会按原样显示。</string>
     <string name="switch_only_drawn">测试项：着色器和管线只在游戏用它们绘制时才编译，不会提前编译。处理器负担更小，发热也更少；但有些内容可能会晚一点出现，遇到新特效时会有短暂停顿。</string>
     <string name="switch_pad_xinput_order">适用于为 Windows 制作并转换为 Mac 版本的 Unity 游戏：手柄的按键和摇杆按 Windows 上 Xbox 手柄的顺序排列，并且从一开始就处于连接状态。运行时会自行识别这类游戏；只有当游戏对按键的响应不对时才勾选此项。在为 Mac 制作的游戏中，这会导致按键错乱，或每次按下都被计为两次。</string>
@@ -171,6 +179,7 @@
     <string name="switch_row_loads">速度测试。着色器一次读取一整行的骨骼矩阵和实例数据，而不是逐个数字读取。请在同一个场景分别开启和关闭此项，比较 FPS。开启后第一次启动时，会重新构建着色器。</string>
     <string name="switch_joined_reads">针对用 Direct3D 制作的游戏（《刺客信条：影》）的速度测试。顶点着色器逐个读取一个顶点的相邻数值，每个数值都各自经过一次检查；开启后只检查一次，并把它们一起读入。请在同一位置对比开启和不开启时的 FPS；如果模型看起来破碎或有缺口，请取消勾选。开启后首次启动会重新构建着色器。</string>
     <string name="switch_submit_thread">针对 Turnip 的速度测试。图形驱动从一开始就在自己的线程上把游戏的工作提交给图形芯片，而不是在游戏线程上提交。请在同一位置对比开启和不开启时的 FPS 与处理器负载。</string>
+    <string name="switch_loop_guard">像素着色器中的每个循环在 1024 次后都会结束，无论它用来计数的数值是多少；日志会指出哪个着色器需要这样处理。适用于图形芯片停止响应（画面定格，随后游戏关闭）但没有报告错误地址的游戏。《刺客信条：影》在使用高通驱动时会自动开启。驱动会重新构建带循环的像素着色器。与绘制跟踪一起使用时，让图形芯片停住的着色器会立即不再绘制任何内容，使游戏能够继续；在接下来的一分钟里会逐一尝试它的各个部分，直到找出必须避开的那一部分。之后的运行中也会保持这一结果。</string>
     <string name="switch_checked_access">默认开启：用 Direct3D 制作的游戏（《刺客信条：影》）中，着色器会在开始时一次性读取整个绘制共用的数值——尽管这些数值原本各自都要经过一次缓冲区长度检查；同时，它们带检查的写入开销也更低。这能减轻图形芯片的负担。取消勾选后，着色器会按原来的方式重新构建。如果物体、光照或特效显示异常，请尝试关闭此项。</string>
     <string name="switch_grid_constant">速度测试。当一次调度没有网格时，计算着色器不再在每个线程中询问自己是否位于该次调度的网格之外。请在同一位置对比开启和不开启时的 FPS。开启后，每个计算着色器在首次使用时都要多构建一次，所以头几分钟会卡顿，之后每次启动的头几分钟也一样；请在卡顿结束后再评估 FPS。</string>
     <string name="switch_helper_end_swap">针对 Adreno 8xx 上 Turnip 的速度测试。同时还会写入画面的地形着色器，会在结束时用一次操作保留其辅助像素，而不是在每次读取纹理之后都执行一次。请在同一位置对比开启和不开启时的 FPS。如果画面破碎，或游戏以图形错误退出，请取消勾选。开启后首次启动会重新构建着色器。</string>
@@ -187,6 +196,9 @@
     <string name="switch_on_with_turnip_830">使用 Turnip 驱动且设备为 Adreno 830 时，此游戏会自动开启，且仅限该芯片。取消勾选即可对比。</string>
     <string name="switch_helper_tex_off">使用 Turnip 驱动时，此项会针对此游戏自动关闭，以提升速度。如果游戏因图形芯片错误而退出，请勾选它。</string>
     <string name="switch_zone_blocks">游戏的大型内存块会像以前一样，从 Android 逐个获取。仅在游戏更新后开始崩溃时才开启：关闭此项时，长时间游玩的游戏可能会耗尽系统允许的内存映射名额（达到上限后游戏会结束）。</string>
+    <string name="switch_bc_small">在 Mali 上默认开启：光照贴图、法线贴图和天空图像（BC4、BC5 和 BC6H）以图形芯片可直接读取的小体积格式保存。关闭后会将其解包，占用 2 到 8 倍的内存，与 0.6.40 及之前版本相同。如果这类表面显示异常，请尝试关闭。对 Adreno 没有影响。</string>
+    <string name="switch_bc_decode">面向 Adreno 手机的画面测试：游戏纹理会像在 Mali 上那样转换为 Mali 可读取的格式，用于在这部手机上查看它们在 Mali 上是否显示正常。加载时间会更长。在 Mali 上始终如此。</string>
+    <string name="switch_arm_fixes">在使用手机自带驱动的 Mali 上默认开启：在绘制、等待图形芯片以及着色器中绕过该驱动的已知错误。如果某个游戏在 0.6.41 中表现变差，请尝试关闭。下次启动会重新构建着色器。对其他图形芯片没有影响。</string>
     <string name="switch_mali_const_hoist">针对使用手机自带驱动的 Mali 的速度测试。着色器会在用到常量时再读取，而不是在开始时全部读取；使用 PanVK 时一直如此。请在同一位置对比开启和不开启时的 FPS。开启后首次启动会重新构建着色器。</string>
     <string name="blue">蓝色</string>
     <string name="bottom_menu">底部菜单</string>
@@ -408,6 +420,7 @@
     <string name="done_once_for_a_game_without">只需执行一次，让游戏不再卡顿。可以跳过：其余内容会在你游玩时编译。</string>
     <string name="done_once_for_what_the_game">对游戏目前显示过的内容执行一次：之后运行时就不会再有这些卡顿。</string>
     <string name="done_once_so_that_fire_smoke">只需执行一次，这样火焰、烟雾和火花首次出现时就不会让游戏停顿。</string>
+    <string name="done_so_far">已完成：%1$s</string>
     <string name="download">下载</string>
     <string name="download_2">下载</string>
     <string name="download_anyway">仍然下载</string>
@@ -531,7 +544,7 @@
     <string name="frame_probe">帧探测</string>
     <string name="frames_between_the_game_s_own">在游戏自身帧之间插入的帧：动作更流畅，延迟增加一个游戏帧。</string>
     <string name="frames_go_to_the_screen_without">帧会直接送到屏幕，不等待屏幕刷新（无垂直同步，无撕裂）。</string>
-    <string name="frames_inserted_between_the_game_s">在游戏帧之间插入的帧，由两种引擎之一生成。LSFG（Lossless Scaling 3.1）：其着色器来自你自己的 Lossless.dll（位于通过 Steam 安装的 Lossless Scaling 程序文件夹中），该文件不包含在本应用内。FSR 3.1（AMD）：内置，不需要文件，但只有在游戏使用 MetalFX 超分时才能工作（它的运动矢量正是来自那里）。</string>
+    <string name="frames_inserted_between_the_game_s">在游戏帧之间插入的帧，由以下引擎之一生成。LSFG（Lossless Scaling 3.1）：其着色器来自你自己的 Lossless.dll（位于通过 Steam 安装的 Lossless Scaling 程序文件夹中），该文件不包含在本应用内。FSR 3.1（AMD）：内置，不需要文件，但只有在游戏使用 MetalFX 超分时才能工作（它的运动矢量正是来自那里）。</string>
     <string name="free">可用空间：</string>
     <string name="free_2">" · 可用： "</string>
     <string name="free_and_open_source_machlator_contains">免费且开源。Machlator 不包含任何游戏文件：你游玩的是自己拥有的游戏副本。</string>
@@ -591,7 +604,9 @@
     <string name="gb_2">%1$s GB</string>
     <string name="getting_the_list_of_files">正在获取文件列表…</string>
     <string name="gfx_group_aa">抗锯齿</string>
+    <string name="gfx_group_aniso">各向异性过滤</string>
     <string name="gfx_group_fog">雾与云</string>
+    <string name="gfx_group_ground">地面</string>
     <string name="gfx_group_lighting">光照</string>
     <string name="gfx_group_mipbias">纹理锐度</string>
     <string name="gfx_group_pal_far">远景物体</string>
@@ -606,6 +621,9 @@
     <string name="gfx_group_world">世界细节</string>
     <string name="gfx_hint_a_little_closer_than_full">比完整距离略近</string>
     <string name="gfx_hint_a_quarter_of_the_leaves">每丛灌木和每棵树的叶子只绘制四分之一：明显光秃，GPU 负担最小</string>
+    <string name="gfx_hint_aniso_2x">沿斜面方向最多读取两次，而不是四次：远处略柔和；立即生效</string>
+    <string name="gfx_hint_aniso_game">按游戏的要求：最高 4x</string>
+    <string name="gfx_hint_aniso_off">图形芯片的负担最小，但向远处延伸的地面和道路会明显更模糊；立即生效</string>
     <string name="gfx_hint_as_the_game_set_it">按游戏自身的设置</string>
     <string name="gfx_hint_as_the_game_set_it_after">按游戏自身的设置（选过更低的档位后，从下次启动起生效）</string>
     <string name="gfx_hint_as_the_game_set_it_up">按游戏自身的设置：最远 12 km</string>
@@ -615,6 +633,7 @@
     <string name="gfx_hint_full_distance_every_plant_drawn">完整距离，所有植物都绘制</string>
     <string name="gfx_hint_grass_and_bushes_simplify_at_40">草和灌木在 40% 距离处开始简化，小的不再绘制</string>
     <string name="gfx_hint_grass_bushes_and_trees_cast">草、灌木和树不投射阴影</string>
+    <string name="gfx_hint_ground_half_as_finely">地面划分的三角形精细度减半：图形芯片负担更小，近处的起伏略显平淡，各块之间可能出现细小裂缝；从下次启动游戏起生效</string>
     <string name="gfx_hint_half_a_mip_level_coarser_a">mip 级别粗半级：画面略柔和</string>
     <string name="gfx_hint_half_of_the_leaves">每丛灌木和每棵树的叶子只绘制一半</string>
     <string name="gfx_hint_mips_that_fit_the_screen_without">与屏幕匹配的 mip：不采用游戏开启超分器时额外增加的锐化（最多把纹理调细 2-3 级）；未启用超分器时没有变化</string>
@@ -663,11 +682,13 @@
     <string name="gfx_level_off">关</string>
     <string name="gfx_level_plus_0_5">+0.5</string>
     <string name="gfx_level_plus_1">+1</string>
+    <string name="gfx_level_simpler">简化</string>
     <string name="gfx_level_t_0">0</string>
     <string name="gfx_level_t_100_percent">100%</string>
     <string name="gfx_level_t_1_km">1 km</string>
     <string name="gfx_level_t_25_percent">25%</string>
     <string name="gfx_level_t_2_km">2 km</string>
+    <string name="gfx_level_t_2x">2X</string>
     <string name="gfx_level_t_30_percent">30%</string>
     <string name="gfx_level_t_4_km">4 km</string>
     <string name="gfx_level_t_50_percent">50%</string>
@@ -1500,9 +1521,14 @@
     <string name="switch_nopreamble_on">此游戏在这台手机上默认开启：Turnip 的编译器不生成前导代码（preamble），因为带有前导代码时地面会闪烁。取消勾选可与另一个版本的 Turnip 对比。对高通驱动无效。</string>
     <string name="switch_prerotate">默认开启：画面绘制时就已经按屏幕方向转好。关闭后，每一帧都要由 Android 来旋转。适用于手机会重启或第一帧什么都不显示的机型。</string>
     <string name="switch_fast_display">默认开启：游戏会向屏幕请求最高刷新率。关闭后，屏幕保持当前的刷新率。</string>
+    <string name="switch_queue_ahead">本游戏会自动开启：每帧开始前，游戏要等待一次计算哪些物体可见的短暂运算；开启后，这次运算会排到上一帧之前，图形芯片的空闲因此更少。首次测试中帧率从 30–32 fps 提高到 36–38 fps。如需对比，或物体消失、闪烁，请取消勾选。开启帧生成或低延迟时不起作用。</string>
     <string name="switch_event_order">默认开启：当游戏使用两个命令队列时，它们的工作按游戏通过事件（MTLEvent）要求的顺序执行。“0” = 按提交顺序执行，与 0.5.90 及更早版本一样，用于对比画面。</string>
     <string name="switch_join_submits">默认开启：当游戏使用两个命令队列时，只会在另一个队列可能提前用到其中某一部分的位置切分命令缓冲区，并把这一部分连同其后的内容一起交给 GPU。不勾选时，每个等待点都会切分，每一部分单独提交，与 0.6.5 及更早版本一样。用于对比帧率，或在画面出错时使用。</string>
     <string name="switch_even_presents">针对有帧率上限的游戏（也包括温控保护的 30 fps）进行的流畅度测试：每一帧在屏幕上停留的时间相同，而不是一画完就立刻显示。画面会晚几毫秒。分别在有、无此选项时缓慢转动视角并对比。开启帧生成或没有帧率上限时无效。</string>
+    <string name="fg_repair">生成的帧</string>
+    <string name="fg_repair_on">更少瑕疵</string>
+    <string name="fg_repair_off">更低 GPU 负载</string>
+    <string name="fg_repair_hint">更少瑕疵：找出生成器处理错误的地方（断裂的灯柱、角色旁边半透明的拖影）并重新绘制。更低 GPU 负载：直接使用生成器输出的帧，适用于图形芯片已达到极限的游戏。</string>
     <string name="switch_gpu_fault_go_on">Turnip：默认开启。图形芯片发生单次故障后，游戏会继续运行；画面可能短暂出错。“0” = 与以前一样，第一次故障就会让游戏结束，并在日志中写明内存地址。</string>
     <string name="switch_host_prologue">默认开启：计算工作会等待处理器写入的数据。不勾选时会省去这一等待，在 Adreno 上可能节省一点时间。如果画面出错，请重新勾选。</string>
     <string name="switch_msaa">默认开启：请求多重采样（MSAA）的游戏会启用 MSAA，画面边缘更平滑。这会消耗内存和图形处理时间。不勾选时，这类画面每个像素只采样一次，与 0.5.95 及更早版本一样。如果画面出错或游戏变慢，可以尝试关闭。你也可以在游戏自带的设置中关闭 MSAA。</string>
@@ -1922,4 +1948,11 @@
     <string name="zero_new_textures">将新纹理清零</string>
     <string name="zoom">放大 +</string>
     <string name="zoom_2">缩小 −</string>
+    <string name="nxnative_is_not_installed">NxNative 未安装：本游戏由它的引擎运行。请重新安装 NxNative。</string>
+    <string name="nxnative_engine_not_copied">无法将 NxNative 的引擎复制到游戏中。存储空间是否足够？</string>
+    <string name="nxnative_game_not_writable">无法写入游戏的文件夹。</string>
+    <string name="nxnative_no_settings">这里还没有设置</string>
+    <string name="nxnative_no_settings_about">请打开一次 NxNative：它会把设置列表写入它的游戏中。需要 NxNative 0.1.25 或更高版本。</string>
+    <string name="nxnative_set_by_env">%1$s。由游戏 env.txt 中的一行设定，它优先于这里的选择。</string>
+    <string name="nxnative_settings_brief">按游戏自身的设置</string>
 </resources>

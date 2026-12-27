@@ -18,9 +18,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "audio/audio_shim.hpp"
@@ -30,6 +32,7 @@
 #include "frameworks/host_net.hpp"
 #include "frameworks/image_decode.hpp"
 #include "game/engine_module.hpp"
+#include "game/game_runner.hpp"
 #include "loader/dyld_compat.hpp"
 #include "loader/macho_mapper.hpp"
 #include "loader/symbol_resolver.hpp"
@@ -89,10 +92,17 @@ static std::vector<game::LaunchArgsHook>& launch_hooks() {
     static std::vector<game::LaunchArgsHook> v;
     return v;
 }
+static std::vector<game::ImageHook>& image_hooks() {
+    static std::vector<game::ImageHook> v;
+    return v;
+}
+static std::vector<std::pair<uintptr_t, uintptr_t>> g_fault_ranges;
 namespace game {
 void register_launch_args_hook(LaunchArgsHook hook) { launch_hooks().push_back(hook); }
+void register_image_hook(ImageHook hook) { image_hooks().push_back(hook); }
 }  // namespace game
 namespace darwin {
+void add_guest_fault_range(uintptr_t start, uintptr_t end) { g_fault_ranges.emplace_back(start, end); }
 void set_dlsym_hook(const std::string& image, DlsymHookFn fn) { g_dlsym_hooks.emplace_back(image, fn); }
 std::string remap_darwin_path(const char* p) { return p ? p : ""; }
 int* darwin_errno_ptr() { return &errno; }
@@ -105,6 +115,7 @@ ChannelLayoutDesc default_channel_layout(uint32_t) { return {}; }
 }  // namespace audio
 namespace frameworks {
 void hid_gamepad_feed(const VirtualGamepadState&) {}
+objc::ObjcClass* app_delegate_class_for_test(const std::vector<std::string>& files, const void* caller);
 }  // namespace frameworks
 namespace frameworks::av {
 void register_pixel_buffer_class(void*) {}
@@ -112,6 +123,15 @@ void register_av_object_classes(objc::ObjcClass*) {}
 }  // namespace frameworks::av
 }  // namespace machlator
 extern "C" int dladdr(const void*, Dl_info*) { return 0; }
+// Which image of the game an address lies in: said by the test.
+static std::map<const void*, void*> g_image_of;
+extern "C" int darwin_dladdr(const void* address, void* info) {
+    const auto it = g_image_of.find(address);
+    if (it == g_image_of.end()) return 0;
+    static_cast<Dl_info*>(info)->dli_fname = "image";
+    static_cast<Dl_info*>(info)->dli_fbase = it->second;
+    return 1;
+}
 extern "C" void* dlopen(const char*, int) { return nullptr; }  // a static program has none
 extern "C" int darwin_stat(const char* path, machlator::darwin::DarwinStat* out) {
     struct stat st{};
@@ -906,6 +926,101 @@ static void test_no_proxies() {
     CHECK(box(nullptr, 0.0, 0, nullptr, nullptr) != nullptr);
 }
 
+// What programs built with .NET's NativeAOT ask for (Hytale's client): the $NOCANCEL names, and answers where a function that
+// is not there would have left the caller's result as it was.
+static void test_native_aot() {
+    int (*const plain)(int) = +[](int v) { return v + 1; };
+    g_resolver.register_host_library_symbol("libSystem", "_test_wait", reinterpret_cast<void*>(plain));
+    for (const char* lib : {"libSystem", "/usr/lib/libSystem.B.dylib", ""}) {
+        CHECK(g_resolver.find(lib, "_test_wait$NOCANCEL") == g_resolver.find(lib, "_test_wait"));
+        CHECK(g_resolver.resolve(lib, "_test_wait$NOCANCEL", true) == g_resolver.find(lib, "_test_wait"));
+    }
+    CHECK(g_resolver.find("libSystem", "_test_wait$NOCANCEL") == reinterpret_cast<void*>(plain));
+    CHECK(g_resolver.find("libSystem", "_test_nothing$NOCANCEL") == nullptr && g_resolver.find("libSystem", "$NOCANCEL") == nullptr);
+    int (*const own)(int) = +[](int v) { return v + 2; };
+    g_resolver.register_host_library_symbol("libSystem", "_test_wait$NOCANCEL", reinterpret_cast<void*>(own));
+    CHECK(g_resolver.find("libSystem", "_test_wait$NOCANCEL") == reinterpret_cast<void*>(own));
+
+    const auto bytes = sym<void* (*)(void*, void*, uint32_t, uint8_t)>("CoreFoundation", "_CFStringCreateExternalRepresentation");
+    const auto hex = [](void* data) {
+        std::string out;
+        if (!data) return std::string("none");
+        const auto* p = static_cast<const uint8_t*>(msg(data, "bytes"));
+        for (uint64_t i = 0, n = msg<uint64_t>(data, "length"); i < n; ++i) {
+            char b[4];
+            std::snprintf(b, sizeof(b), "%02x", p[i]);
+            out += b;
+        }
+        return out;
+    };
+    CHECK_TEXT(hex(bytes(nullptr, str("a\xc3\xa9"), 0x08000100, 0)), "61c3a9");
+    CHECK_TEXT(hex(bytes(nullptr, str("a\xc3\xa9"), 0x0201, 0)), "61e9");
+    CHECK_TEXT(hex(bytes(nullptr, str("a\xc3\xa9"), 0x0600, 0)), "none");
+    CHECK_TEXT(hex(bytes(nullptr, str("a\xc3\xa9"), 0x0600, '?')), "613f");
+    CHECK_TEXT(hex(bytes(nullptr, str("ab"), 0x14000100, 0)), "61006200");
+    CHECK_TEXT(hex(bytes(nullptr, str(""), 0x08000100, 0)), "");
+    CHECK(bytes(nullptr, nullptr, 0x08000100, 0) == nullptr);
+
+    void* info = msg(cls("NSMutableDictionary"), "dictionary");
+    msg<void>(info, "setObject:forKey:", str("It did not work."), constant("Foundation", "_NSLocalizedDescriptionKey"));
+    void* error = msg(cls("NSError"), "errorWithDomain:code:userInfo:", str("test"), int64_t{7}, info);
+    const auto description = sym<void* (*)(const void*)>("CoreFoundation", "_CFErrorCopyDescription");
+    CHECK_TEXT(text(description(error)), "It did not work.");
+    CHECK(description(nullptr) == nullptr);
+
+    CHECK_TEXT(text(sym<void* (*)(int32_t, void*)>("Security", "_SecCopyErrorMessageString")(-25300, nullptr)),
+               "The specified item could not be found in the keychain.");
+    CHECK_TEXT(text(sym<void* (*)(int32_t, void*)>("Security", "_SecCopyErrorMessageString")(12345, nullptr)), "OSStatus 12345");
+    void* out = &out;
+    CHECK(sym<int32_t (*)(void**)>("Security", "_SecKeychainCopyDefault")(&out) != 0 && out == nullptr);
+    out = &out;
+    CHECK(sym<void* (*)(const void*, void**)>("Security", "_SecKeyCreateRandomKey")(info, &out) == nullptr && out != nullptr && out != &out);
+    CHECK(msg<int64_t>(out, "code") == -4);
+    CHECK(sym<void* (*)(uint64_t)>("Security", "_SecPolicyCreateRevocation")(1) != nullptr);
+
+    // Faults in managed code go to .NET's own handler: from the first to the last of its three sections, in no other program.
+    static uint8_t memory[4096];
+    const auto image = [&](std::initializer_list<std::tuple<const char*, uint64_t, uint64_t>> sections) {
+        machlator::g_fault_ranges.clear();
+        machlator::loader::LoadedImage img;
+        img.min_vm = 0x1000;
+        img.slide = reinterpret_cast<intptr_t>(memory) - 0x1000;
+        img.span_start = reinterpret_cast<uintptr_t>(memory);
+        img.span_size = sizeof(memory);
+        img.parsed.segments.resize(2);
+        img.parsed.segments[0].segname = "__PAGEZERO";
+        img.parsed.segments[1].segname = "__TEXT";
+        for (const auto& [section, at, size] : sections) {
+            auto& s = img.parsed.segments[1].sections.emplace_back();
+            s.sectname = section;
+            s.addr = at;
+            s.size = size;
+        }
+        for (const machlator::game::ImageHook hook : machlator::image_hooks()) hook(img, machlator::game::RunnerConfig{});
+        return machlator::g_fault_ranges;
+    };
+    const auto base = reinterpret_cast<uintptr_t>(memory);
+    CHECK(image({{"__text", 0x1100, 0x100}, {"__managedcode", 0x1200, 0x300}, {"__unbox", 0x1500, 0x10}, {"__stubs", 0x1600, 0x40}}) ==
+          (std::vector<std::pair<uintptr_t, uintptr_t>>{{base + 0x100, base + 0x510}}));
+    CHECK(image({{"__text", 0x1100, 0x100}, {"__stubs", 0x1600, 0x40}}).empty());
+    CHECK(image({}).empty());
+}
+
+// SecTrustCopyResult: as .NET's X509Chain reads it, a dictionary of complaints for every certificate of the chain.
+static void check_trust_result(void* trust, uint64_t certificates) {
+    void* result = sym<void* (*)(void*)>("Security", "_SecTrustCopyResult")(trust);
+    CHECK(result != nullptr);
+    void* details = msg(result, "objectForKey:", str("TrustResultDetails"));
+    CHECK(msg<uint64_t>(details, "count") == certificates);
+    for (uint64_t i = 0; i < certificates; ++i) {
+        void* of = msg(details, "objectAtIndex:", i);
+        CHECK(msg<bool>(of, "isKindOfClass:", cls("NSDictionary")));
+        void* trusted = msg(of, "objectForKey:", str("AnchorTrusted"));
+        CHECK(trusted == nullptr || (i + 1 == certificates && !msg<bool>(trusted, "boolValue")));
+    }
+    objc::release_object(static_cast<objc::ObjcObject*>(result));
+}
+
 static void test_core_functions() {
     const auto create = sym<void* (*)(void*)>("CoreGraphics", "_CGColorSpaceCreateWithName");
     const auto name = sym<void* (*)(void*)>("CoreGraphics", "_CGColorSpaceGetName");
@@ -1095,6 +1210,53 @@ static void test_storyboard() {
     CHECK(none && !msg(none, "instantiateInitialController"));
     CHECK(std::string(objc::object_class(msg(none, "instantiateControllerWithIdentifier:", str("ClientViewController")))->name) == "ClientViewController");
     darwin_dispatch_drain_main_queue();
+}
+// Which class NSApplicationMain makes the application's delegate (Gear.Club Stradale: a keyed-archive nib of Unity's player and
+// a plug-in with an application delegate of its own).
+static void test_app_delegate(const std::string& dir) {
+    const auto method = [](ObjcClass* c, const char* sel, void (*fn)(void*, SEL)) { objc::register_method(c, sel, reinterpret_cast<IMP>(fn)); };
+    void (*const of_player)(void*, SEL) = +[](void*, SEL) { g_events += "player "; };
+    void (*const of_plugin)(void*, SEL) = +[](void*, SEL) { g_events += "plugin "; };
+    ObjcClass* const player = game_class("PlayerDelegateOfTest", "NSObject");
+    ObjcClass* const helper = game_class("HelperOfTest", "NSObject");
+    game_class("WindowWatcherOfTest", "NSObject");
+    // The plug-in has exchanged the player's launch callback for its own.
+    method(player, "applicationDidFinishLaunching:", of_plugin);
+    method(player, "applicationWillTerminate:", of_player);
+    method(player, "startPlayer", of_player);
+    method(helper, "applicationDidFinishLaunching:", of_player);
+    method(helper, "openURLs:", of_plugin);
+    method(helper, "swizzle", of_plugin);
+    char player_image = 0, plugin_image = 0, call = 0, call_of_plugin = 0;
+    g_image_of = {{reinterpret_cast<const void*>(of_player), &player_image}, {&call, &player_image},
+                  {reinterpret_cast<const void*>(of_plugin), &plugin_image}, {&call_of_plugin, &plugin_image}};
+    const auto of = [&](const char* nib, const void* caller) {
+        const ObjcClass* c = fw::app_delegate_class_for_test({dir + "/nibs/" + nib}, caller);
+        return std::string(c ? c->name : "none");
+    };
+    CHECK_TEXT(of("Connected.nib", nullptr), "PlayerDelegateOfTest");  // the application's outlet, not the window's
+    CHECK_TEXT(of("Named.nib", nullptr), "PlayerDelegateOfTest");
+    CHECK_TEXT(of("Archive.nib", nullptr), "PlayerDelegateOfTest");
+    // Nothing in the nib: of the classes with a launch callback the one that belongs to the caller's image.
+    CHECK_TEXT(of("Silent.nib", &call), "PlayerDelegateOfTest");
+    CHECK_TEXT(of("Silent.nib", &call_of_plugin), "HelperOfTest");
+    CHECK_TEXT(of("Silent.nib", nullptr), "none");
+    CHECK_TEXT(of("missing.nib", &call), "PlayerDelegateOfTest");
+    CHECK(fw::app_delegate_class_for_test({}, nullptr) == nullptr);
+    g_image_of.clear();
+}
+// A program that looks for a camera or a microphone: there is none, and the permission is refused at the next turn of the main queue.
+static void test_no_capture() {
+    void* device = cls("AVCaptureDevice");
+    CHECK(msg<uint64_t>(msg(device, "devicesWithMediaType:", str("vide")), "count") == 0 && msg(device, "devices"));
+    CHECK(!msg(device, "defaultDeviceWithMediaType:", str("vide")) && msg<int64_t>(device, "authorizationStatusForMediaType:", str("soun")) == 2);
+    static int s_answers = 0, s_granted = 0;
+    static Block done{.invoke = reinterpret_cast<void*>(+[](Block*, bool granted) { ++s_answers; s_granted += granted; })};
+    msg<void>(device, "requestAccessForMediaType:completionHandler:", str("soun"), &done);
+    CHECK(s_answers == 0);
+    darwin_dispatch_drain_main_queue();
+    CHECK(s_answers == 1 && s_granted == 0);
+    CHECK_TEXT(text(constant("AVFoundation", "_AVVideoCodecHEVC")), "hvc1");
 }
 // The mouse and the typed text of a game that takes them in its view controller (Path of Exile).
 static std::string g_input;
@@ -1880,6 +2042,118 @@ static void test_set_bridge() {
     CHECK(msg<uint64_t>(s, "count") == 0);
 }
 
+// A program's own classes below NSMutableArray, NSString and NSDictionary that keep nothing of ours and answer the
+// primitive methods (frameworks_foreign.inl), in a program without Swift.
+static std::vector<void*> g_own_items;
+static void test_own_containers() {
+    objc::AutoreleasePoolScope pool;
+    const auto pair = sym<ObjcClass* (*)(ObjcClass*, const char*, size_t)>("libobjc", "_objc_allocateClassPair");
+    const auto done = sym<void (*)(ObjcClass*)>("libobjc", "_objc_registerClassPair");
+    const auto add = sym<bool (*)(ObjcClass*, SEL, IMP, const char*)>("libobjc", "_class_addMethod");
+    const auto own = [&](const char* name, const char* super, std::initializer_list<std::pair<const char*, IMP>> methods) {
+        ObjcClass* c = pair(objc::lookup_class(super), name, 0);
+        for (const auto& [sel, imp] : methods) CHECK(add(c, objc::register_selector(sel), imp, "@@:"));
+        done(c);
+        return c;
+    };
+    const auto make = [](ObjcClass* c) { return msg(static_cast<void*>(objc::alloc_object(c, c->instance_size)), "init"); };
+
+    // One that keeps its items with us and only looks on is no such class: nothing changes for it.
+    static int s_added = 0;
+    static ObjcClass* s_watching = nullptr;
+    s_watching = own("TestWatchingArray", "NSMutableArray", {{"addObject:", reinterpret_cast<IMP>(+[](void* self, SEL op, void* o) {
+        ++s_added;
+        reinterpret_cast<void (*)(void*, SEL, void*)>(objc::storage_method(self, op))(self, op, o);
+    })}});
+    void* watching = make(s_watching);
+    msg<void>(watching, "addObject:", str("a"));
+    CHECK(!objc::foreign_seen() && s_added == 1 && msg<uint64_t>(watching, "count") == 1);
+    CHECK_TEXT(text(msg(watching, "componentsJoinedByString:", str(""))), "a");
+
+    // One that answers the primitives, but with what [super ...] says: told apart by that alone it looks like a foreign one,
+    // and its items are with us all the same.
+    static int s_asked = 0;
+    void* answering = make(own("TestAnsweringArray", "NSMutableArray", {
+        {"count", reinterpret_cast<IMP>(+[](void* self, SEL op) -> uint64_t {
+             ++s_asked;
+             return reinterpret_cast<uint64_t (*)(void*, SEL)>(objc::storage_method(self, op))(self, op);
+         })},
+        {"objectAtIndex:", reinterpret_cast<IMP>(+[](void* self, SEL op, uint64_t i) -> void* {
+             return reinterpret_cast<void* (*)(void*, SEL, uint64_t)>(objc::storage_method(self, op))(self, op, i);
+         })}}));
+    msg<void>(answering, "addObject:", str("b"));
+    msg<void>(answering, "insertObject:atIndex:", str("a"), uint64_t(0));
+    msg<void>(answering, "addObjectsFromArray:", watching);
+    CHECK(msg<uint64_t>(answering, "count") == 3 && s_asked > 0);
+    CHECK_TEXT(text(msg(answering, "lastObject")), "a");
+    msg<void>(answering, "sortUsingSelector:", objc::register_selector("compare:"));
+    CHECK_TEXT(text(msg(answering, "componentsJoinedByString:", str(""))), "aab");
+    msg<void>(answering, "removeLastObject");
+    CHECK_TEXT(text(msg(answering, "componentsJoinedByString:", str(""))), "aa");
+    msg<void>(watching, "addObjectsFromArray:", answering);
+    CHECK(msg<uint64_t>(watching, "count") == 3);
+    msg<void>(answering, "removeAllObjects");
+    CHECK(msg<uint64_t>(answering, "count") == 0 && msg(answering, "firstObject") == nullptr);
+
+    void* array = make(own("TestOwnArray", "NSMutableArray", {
+        {"count", reinterpret_cast<IMP>(+[](void*, SEL) -> uint64_t { return g_own_items.size(); })},
+        {"objectAtIndex:", reinterpret_cast<IMP>(+[](void*, SEL, uint64_t i) -> void* { return g_own_items.at(i); })},
+        {"insertObject:atIndex:", reinterpret_cast<IMP>(+[](void*, SEL, void* o, uint64_t i) {
+             objc::retain_object(static_cast<ObjcObject*>(o));
+             g_own_items.insert(g_own_items.begin() + long(i), o);
+         })},
+        {"removeObjectAtIndex:", reinterpret_cast<IMP>(+[](void*, SEL, uint64_t i) { g_own_items.erase(g_own_items.begin() + long(i)); })}}));
+    CHECK(objc::foreign_seen() && objc::is_foreign(array) && !objc::is_foreign(watching) && !objc::is_foreign(str("a")));
+    for (const char* t : {"c", "a", "b"}) msg<void>(array, "addObject:", str(t));  // it has no -addObject:
+    CHECK(g_own_items.size() == 3);
+    void* list = msg(cls("NSMutableArray"), "array");
+    msg<void>(list, "addObjectsFromArray:", array);
+    CHECK(msg<uint64_t>(list, "count") == 3 && msg<bool>(list, "isEqualToArray:", array) && msg<bool>(array, "isEqualToArray:", list));
+    CHECK(msg(array, "firstObject") == g_own_items[0] && msg(array, "lastObject") == g_own_items[2]);
+    msg<void>(array, "sortUsingSelector:", objc::register_selector("compare:"));
+    CHECK_TEXT(text(msg(array, "componentsJoinedByString:", str("-"))), "a-b-c");
+    CHECK_TEXT(text(msg(list, "componentsJoinedByString:", str("-"))), "c-a-b");
+    CHECK(sym<long (*)(void*)>("CoreFoundation", "_CFArrayGetCount")(array) == 3);
+    CHECK(sym<void* (*)(void*, long)>("CoreFoundation", "_CFArrayGetValueAtIndex")(array, 1) == g_own_items[1]);
+    CHECK(sym<void* (*)(void*, long)>("CoreFoundation", "_CFArrayGetValueAtIndex")(array, 3) == nullptr);
+    sym<void (*)(void*, void*)>("CoreFoundation", "_CFArrayAppendValue")(array, str("d"));
+    CHECK(g_own_items.size() == 4);
+    uint64_t state[8] = {}, seen = 0;
+    void* room[2];
+    while (const uint64_t n = msg<uint64_t>(array, "countByEnumeratingWithState:objects:count:", static_cast<void*>(state), room, uint64_t(2))) {
+        for (uint64_t i = 0; i < n; ++i) CHECK(reinterpret_cast<void**>(state[1])[i] == g_own_items.at(seen++));
+    }
+    CHECK(seen == 4);
+    void* copy = msg(array, "copy");
+    msg<void>(array, "removeAllObjects");
+    CHECK(g_own_items.empty() && msg<uint64_t>(copy, "count") == 4 && !objc::is_foreign(copy));
+
+    void* string = make(own("TestOwnString", "NSString", {
+        {"length", reinterpret_cast<IMP>(+[](void*, SEL) -> uint64_t { return 3; })},
+        {"characterAtIndex:", reinterpret_cast<IMP>(+[](void*, SEL, uint64_t i) -> uint16_t { return u"aя€"[i]; })}}));
+    CHECK_TEXT(text(string), "aя€");
+    CHECK_TEXT(msg<const char*>(string, "UTF8String"), "aя€");
+    CHECK_TEXT(text(msg(str("<"), "stringByAppendingString:", string)), "<aя€");
+    CHECK(msg<bool>(string, "isEqualToString:", str("aя€")) && msg<uint64_t>(string, "hash") == msg<uint64_t>(str("aя€"), "hash"));
+
+    void* map = make(own("TestOwnMap", "NSDictionary", {
+        {"count", reinterpret_cast<IMP>(+[](void*, SEL) -> uint64_t { return 1; })},
+        {"objectForKey:", reinterpret_cast<IMP>(+[](void*, SEL, void* k) -> void* { return text(k) == "key" ? str("value") : nullptr; })},
+        {"keyEnumerator", reinterpret_cast<IMP>(+[](void*, SEL) -> void* {
+             void* keys = msg(cls("NSMutableArray"), "array");
+             msg<void>(keys, "addObject:", str("key"));
+             return msg(keys, "objectEnumerator");
+         })}}));
+    void* entries = msg(cls("NSMutableDictionary"), "dictionary");
+    msg<void>(entries, "setObject:forKey:", string, string);
+    msg<void>(entries, "addEntriesFromDictionary:", map);
+    CHECK(msg<uint64_t>(entries, "count") == 2 && msg(entries, "objectForKey:", str("aя€")) == string);
+    CHECK_TEXT(text(msg(entries, "objectForKey:", str("key"))), "value");
+    CHECK(sym<long (*)(void*)>("CoreFoundation", "_CFDictionaryGetCount")(map) == 1);
+    CHECK_TEXT(text(sym<void* (*)(void*, void*)>("CoreFoundation", "_CFDictionaryGetValue")(map, str("key"))), "value");
+    CHECK(msg<uint64_t>(msg(map, "allValues"), "count") == 1);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Security's SSL functions in the order libcurl calls them, over a made-up TLS that is connected at once. The records
 // and codes are tested in tests/test_tls.
@@ -1952,6 +2226,7 @@ static void test_secure_transport() {
     void* trust = nullptr;
     CHECK(sym<int32_t (*)(void*, void**)>("Security", "_SSLCopyPeerTrust")(ctx, &trust) == 0 && trust);
     CHECK(sym<long (*)(void*)>("Security", "_SecTrustGetCertificateCount")(trust) == 2);
+    check_trust_result(trust, 2);
     void* cert = sym<void* (*)(void*, long)>("Security", "_SecTrustGetCertificateAtIndex")(trust, 1);
     void* der = sym<void* (*)(void*)>("Security", "_SecCertificateCopyData")(cert);
     CHECK(msg<size_t>(der, "length") == 3);
@@ -2305,6 +2580,8 @@ int main(int argc, char** argv) {
     test_no_proxies();
     test_storyboard();
     test_code_storyboard();
+    test_app_delegate(std::string(argv[1]) + "/..");
+    test_no_capture();
     test_quick_clicks();
     test_live_pad_input();
     test_controller_plugin(std::string(argv[1]) + "/..");
@@ -2316,6 +2593,8 @@ int main(int argc, char** argv) {
     test_ordered_set();
     test_wait_for_events();
     test_secure_transport();
+    test_native_aot();
+    test_own_containers();
     test_arc_program(std::string(argv[1]) + "/..");
     test_steered_rumble();
     g_log.clear();

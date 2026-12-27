@@ -286,6 +286,8 @@ int darwin_pthread_attr_setinheritsched(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_getinheritsched(const DarwinPthreadAttr*, int*);
 int darwin_pthread_attr_setscope(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_setschedpolicy(DarwinPthreadAttr*, int);
+int darwin_pthread_attr_getschedpolicy(const DarwinPthreadAttr*, int*);
+int darwin_pthread_attr_getstack(const DarwinPthreadAttr*, void**, size_t*);
 int darwin_pthread_attr_setschedparam(DarwinPthreadAttr*, const sched_param*);
 int darwin_pthread_attr_getschedparam(const DarwinPthreadAttr*, sched_param*);
 int darwin_pthread_create(pthread_t*, const DarwinPthreadAttr*, void* (*)(void*), void*);
@@ -1935,6 +1937,7 @@ void register_darwin_symbols(
     reg("_ungetc", errno_synced<&std::ungetc, Fails::kMinusOne>);
     reg("_fgets", errno_synced<&std::fgets, Fails::kNull>);
     reg("_fputc", errno_synced<&std::fputc, Fails::kMinusOne>);
+    reg("_putc", errno_synced<&std::fputc, Fails::kMinusOne>);
     reg("_fputs", &darwin_fputs);
     reg("_fputws", errno_synced<&std::fputws, Fails::kMinusOne>);
     reg("_puts", errno_synced<&std::puts, Fails::kMinusOne>);
@@ -1950,6 +1953,9 @@ void register_darwin_symbols(
     reg("_snprintf", &mlr_darwin_snprintf);
     reg("_snprintf_l", &mlr_darwin_snprintf_l);
     reg("_vsnprintf", &mlr_vsnprintf_stk);
+    reg("_vsnprintf_l", +[](char* out, size_t n, void*, const char* fmt, void* args) -> int {  // the locale is not looked at
+        return reinterpret_cast<int (*)(char*, size_t, const char*, void*)>(&mlr_vsnprintf_stk)(out, n, fmt, args);
+    });
     reg("_sscanf", &mlr_darwin_sscanf);
     reg("_fscanf", &mlr_darwin_fscanf);
     reg("_vfscanf", &mlr_vfscanf_stk);
@@ -2088,6 +2094,8 @@ void register_darwin_symbols(
     reg("_wcstombs_l", +[](char* d, const wchar_t* s, size_t n, void*) -> size_t { return std::wcstombs(d, s, n); });
     reg("_mbstowcs_l", +[](wchar_t* d, const char* s, size_t n, void*) -> size_t { return std::mbstowcs(d, s, n); });
     reg("_wmemset", &std::wmemset);
+    reg("_wmemcpy", &std::wmemcpy);
+    reg("_btowc", &std::btowc);
     reg("_ldiv", +[](long a, long b) -> std::ldiv_t { return std::ldiv(a, b); });
     reg("_fnmatch", &fnmatch);
     reg("_setlocale", errno_synced<&setlocale, Fails::kNull>);
@@ -2514,6 +2522,8 @@ void register_darwin_symbols(
     reg("_pthread_attr_getinheritsched", &darwin_pthread_attr_getinheritsched);
     reg("_pthread_attr_setscope", &darwin_pthread_attr_setscope);
     reg("_pthread_attr_setschedpolicy", &darwin_pthread_attr_setschedpolicy);
+    reg("_pthread_attr_getschedpolicy", &darwin_pthread_attr_getschedpolicy);
+    reg("_pthread_attr_getstack", &darwin_pthread_attr_getstack);
     reg("_pthread_attr_setschedparam", &darwin_pthread_attr_setschedparam);
     reg("_pthread_attr_getschedparam", &darwin_pthread_attr_getschedparam);
     reg("_pthread_setschedparam", &darwin_pthread_setschedparam);

@@ -864,6 +864,7 @@ void start(vk::VkContext* ctx, bool goes_on_without_pipelines) {
     g_drv_alloc = reinterpret_cast<PFN_vkAllocateMemory>(dev("vkAllocateMemory"));
     g_drv_free = reinterpret_cast<PFN_vkFreeMemory>(dev("vkFreeMemory"));
     g_drv_wait = reinterpret_cast<PFN_vkWaitForFences>(dev("vkWaitForFences"));
+    if (ctx->gpu().policy.arm.retry_waits) g_drv_wait = vkWaitForFences;  // the one that asks again
     g_drv_mem2 = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(
         vkGetInstanceProcAddr(ctx->instance(), "vkGetPhysicalDeviceMemoryProperties2"));
     if (!g_drv_submit || !g_drv_gfx || !g_drv_cs || !g_drv_image || !g_drv_alloc || !g_drv_free || !g_drv_wait) {

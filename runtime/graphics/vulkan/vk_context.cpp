@@ -1,5 +1,6 @@
 #include "../vela/vela_fsr4.hpp"
 #include "vk_context.hpp"
+#include "format_blocks.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -607,6 +608,12 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         MLR_LOGI(kTag, "Driver [%s]: driverVersion=0x%08x", driver_label_.c_str(), props.driverVersion);
     }
     profile_ = make_gpu_profile(facts);
+    if (const char* e = std::getenv("MACHLATOR_ARM_FIXES"); profile_.policy.arm.any()) {
+        if (e && e[0] == '0') profile_.policy.arm = {};
+        const std::string on = arm_fixes_text(profile_.policy.arm);
+        MLR_LOGI(kTag, "Mistakes of Arm's driver that are worked around: %s",
+                 on.empty() ? "none (MACHLATOR_ARM_FIXES=0)" : on.c_str());
+    }
     const GpuVerdict verdict = check_offers(query_offers(physical_device_));
     const GpuAdvice advice = advice_for(profile_);
     // A game that calls Vulkan itself brings shaders of its own: what the translator needs is no matter to it.
@@ -1207,6 +1214,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     has_cache_control_ = vk13.pipelineCreationCacheControl == VK_TRUE;
     // OpSDot for INT8 inference (runtime/graphics/nn): enabled when offered; it changes nothing for other shaders.
     en13.shaderIntegerDotProduct = vk13.shaderIntegerDotProduct;
+    en13.textureCompressionASTC_HDR = vk13.textureCompressionASTC_HDR;  // MTLPixelFormatASTC_*_HDR
     has_int_dot_ = vk13.shaderIntegerDotProduct == VK_TRUE;
     MLR_LOGI(kTag, "shaderDemoteToHelperInvocation=%u", vk13.shaderDemoteToHelperInvocation);
     if (!vk13.shaderDemoteToHelperInvocation) {
@@ -1673,6 +1681,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // device-level entry points switch from the loader's trampolines to this device's table (R11; vk_dispatch.hpp).
     // One device per process (the game's), so the global pointers may belong to it.
     load_vulkan_device_functions(device_);
+    if (profile_.policy.arm.retry_waits) make_waits_patient();
     vkGetDeviceQueue(device_, graphics_qf_, 0, &graphics_queue_);
     if (has_mesh_shaders_) {
         draw_mesh_tasks_ = reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(
@@ -4003,25 +4012,11 @@ bool VkContext::create_image(
     // of srgb_to_unorm / srgb_twin in metal_runtime.cpp.
     VkFormat view_formats[2] = {format, format};
     switch (format) {
-        case VK_FORMAT_R8G8B8A8_SRGB: view_formats[1] = VK_FORMAT_R8G8B8A8_UNORM; break;
-        case VK_FORMAT_R8G8B8A8_UNORM: view_formats[1] = VK_FORMAT_R8G8B8A8_SRGB; break;
-        case VK_FORMAT_B8G8R8A8_SRGB: view_formats[1] = VK_FORMAT_B8G8R8A8_UNORM; break;
-        case VK_FORMAT_B8G8R8A8_UNORM: view_formats[1] = VK_FORMAT_B8G8R8A8_SRGB; break;
-        case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: view_formats[1] = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;
-        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC1_RGBA_SRGB_BLOCK; break;
-        case VK_FORMAT_BC2_SRGB_BLOCK: view_formats[1] = VK_FORMAT_BC2_UNORM_BLOCK; break;
-        case VK_FORMAT_BC2_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC2_SRGB_BLOCK; break;
-        case VK_FORMAT_BC3_SRGB_BLOCK: view_formats[1] = VK_FORMAT_BC3_UNORM_BLOCK; break;
-        case VK_FORMAT_BC3_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC3_SRGB_BLOCK; break;
-        case VK_FORMAT_BC7_SRGB_BLOCK: view_formats[1] = VK_FORMAT_BC7_UNORM_BLOCK; break;
-        case VK_FORMAT_BC7_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC7_SRGB_BLOCK; break;
-        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: view_formats[1] = VK_FORMAT_ASTC_4x4_UNORM_BLOCK; break;
-        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: view_formats[1] = VK_FORMAT_ASTC_4x4_SRGB_BLOCK; break;
         // One-way pairs (srgb_to_unorm only): the UNORM image gets its sRGB format as extra_view_format, where it may be
         // viewed so (new_texture_plain), and is plain otherwise.
         case VK_FORMAT_R8_SRGB: view_formats[1] = VK_FORMAT_R8_UNORM; break;
         case VK_FORMAT_R8G8_SRGB: view_formats[1] = VK_FORMAT_R8G8_UNORM; break;
-        default: break;
+        default: view_formats[1] = format_blocks::srgb_pair(format); break;
     }
     VkImageFormatListCreateInfo fmt_list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
     std::vector<VkFormat> class_formats =

@@ -69,6 +69,7 @@
 extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
 extern "C" void darwin_dispatch_drain_main_queue();
+extern "C" int darwin_dladdr(const void* addr, void* info);
 extern "C" void darwin_main_run_loop_perform_f(void* context, void (*fn)(void*));
 extern "C" void darwin_dispatch_set_main_queue_waker(void (*waker)());
 extern "C" uint8_t darwin_dispatch_main_q[256];
@@ -97,6 +98,11 @@ bool input_path_first(const std::string& key) {
     return seen.size() < 256 && seen.insert(key).second;
 }
 
+// The class above. In a program with Swift's libraries the link of a class leads to the class object in the image
+// (objc::set_raw_class_identity), which has no method table of ours.
+const objc::ObjcClass* class_above(const objc::ObjcClass* c) {
+    return objc::raw_class_identity() ? objc::host_class(c->superclass) : c->superclass;
+}
 const char* objc_class_name(const void* obj) {
     const objc::ObjcClass* cls = obj ? objc::object_class(obj) : nullptr;
     return cls && cls->name ? cls->name : "?";
@@ -191,6 +197,8 @@ objc::ObjcClass* g_cls_nsview = nullptr;
 objc::ObjcClass* g_cls_nscursor = nullptr;
 objc::ObjcClass* g_cls_nsworkspace = nullptr;
 objc::ObjcClass* g_cls_cametallayer = nullptr;
+
+#include "frameworks_foreign.inl"
 
 objc::ObjcObject* g_shared_app = nullptr;
 objc::ObjcObject* g_process_info = nullptr;
@@ -450,6 +458,10 @@ bool plausible_object(const void* p) {
 // constants such as NSWindowDidBecomeKeyNotification) uses the same class. They are told apart by the
 // Apple layout's info word at +8: 0x7c8 (8-bit) / 0x7d0 (UTF-16). That value never starts a valid
 // libc++ std::string (short mode would mean size 100 > 22; long mode has the low bit set).
+// A string of a program's own class that keeps its text itself (frameworks_foreign.inl) is neither.
+bool is_foreign_string(const objc::ObjcObject* obj) {
+    return objc::foreign_seen() && obj->isa != g_cls_nsstring && obj->isa != g_cls_nsmutablestring && objc::is_foreign(obj);
+}
 bool is_host_nsstring(const objc::ObjcObject* obj) {
     if (g_cls_nsmutablestring && obj->isa == g_cls_nsmutablestring) return true;
     if (obj->isa != g_cls_nsstring) return false;
@@ -476,10 +488,7 @@ objc::ObjcClass* g_cls_notification = nullptr;
 
 bool object_responds(void* obj, const char* sel) {
     if (!obj) return false;
-    for (auto* c = static_cast<objc::ObjcObject*>(obj)->isa; c; c = c->superclass) {
-        if (c->methods.count(sel)) return true;
-    }
-    return false;
+    return objc::method_of_class(objc::object_class(obj), sel) != nullptr;
 }
 
 NSNotificationObj* make_notification(void* name, void* object, void* user_info) {
@@ -1455,6 +1464,7 @@ const char* cf_string_get_cstr_ptr(void* s) {
     }
     auto* obj = static_cast<objc::ObjcObject*>(s);
     if (is_host_nsstring(obj)) return static_cast<CFStringObj*>(obj)->utf8.c_str();
+    if (is_foreign_string(obj)) return foreign_c_string(obj);
     auto* cstr = static_cast<AppleCFConstantString*>(s);
     if (cstr->flags == kCFConstUtf16) return utf16_constant_as_utf8(cstr);
     return cstr->str ? cstr->str : "";
@@ -1466,6 +1476,7 @@ const char* cf_string_get_cstr_ptr(void* s) {
 const char* cf_string_get_cstr_ptr_enc(void* s, uint32_t enc) {
     if (!s || !cf_is_string(s)) return nullptr;
     const bool utf8_compat = enc == 0x08000100 || enc == 0x0600 || enc == 0x0BFF;
+    if (is_foreign_string(static_cast<const objc::ObjcObject*>(s))) return utf8_compat ? foreign_own_c_string(s) : nullptr;
     if (utf8_compat) return cf_string_get_cstr_ptr(s);
     // For ASCII-only strings, ISO/Windows Latin-1 and MacRoman match UTF-8 bytes directly; otherwise let caller fall back.
     if (enc == 0x0201 || enc == 0x0500 || enc == 0) {
@@ -1626,10 +1637,14 @@ void* cf_array_create(void*, const void** vals, long count, void* callbacks) {
     return arr;
 }
 long cf_array_get_count(void* arr_raw) {
+    if (is_foreign_storage<CFArrayObj>(arr_raw)) return ask<long>(arr_raw, MLR_SEL("count"));
     auto* arr = static_cast<CFArrayObj*>(arr_raw);
     return arr ? static_cast<long>(arr->items.size()) : 0;
 }
 const void* cf_array_get_value(void* arr_raw, long idx) {
+    if (is_foreign_storage<CFArrayObj>(arr_raw)) {
+        return idx >= 0 && idx < ask<long>(arr_raw, MLR_SEL("count")) ? ask(arr_raw, MLR_SEL("objectAtIndex:"), idx) : nullptr;
+    }
     auto* arr = static_cast<CFArrayObj*>(arr_raw);
     if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->items.size()) return nullptr;
     return arr->items[static_cast<size_t>(idx)];
@@ -1638,7 +1653,8 @@ const void* cf_array_get_value(void* arr_raw, long idx) {
 // native plugin (DREDGE) walks a gamepad's elements with it; unresolved, the pad had no buttons and no axes for it.
 void cf_array_apply(void* arr_raw, long location, long length, void (*applier)(const void*, void*), void* ctx) {
     if (!arr_raw || !applier || cf_kind_of(arr_raw) != CfKind::kArray) return;
-    const auto& items = static_cast<CFArrayObj*>(arr_raw)->items;
+    const Readable<CFArrayObj> array(arr_raw);
+    const auto& items = array->items;
     const long n = static_cast<long>(items.size());
     if (location < 0 || length <= 0 || location >= n) return;
     const auto first = items.begin() + location;
@@ -1658,6 +1674,35 @@ std::string cf_plain_key(const void* key) {
     std::snprintf(buf, sizeof(buf), "\x03%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(key)));
     return buf;
 }
+// What `kv` has, or is to have, the object `key` under: cf_dictionary_key, which tells an object of any other class by its
+// address alone. In a program with Swift's libraries (a Dictionary with keys of the program's own type, handed over as an
+// NSDictionary) an object whose class has an -isEqual: of its own is found by it and by -hash, as in Foundation. Those with
+// one hash are numbered without a gap (last_with_hash keeps it so). `held` gives the object that is under a text now.
+constexpr char kOwnEquality[] = "\x05\x01";
+template <typename Held>
+std::string own_equality_key(const void* key, const Held& held) {
+    char stem[32];
+    std::snprintf(stem, sizeof(stem), "%s%llx.", kOwnEquality, static_cast<unsigned long long>(ask<uint64_t>(key, MLR_SEL("hash"))));
+    for (unsigned n = 0;; ++n) {
+        std::string text = stem + std::to_string(n);
+        const void* const other = held(text);
+        if (!other || other == key || ask<bool>(other, MLR_SEL("isEqual:"), key)) return text;
+    }
+}
+// The last object with the hash of the one under `k` (such a text), which has to take its place when that one goes.
+template <typename Held>
+std::string last_with_hash(const std::string& k, const Held& held) {
+    const std::string stem = k.substr(0, k.rfind('.') + 1);
+    unsigned n = static_cast<unsigned>(std::strtoul(k.c_str() + stem.size(), nullptr, 10));
+    while (held(stem + std::to_string(n + 1))) ++n;
+    return stem + std::to_string(n);
+}
+std::string object_key(const DictStore& kv, const void* key) {
+    if (!objc::foreign_seen() || !objc::raw_class_identity()) [[likely]] return cf_dictionary_key(key);
+    if (std::string text; cf_value_key(key, &text)) return text;
+    if (!game_equality(key)) return cf_dictionary_key(key);
+    return own_equality_key(key, [&](const std::string& text) { return kv.held_key(text); });
+}
 }  // namespace
 bool cf_plain_key_value(const std::string& text, void** out) {
     if (text.empty() || text[0] != '\x03') return false;
@@ -1667,7 +1712,7 @@ bool cf_plain_key_value(const std::string& text, void** out) {
 std::string cf_key_in(const void* dict, const void* key) {
     const auto* d = static_cast<const CFDictObj*>(dict);
     const bool plain = d->keys == CfKeys::kPlain || (d->keys == CfKeys::kUndecided && d->kv.empty());
-    return plain ? cf_plain_key(key) : cf_dictionary_key(key);
+    return plain ? cf_plain_key(key) : object_key(d->kv, key);
 }
 std::string cf_key_to_put(void* dict, const void* key) {
     auto* d = static_cast<CFDictObj*>(dict);
@@ -1701,6 +1746,11 @@ void* cf_dict_create(void*, const void** keys, const void** vals, long count, vo
     return d;
 }
 bool cf_dict_get_value_if_present(void* dict_raw, const void* key, const void** out_val) {
+    if (is_foreign_storage<CFDictObj>(dict_raw)) {
+        const void* const v = key ? ask(dict_raw, MLR_SEL("objectForKey:"), key) : nullptr;
+        if (v && out_val) *out_val = v;
+        return v != nullptr;
+    }
     auto* d = static_cast<CFDictObj*>(dict_raw);
     if (!d || (!key && d->keys == CfKeys::kObjects)) return false;
     auto it = d->kv.find(cf_key_in(d, key));
@@ -1971,7 +2021,7 @@ void dict_put(CFDictObj* d, const std::string& k, void* v, void* key = nullptr) 
 }
 // An entry of a dictionary being made, before it owns its values (make_owning_dict).
 void dict_fill(CFDictObj* d, void* key, void* v) {
-    const std::string k = cf_dictionary_key(key);
+    const std::string k = object_key(d->kv, key);
     d->kv[k] = v;
     d->kv.hold_key(k, key);
 }
@@ -1979,7 +2029,20 @@ void dict_erase(CFDictObj* d, const std::string& k) {
     auto it = d->kv.find(k);
     if (it == d->kv.end()) return;
     void* old = it->second;
-    d->kv.erase(it);
+    const std::string last = k.starts_with(kOwnEquality) ? last_with_hash(k, [&](const std::string& text) { return d->kv.held_key(text); }) : std::string();
+    if (!last.empty() && last != k) [[unlikely]] {
+        const std::string place = k;  // may be the entry's own text
+        void* const key = d->kv.held_key(last);
+        void* const value = d->kv.find(last)->second;
+        dict_key_retain(key);
+        d->kv.erase(it);
+        d->kv.erase(d->kv.find(last));
+        d->kv.emplace(place, value);
+        d->kv.hold_key(place, key);
+        dict_key_release(key);
+    } else {
+        d->kv.erase(it);
+    }
     if (d->owns_values) ns_value_release(old);
 }
 void dict_clear(CFDictObj* d) {
@@ -2045,12 +2108,12 @@ void* nsdict_objectForKey(CFDictObj* self, objc::SEL, void* key) {
     if (!self || !key) return nullptr;
     // A string's key is its text (cf_value_key); one made at run time has it at hand.
     const bool has_text = cf_is_string(key) && is_host_nsstring(static_cast<const objc::ObjcObject*>(key));
-    auto it = has_text ? self->kv.find(static_cast<const CFStringObj*>(key)->utf8) : self->kv.find(cf_dictionary_key(key));
+    auto it = has_text ? self->kv.find(static_cast<const CFStringObj*>(key)->utf8) : self->kv.find(object_key(self->kv, key));
     return (it != self->kv.end()) ? it->second : nullptr;
 }
 void nsdict_setObjectForKey(CFDictObj* self, objc::SEL, void* val, void* key) {
     if (!self || !key) return;
-    std::string k = cf_dictionary_key(key);
+    std::string k = object_key(self->kv, key);
     if (val) dict_put(self, k, val, key);
     else dict_erase(self, k);
 }
@@ -2388,12 +2451,8 @@ void nsapp_terminate(objc::ObjcObject*, objc::SEL sel, void*) {
 // Unity's player calls it from PlayerMain (UnityPlayer.dylib +0xd38888, Disco Elysium 0.1.80) and has no other
 // reference to its delegate class PlayerAppDelegate: only MainMenu.nib names it. The Witcher 2 (eON) calls it too.
 //
-// Nibs are not decoded here. The delegate is found from what is certain in the nib: the names of the classes it
-// instantiates are plain ASCII in both nib formats (NIBArchive class table, NSKeyedArchiver $classname / NSClassName),
-// so every identifier in the nib's files is looked up among the game's ObjC classes, and the ones that implement
-// -applicationDidFinishLaunching: or -applicationWillFinishLaunching: themselves are delegate candidates. Exactly one
-// becomes NSApp's delegate (alloc / init / setDelegate:); none or several: logged, no delegate. The menu and the other
-// objects of the nib are not made.
+// The objects of the nib are not made here (nor the menu), only its delegate (alloc / init / setDelegate:), see
+// app_delegate_class: what the nib connects to the application's "delegate" outlet, or else what its class names say.
 namespace {
 std::string read_file_bytes(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -2459,6 +2518,134 @@ void window_shown(void* window);
 bool window_waits_to_show(const void* window);
 // Builds a NIBArchive main nib that has a view of the game's class (frameworks_controls.inl).
 void load_main_nib(const std::string& nib);
+// What a keyed-archive nib file says: its strings, and the class at the other end of the application's "delegate" outlet
+// ("" when it has none) (frameworks_app_extra.inl).
+void read_nib_names(const std::string& file, std::vector<std::string>& strings, std::string& app_delegate);
+namespace {
+// Of several classes the one that belongs to the image `caller` lies in: more of its methods are there than elsewhere.
+// Who calls NSApplicationMain is the program or its engine; a plug-in's class with the same callbacks is of another image.
+// nullptr when that is not true of exactly one. (By the methods, not by the callback itself: a plug-in may have exchanged
+// it, as UniversalDeepLink.framework does in its +load.)
+objc::ObjcClass* class_of_the_callers_image(const std::vector<objc::ObjcClass*>& classes, const void* caller) {
+    const auto image_of = [](const void* address) -> const void* {
+        struct {
+            const char* file = nullptr;
+            const void* base = nullptr;
+            const char* symbol = nullptr;
+            const void* symbol_at = nullptr;
+        } info;  // Dl_info
+        return darwin_dladdr(address, &info) ? info.base : nullptr;
+    };
+    const void* const own = image_of(caller);
+    if (!own) return nullptr;
+    objc::ObjcClass* found = nullptr;
+    for (objc::ObjcClass* c : classes) {
+        size_t here = 0;
+        for (const auto& [name, imp] : c->methods) here += image_of(reinterpret_cast<const void*>(imp)) == own ? 1 : 0;
+        if (here * 2 <= c->methods.size()) continue;
+        if (found) return nullptr;
+        found = c;
+    }
+    return found;
+}
+}  // namespace
+
+// The class of the application's delegate, from the compiled files of the main nib or storyboard `what`; nullptr when
+// nothing says it. In this order:
+//  - what a keyed-archive nib connects to the "delegate" outlet of the application;
+//  - the only class of the game that the files name and that has a launch callback of its own
+//    (-applicationDidFinishLaunching: / -applicationWillFinishLaunching:). A keyed archive's strings are read one by one:
+//    in the raw bytes a name runs into the marker of the next object ("PlayerAppDelegateXdelegate", Gear.Club Stradale
+//    1.32.0). In a NIBArchive the class names stand apart, every identifier of the file is looked up;
+//  - the only class of the game with such a callback at all;
+//  - of several, the one of the image that called NSApplicationMain (`caller`).
+// Without a delegate a Unity player never starts: its run loop waits for ever with no frame (Paralives 0.3.33).
+objc::ObjcClass* app_delegate_class(const std::vector<std::string>& files, const std::string& what, const void* caller) {
+    std::vector<objc::ObjcClass*> candidates;
+    std::unordered_set<std::string> seen;
+    std::string classes_found;
+    std::string sizes;          // bytes read from each nib file, for the log
+    std::string classes_other;  // names that are classes of the runtime, not of the game (not NS*)
+    const auto consider = [&](const std::string& name) {
+        if (!seen.insert(name).second) return;
+        objc::ObjcClass* cls = objc::lookup_class(name.c_str());
+        if (!cls) return;
+        if (!cls->from_game) {
+            if (name.rfind("NS", 0) != 0) classes_other += (classes_other.empty() ? "" : ", ") + name;
+            return;
+        }
+        classes_found += (classes_found.empty() ? "" : ", ") + name;
+        if (class_implements_itself(cls, "applicationDidFinishLaunching:") ||
+            class_implements_itself(cls, "applicationWillFinishLaunching:")) {
+            candidates.push_back(cls);
+        }
+    };
+    for (const auto& f : files) {
+        const std::string bytes = read_file_bytes(f);
+        sizes += (sizes.empty() ? "" : ", ") + std::to_string(bytes.size());
+        if (bytes.empty()) {
+            MLR_LOGW(kTag, "NSApplicationMain: nib file %s read empty (errno %d)", f.c_str(), errno);
+            continue;
+        }
+        char head[3 * 8 + 1] = {};
+        for (size_t k = 0; k < 8 && k < bytes.size(); ++k) {
+            std::snprintf(head + k * 3, 4, "%02x ", static_cast<unsigned char>(bytes[k]));
+        }
+        const size_t zeros = static_cast<size_t>(std::count(bytes.begin(), bytes.end(), '\0'));
+        MLR_LOGI(kTag, "NSApplicationMain: nib file %s: %zu bytes, starts %s(%zu zero bytes)", f.c_str(), bytes.size(),
+                 head, zeros);
+        if (bytes.compare(0, 6, "bplist") == 0) {
+            std::vector<std::string> strings;
+            std::string name;
+            read_nib_names(f, strings, name);
+            if (objc::ObjcClass* cls = objc::lookup_class(name.c_str()); cls && cls->from_game) {
+                MLR_LOGI(kTag, "NSApplicationMain: nib '%s' connects the application's delegate to %s", what.c_str(), name.c_str());
+                return cls;
+            }
+            for (const std::string& s : strings) consider(s);
+            continue;
+        }
+        for (size_t i = 0; i < bytes.size();) {
+            const auto c = static_cast<unsigned char>(bytes[i]);
+            if (!(std::isalpha(c) || c == '_')) {
+                ++i;
+                continue;
+            }
+            size_t j = i;
+            while (j < bytes.size() && (std::isalnum(static_cast<unsigned char>(bytes[j])) || bytes[j] == '_')) ++j;
+            if (j - i >= 3 && j - i < 128) consider(bytes.substr(i, j - i));
+            i = j;
+        }
+    }
+    if (files.empty()) {
+        MLR_LOGW(kTag, "NSApplicationMain: main nib / storyboard '%s' not found under %s/Contents/Resources: no delegate from it",
+                 what.c_str(), g_bundle_dir.c_str());
+    } else {
+        MLR_LOGI(kTag, "NSApplicationMain: nib '%s' (%zu file(s), %s bytes) names game classes: %s; other classes: %s",
+                 what.c_str(), files.size(), sizes.c_str(), classes_found.empty() ? "none" : classes_found.c_str(),
+                 classes_other.empty() ? "none" : classes_other.c_str());
+    }
+    if (candidates.empty()) {
+        candidates = objc::game_classes_implementing("applicationDidFinishLaunching:");
+        for (objc::ObjcClass* c : objc::game_classes_implementing("applicationWillFinishLaunching:")) {
+            if (std::find(candidates.begin(), candidates.end(), c) == candidates.end()) candidates.push_back(c);
+        }
+        std::string names;
+        for (const objc::ObjcClass* c : candidates) names += (names.empty() ? "" : ", ") + std::string(c->name ? c->name : "?");
+        MLR_LOGW(kTag, "NSApplicationMain: no delegate from the nib; game classes with a launch callback: %s",
+                 names.empty() ? "none" : names.c_str());
+    }
+    if (candidates.size() > 1) {
+        if (objc::ObjcClass* own = class_of_the_callers_image(candidates, caller)) {
+            MLR_LOGI(kTag, "NSApplicationMain: of %zu classes with a launch callback %s is the caller's", candidates.size(), own->name);
+            return own;
+        }
+    }
+    if (candidates.size() == 1) return candidates[0];
+    MLR_LOGW(kTag, "NSApplicationMain: %zu delegate candidates (classes implementing applicationDidFinishLaunching: / "
+             "applicationWillFinishLaunching:): no delegate set", candidates.size());
+    return nullptr;
+}
 
 int ns_application_main(int argc, const char** argv) {
     (void)argv;  // the program arguments are already the runtime's (darwin_set_program_args, _NSGetArgv)
@@ -2492,88 +2679,14 @@ int ns_application_main(int argc, const char** argv) {
         std::vector<std::string> files;
         if (!nib.empty()) add_nib_files(find_ui_resource(nib + ".nib"), files);
         for (const std::string& n : list_nibs(storyboard_dir)) add_nib_files(storyboard_dir + "/" + n, files);
-        std::vector<objc::ObjcClass*> candidates;
-        std::unordered_set<std::string> seen;
-        std::string classes_found;
-        std::string sizes;  // bytes read from each nib file, for the log
-        std::string classes_other;  // names that are classes of the runtime, not of the game (not NS*)
-        for (const auto& f : files) {
-            const std::string bytes = read_file_bytes(f);
-            sizes += (sizes.empty() ? "" : ", ") + std::to_string(bytes.size());
-            if (bytes.empty()) {
-                MLR_LOGW(kTag, "NSApplicationMain: nib file %s read empty (errno %d)", f.c_str(), errno);
-            } else {
-                char head[3 * 8 + 1] = {};
-                for (size_t k = 0; k < 8 && k < bytes.size(); ++k) {
-                    std::snprintf(head + k * 3, 4, "%02x ", static_cast<unsigned char>(bytes[k]));
-                }
-                const size_t zeros = static_cast<size_t>(std::count(bytes.begin(), bytes.end(), '\0'));
-                MLR_LOGI(kTag, "NSApplicationMain: nib file %s: %zu bytes, starts %s(%zu zero bytes)", f.c_str(),
-                         bytes.size(), head, zeros);
-            }
-            size_t i = 0;
-            while (i < bytes.size()) {
-                const auto c = static_cast<unsigned char>(bytes[i]);
-                if (!(std::isalpha(c) || c == '_')) {
-                    ++i;
-                    continue;
-                }
-                size_t j = i;
-                while (j < bytes.size() && (std::isalnum(static_cast<unsigned char>(bytes[j])) || bytes[j] == '_')) ++j;
-                if (j - i >= 3 && j - i < 128) {
-                    std::string name = bytes.substr(i, j - i);
-                    if (seen.insert(name).second) {
-                        objc::ObjcClass* cls = objc::lookup_class(name.c_str());
-                        if (cls && !cls->from_game && name.rfind("NS", 0) != 0) {
-                            classes_other += (classes_other.empty() ? "" : ", ") + name;
-                        }
-                        if (cls && cls->from_game) {
-                            classes_found += (classes_found.empty() ? "" : ", ") + name;
-                            if (class_implements_itself(cls, "applicationDidFinishLaunching:") ||
-                                class_implements_itself(cls, "applicationWillFinishLaunching:")) {
-                                candidates.push_back(cls);
-                            }
-                        }
-                    }
-                }
-                i = j;
-            }
-        }
-        if (files.empty()) {
-            MLR_LOGW(kTag, "NSApplicationMain: main nib '%s' / storyboard '%s' not found under %s/Resources: no delegate from it",
-                     nib.c_str(), storyboard.c_str(), contents.c_str());
-        } else {
-            MLR_LOGI(kTag, "NSApplicationMain: nib '%s' (%zu file(s), %s bytes) names game classes: %s; other classes: %s",
-                     nib.empty() ? storyboard.c_str() : nib.c_str(), files.size(), sizes.c_str(),
-                     classes_found.empty() ? "none" : classes_found.c_str(),
-                     classes_other.empty() ? "none" : classes_other.c_str());
-        }
-        // Nothing usable from the nib (not found, not read, or no class of it is a delegate): the game's own classes
-        // that implement the launch callbacks. Without a delegate a Unity player never starts (Paralives 0.3.33: the
-        // run loop waited for ever with no frame).
-        if (candidates.empty()) {
-            std::vector<objc::ObjcClass*> all = objc::game_classes_implementing("applicationDidFinishLaunching:");
-            for (objc::ObjcClass* c : objc::game_classes_implementing("applicationWillFinishLaunching:")) {
-                if (std::find(all.begin(), all.end(), c) == all.end()) all.push_back(c);
-            }
-            std::string names;
-            for (const objc::ObjcClass* c : all) names += (names.empty() ? "" : ", ") + std::string(c->name ? c->name : "?");
-            MLR_LOGW(kTag, "NSApplicationMain: no delegate from the nib; game classes with a launch callback: %s",
-                     names.empty() ? "none" : names.c_str());
-            if (all.size() == 1) candidates = all;
-        }
-        if (candidates.size() == 1) {
+        if (objc::ObjcClass* cls = app_delegate_class(files, nib.empty() ? storyboard : nib, __builtin_return_address(0))) {
             static const objc::SEL s_alloc = objc::register_selector("alloc");
             static const objc::SEL s_init = objc::register_selector("init");
             static const objc::SEL s_set_delegate = objc::register_selector("setDelegate:");
-            void* del = objc::mlr_objc_msgSend(objc::mlr_objc_msgSend(candidates[0], s_alloc), s_init);
+            void* del = objc::mlr_objc_msgSend(objc::mlr_objc_msgSend(cls, s_alloc), s_init);
             objc::mlr_objc_msgSend(app, s_set_delegate, del);
             objc::release_object(static_cast<objc::ObjcObject*>(del));  // NSApp keeps it (nsapp_setDelegate)
-            MLR_LOGI(kTag, "NSApplicationMain: delegate from the nib: %s %p", candidates[0]->name, del);
-        } else if (!files.empty()) {
-            MLR_LOGW(kTag, "NSApplicationMain: %zu delegate candidates in the nib (classes implementing "
-                     "applicationDidFinishLaunching: / applicationWillFinishLaunching:): no delegate set",
-                     candidates.size());
+            MLR_LOGI(kTag, "NSApplicationMain: delegate %s %p", cls->name, del);
         }
     }
     if (!storyboard_dir.empty()) show_initial_controller(storyboard_dir);
@@ -4176,6 +4289,7 @@ std::string cf_string_utf8(const void* s) {
     }
     const auto* obj = static_cast<const objc::ObjcObject*>(s);
     if (is_host_nsstring(obj)) return static_cast<const CFStringObj*>(obj)->utf8;
+    if (is_foreign_string(obj)) return foreign_string(obj);
     const auto* c = static_cast<const AppleCFConstantString*>(s);
     if (!c->str || c->length >= (1u << 24)) return {};
     if (c->flags == kCFConstUtf16) return utf16_to_utf8(reinterpret_cast<const char16_t*>(c->str), c->length);
@@ -4187,14 +4301,44 @@ std::string_view cf_string_view(const void* s, std::string& made) {
         const auto* obj = static_cast<const objc::ObjcObject*>(s);
         if (is_host_nsstring(obj)) return static_cast<const CFStringObj*>(obj)->utf8;
         const auto* c = static_cast<const AppleCFConstantString*>(s);
-        if (c->str && c->length < (1u << 24) && c->flags != kCFConstUtf16) return {c->str, c->length};
+        if (!is_foreign_string(obj) && c->str && c->length < (1u << 24) && c->flags != kCFConstUtf16) return {c->str, c->length};
     }
     made = cf_string_utf8(s);
     return made;
 }
 
+namespace {
+// The UTF-16 text of `s`. Swift's String over a string of ours that is not ASCII reads it unit by unit or a few at a time
+// (-characterAtIndex:, -getCharacters:range:), and the whole text turned for each made counting the characters of 65000
+// take minutes. In a program with Swift's libraries the last long one a thread has read is kept with its text; it is held,
+// so nothing else can come to its address, and one that can change is not kept. Otherwise `made` gets it.
+std::u16string_view string_units(const void* s, std::u16string& made) {
+    const auto* str = static_cast<const CFStringObj*>(s);
+    if (objc::foreign_seen() && objc::raw_class_identity() && s && plausible_object(s) && str->isa == g_cls_nsstring && is_host_nsstring(str) && str->utf8.size() > 64) {
+        struct Kept {
+            void* of = nullptr;
+            std::u16string units;
+            ~Kept() { ns_value_release(of); }
+        };
+        static thread_local Kept t_kept;
+        if (t_kept.of != s) {
+            t_kept.units = utf8_to_utf16(str->utf8);
+            void* const before = std::exchange(t_kept.of, const_cast<void*>(s));
+            ns_value_retain(t_kept.of);
+            ns_value_release(before);
+        }
+        return t_kept.units;
+    }
+    made = cf_string_utf16(s);
+    return made;
+}
+}  // namespace
+
 uint16_t cf_string_unit(const void* s, uint64_t i) {
     if (s && cf_is_string(s) && !is_host_nsstring(static_cast<const objc::ObjcObject*>(s))) {
+        if (is_foreign_string(static_cast<const objc::ObjcObject*>(s))) {
+            return i < ask<uint64_t>(s, MLR_SEL("length")) ? ask<uint16_t>(s, MLR_SEL("characterAtIndex:"), i) : 0;
+        }
         const auto* c = static_cast<const AppleCFConstantString*>(s);
         if (c->flags == kCFConstUtf16 && c->str && c->length < (1u << 24)) {
             return i < c->length ? static_cast<uint16_t>(reinterpret_cast<const char16_t*>(c->str)[i]) : 0;
@@ -4211,14 +4355,15 @@ uint16_t cf_string_unit(const void* s, uint64_t i) {
     }
     while (k < want && static_cast<uint8_t>(t[k]) < 0x80) ++k;
     if (k == want) return i < t.size() ? static_cast<uint8_t>(t[static_cast<size_t>(i)]) : 0;
-    const std::u16string u = utf8_to_utf16(t);
+    std::u16string units;
+    const std::u16string_view u = string_units(s, units);
     return i < u.size() ? static_cast<uint16_t>(u[static_cast<size_t>(i)]) : 0;
 }
 
 std::u16string cf_string_utf16(const void* s) {
     if (s && cf_is_string(s) && !is_host_nsstring(static_cast<const objc::ObjcObject*>(s))) {
         const auto* c = static_cast<const AppleCFConstantString*>(s);
-        if (c->flags == kCFConstUtf16 && c->str && c->length < (1u << 24)) {
+        if (!is_foreign_string(static_cast<const objc::ObjcObject*>(s)) && c->flags == kCFConstUtf16 && c->str && c->length < (1u << 24)) {
             return std::u16string(reinterpret_cast<const char16_t*>(c->str), c->length);
         }
     }
@@ -4226,6 +4371,16 @@ std::u16string cf_string_utf16(const void* s) {
 }
 
 void* cf_make_string(const std::string& utf8) { return make_nsstring(utf8); }
+
+bool cf_is_foreign_kind(const void* obj, CfKind kind) {
+    switch (kind) {
+        case CfKind::kArray: return is_foreign_storage<CFArrayObj>(obj);
+        case CfKind::kDictionary: return is_foreign_storage<CFDictObj>(obj);
+        case CfKind::kData: return is_foreign_storage<CFDataObj>(obj);
+        default: return false;
+    }
+}
+void* cf_copy_of_foreign(const void* obj) { return own_copy(obj, false); }
 
 namespace {
 struct KeyContents {
@@ -4272,7 +4427,8 @@ bool cf_value_key(const void* key, std::string* text) {
         return *text = buf, true;
     }
     if (cf_kind_of(key) == CfKind::kData) {
-        const auto& b = static_cast<const CFDataObj*>(key)->bytes;
+        const Readable<CFDataObj> data(key);
+        const auto& b = data->bytes;
         *text = '\x04';
         text->append(reinterpret_cast<const char*>(b.data()), b.size());
         return true;
@@ -4349,6 +4505,7 @@ bool cf_number_value(const void* obj, CfNumberValue* out) {
     }
     if (instance_of(obj, g_cls_nsnumber)) {  // NSNumber and __NSCFBoolean
         const auto* n = static_cast<const CFNumberObj*>(obj);
+        if (n->isa != g_cls_nsnumber && n->isa != g_cls_cfboolean && objc::is_foreign(obj)) return foreign_number(obj, out);
         *out = CfNumberValue{n->i64, n->f64, n->is_float, false};
         return true;
     }
@@ -4765,6 +4922,7 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 #include "frameworks_foundation_more.inl"
 #include "frameworks_gc_live_input.inl"
 #include "frameworks_controls.inl"
+#include "frameworks_swift.inl"
 
 void note_shown_resize() {
 #ifndef __ANDROID__
@@ -4779,6 +4937,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // Register core ObjC classes
     g_cls_nsstring = objc::register_class("NSString", nsobj, sizeof(CFStringObj));
     objc::set_owed_on_autorelease(g_cls_nsstring, true);  // a string the game autoreleases: objc::autorelease_owed
+    // The classes a program may have its own kinds of, and what such a kind answers itself (frameworks_foreign.inl).
+    objc::set_storage_class(g_cls_nsstring, {"length", "characterAtIndex:"});
     objc::register_class_method(g_cls_nsstring, "stringWithUTF8String:", reinterpret_cast<objc::IMP>(&nsstr_stringWithUTF8String));
     objc::register_class_method(g_cls_nsstring, "stringWithCString:encoding:", reinterpret_cast<objc::IMP>(&nsstr_stringWithCStringEncoding));
     objc::register_method(g_cls_nsstring, "initWithUTF8String:", reinterpret_cast<objc::IMP>(&nsstr_initWithUTF8String));
@@ -4816,6 +4976,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
 
     g_cls_nsdata = objc::register_class("NSData", nsobj, sizeof(CFDataObj));
+    objc::set_storage_class(g_cls_nsdata, {"length", "bytes"});
     objc::register_class_method(g_cls_nsdata, "dataWithBytes:length:", reinterpret_cast<objc::IMP>(&nsdata_dataWithBytes));
     // Palworld (0.1.62 log 162337, HTTP request bodies): the bytes are copied. A buffer handed over to be freed is
     // left alone: it may come from the game's own allocator (UE's FMemory), which free() must not see; a leak of a
@@ -4828,40 +4989,38 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         +[](objc::ObjcClass* c, objc::SEL s, void* bytes, size_t len) -> void* {
             return nsdata_dataWithBytes(c, s, bytes, len);
         }));
-    objc::register_method(g_cls_nsdata, "bytes", reinterpret_cast<objc::IMP>(&nsdata_bytes));
-    objc::register_method(g_cls_nsdata, "length", reinterpret_cast<objc::IMP>(&nsdata_length));
-    objc::register_method(g_cls_nsdata, "initWithBytesNoCopy:length:freeWhenDone:", reinterpret_cast<objc::IMP>(
-        +[](CFDataObj* self, objc::SEL, const void* bytes, size_t len, bool) -> void* {
+    MLR_CONTAINER_METHOD(g_cls_nsdata, "bytes", &nsdata_bytes);
+    MLR_CONTAINER_METHOD(g_cls_nsdata, "length", &nsdata_length);
+    MLR_CONTAINER_METHOD(g_cls_nsdata, "initWithBytesNoCopy:length:freeWhenDone:", +[](CFDataObj* self, objc::SEL, const void* bytes, size_t len, bool) -> void* {
             return nsdata_init_no_copy(self, bytes, len);
-        }));
-    objc::register_method(g_cls_nsdata, "initWithBytesNoCopy:length:", reinterpret_cast<objc::IMP>(
-        +[](CFDataObj* self, objc::SEL, const void* bytes, size_t len) -> void* {
+        });
+    MLR_CONTAINER_METHOD(g_cls_nsdata, "initWithBytesNoCopy:length:", +[](CFDataObj* self, objc::SEL, const void* bytes, size_t len) -> void* {
             return nsdata_init_no_copy(self, bytes, len);
-        }));
+        });
     g_cls_nsmutable_data = objc::register_class("NSMutableData", g_cls_nsdata, sizeof(CFDataObj));
 
     g_cls_nsarray = objc::register_class("NSArray", nsobj, sizeof(CFArrayObj));
+    objc::set_storage_class(g_cls_nsarray, {"count", "objectAtIndex:"});
     objc::register_class_method(g_cls_nsarray, "array", reinterpret_cast<objc::IMP>(&nsarr_cls_array));
-    objc::register_method(g_cls_nsarray, "init", reinterpret_cast<objc::IMP>(&nsarr_init));
-    objc::register_method(g_cls_nsarray, "count", reinterpret_cast<objc::IMP>(&nsarr_count));
-    objc::register_method(g_cls_nsarray, "objectAtIndex:", reinterpret_cast<objc::IMP>(&nsarr_objectAtIndex));
-    objc::register_method(g_cls_nsarray, "objectAtIndexedSubscript:", reinterpret_cast<objc::IMP>(&nsarr_objectAtIndex));
-    objc::register_method(g_cls_nsarray, "firstObject", reinterpret_cast<objc::IMP>(+[](CFArrayObj* s, objc::SEL) -> void* {
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "init", &nsarr_init);
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "count", &nsarr_count);
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "objectAtIndex:", &nsarr_objectAtIndex);
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "objectAtIndexedSubscript:", &nsarr_objectAtIndex);
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "firstObject", +[](CFArrayObj* s, objc::SEL) -> void* {
         return (s && !s->items.empty()) ? s->items.front() : nullptr;
-    }));
-    objc::register_method(g_cls_nsarray, "lastObject", reinterpret_cast<objc::IMP>(+[](CFArrayObj* s, objc::SEL) -> void* {
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "lastObject", +[](CFArrayObj* s, objc::SEL) -> void* {
         return (s && !s->items.empty()) ? s->items.back() : nullptr;
-    }));
-    objc::register_method(g_cls_nsarray, "containsObject:", reinterpret_cast<objc::IMP>(+[](CFArrayObj* s, objc::SEL, void* obj) -> bool {
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "containsObject:", +[](CFArrayObj* s, objc::SEL, void* obj) -> bool {
         return s && std::find(s->items.begin(), s->items.end(), obj) != s->items.end();
-    }));
-    objc::register_method(g_cls_nsarray, "indexOfObject:", reinterpret_cast<objc::IMP>(+[](CFArrayObj* s, objc::SEL, void* obj) -> uint64_t {
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "indexOfObject:", +[](CFArrayObj* s, objc::SEL, void* obj) -> uint64_t {
         if (!s) return INT64_MAX;  // NSNotFound
         auto it = std::find(s->items.begin(), s->items.end(), obj);
         return it == s->items.end() ? static_cast<uint64_t>(INT64_MAX) : static_cast<uint64_t>(it - s->items.begin());
-    }));
-    objc::register_method(g_cls_nsarray, "countByEnumeratingWithState:objects:count:",
-        reinterpret_cast<objc::IMP>(+[](CFArrayObj* s, objc::SEL, void* state_raw, void**, size_t) -> size_t {
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "countByEnumeratingWithState:objects:count:", +[](CFArrayObj* s, objc::SEL, void* state_raw, void**, size_t) -> size_t {
             struct FastEnumState {
                 unsigned long state;
                 void** itemsPtr;
@@ -4875,7 +5034,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             st->itemsPtr = s->items.data();
             st->mutationsPtr = &s_mut;
             return s->items.size();
-        }));
+        });
     struct CFEnumeratorObj : objc::ObjcObject {
         CFArrayObj* arr = nullptr;
         size_t idx = 0;
@@ -4895,20 +5054,20 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }
         return out;
     }));
-    objc::register_method(g_cls_nsarray, "objectEnumerator", reinterpret_cast<objc::IMP>(+[](CFArrayObj* s, objc::SEL) -> void* {
+    MLR_CONTAINER_METHOD(g_cls_nsarray, "objectEnumerator", +[](CFArrayObj* s, objc::SEL) -> void* {
         auto* e = static_cast<CFEnumeratorObj*>(objc::alloc_object(cls_nsenum, sizeof(CFEnumeratorObj)));
         e->arr = s;
         e->idx = 0;
         return e;
-    }));
+    });
     g_cls_nsmutable_array = objc::register_class("NSMutableArray", g_cls_nsarray, sizeof(CFArrayObj));
     objc::register_class_method(g_cls_nsmutable_array, "array", reinterpret_cast<objc::IMP>(&nsmarr_cls_array));
     objc::register_class_method(g_cls_nsmutable_array, "arrayWithCapacity:", reinterpret_cast<objc::IMP>(&nsmarr_cls_array));
-    objc::register_method(g_cls_nsmutable_array, "init", reinterpret_cast<objc::IMP>(&nsmarr_init));
-    objc::register_method(g_cls_nsmutable_array, "initWithCapacity:", reinterpret_cast<objc::IMP>(&nsmarr_init));
-    objc::register_method(g_cls_nsmutable_array, "addObject:", reinterpret_cast<objc::IMP>(&nsarr_addObject));
-    objc::register_method(g_cls_nsmutable_array, "removeObject:", reinterpret_cast<objc::IMP>(&nsarr_removeObject));
-    objc::register_method(g_cls_nsmutable_array, "removeAllObjects", reinterpret_cast<objc::IMP>(&nsarr_removeAll));
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_array, "init", &nsmarr_init);
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_array, "initWithCapacity:", &nsmarr_init);
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_array, "addObject:", &nsarr_addObject);
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_array, "removeObject:", &nsarr_removeObject);
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_array, "removeAllObjects", &nsarr_removeAll);
     // @[...] of constants, laid out by the compiler in the image (-fobjc-constant-literals): {isa, count, objects}.
     // Rewritten in place to what the array methods read of a CFArrayObj, {isa, first, last + 1}; such an array is never
     // changed or freed, so nothing looks at what would follow (the next literal).
@@ -4927,6 +5086,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     });
 
     g_cls_nsdict = objc::register_class("NSDictionary", nsobj, sizeof(CFDictObj));
+    objc::set_storage_class(g_cls_nsdict, {"count", "objectForKey:", "keyEnumerator"});
     // Released with its pool only after CoreHaptics read it (core_haptics.cpp, the one place that vouches for one).
     objc::set_owed_on_autorelease(g_cls_nsdict, true);
     objc::register_class_method(g_cls_nsdict, "dictionary", reinterpret_cast<objc::IMP>(&nsdict_cls_dict));
@@ -4941,12 +5101,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             // and releases its own reference (0x4ff4), so the array was freed before CoreHaptics read it (-4812).
             return literal(own_if_mutable(d));
         }));
-    objc::register_method(g_cls_nsdict, "init", reinterpret_cast<objc::IMP>(&nsdict_init));
-    objc::register_method(g_cls_nsdict, "count", reinterpret_cast<objc::IMP>(+[](CFDictObj* self, objc::SEL) -> uint64_t {
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "init", &nsdict_init);
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "count", +[](CFDictObj* self, objc::SEL) -> uint64_t {
         return self ? self->kv.size() : 0;
-    }));
-    objc::register_method(g_cls_nsdict, "objectForKey:", reinterpret_cast<objc::IMP>(&nsdict_objectForKey));
-    objc::register_method(g_cls_nsdict, "objectForKeyedSubscript:", reinterpret_cast<objc::IMP>(&nsdict_objectForKey));
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "objectForKey:", &nsdict_objectForKey);
+    MLR_CONTAINER_METHOD(g_cls_nsdict, "objectForKeyedSubscript:", &nsdict_objectForKey);
     register_property_list_files();  // +dictionaryWithContentsOfFile: and its like, of arrays too
     // @{...} of constants (-fobjc-constant-literals): {isa, options, count, keys, objects}. Rewritten in place to the
     // dictionary every function here reads; like a constant array, it is never changed or freed.
@@ -4974,10 +5134,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     g_cls_nsmutable_dict = objc::register_class("NSMutableDictionary", g_cls_nsdict, sizeof(CFDictObj));
     objc::register_class_method(g_cls_nsmutable_dict, "dictionary", reinterpret_cast<objc::IMP>(&nsmdict_cls_dict));
     objc::register_class_method(g_cls_nsmutable_dict, "dictionaryWithCapacity:", reinterpret_cast<objc::IMP>(&nsmdict_cls_dict));
-    objc::register_method(g_cls_nsmutable_dict, "init", reinterpret_cast<objc::IMP>(&nsmdict_init));
-    objc::register_method(g_cls_nsmutable_dict, "initWithCapacity:", reinterpret_cast<objc::IMP>(&nsmdict_init));
-    objc::register_method(g_cls_nsmutable_dict, "setObject:forKey:", reinterpret_cast<objc::IMP>(&nsdict_setObjectForKey));
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_dict, "init", &nsmdict_init);
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_dict, "initWithCapacity:", &nsmdict_init);
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_dict, "setObject:forKey:", &nsdict_setObjectForKey);
     g_cls_nsnumber = objc::register_class("NSNumber", nsobj, sizeof(CFNumberObj));
+    objc::set_storage_class(g_cls_nsnumber, {"objCType", "getValue:"});
     objc::register_class_method(g_cls_nsnumber, "numberWithInt:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, int v) -> void* {
         auto* n = static_cast<CFNumberObj*>(objc::alloc_object(c ? c : g_cls_nsnumber, sizeof(CFNumberObj)));
         n->i64 = v; n->f64 = static_cast<double>(v); n->is_float = false; return n;
@@ -4990,15 +5151,15 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         auto* n = static_cast<CFNumberObj*>(objc::alloc_object(c ? c : g_cls_nsnumber, sizeof(CFNumberObj)));
         n->i64 = v; n->f64 = static_cast<double>(v); n->is_float = false; return n;
     }));
-    objc::register_method(g_cls_nsnumber, "intValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> int { return n ? static_cast<int>(n->i64) : 0; }));
-    objc::register_method(g_cls_nsnumber, "unsignedIntValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> uint32_t { return n ? static_cast<uint32_t>(n->i64) : 0; }));
-    objc::register_method(g_cls_nsnumber, "integerValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> int64_t { return n ? n->i64 : 0; }));
-    objc::register_method(g_cls_nsnumber, "unsignedIntegerValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> uint64_t { return n ? static_cast<uint64_t>(n->i64) : 0; }));
-    objc::register_method(g_cls_nsnumber, "doubleValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> double { return n ? n->f64 : 0.0; }));
-    objc::register_method(g_cls_nsnumber, "floatValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> float { return n ? static_cast<float>(n->f64) : 0.0f; }));
-    objc::register_method(g_cls_nsnumber, "boolValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> bool {
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "intValue", +[](CFNumberObj* n, objc::SEL) -> int { return n ? static_cast<int>(n->i64) : 0; });
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "unsignedIntValue", +[](CFNumberObj* n, objc::SEL) -> uint32_t { return n ? static_cast<uint32_t>(n->i64) : 0; });
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "integerValue", +[](CFNumberObj* n, objc::SEL) -> int64_t { return n ? n->i64 : 0; });
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "unsignedIntegerValue", +[](CFNumberObj* n, objc::SEL) -> uint64_t { return n ? static_cast<uint64_t>(n->i64) : 0; });
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "doubleValue", +[](CFNumberObj* n, objc::SEL) -> double { return n ? n->f64 : 0.0; });
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "floatValue", +[](CFNumberObj* n, objc::SEL) -> float { return n ? static_cast<float>(n->f64) : 0.0f; });
+    MLR_CONTAINER_METHOD(g_cls_nsnumber, "boolValue", +[](CFNumberObj* n, objc::SEL) -> bool {
         return n && (n->is_float ? n->f64 != 0.0 : n->i64 != 0);
-    }));
+    });
     // @123 and @1.5 laid out by the compiler (-fobjc-constant-literals) hold their value in another layout than the
     // numbers made here: their own accessors, all through cf_number_value. Until 0.4.0 the integer ones answered no
     // accessor at all ([@5 intValue] was 0), and the other two were not known.
@@ -5115,6 +5276,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(g_cls_nsapp, "mainMenu", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return s_main_menu; }));
         objc::register_method(g_cls_nsapp, "setWindowsMenu:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void* m) { s_windows_menu = m; }));
         objc::register_method(g_cls_nsapp, "windowsMenu", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return s_windows_menu; }));
+        // There is no Dock whose picture of the program could change.
+        objc::register_method(g_cls_nsapp, "setApplicationIconImage:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
         // Palworld (UE5, 0.1.58 log 150915): the Window menu entries and the Services menu have no menu bar to live in.
         objc::register_method(g_cls_nsapp, "addWindowsItem:title:filename:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, bool) {}));
         objc::register_method(g_cls_nsapp, "changeWindowsItem:title:filename:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, void*, bool) {}));
@@ -6270,6 +6433,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }));
         objc::register_method(track_cls, "naturalSize", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> CGSizeV {
             return t && t->video ? CGSizeV{double(t->info.width), double(t->info.height)} : CGSizeV{0.0, 0.0};
+        }));
+        // How the pictures are to be turned for showing: not at all, the movies of games are stored upright. Unity's movie
+        // player reads it (issue 123); unanswered, the caller's structure kept whatever was on its stack.
+        struct CGAffineTransformV { double a, b, c, d, tx, ty; };
+        objc::register_method(track_cls, "preferredTransform", reinterpret_cast<objc::IMP>(+[](TrackObj*, objc::SEL) -> CGAffineTransformV {
+            return {1.0, 0.0, 0.0, 1.0, 0.0, 0.0};
         }));
         objc::register_method(track_cls, "timeRange", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> CMTimeRangeV {
             return CMTimeRangeV{cm_from_us(0), cm_from_us(t ? to_item(t->info.duration_us, t->scale->load()) : 0)};
@@ -8079,6 +8248,7 @@ void main_run_loop_tick() {
     quit_if_asked_on_main();
     tick_run_loop_timers();
 }
+void main_run_loop_wakes_for_blocks() { darwin_dispatch_set_main_queue_waker(&wake_main_run_loop); }
 void main_run_loop_wait(int64_t wait_ms) {
     if (wait_ms > 0) wait_main_run_loop(wait_ms);
 }

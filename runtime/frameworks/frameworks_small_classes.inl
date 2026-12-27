@@ -157,7 +157,8 @@ void register_small_classes() {
         CFArrayObj* r = new_owning_array();
         void* info = fw_msg(self, "userInfo");
         if (info && cf_kind_of(info) == CfKind::kDictionary) {
-            const auto& kv = static_cast<CFDictObj*>(info)->kv;
+            const Readable<CFDictObj> d(info);
+            const auto& kv = d->kv;
             if (const auto it = kv.find("NSUnderlyingError"); it != kv.end()) arr_insert(r, r->items.size(), it->second);
             if (const auto it = kv.find("NSMultipleUnderlyingErrorsKey"); it != kv.end()) {
                 for (void* e : objects_of(it->second)) arr_insert(r, r->items.size(), e);
@@ -165,7 +166,8 @@ void register_small_classes() {
         }
         return objc::autorelease_object(r);
     });
-    const auto replace_bytes = +[](CFDataObj* self, SEL, NsRange range, const void* bytes, size_t len) {
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_data, "replaceBytesInRange:withBytes:length:",
+                         +[](CFDataObj* self, SEL, NsRange range, const void* bytes, size_t len) {
         if (!self) return;
         std::vector<uint8_t>& to = self->bytes;
         const size_t from = std::min<size_t>(range.location, to.size());
@@ -175,14 +177,13 @@ void register_small_classes() {
         const std::vector<uint8_t> in(p ? p : nullptr, p ? p + len : nullptr);
         to.erase(to.begin() + static_cast<ptrdiff_t>(from), to.begin() + static_cast<ptrdiff_t>(from + gone));
         to.insert(to.begin() + static_cast<ptrdiff_t>(from), in.begin(), in.end());
-    };
-    AM(g_cls_nsmutable_data, "replaceBytesInRange:withBytes:length:", replace_bytes);
-    AM(g_cls_nsmutable_data, "replaceBytesInRange:withBytes:", +[](CFDataObj* self, SEL, NsRange range, const void* bytes) {
+    });
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_data, "replaceBytesInRange:withBytes:", +[](CFDataObj* self, SEL, NsRange range, const void* bytes) {
         if (!self || !bytes || range.length == 0) return;
         if (self->bytes.size() < range.location + range.length) self->bytes.resize(range.location + range.length, 0);
         std::memmove(self->bytes.data() + range.location, bytes, range.length);
     });
-    AM(g_cls_nsmutable_data, "resetBytesInRange:", +[](CFDataObj* self, SEL, NsRange range) {
+    MLR_CONTAINER_METHOD(g_cls_nsmutable_data, "resetBytesInRange:", +[](CFDataObj* self, SEL, NsRange range) {
         if (!self || range.length == 0) return;
         if (self->bytes.size() < range.location + range.length) self->bytes.resize(range.location + range.length, 0);
         std::memset(self->bytes.data() + range.location, 0, range.length);
