@@ -48,6 +48,13 @@ struct Places {
     size_t code_count = 0;           // of them used
 };
 
+struct MenuPlaces {
+    uint64_t screens = 0;
+    uint32_t active = 0;
+    uint32_t escape_menu = 0;
+    bool found() const { return screens != 0; }
+};
+
 namespace detail {
 
 enum { kModes, kManager, kDriver, kPieceCount };
@@ -56,6 +63,14 @@ enum { kModes, kManager, kDriver, kPieceCount };
 constexpr size_t kManagerTag = 16;          // mov w0, #tag
 constexpr size_t kManagerAllocate = 21;     // bl allocate(tag, 0x108, 0x10, 0, 1)
 constexpr size_t kManagerDriverTable = 36;  // adrp + add: the driver's table
+
+constexpr size_t kOpenMenuScreens = 42;
+constexpr size_t kOpenMenuEscape = 44;
+constexpr size_t kOpenMenuShow = 71;
+constexpr size_t kScreensPage = 5;
+constexpr size_t kShowActive = 7;
+
+constexpr uint32_t pair_offset(uint32_t w) { return (w >> 15 & 0x3Fu) * 8; }
 
 }  // namespace detail
 
@@ -130,6 +145,34 @@ constexpr Build kPathOfExile2 = {
         {66, 0x13001D28u, 0x52800053u},
         {67, 0xF9400BEAu, 0x1400001Eu},
     }};
+
+constexpr game::code::Piece kOpenMenu2[1] = {{"the menu", 72, 7, 0x394C6268u, 0x7e3772d7c8f031aeull}};
+
+inline MenuPlaces find_menu(const Program& p) {
+    using namespace detail;
+    namespace code = game::code;
+    code::Found found[1];
+    code::find(p.text, p.text_words, kOpenMenu2, found);
+    if (!found[0].once()) return {};
+    const size_t open = found[0].at;
+    const auto target = [&](size_t word) -> size_t {
+        const uint64_t to = code::branch_target(p.text[open + word], p.text_at + 4 * (open + word));
+        const uint64_t at = (to - p.text_at) / 4;
+        return to >= p.text_at && at + 16 < p.text_words ? static_cast<size_t>(at) : 0;
+    };
+    const size_t screens = target(kOpenMenuScreens), show = target(kOpenMenuShow);
+    constexpr uint32_t kPairOffset = 0x3Fu << 15;
+    const uint32_t escape = p.text[open + kOpenMenuEscape];
+    if (!screens || !show || (p.text[show + kShowActive] & ~kPairOffset) != 0xA9C026A8u ||
+        (escape & ~kPairOffset) != 0xA9402109u) {
+        return {};
+    }
+    MenuPlaces out;
+    out.screens = code::page_address(p.text, screens + kScreensPage, p.text_at + 4 * (screens + kScreensPage));
+    out.active = pair_offset(p.text[show + kShowActive]);
+    out.escape_menu = pair_offset(escape);
+    return out;
+}
 
 inline Places find_places(const Program& p, const Build& build) {
     using namespace detail;
