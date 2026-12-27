@@ -1455,7 +1455,7 @@ void init_indexed_draw_split(const MetalDebugOptions& opts) {
     const uint32_t model = device::gpu_model_code();
     const draw_split::Decision d =
         draw_split::decide(marker, opts.split_indexed_draws == 3, turnip, model, driver_version,
-                           draw_split::kTurnipFixedVersion, turnip && msm);
+                           draw_split::kTurnipFixedVersion, turnip && msm, driver_info);
     uint32_t threshold = opts.split_indexed_threshold ? opts.split_indexed_threshold : draw_split::kDefaultThreshold;
     threshold = std::max(threshold, draw_split::kMinThreshold);
     g_split_threshold = d.mode == draw_split::Mode::Off ? 0 : threshold;
