@@ -93,6 +93,7 @@ TESTS = {
     "patient_waits": ["tests/test_metal_logic/patient_waits_test.cpp"],  # the Vulkan context's
     "arm_rules": ["tests/test_metal_logic/arm_rules_test.cpp"],
     "gpu_profile": ["tests/test_metal_logic/gpu_profile_test.cpp"],
+    "plain_float_mode": ["tests/test_metal_logic/plain_float_mode_test.cpp"],
     "device_readings": ["tests/test_metal_logic/device_readings_test.cpp"],
     "buffer_cover": ["tests/test_metal_logic/buffer_cover_test.cpp"],
     "xfer_ranges": ["tests/test_metal_logic/xfer_ranges_test.cpp"],

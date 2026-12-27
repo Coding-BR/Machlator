@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "../../core/logger.hpp"
+#include "../../core/plain_float_mode.hpp"
 #include "patient_waits.hpp"
 
 #define MLR_VK_DEFINE_PFN(name) __attribute__((visibility("hidden"))) PFN_##name name = nullptr;
@@ -91,6 +92,26 @@ void count_pipeline_destroys() {
     g_destroy_pipeline = vkDestroyPipeline;
     vkDestroyPipeline = &counted_destroy_pipeline;
 }
+
+// A driver compiles on the thread that asks, and works out constants there: in the ordinary mode, whatever the game's is.
+PFN_vkCreateGraphicsPipelines g_create_graphics = nullptr;
+PFN_vkCreateComputePipelines g_create_compute = nullptr;
+
+VKAPI_ATTR VkResult VKAPI_CALL plain_create_graphics(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo* ci,
+                                                     const VkAllocationCallbacks* a, VkPipeline* out) {
+    const PlainFloatMode plain;
+    return g_create_graphics(d, c, n, ci, a, out);
+}
+VKAPI_ATTR VkResult VKAPI_CALL plain_create_compute(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo* ci,
+                                                    const VkAllocationCallbacks* a, VkPipeline* out) {
+    const PlainFloatMode plain;
+    return g_create_compute(d, c, n, ci, a, out);
+}
+void compile_in_plain_mode() {
+    if (!vkCreateGraphicsPipelines || !vkCreateComputePipelines || vkCreateGraphicsPipelines == &plain_create_graphics) return;
+    g_create_graphics = std::exchange(vkCreateGraphicsPipelines, &plain_create_graphics);
+    g_create_compute = std::exchange(vkCreateComputePipelines, &plain_create_compute);
+}
 }  // namespace
 
 PipelineDestroys pipeline_destroys() {
@@ -115,6 +136,7 @@ void load_vulkan_device_functions(VkDevice device) {
                  "points re-resolved; vkCmdDraw in %s", kDeviceFunctionCount,
                  library_of(reinterpret_cast<const void*>(vkCmdDraw)));
         count_pipeline_destroys();
+        compile_in_plain_mode();
         return;
     }
     if (device == VK_NULL_HANDLE || !vkGetDeviceProcAddr) {
@@ -143,6 +165,7 @@ void load_vulkan_device_functions(VkDevice device) {
              "re-resolved (%u at a new address), %u kept on the loader; vkCmdDraw in %s",
              resolved, kDeviceFunctionCount, moved, kept, library_of(reinterpret_cast<const void*>(vkCmdDraw)));
     count_pipeline_destroys();
+    compile_in_plain_mode();
 }
 
 void* open_system_vulkan_loader() {
