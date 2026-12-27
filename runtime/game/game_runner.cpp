@@ -683,8 +683,10 @@ void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* fol
         emit_crash_line(sig == SIGTRAP
                             ? "\n  The game stopped on its own check (a breakpoint in its code, usually a failed assert). "
                               "Its message is among the texts below.\n"
-                            : "\n  The game aborted itself (abort(): a failed check or an unhandled error). Its message "
-                              "is among the texts below, if it left one.\n");
+                            : "\n  abort() was called: by the game after a failed check or an unhandled error (its message is "
+                              "among the texts below, if it left one), or by the system's heap, which found a block of "
+                              "memory written over: then the calls lead through free or delete, and what wrote there "
+                              "ran earlier and is not among them.\n");
         if (uc) dump_register_texts(uc);
         darwin::write_file_io_report(&emit_crash_line, true);
     } else if (sig != SIGALRM) {

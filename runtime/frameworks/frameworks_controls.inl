@@ -1948,9 +1948,8 @@ void register_controls(loader::SymbolResolver& resolver) {
     using objc::ObjcObject;
     using objc::SEL;
     ObjcClass* nsobj = objc::lookup_class("NSObject");
-    auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = 0) {
-        ObjcClass* c = objc::lookup_class(name);
-        if (!c) c = size ? objc::register_class(name, super, size) : objc::register_class(name, super);
+    auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = sizeof(ObjcObject)) {
+        ObjcClass* c = objc::register_class(name, super, size);
         resolver.register_host_symbol(std::string("_OBJC_CLASS_$_") + name, c);
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
@@ -3102,7 +3101,7 @@ void register_controls(loader::SymbolResolver& resolver) {
 
     // --- NSFont -------------------------------------------------------------------------------------------------------
     ObjcClass* font = g_cls_nsfont;
-    for (const char* sel : {"alloc", "allocWithZone:"}) CM(font, sel, +[](ObjcClass* c, SEL) -> void* { return objc::make_object<FontObj>(c); });
+    objc::set_object_type<FontObj>(font);
     for (const char* sel : {"systemFontOfSize:", "labelFontOfSize:", "messageFontOfSize:", "userFontOfSize:", "menuFontOfSize:",
                             "toolTipsFontOfSize:", "titleBarFontOfSize:", "paletteFontOfSize:", "menuBarFontOfSize:", "controlContentFontOfSize:"}) {
         CM(font, sel, +[](ObjcClass* c, SEL, double size) -> void* { return new_font(c, size, false, false, ""); });
@@ -3152,7 +3151,7 @@ void register_controls(loader::SymbolResolver& resolver) {
 
     // --- NSColor ------------------------------------------------------------------------------------------------------
     ObjcClass* color = g_cls_nscolor;
-    for (const char* sel : {"alloc", "allocWithZone:"}) CM(color, sel, +[](ObjcClass* c, SEL) -> void* { return objc::make_object<ColorObj>(c); });
+    objc::set_object_type<ColorObj>(color);
     for (const char* sel : {"colorWithCalibratedRed:green:blue:alpha:", "colorWithDeviceRed:green:blue:alpha:", "colorWithSRGBRed:green:blue:alpha:",
                             "colorWithRed:green:blue:alpha:", "colorWithDisplayP3Red:green:blue:alpha:"}) {
         CM(color, sel, +[](ObjcClass* c, SEL, double r, double g, double b, double a) -> void* { return new_color(c, r, g, b, a); });
@@ -3261,9 +3260,7 @@ void register_controls(loader::SymbolResolver& resolver) {
     // --- NSAttributedString, NSMutableAttributedString, NSTextStorage: their text; attributes are not kept ------------
     ObjcClass* attr = g_cls_attr;
     ObjcClass* mattr = g_cls_mattr;
-    for (ObjcClass* c : {attr, mattr, g_cls_textstorage}) {
-        for (const char* sel : {"alloc", "allocWithZone:"}) CM(c, sel, +[](ObjcClass* k, SEL) -> void* { return objc::make_object<AttrObj>(k); });
-    }
+    for (ObjcClass* c : {attr, mattr, g_cls_textstorage}) objc::set_object_type<AttrObj>(c);
     static void (*const s_attr_set)(void*, std::string) = +[](void* self, std::string text) {
         if (!self) return;
         const void* owner = nullptr;

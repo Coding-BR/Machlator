@@ -1375,8 +1375,7 @@ void register_app_extras(loader::SymbolResolver& resolver) {
     g_app_resolver = &resolver;
     ObjcClass* nsobj = objc::lookup_class("NSObject");
     auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = sizeof(ObjcObject)) {
-        ObjcClass* c = objc::lookup_class(name);
-        if (!c) c = objc::register_class(name, super, size);
+        ObjcClass* c = objc::register_class(name, super, size);
         resolver.register_host_symbol(std::string("_OBJC_CLASS_$_") + name, c);
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
@@ -1454,7 +1453,7 @@ void register_app_extras(loader::SymbolResolver& resolver) {
         }
     };
     ObjcClass* bcf = cls_or_new("NSByteCountFormatter", nsobj, sizeof(ByteFormatter));
-    CM(bcf, "alloc", +[](ObjcClass* c, SEL) -> void* { return objc::make_object<ByteFormatter>(c); });
+    objc::set_object_type<ByteFormatter>(bcf);
     CM(bcf, "stringFromByteCount:countStyle:", +[](ObjcClass*, SEL, int64_t bytes, int64_t style) -> void* {
         ByteFormatter f;
         f.style = style;

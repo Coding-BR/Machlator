@@ -1155,6 +1155,7 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
 
     // --- NSHTTPURLResponse ---
     g_cls_http_response = cls_or_new("NSHTTPURLResponse", nsobj);
+    objc::set_object_type<HttpResponseObj>(g_cls_http_response);
     cls_or_new("NSURLResponse", nsobj);
     M(g_cls_http_response, "statusCode", +[](HttpResponseObj* self, SEL) -> int64_t { return self ? self->status : 0; });
     M(g_cls_http_response, "URL", +[](HttpResponseObj* self, SEL) -> void* {

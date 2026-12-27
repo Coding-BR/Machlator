@@ -105,6 +105,7 @@ std::unordered_map<const void*, ObjcClass*> g_raw_class_map;
 void* g_empty_cache[2] = {nullptr, nullptr};
 
 ObjcClass* g_ns_object_class = nullptr;
+ObjcClass* g_pool_class = nullptr;  // NSAutoreleasePool (register_objc_runtime)
 ObjcClass* g_ns_object_meta = nullptr;
 
 std::mutex g_imp_cache_mtx;  // cache writers (insert, grow, invalidate)
@@ -695,7 +696,8 @@ ObjcClass* create_class_pair_locked(const char* name, ObjcClass* superclass, siz
     cls->name = meta->name;
     cls->isa = meta;
     cls->superclass = superclass;
-    cls->instance_size = instance_size;
+    cls->instance_size = superclass ? std::max(instance_size, superclass->instance_size) : instance_size;
+    cls->host_alloc = superclass && superclass->host_alloc;
     cls->stats_index = g_next_stats_index.fetch_add(1, std::memory_order_relaxed);
     register_host_class(cls);
     return cls;
@@ -707,9 +709,37 @@ ObjcClass* make_isolated_class(const char* name, ObjcClass* superclass, size_t i
 }
 }  // namespace
 
+namespace {
+bool of_program(const ObjcClass* c) { return c->from_game || c->made_by_program; }
+// The runtime's own classes from `cls` down. Few and at start-up only: the table of all classes is walked. Caller holds
+// g_objc_mtx.
+template <typename Fn>
+void each_host_class_below_locked(ObjcClass* cls, Fn fn) {
+    fn(cls);
+    for (const auto& [name, k] : g_classes) {
+        if (k == cls || of_program(k)) continue;
+        int depth = 0;
+        const ObjcClass* up = k;
+        while (up && up != cls && !of_program(up) && depth++ < 64) up = up->superclass;
+        if (up == cls) fn(k);
+    }
+}
+void widen_class_locked(ObjcClass* cls, size_t instance_size) {
+    if (cls->instance_size >= instance_size) return;
+    each_host_class_below_locked(cls, [&](ObjcClass* k) { k->instance_size = std::max(k->instance_size, instance_size); });
+}
+}  // namespace
+
+void widen_class(ObjcClass* cls, size_t instance_size) {
+    if (!cls) return;
+    std::lock_guard lock(g_objc_mtx);
+    widen_class_locked(cls, instance_size);
+}
+
 ObjcClass* register_class(const char* name, ObjcClass* superclass, size_t instance_size) {
     std::lock_guard lock(g_objc_mtx);
     if (auto it = g_classes.find(std::string_view(name)); it != g_classes.end()) {
+        if (!of_program(it->second)) widen_class_locked(it->second, instance_size);
         return it->second;
     }
     ObjcClass* cls = create_class_pair_locked(name, superclass, instance_size);
@@ -722,8 +752,6 @@ namespace {
 // A class of the program's that is not foreign has one below it that is (Swift's __SwiftNativeNSString, which leaves
 // -length to the classes below): [super ...] from there and class_getMethodImplementation of it may be for either kind.
 std::atomic<bool> g_mixed_foreign{false};
-
-bool of_program(const ObjcClass* c) { return c->from_game || c->made_by_program; }
 
 // The program's classes from `cls` up, until fn says true. Caller holds g_objc_mtx.
 template <typename Fn>
@@ -849,6 +877,11 @@ void register_class_method(ObjcClass* cls, const char* sel_name, IMP imp) {
     {
         std::lock_guard lock(g_objc_mtx);
         cls->isa->methods[s] = imp;
+        // NSObject's own is what everything else gets, and the pools have a way of their own (rt_objc_alloc).
+        if ((std::strcmp(sel_name, "alloc") == 0 || std::strcmp(sel_name, "allocWithZone:") == 0) && cls != g_ns_object_class &&
+            cls != g_pool_class && !of_program(cls)) {
+            each_host_class_below_locked(cls, [](ObjcClass* k) { k->host_alloc = true; });
+        }
     }
     imp_cache_invalidate();
 }
@@ -1659,7 +1692,6 @@ inline PoolTls& pool_tls() {
 
 void note_thread_stats_attached() { pool_tls().owns_stats = true; }
 
-ObjcClass* g_pool_class = nullptr;  // NSAutoreleasePool (register_objc_runtime)
 
 // +alloc / objc_alloc of NSAutoreleasePool on the new paths: an object from the thread's free list, reset to what
 // alloc_object returns (zeroed body, one reference, counted as created), or a fresh one when the list is empty.
@@ -2740,9 +2772,12 @@ ObjcObject* ns_alloc(ObjcClass* cls, SEL) {
     }
     return ns_alloc_with_zone(cls, nullptr, nullptr);
 }
-// objc_alloc / objc_opt_new: a game class with its own +alloc gets the message (objc4 callAlloc with custom AWZ).
+// objc_alloc / objc_opt_new: a class with its own +alloc gets the message (objc4 callAlloc with custom AWZ), one of the
+// runtime's as well as one of the game's.
 bool sends_alloc(ObjcClass* norm) {
-    return norm && (norm->custom_alloc || norm->custom_alloc_with_zone) &&
+    if (!norm) return false;
+    if (norm->host_alloc) return true;
+    return (norm->custom_alloc || norm->custom_alloc_with_zone) &&
            (norm->game_memory || norm->raw || g_lifecycle.load(std::memory_order_relaxed));
 }
 ObjcObject* ns_init(ObjcObject* self, SEL) { return self; }
@@ -3000,6 +3035,7 @@ ObjcClass* rt_objc_allocateClassPair(ObjcClass* superclass, const char* name, si
     const size_t size = (super ? super->instance_size : sizeof(ObjcObject)) + extra_bytes;
     ObjcClass* cls = register_class(name, super, size);
     if (cls) cls->dynamic_unregistered = cls->made_by_program = true;
+    if (cls && super) cls->host_alloc = super->host_alloc;
     if (cls && super && super->raw) {  // below a class of a Swift program: Swift reads the superclass link itself
         __atomic_store_n(&cls->superclass, guest_class(super), __ATOMIC_RELEASE);
         cls->own_count = super->own_count;
@@ -3406,16 +3442,18 @@ struct TraitCounts {
 // Whether an instance needs the object life cycle (constructors at +alloc, -dealloc and destructors at the last
 // release): any class from it up to the root has one of them. Superclasses of other images are linked already.
 void note_class_traits(const PendingClass& pc, TraitCounts& n) {
-    bool any = false, ctor = false;
+    bool any = false, ctor = false, host_alloc = false;
     for (const ObjcClass* c = pc.host; c; c = c->superclass) {
+        if (c->host_alloc) host_alloc = true;
         if (c->own_cxx_construct || c->own_cxx_destruct || c->own_dealloc) any = true;
         if (c->own_cxx_construct) ctor = true;
     }
     pc.host->lifecycle_in_chain = any;
     pc.host->cxx_construct_in_chain = ctor;
+    pc.host->host_alloc = host_alloc;
     n.with_lifecycle += any ? 1 : 0;
     n.with_ctor += ctor ? 1 : 0;
-    // Class methods of the game's classes in the chain (host classes below never count: their +alloc is ours).
+    // Class methods of the game's classes in the chain (a +alloc of the runtime's classes: host_alloc, above).
     bool alloc = false, awz = false, game_root = false;
     {
         std::lock_guard lock(g_objc_mtx);
@@ -3747,6 +3785,7 @@ void* rt_class_setSuperclass(ObjcClass* cls, ObjcClass* new_super) {
     if (!c || !is_host_class(c) || (up && !is_host_class(up))) return nullptr;
     ObjcClass* before = normalize_class(superclass_of(c));
     __atomic_store_n(&c->superclass, up, __ATOMIC_RELEASE);
+    if (up && up->host_alloc) c->host_alloc = true;
     if (c->isa) __atomic_store_n(&c->isa->superclass, up ? up->isa : c, __ATOMIC_RELEASE);
     if (auto* rc = static_cast<RawObjcClass*>(c->raw)) {
         rc->superclass = reinterpret_cast<uint64_t>(guest_class(up));
@@ -3975,6 +4014,7 @@ void* refl_object_dispose(void* obj) {
 void* refl_class_createInstance(ObjcClass* cls, size_t extra_bytes) {
     ObjcClass* c = cls ? normalize_class(cls) : nullptr;
     if (!c) return nullptr;
+    if (c->host_alloc && extra_bytes == 0) return rt_objc_alloc(cls);
     return alloc_object(c, std::max(c->instance_size, sizeof(ObjcObject)) + extra_bytes);
 }
 // --- Instance variables added at run time (class_addIvar) --------------------------------------------------------

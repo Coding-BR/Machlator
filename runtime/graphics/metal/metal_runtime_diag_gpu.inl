@@ -1833,15 +1833,16 @@ void dump_breadcrumbs(BcDump why = BcDump::kLost) {
     }
     // No strike (2026-12-07, Frostpunk 2 0.1.97: four innocent one-line dispatches were struck, one became a stub):
     //  * the GPU stayed on the suspect less than kMinStuckNs (until the dump, or until later units landed because the
-    //    driver dropped the rest of the command buffer): kgsl's ~2 s hangcheck cannot have been spent on it; the time
-    //    went into the slow steps listed above;
+    //    driver dropped the rest of the command buffer): kgsl's ~2 s hangcheck cannot have been spent on it. The time may
+    //    have gone into the slow steps listed above, or the chip's own watchdog noticed the hang at once (issue 210, an
+    //    Adreno 840: four stops within 0.9 s), and then it may be this shader after all;
     //  * a texture buffer it was given lies outside live memory: the data is wrong (a write into freed memory stalls
     //    the GPU on fault), not the shader -- a stub would hide the bug;
     //  * the unfinished draw's indirect arguments are garbage.
     constexpr int64_t kMinStuckNs = 1'000'000'000;
     if (stuck_ns >= 0 && stuck_ns < kMinStuckNs) {
-        MLR_LOGW(kTag, "Shader %s NOT blamed: the GPU was on it for only %.0f ms (a hang of the shader itself keeps "
-                 "it there until the ~2 s hangcheck); see the slow steps above", tag.c_str(),
+        MLR_LOGW(kTag, "Shader %s NOT blamed: the GPU was on it for only %.0f ms, too short to be sure (the chip's own "
+                 "watchdog may stop a shader this early, or a slow step above is what hung)", tag.c_str(),
                  static_cast<double>(stuck_ns) * 1e-6);
         return;
     }

@@ -15,6 +15,7 @@
 #include <chrono>
 #include <thread>
 #include <cstdio>
+#include <malloc.h>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -557,6 +558,73 @@ static void test_ordered_set() {
     msg<void>(copy, "release");
     // Every reference it took is given back.
     CHECK(msg<uint64_t>(a, "retainCount") <= 2);
+}
+
+// [X alloc] as every compiler since 2018 writes it: a call of objc_alloc, no message. Up to 0.6.42 that gave an instance of
+// the bare class, 8 bytes for most of these, and -init wrote over the heap block behind it: NBA 2K26 ended in "corrupted
+// chunk header" when that block was freed (issues 169, 173, 191, 207, 211). The heap of this program looks at nothing (the
+// NDK's static libc has jemalloc), so each object is made in a hole between blocks that are in use and full of a pattern.
+static void test_objects_have_room() {
+    using Make = void* (*)(void*);
+    const auto alloc = sym<Make>("libobjc.A.dylib", "_objc_alloc");
+    const auto release = sym<void (*)(void*)>("libobjc.A.dylib", "_objc_release");
+    std::vector<void*> blocks, objects;
+    const auto crowd = [&] {
+        for (size_t size : {40, 56, 72, 88, 104}) {
+            void* three[3];
+            for (void*& block : three) {
+                block = std::malloc(size);
+                std::memset(block, 0x5a, malloc_usable_size(block));
+            }
+            blocks.insert(blocks.end(), {three[0], three[2]});
+            std::free(three[1]);  // the next object of that size gets it
+        }
+    };
+    void* const none = nullptr;
+    int made = 0;
+    for (int round = 0; round < 40; ++round) {
+        for (const char* name : {"NSAttributedString", "NSMutableAttributedString", "NSTextStorage"}) {
+            crowd();
+            void* const s = msg(alloc(cls(name)), "initWithString:attributes:", str("a text longer than what a string keeps inside itself"), none);
+            CHECK(msg<uint64_t>(s, "length") == 52);
+            objects.push_back(s);
+        }
+        for (const char* name : {"NSMutableIndexSet", "NSMutableOrderedSet", "NSNumberFormatter", "NSByteCountFormatter", "NSUUID",
+                                 "NSMutableSet", "NSMutableDictionary", "NSMutableArray", "NSMutableData", "NSMutableString", "NSDate"}) {
+            crowd();
+            void* const o = msg(alloc(cls(name)), "init");
+            CHECK(o != nullptr);
+            objects.push_back(o);
+            ++made;
+        }
+        void* const set = objects[objects.size() - 11];
+        msg<void>(set, "addIndex:", uint64_t{7});
+        CHECK(msg<uint64_t>(set, "count") == 1 && msg<bool>(set, "containsIndex:", uint64_t{7}));
+        crowd();
+        void* const scanner = msg(alloc(cls("NSScanner")), "initWithString:", str("42 rest"));
+        int number = 0;
+        CHECK(msg<bool>(scanner, "scanInt:", &number) && number == 42);
+        objects.push_back(scanner);
+        crowd();
+        void* const table = msg(alloc(cls("NSMapTable")), "initWithKeyOptions:valueOptions:capacity:", uint64_t{0}, uint64_t{0}, uint64_t{0});
+        msg<void>(table, "setObject:forKey:", str("v"), str("k"));
+        CHECK_TEXT(text(msg(table, "objectForKey:", str("k"))), "v");
+        objects.push_back(table);
+        crowd();
+        void* const error = msg(alloc(cls("NSException")), "initWithName:reason:userInfo:", str("Name"), str("Reason"), none);
+        CHECK_TEXT(text(msg(error, "reason")), "Reason");
+        objects.push_back(error);
+    }
+    CHECK(made == 440);
+    for (void* o : objects) release(o);
+    int written_over = 0;
+    for (void* block : blocks) {
+        const auto* const at = static_cast<const unsigned char*>(block);
+        written_over += std::any_of(at, at + malloc_usable_size(block), [](unsigned char c) { return c != 0x5a; }) ? 1 : 0;
+        std::free(block);
+    }
+    if (written_over != 0) std::printf("%d of %zu blocks beside the objects were written over\n", written_over, blocks.size());
+    CHECK(written_over == 0);
 }
 
 static void test_sizes() {
@@ -2591,6 +2659,7 @@ int main(int argc, char** argv) {
     test_view_frames();
     test_window_queries();
     test_ordered_set();
+    test_objects_have_room();
     test_wait_for_events();
     test_secure_transport();
     test_native_aot();

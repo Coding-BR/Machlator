@@ -5845,6 +5845,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     for (const char* cname : extra_classes) {
         objc::register_class(cname, nsobj);
     }
+    // These have a structure behind them and no +alloc of their own: the room for it in what the program makes itself.
+    objc::register_class("NSDate", nsobj, sizeof(NSDateObj));
+    objc::register_class("NSTimer", nsobj, sizeof(NSTimerObj));
+    objc::register_class("NSEvent", nsobj, sizeof(NSEventObj));
+    objc::register_class("NSCharacterSet", nsobj, sizeof(CharSetObj));
+    objc::register_class("GCController", nsobj, sizeof(GCControllerObj));
     // What the game asked for, given back; the mouse's events go to the view without it (the pointer never leaves the window).
     struct TrackingArea : objc::ObjcObject {
         NSRect rect;

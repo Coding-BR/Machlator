@@ -96,6 +96,9 @@ struct ObjcClass {
     // cycle on, objc_alloc / +alloc / +new send them as objc4 does.
     bool custom_alloc = false;
     bool custom_alloc_with_zone = false;
+    // A class of the runtime from this one up, NSObject aside, has a +alloc of its own: its instances are larger than an
+    // isa or need constructing. objc_alloc, +new and class_createInstance send it, life cycle switch or not.
+    bool host_alloc = false;
     bool from_game = false;  // registered from a game image (register_macho_objc_metadata)
     bool game_memory = false;  // its instances lie in memory of the game's own allocator (add_game_memory_root)
     // Programs written in Swift (set_raw_class_identity): the class object in the image, which is what the program sees
@@ -131,11 +134,16 @@ struct ObjcSuper {
     ObjcClass* super_class = nullptr;
 };
 
-// Registers a host shim Objective-C class and its metaclass (e.g. NSObject, NSString, NSWindow, MTLDevice).
+// Registers a host shim Objective-C class and its metaclass (e.g. NSObject, NSString, NSWindow, MTLDevice). A class there
+// is already comes back as it is, with room for instance_size bytes if it had less: some names are registered early and
+// bare, for the program's class references, and get what is behind them later.
 ObjcClass* register_class(
     const char* name,
     ObjcClass* superclass,
     size_t instance_size = sizeof(ObjcObject));
+
+// An instance of `cls`, and of the runtime's classes below it, has at least `instance_size` bytes.
+void widen_class(ObjcClass* cls, size_t instance_size);
 
 void register_method(ObjcClass* cls, const char* sel_name, IMP imp);
 void register_class_method(ObjcClass* cls, const char* sel_name, IMP imp);
@@ -240,6 +248,20 @@ T* make_object(ObjcClass* cls, Args&&... args) {
     obj->isa = isa;
     set_object_dtor(obj, +[](ObjcObject* o) { static_cast<T*>(o)->~T(); });
     return obj;
+}
+
+// The instances of `cls` are C++ objects of type T, also those the program makes itself: the class has T's size, +alloc and
+// +allocWithZone: construct a T, and with them everything that allocates (ObjcClass::host_alloc). A class whose methods
+// read their receiver as a structure needs this or its size at register_class: an NSAttributedString the program had made
+// with objc_alloc was 8 bytes long, and -initWithString:attributes: wrote its text over the header of the heap block
+// behind it (NBA 2K26, up to 0.6.42).
+template <typename T>
+void set_object_type(ObjcClass* cls) {
+    if (!cls) return;
+    widen_class(cls, sizeof(T));
+    register_class_method(cls, "alloc", reinterpret_cast<IMP>(+[](ObjcClass* c, SEL) -> void* { return make_object<T>(c); }));
+    register_class_method(cls, "allocWithZone:",
+                          reinterpret_cast<IMP>(+[](ObjcClass* c, SEL, void*) -> void* { return make_object<T>(c); }));
 }
 
 // --- Autorelease pools --------------------------------------------------------------------------------------------

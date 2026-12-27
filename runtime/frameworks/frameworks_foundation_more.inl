@@ -916,9 +916,8 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
     using objc::ObjcObject;
     using objc::SEL;
     ObjcClass* nsobj = objc::lookup_class("NSObject");
-    auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = 0) {
-        ObjcClass* c = objc::lookup_class(name);
-        if (!c) c = size ? objc::register_class(name, super, size) : objc::register_class(name, super);
+    auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = sizeof(ObjcObject)) {
+        ObjcClass* c = objc::register_class(name, super, size);
         resolver.register_host_symbol(std::string("_OBJC_CLASS_$_") + name, c);
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
@@ -2506,8 +2505,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         ObjcClass* stream = cls_or_new("NSStream", nsobj);
         g_cls_input_stream = cls_or_new("NSInputStream", stream, sizeof(InputStreamObj));
         ObjcClass* in = g_cls_input_stream;
-        CM(in, "alloc", +[](ObjcClass* c, SEL) -> void* { return objc::make_object<InputStreamObj>(c); });
-        CM(in, "allocWithZone:", +[](ObjcClass* c, SEL, void*) -> void* { return objc::make_object<InputStreamObj>(c); });
+        objc::set_object_type<InputStreamObj>(in);
         static void* (*const file_stream)(InputStreamObj*, void*) = +[](InputStreamObj* s, void* where) -> void* {
             if (!s) return nullptr;
             const std::string t = host_path(where);

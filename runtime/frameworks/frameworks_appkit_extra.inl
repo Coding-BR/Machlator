@@ -530,8 +530,7 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
     using objc::SEL;
     ObjcClass* nsobj = objc::lookup_class("NSObject");
     auto cls_or_new = [&](const char* name, size_t size) {
-        ObjcClass* c = objc::lookup_class(name);
-        if (!c) c = objc::register_class(name, nsobj, size);
+        ObjcClass* c = objc::register_class(name, nsobj, size);
         resolver.register_host_symbol(std::string("_OBJC_CLASS_$_") + name, c);
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;

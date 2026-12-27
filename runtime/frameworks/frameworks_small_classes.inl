@@ -69,17 +69,13 @@ void register_small_classes() {
     using objc::ObjcClass;
     using objc::SEL;
     ObjcClass* const nsobj = objc::lookup_class("NSObject");
-    const auto cls_for = [&](const char* name) {
-        ObjcClass* c = objc::lookup_class(name);
-        return c ? c : objc::register_class(name, nsobj);
-    };
 #define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
 #define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
 #define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
 
     // --- NSScanner --------------------------------------------------------------------------------------------------
-    ObjcClass* const sc = cls_for("NSScanner");
-    CM(sc, "alloc", +[](ObjcClass* c, SEL) -> void* { return objc::make_object<ScannerObj>(c); });
+    ObjcClass* const sc = objc::register_class("NSScanner", nsobj);
+    objc::set_object_type<ScannerObj>(sc);
     for (const char* sel : {"scannerWithString:", "localizedScannerWithString:"}) {
         CM(sc, sel, +[](ObjcClass* c, SEL, void* str) -> void* {
             auto* s = objc::make_object<ScannerObj>(c);
@@ -123,8 +119,8 @@ void register_small_classes() {
     });
 
     // --- NSNumberFormatter ------------------------------------------------------------------------------------------
-    ObjcClass* const nf = cls_for("NSNumberFormatter");
-    CM(nf, "alloc", +[](ObjcClass* c, SEL) -> void* { return objc::make_object<NumberFormatterObj>(c); });
+    ObjcClass* const nf = objc::register_class("NSNumberFormatter", nsobj);
+    objc::set_object_type<NumberFormatterObj>(nf);
     CM(nf, "localizedStringFromNumber:numberStyle:", +[](ObjcClass*, SEL, void* number, int64_t style) -> void* {
         NumberFormatterObj f;
         f.style = style;
@@ -143,7 +139,7 @@ void register_small_classes() {
     M(nf, "setLocale:", +[](void*, SEL, void*) {});
 
     // --- CATransaction: layers here change at once, there is nothing to group or to animate -------------------------------
-    ObjcClass* const ca = cls_for("CATransaction");
+    ObjcClass* const ca = objc::register_class("CATransaction", nsobj);
     for (const char* sel : {"begin", "commit", "flush", "lock", "unlock"}) CM(ca, sel, +[](ObjcClass*, SEL) {});
     CM(ca, "setDisableActions:", +[](ObjcClass*, SEL, bool) {});
     CM(ca, "disableActions", +[](ObjcClass*, SEL) -> bool { return true; });

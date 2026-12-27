@@ -779,6 +779,12 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                     MLR_LOGE(kTag, "GPU device lost: ending the run now (exit code 75). No shader was blamed, so the "
                              "next launch runs the same way and the same crash may come again.");
                 }
+                if (g_vk->gpu().qualcomm_driver() && fault_addrs.empty() && !loops::on()) {
+                    MLR_LOGW(kTag, "The GPU stopped, no wrong address is involved, and this is Qualcomm's driver. The run that tells "
+                             "more: launcher Debug -> Runtime switches -> MACHLATOR_LOOP_GUARD and MACHLATOR_DRAW_TRAIL, with \"GPU "
+                             "breadcrumbs\" on; its log and the folder of shaders it names are what is needed. A Turnip driver may "
+                             "get past this");
+                }
                 if (group_parts::on_mali()) {
                     MLR_LOGW(kTag, "ARM Mali: another Vulkan driver may get past this. In the only logs so far (Mali-G68) a PanVK "
                              "driver went on after the same fault that ended the game on the phone's own one");

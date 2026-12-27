@@ -1539,9 +1539,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     using objc::ObjcObject;
     using objc::SEL;
     ObjcClass* nsobj = objc::lookup_class("NSObject");
-    auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = 0) {
-        ObjcClass* c = objc::lookup_class(name);
-        if (!c) c = size ? objc::register_class(name, super, size) : objc::register_class(name, super);
+    auto cls_or_new = [&](const char* name, ObjcClass* super, size_t size = sizeof(ObjcObject)) {
+        ObjcClass* c = objc::register_class(name, super, size);
         resolver.register_host_symbol(std::string("_OBJC_CLASS_$_") + name, c);
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
@@ -4592,6 +4591,27 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             d->abs_time = abs_time;
             return objc::autorelease_owed(d);
         };
+        // -init is now, on a Mac as well.
+        M(dt, "init", +[](NSDateObj* self, SEL) -> void* {
+            if (self) self->abs_time = reference_date_now();
+            return self;
+        });
+        M(dt, "initWithTimeIntervalSinceNow:", +[](NSDateObj* self, SEL, double s) -> void* {
+            if (self) self->abs_time = reference_date_now() + s;
+            return self;
+        });
+        M(dt, "initWithTimeIntervalSinceReferenceDate:", +[](NSDateObj* self, SEL, double s) -> void* {
+            if (self) self->abs_time = s;
+            return self;
+        });
+        M(dt, "initWithTimeIntervalSince1970:", +[](NSDateObj* self, SEL, double s) -> void* {
+            if (self) self->abs_time = s - kReferenceDateUnix;
+            return self;
+        });
+        M(dt, "initWithTimeInterval:sinceDate:", +[](NSDateObj* self, SEL, double s, const NSDateObj* other) -> void* {
+            if (self) self->abs_time = (other ? other->abs_time : reference_date_now()) + s;
+            return self;
+        });
         CM(dt, "dateWithTimeIntervalSinceReferenceDate:", +[](ObjcClass* c, SEL, double s) -> void* { return new_date(c, s); });
         CM(dt, "dateWithTimeIntervalSince1970:", +[](ObjcClass* c, SEL, double s) -> void* { return new_date(c, s - kReferenceDateUnix); });
         M(dt, "dateByAddingTimeInterval:", +[](NSDateObj* self, SEL, double s) -> void* { return new_date(self->isa, self->abs_time + s); });
@@ -5182,10 +5202,18 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     // JLI_Launch was found; nil came back and the launcher crashed later on). -raise ends the game with the name and
     // the reason in the log, as +raise:format: does: no Objective-C exception is thrown across the runtime.
     struct ExceptionObj : ObjcObject {
-        void* name;
-        void* reason;
-        void* user_info;
+        void* name = nullptr;
+        void* reason = nullptr;
+        void* user_info = nullptr;
     };
+    objc::set_object_type<ExceptionObj>(exc);
+    M(exc, "initWithName:reason:userInfo:", +[](ExceptionObj* e, SEL, void* name, void* reason, void* info) -> void* {
+        if (!e) return nullptr;
+        e->name = name ? fw_msg(name, "copy") : nullptr;
+        e->reason = reason ? fw_msg(reason, "copy") : nullptr;
+        e->user_info = info;
+        return e;
+    });
     CM(exc, "exceptionWithName:reason:userInfo:", +[](ObjcClass* c, SEL, void* name, void* reason, void* info) -> void* {
         auto* e = static_cast<ExceptionObj*>(objc::alloc_object(c, sizeof(ExceptionObj)));
         e->name = name ? fw_msg(name, "copy") : nullptr;
