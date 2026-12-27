@@ -200,6 +200,7 @@
     <string name="switch_bc_decode">面向 Adreno 手机的画面测试：游戏纹理会像在 Mali 上那样转换为 Mali 可读取的格式，用于在这部手机上查看它们在 Mali 上是否显示正常。加载时间会更长。在 Mali 上始终如此。</string>
     <string name="switch_arm_fixes">在使用手机自带驱动的 Mali 上默认开启：在绘制、等待图形芯片以及着色器中绕过该驱动的已知错误。如果某个游戏在 0.6.41 中表现变差，请尝试关闭。下次启动会重新构建着色器。对其他图形芯片没有影响。</string>
     <string name="switch_uncached_atomics">在 Xclipse 以及 Mali 等芯片（处理器访问显存时不经过缓存）的手机上默认开启：游戏放在显存里的锁和计数器会以安全的方式处理。关闭后，NBA 2K 等游戏可能会闪退或使手机重启，与 0.6.42 及更早版本相同。只有当游戏从 0.6.43 起变慢时才需要尝试关闭。对骁龙手机没有影响。</string>
+    <string name="switch_mali_counters">仅用于 Mali：从图形芯片自带的计数器读取其负载和频率并写入日志。只有少数手机允许读取；不允许时日志会注明。对其他图形芯片没有影响。</string>
     <string name="switch_mali_const_hoist">针对使用手机自带驱动的 Mali 的速度测试。着色器会在用到常量时再读取，而不是在开始时全部读取；使用 PanVK 时一直如此。请在同一位置对比开启和不开启时的 FPS。开启后首次启动会重新构建着色器。</string>
     <string name="blue">蓝色</string>
     <string name="bottom_menu">底部菜单</string>
