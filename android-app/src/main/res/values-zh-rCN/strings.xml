@@ -4,7 +4,7 @@
     <string name="a_disk_image_is_here">这里有一个磁盘镜像</string>
     <string name="a_dot_will_remind">“%1$s”上的小圆点会提醒你</string>
     <string name="a_download_into_this_folder_is">此文件夹中有一项下载正在进行（%1$s）。请先停止它。</string>
-    <string name="a_faster_response_without_frame_generation">无需帧生成，响应更快；瓶颈在 GPU 时约损失 6 fps。</string>
+    <string name="a_faster_response_without_frame_generation">不使用帧生成，响应更快；瓶颈在 GPU 时约损失 6 fps。</string>
     <string name="a_few_seconds_after_the_start">启动几秒后，通过 Zink 创建一次 OpenGL 上下文，并把它的具体情况记入日志（适用于任何游戏，包括不使用 OpenGL 的游戏）。</string>
     <string name="a_full_gpu_barrier_at_every">在每次 blit／复制以及每个渲染通道开始时都插入完整的 GPU 屏障。如果某个画面瑕疵因此消失，说明原因是缺少同步。</string>
     <string name="a_full_gpu_barrier_at_every_2">在每个渲染通道的开始和结束、每次计算调度以及每次复制时都插入完整的 GPU 屏障。速度会慢得多。</string>
@@ -18,9 +18,9 @@
     <string name="a_game_is_running_close_it">有游戏正在运行。请先关闭它。</string>
     <string name="a_game_protected_by_steam_s">受 Steam 的 DRM 封装层保护的游戏会下载完成，但无法启动；该封装层不会被移除。</string>
     <string name="a_game_thread_that_waits_for">一个通过反复读取时钟来等待下一帧的游戏线程，会像以前一样占满一个核心；不开启此项时，它会以较短的间隔休眠。用于比较负载和流畅度。</string>
-    <string name="a_large_game_takes_a_minute">大型游戏需要一两分钟才能启动。</string>
+    <string name="a_large_game_takes_a_minute">大型游戏可能需要一两分钟才能启动。</string>
     <string name="a_reset_brings_them_back_if">重置会让它们恢复；如果某个着色器确实导致 GPU 崩溃，它会在两次故障后被再次禁用。\n%1$s</string>
-    <string name="a_simple_upscaler">简单的超分器</string>
+    <string name="a_simple_upscaler">简单的超分辨率</string>
     <string name="a_speed_test_for_turnip_len">Turnip 的速度测试（《Len\'s Island》的草地）：着色器在循环中读取的常量数组来自图形芯片的常量缓存，而不是内存。只针对这些缓冲区，并且只在 Turnip 上生效。着色器会重新编译到单独的缓存中。请对比开启和关闭时的帧时间。对 Qualcomm 的驱动没有影响。</string>
     <string name="a_tap_hides_every_control_but">点一下会隐藏除功能按钮外的所有控件，再点一下即可恢复。视角滑动和光标仍可正常使用。</string>
     <string name="a_tap_presses_and_holds_it">点一下会按下并按住，再点一下松开（奔跑、瞄准、蹲下）。</string>
@@ -31,7 +31,7 @@
     <string name="a_user_ini_from_an_old">发现了旧版本留下的 user.ini：它会在每次启动时生效，可能与预设冲突。</string>
     <string name="a_windows_game_in_a_wrapper">使用 %1$s 封装层（eON、Cider 或 Wine）的 Windows 游戏：Machlator 不会运行它。</string>
     <string name="a_windows_game_in_an_eon">运行在自带 arm64 转译器的 eON 封装层中的 Windows 游戏。它可能可以运行，但对这类游戏的支持仍属实验性。</string>
-    <string name="a_windows_game_in_an_wrapper">使用 %1$s 封装层（或 Cider、Wine）的 Windows 游戏：Machlator 不会运行它。发现：%2$s</string>
+    <string name="a_windows_game_in_an_wrapper">使用 %1$s 封装层（或 Cider、Wine）的 Windows 游戏：Machlator 不能运行它。发现：%2$s</string>
     <string name="about">关于</string>
     <string name="about_left">" · 约剩 %1$s"</string>
     <string name="about_section_note">手机、许可证、GitHub</string>
@@ -61,19 +61,19 @@
     <string name="add_from_pc_note">无需复制到手机即可游玩</string>
     <string name="add_from_store">从商店添加</string>
     <string name="add_game">添加游戏</string>
-    <string name="add_ons">追加内容（DLC）</string>
-    <string name="add_ons_and_language_steam">追加内容与语言包（Steam）</string>
+    <string name="add_ons">DLC</string>
+    <string name="add_ons_and_language_steam">DLC 与语言包（Steam）</string>
     <string name="add_to_library">添加到游戏库</string>
     <string name="add_your_first_game">添加你的第一个游戏</string>
     <string name="added">已添加 %1$s</string>
     <string name="added_but_it_will_not_run">已添加 %1$s，但无法运行：%2$s</string>
-    <string name="added_but_it_will_not_run_2">"已添加，但无法运行： "</string>
+    <string name="added_but_it_will_not_run_2">已添加，但无法运行：</string>
     <string name="added_games">已添加 %1$s 个游戏</string>
     <string name="added_its_files_are_fetched_from">已添加。它运行时，文件会从电脑获取；首次启动读取的内容更多。</string>
     <string name="adpf_android_performance_hints">ADPF（Android 性能提示）</string>
     <string name="adreno_only_kgsl_max_clock_while">仅限 Adreno（KGSL）。最高频率：游戏显示画面期间，在发热和电池仍允许的范围内，GPU 会保持在最高频率；显存频率持续自适应，游戏停止后该请求会自动结束。保持唤醒：GPU 从不休眠，其频率控制会被关闭（即早期版本的 GPU Turbo）。两者都会增加发热，因此手机发烫时会更早降频；可与“关闭”对比。也可在游戏内切换。</string>
     <string name="adrenotools_packages_zip_with_meta_json">adrenotools 包（带 meta.json 的 .zip）：Snapdragon 用的是 Mesa Turnip 和 Qualcomm，Mali 用的是 PanVK。游戏使用哪个驱动，在对应游戏页面的“驱动与着色器”中选择。如果驱动加载失败，游戏会用系统驱动启动，日志会说明原因。</string>
-    <string name="affects_people_and_cars_that_spawn" formatted="false">影响新生成的人物和车辆。100%：按游戏原本的设定。</string>
+    <string name="affects_people_and_cars_that_spawn" formatted="false">影响新刷出的行人和车辆。100%：保持游戏默认设置。</string>
     <string name="after_a_restart">重启游戏后生效</string>
     <string name="aim">瞄准</string>
     <string name="aim_with_the_same_finger">用同一根手指瞄准</string>
@@ -89,17 +89,17 @@
     <string name="all_lines">全部</string>
     <string name="all_together_chord">同时按下（组合键）</string>
     <string name="allow_and_download">允许并下载</string>
-    <string name="already_downloaded">" · 已下载： "</string>
+    <string name="already_downloaded">" · 已下载："</string>
     <string name="already_exists">已存在：%1$s</string>
     <string name="already_there">目标位置已有内容</string>
     <string name="also_on_a_mobile_or_metered">也允许通过移动数据或按流量计费的网络下载（热点也包括在内）。关闭：下载会等待 Wi‑Fi，Wi‑Fi 恢复后自动继续。</string>
-    <string name="alternative">备用功能</string>
+    <string name="alternative">备用按键</string>
     <string name="always">始终</string>
     <string name="always_deleted_with_the_game_s">会始终随游戏文件一起删除。</string>
     <string name="amber">琥珀色</string>
     <string name="an_even_pace_less_heat_and">节奏平稳：发热和卡顿更少。使用帧生成时，略低于游戏能稳定保持的帧率。</string>
     <string name="an_installation_from_a_disk_image">此文件夹中有一项从磁盘镜像进行的安装。请先完成或取消它。</string>
-    <string name="android_did_not_install_the_update">"Android 未能安装更新： "</string>
+    <string name="android_did_not_install_the_update">Android 未能安装更新：</string>
     <string name="android_learns_how_much_of_the">Android 会学习 CPU 需要占用多少帧时间，并可在 CPU 跟得上 GPU 时降低核心频率：发热更少。“节能”模式还会请求 Android 省电（Android 15 及以上）。默认开启。也可在游戏内切换。</string>
     <string name="android_lowers_cpu_clocks_while_the">CPU 跟得上 GPU 时，Android 会降低 CPU 频率。“节能”模式还会请求 Android 省电。</string>
     <string name="android_performance_hints">Android 性能提示</string>
@@ -113,10 +113,10 @@
     <string name="apple_silicon_games_on_android">在 Android 上玩 Apple Silicon 游戏</string>
     <string name="applies_once_the_game_has_loaded">%1$s。游戏加载后生效。</string>
     <string name="apply_debug_settings">应用调试设置</string>
-    <string name="approve_the_sign_in_in_the">在手机上的 Steam 应用中批准登录，然后回到这里。</string>
+    <string name="approve_the_sign_in_in_the">请在手机上的 Steam 应用中确认登录，然后返回这里。</string>
     <string name="architecture">架构</string>
     <string name="architecture_aarch64_needed">%1$s：架构为 %2$s，需要 AArch64</string>
-    <string name="archive_of_game_they_replace_this">（%1$s 的归档，游戏 %2$s）。它们会替换本游戏当前的存档；当前存档会先备份。</string>
+    <string name="archive_of_game_they_replace_this">，存档包时间 %1$s（游戏 %2$s）。它们会替换此游戏的当前存档；替换前会先备份当前存档。</string>
     <string name="arrow_keys">方向键</string>
     <string name="arrows">方向键</string>
     <string name="as_the_phone_s">跟随手机</string>
@@ -133,8 +133,8 @@
     <string name="auto">自动</string>
     <string name="auto_hudless">自动无 HUD 捕获</string>
     <string name="automatic">自动</string>
-    <string name="automatic_half_of_the_free_space">"自动：可用空间的一半，4 到 32 GB。 "</string>
-    <string name="available_to_the_game_applies_at">游戏可用：%1$s。立即生效；游戏会在下次启动时按此调整线程池大小。</string>
+    <string name="automatic_half_of_the_free_space">自动：可用空间的一半，4 到 32 GB。</string>
+    <string name="available_to_the_game_applies_at">游戏可用核心：%1$s。立即生效；游戏会在下次启动时按此调整线程池大小。</string>
     <string name="awake">保持唤醒</string>
     <string name="back">返回</string>
     <string name="back_to_the_name_and_password">返回账号密码登录</string>
@@ -156,7 +156,7 @@
     <string name="download_the_nfru_network">要下载 NFRU 网络吗？</string>
     <string name="downloading_the_nfru_network">正在下载 NFRU 网络</string>
     <string name="nfru_files_are_in_components">请在“设置 → 驱动与组件”中安装 NFRU 文件</string>
-    <string name="nfru_in_short">NFRU（测试）：与 FSR 3.1 类似，但由 Arm 的小型神经网络在手机的 NPU 上合成画面。需要游戏使用 MetalFX 超分器，并在“设置 → 驱动与组件”中安装该网络和 NPU 文件。</string>
+    <string name="nfru_in_short">NFRU（测试）：与 FSR 3.1 类似，但由 Arm 的小型神经网络在手机的 NPU 上合成画面。需要游戏使用 MetalFX 超分辨率，并在“设置 → 驱动与组件”中安装该网络和 NPU 文件。</string>
     <string name="nfru_needs_its_files">NFRU 需要先在启动器的“设置 → 驱动与组件”中安装其网络和 NPU 文件，然后才能启动游戏</string>
     <string name="not_installed_nfru">未安装：无法使用 NFRU 帧生成</string>
     <string name="switch_movie_network">由 nxnative 打包的游戏：过场视频会经过逐帧修饰画面的神经网络处理，与主机上一致。在手机上很慢（每帧 30 ms 或更久）；不使用它时，解码后的视频会按原样显示。</string>
@@ -170,7 +170,7 @@
     <string name="switch_mesh_shaders">默认开启：游戏用网格着色器绘制的内容（某些游戏中的草、树叶、地面）会交给图形驱动自带的网格着色器处理，前提是驱动支持 VK_EXT_mesh_shader。“0” = 改用计算着色器实现，与不支持网格着色器的驱动上的做法相同（参见 MACHLATOR_MESH_FALLBACK）。</string>
     <string name="switch_mesh_fallback">默认开启：如果图形驱动没有网格着色器（VK_EXT_mesh_shader），或 MACHLATOR_MESH_SHADERS 为“0”，游戏用网格着色器绘制的内容会在渲染通道之前由计算着色器实现。“0” = 这些绘制会被略去，与 0.6.10 及更早版本相同。</string>
     <string name="switch_metal4_scaler">由 nxnative 打包、且设置中要求使用 MetalFX 的游戏：画面由 MetalFX 放大。“0” = 游戏找不到 MetalFX，会用自己的方式放大画面。</string>
-    <string name="switch_metal4_dlss">由 nxnative 打包、使用 DLSS 的 Switch 2 游戏：画面由所选的超分器（FSR、SGSR）放大。“0” = 简单拉伸，画面模糊但开销更低。</string>
+    <string name="switch_metal4_dlss">由 nxnative 打包、使用 DLSS 的 Switch 2 游戏：画面由所选的超分辨率（FSR、SGSR）放大。“0” = 简单拉伸，画面模糊但开销更低。</string>
     <string name="switch_memory_twice">由 nxnative 打包的游戏：同一块内存可以同时出现在两个位置，分别供游戏和图形芯片使用，而无需复制。许多使用流式纹理的游戏需要它。“0” = 这类请求会被拒绝。</string>
     <string name="switch_mem_reserve">适用于内存耗尽时会关闭的游戏：当剩余空闲 RAM 将少于这么多 MiB 时，它就不会再获得图形内存。少数游戏会以更少的纹理继续运行，多数游戏则会退出。默认关闭：Android 会自行腾出空间。</string>
     <string name="switch_join_passes">速度测试：当游戏在新的步骤中继续向同一张画面绘制时，图形芯片会留在同一个渲染通道中，而不是把画面写入内存再读回来。《流放之路 2》每帧大约会这样做十次。请在同一个场景分别开启和关闭此项，比较 FPS，并留意烟雾、雾气和水的边缘。</string>
@@ -236,7 +236,7 @@
     <string name="cancelling_deleting_what_was_unpacked">正在取消：删除已解包的内容…</string>
     <string name="cannot_be_installed">无法安装</string>
     <string name="cannot_be_reached">无法连接 %1$s</string>
-    <string name="cannot_start">"无法启动： "</string>
+    <string name="cannot_start">无法启动：</string>
     <string name="captures_the_scene_before_the_first">在第一个界面渲染通道之前捕获场景：HUD 更稳定。</string>
     <string name="car">车辆</string>
     <string name="centre">居中 ↔</string>
@@ -258,17 +258,17 @@
     <string name="checked_at_time">检查于 %1$s</string>
     <string name="checked_just_now_the_store_s">刚刚检查过：商店中的文件 %1$s 仅适用于 %2$s。此游戏无法在这里运行：它需要 Rosetta，而这里没有。其他商店可能有别的版本。</string>
     <string name="checking">正在检查…</string>
-    <string name="checking_already_downloaded_files">正在检查已下载的文件…</string>
-    <string name="checking_already_downloaded_files_of">正在检查已下载的文件：%1$s，共 %2$s</string>
-    <string name="checking_already_downloaded_files_of_2">正在检查已下载的文件：%1$s，共 %2$s…</string>
-    <string name="checking_downloaded_files">正在检查已下载的文件</string>
-    <string name="checking_files">"正在检查文件 · "</string>
+    <string name="checking_already_downloaded_files">正在校验已下载文件…</string>
+    <string name="checking_already_downloaded_files_of">正在校验已下载文件：%1$s / %2$s</string>
+    <string name="checking_already_downloaded_files_of_2">正在校验已下载文件：%1$s / %2$s…</string>
+    <string name="checking_downloaded_files">正在校验已下载文件</string>
+    <string name="checking_files">"正在校验文件 · "</string>
     <string name="checking_the_code">正在检查验证码…</string>
-    <string name="checking_the_download">正在检查下载内容…</string>
-    <string name="checking_the_file">正在检查文件…</string>
-    <string name="checking_the_files">"正在检查文件： "</string>
-    <string name="checking_the_files_2">正在检查文件：%1$s%%</string>
-    <string name="checking_the_image">正在检查镜像</string>
+    <string name="checking_the_download">正在校验下载内容…</string>
+    <string name="checking_the_file">正在校验文件…</string>
+    <string name="checking_the_files">正在校验文件：</string>
+    <string name="checking_the_files_2">正在校验文件：%1$s%%</string>
+    <string name="checking_the_image">正在校验镜像</string>
     <string name="checking_whether_there_is_an_arm64">正在检查是否有 arm64 版本…</string>
     <string name="choose_a_file">选择文件</string>
     <string name="choose_a_folder">选择文件夹</string>
@@ -327,7 +327,7 @@
     <string name="could_not_sign_in_to_steam">无法登录 Steam</string>
     <string name="could_not_write_the_file">无法写入文件</string>
     <plurals name="count_add_ons">
-        <item quantity="other">%1$d 个追加内容</item>
+        <item quantity="other">%1$d 个 DLC</item>
     </plurals>
     <plurals name="count_cores">
         <item quantity="other">%1$d 个核心</item>
@@ -364,7 +364,7 @@
     <string name="cut_edges">裁切边缘</string>
     <string name="cut_edges_right_proportions_but_the">裁切边缘：比例正确，但画面顶部和底部会被裁掉，游戏原本显示在那里的内容也会丢失。拉伸：所有内容都能看到，但画面会比应有的更宽。</string>
     <string name="d_all_d" formatted="false">%d%%（累计 %d%%）</string>
-    <string name="d_cached_d_new_d_translated" formatted="false">缓存 %d 个 + 新增 %d 个，已翻译 %d 个</string>
+    <string name="d_cached_d_new_d_translated" formatted="false">缓存 %d 个 + 新增 %d 个，已转译 %d 个</string>
     <string name="d_d_ms" formatted="false">%d（%d ms）</string>
     <string name="queue_d_later">" + 另有 %d 个稍后处理"</string>
     <string name="d_first_d_background" formatted="false">优先 %d 个 + 后台 %d 个</string>
@@ -394,7 +394,7 @@
     <string name="delete_this_driver_note">从所有游戏中删除，并同时删除为它构建的着色器和管线。</string>
     <string name="delete_this_game_s_logs">删除此游戏的日志</string>
     <string name="deleted">%1$s：已删除。</string>
-    <string name="deleted_2">"已删除： "</string>
+    <string name="deleted_2">已删除：</string>
     <string name="deleted_but_files_or_folders_could">%1$s：已删除，但有 %2$s 个文件或文件夹无法删除：%3$s</string>
     <string name="deletes_the_folder_above_from_the">从手机上删除上面的文件夹。此操作无法撤销。</string>
     <string name="deleting">"正在删除 · "</string>
@@ -406,7 +406,7 @@
     <string name="device">设备</string>
     <string name="diagnostic_run">诊断运行</string>
     <string name="diagnostics">诊断</string>
-    <string name="did_not_work">"未成功： "</string>
+    <string name="did_not_work">未成功：</string>
     <string name="disable_discord_sdk">禁用 Discord SDK</string>
     <string name="disabled_stub">已禁用（占位实现）</string>
     <string name="do_not_fit_the_free_space">可用空间不足，放不下 %1$s：游戏只能获得 %2$s。</string>
@@ -450,7 +450,7 @@
     <string name="draw_split_on">绘制拆分已开启</string>
     <string name="drive_not_connected">驱动器未连接</string>
     <string name="driver">驱动</string>
-    <string name="driver_2">"驱动： "</string>
+    <string name="driver_2">驱动：</string>
     <string name="driver_deleted">驱动已删除</string>
     <string name="driver_deleted_with_shaders">驱动已删除，其着色器也已一并删除：已释放 %1$s</string>
     <string name="driver_library_not_found">未找到驱动库</string>
@@ -465,19 +465,19 @@
     <string name="easu_edge_aware_scaling_then_rcas">%1$s×%2$s → %3$s×%4$s：先用 EASU 进行边缘感知缩放，再用 RCAS 锐化。</string>
     <string name="eco">节能</string>
     <string name="edit_layout">编辑布局</string>
-    <string name="effects">特效</string>
+    <string name="effects">仅特效</string>
     <string name="empties_the_field_and_puts_every">清空输入框，并将所有开关恢复默认：默认开启的会重新勾选，其余的则不勾选。</string>
-    <string name="empty_layout">空白</string>
+    <string name="empty_layout">空布局</string>
     <string name="empty_layout_note">仅含设置按钮和键盘按键</string>
     <string name="engine">引擎</string>
     <string name="english_only">仅英文</string>
     <string name="enter_the_pc_s_address">输入电脑的地址</string>
     <string name="environment_variables">环境变量</string>
     <string name="environment_variables_of_the_mesa_turnip">Mesa Turnip 驱动的环境变量。高通专有驱动会忽略它们；旧版 Turnip 构建会跳过不认识的标志。</string>
-    <string name="eon_a_windows_game_with_its">eON：使用自带 ARM64 转换器的 Windows 游戏，实验性</string>
-    <string name="epic_did_not_renew_the_sign">"Epic 未续期登录： "</string>
+    <string name="eon_a_windows_game_with_its">eON：使用自带 ARM64 转译器的 Windows 游戏，实验性</string>
+    <string name="epic_did_not_renew_the_sign">Epic 未续期登录：</string>
     <string name="epic_has_no_mac_build_of">Epic 没有此游戏的 Mac 版本。</string>
-    <string name="error">"错误： "</string>
+    <string name="error">错误：</string>
     <string name="errors">错误</string>
     <string name="every_30_s_logs_how_much">大约每 30 秒记录一次游戏的放置堆中有多少数据（哪些部分可以不占用内存）。每次都会造成短暂停顿。</string>
     <string name="every_frame_as_it_was_shown">按显示时的原样记录每一帧，包括生成的帧。不包含屏幕控件和此面板。</string>
@@ -493,7 +493,7 @@
     <string name="experimental">实验性</string>
     <string name="experimental_the_game_is_not_checked">实验性：该游戏尚未经过检查，可能无法启动或出现报错</string>
     <string name="experimental_the_game_s_placement_heaps">实验性：游戏的放置堆（placement heap）只会在它放置缓冲区与纹理或首次写入的位置分配内存（彼此重叠放置的纹理共享同一块内存，和 Mac 上一样），而不是一次性分配整个大小（稀疏绑定；Turnip）。适用于预留空间远大于实际用量的游戏（《刺客信条：影》）；仅由 GPU 写入堆中其他位置的数据会丢失。</string>
-    <string name="experiments">实验</string>
+    <string name="experiments">实验性功能</string>
     <string name="export_saves">导出存档</string>
     <string name="extra_tu_debug_flags_comma_separated">额外的 TU_DEBUG 标志（逗号分隔）</string>
     <string name="failed">失败：%1$s</string>
@@ -521,7 +521,7 @@
     <string name="floating_stick">浮动摇杆</string>
     <string name="floating_stick_with_run">带奔跑的浮动摇杆</string>
     <string name="floating_wasd_with_run">带奔跑的浮动 WASD</string>
-    <string name="folder">"文件夹： "</string>
+    <string name="folder">文件夹：</string>
     <string name="folder_for_installed_games">已安装游戏的文件夹</string>
     <string name="folder_not_found">找不到文件夹</string>
     <string name="follow_system">跟随系统</string>
@@ -544,9 +544,9 @@
     <string name="frame_probe">帧探测</string>
     <string name="frames_between_the_game_s_own">在游戏自身帧之间插入的帧：动作更流畅，延迟增加一个游戏帧。</string>
     <string name="frames_go_to_the_screen_without">帧会直接送到屏幕，不等待屏幕刷新（无垂直同步，无撕裂）。</string>
-    <string name="frames_inserted_between_the_game_s">在游戏帧之间插入的帧，由以下引擎之一生成。LSFG（Lossless Scaling 3.1）：其着色器来自你自己的 Lossless.dll（位于通过 Steam 安装的 Lossless Scaling 程序文件夹中），该文件不包含在本应用内。FSR 3.1（AMD）：内置，不需要文件，但只有在游戏使用 MetalFX 超分时才能工作（它的运动矢量正是来自那里）。</string>
+    <string name="frames_inserted_between_the_game_s">在游戏帧之间插入的帧，由以下引擎之一生成。LSFG（Lossless Scaling 3.1）：其着色器来自你自己的 Lossless.dll（位于通过 Steam 安装的 Lossless Scaling 程序文件夹中），该文件不包含在本应用内。FSR 3.1（AMD）：内置，不需要文件，但只有在游戏使用 MetalFX 超分辨率时才能工作（它的运动矢量正是来自那里）。</string>
     <string name="free">可用空间：</string>
-    <string name="free_2">" · 可用： "</string>
+    <string name="free_2">" · 可用："</string>
     <string name="free_and_open_source_machlator_contains">免费且开源。Machlator 不包含任何游戏文件：你游玩的是自己拥有的游戏副本。</string>
     <string name="free_needed_choose_another_folder_with">可用空间：%1$s，需要：%2$s。请通过“其他文件夹…”选择其他文件夹，或腾出一些空间。</string>
     <string name="free_room">可用 %1$s</string>
@@ -556,12 +556,12 @@
     <string name="from_cache">来自缓存</string>
     <string name="fsr_3_1_and_sgsr_2">FSR 3.1 和 SGSR 2 会在游戏运行 MetalFX 后出现在这里：如果游戏的图形设置里有 MetalFX，请开启它。</string>
     <string name="fsr_3_1_frame_generation_gets">FSR 3.1 帧生成已获取到游戏的运动矢量，却没有生成任何帧：这是 Machlator 的故障，请发送日志。</string>
-    <string name="fsr_3_1_frame_generation_needs">FSR 3.1 帧生成需要游戏开启 MetalFX 超分器：请在游戏的图形设置中开启它。在此期间由 LSFG 生成帧。</string>
-    <string name="fsr_3_1_frame_generation_needs_2">FSR 3.1 帧生成需要游戏开启 MetalFX 超分器：请在游戏的图形设置中开启它。在此之前不会插入任何帧。</string>
+    <string name="fsr_3_1_frame_generation_needs">FSR 3.1 帧生成需要游戏开启 MetalFX 超分辨率：请在游戏的图形设置中开启它。在此期间由 LSFG 生成帧。</string>
+    <string name="fsr_3_1_frame_generation_needs_2">FSR 3.1 帧生成需要游戏开启 MetalFX 超分辨率：请在游戏的图形设置中开启它。在此之前不会插入任何帧。</string>
     <string name="fsr_3_1_mode">FSR 3.1 模式</string>
     <string name="fsr_3_1_mode_about">质量：每个像素使用更多采样，细小细节的闪烁更少，GPU 的工作量略多一些。渲染分辨率保持不变。</string>
     <string name="fsr_3_1_sharpness">FSR 3.1 锐度</string>
-    <string name="fsr_4_lite_is_an_upscaler">FSR 4 Lite 是供使用 MetalFX 的游戏使用的超分器。安装这些文件并在游戏页面的“画面”下或游戏内开启该选项后，它的神经网络会在手机的 NPU 上运行，而不是 GPU。这些文件由高通提供，不包含在应用内。可以安装多个版本，但同时只有一个在使用。从文件安装：包含 QNN 库的压缩包（.tzst、.tar、.zip、.aar），需对应你芯片的 NPU 版本；请仅从你信任的来源获取，其代码会在应用内运行。</string>
+    <string name="fsr_4_lite_is_an_upscaler">FSR 4 Lite 是供使用 MetalFX 的游戏使用的超分辨率。安装这些文件并在游戏页面的“画面”下或游戏内开启该选项后，它的神经网络会在手机的 NPU 上运行，而不是 GPU。这些文件由高通提供，不包含在应用内。可以安装多个版本，但同时只有一个在使用。从文件安装：包含 QNN 库的压缩包（.tzst、.tar、.zip、.aar），需对应你芯片的 NPU 版本；请仅从你信任的来源获取，其代码会在应用内运行。</string>
     <string name="fsr_4_lite_on_the_npu">在 NPU 上运行 FSR 4 Lite：高通库的所有消息都会写入日志，而不仅仅是警告。适用于 FSR 4 Lite 无法在 NPU 上启动的情况。</string>
     <string name="fsr_4_lite_on_the_npu_2">在 NPU 上运行 FSR 4 Lite</string>
     <string name="fsr_4_lite_runs_on_the">FSR 4 Lite 正在 GPU 上运行：本机芯片没有可供它使用的 NPU。</string>
@@ -636,7 +636,7 @@
     <string name="gfx_hint_ground_half_as_finely">地面划分的三角形精细度减半：图形芯片负担更小，近处的起伏略显平淡，各块之间可能出现细小裂缝；从下次启动游戏起生效</string>
     <string name="gfx_hint_half_a_mip_level_coarser_a">mip 级别粗半级：画面略柔和</string>
     <string name="gfx_hint_half_of_the_leaves">每丛灌木和每棵树的叶子只绘制一半</string>
-    <string name="gfx_hint_mips_that_fit_the_screen_without">与屏幕匹配的 mip：不采用游戏开启超分器时额外增加的锐化（最多把纹理调细 2-3 级）；未启用超分器时没有变化</string>
+    <string name="gfx_hint_mips_that_fit_the_screen_without">与屏幕匹配的 mip：不采用游戏开启超分辨率时额外增加的锐化（最多把纹理调细 2-3 级）；未启用超分辨率时没有变化</string>
     <string name="gfx_hint_no_ambient_occlusion_and_no_bounced">无环境光遮蔽，也无反弹光，画面扁平：约 −4.7 ms</string>
     <string name="gfx_hint_no_ambient_occlusion_ssao_about_2">无环境光遮蔽（SSAO）：约 −2.7 ms</string>
     <string name="gfx_hint_no_ambient_occlusion_ssao_and_no">无环境光遮蔽（SSAO），也无远处的反弹光：约 −3.2 ms</string>
@@ -661,7 +661,7 @@
     <string name="gfx_hint_sun_only_cascades_half_as_far">仅太阳光：级联范围减半，小物体不投射阴影，无过滤</string>
     <string name="gfx_hint_t_60_of_the_distance_small_plants">60% 距离，小型植物按掌机标准裁减</string>
     <string name="gfx_hint_t_80_of_the_distance">80% 距离</string>
-    <string name="gfx_hint_taa_without_the_game_s_sharpening">TAA 但不启用游戏自带的锐化通道：720p 下每帧约 −0.3 ms GPU 时间；锐化交给超分器</string>
+    <string name="gfx_hint_taa_without_the_game_s_sharpening">TAA 但不启用游戏自带的锐化通道：720p 下每帧约 −0.3 ms GPU 时间；锐化交给超分辨率</string>
     <string name="gfx_hint_textures_one_mip_level_coarser_than">纹理比屏幕所需粗一级 mip：内存传输量最小，近看明显更柔和</string>
     <string name="gfx_hint_the_game_s_temporal_anti_aliasing">游戏自带的 TAA（时域抗锯齿）及其锐化（游戏内没有其他抗锯齿模式可选）</string>
     <string name="gfx_hint_the_models_own_distances">模型自身的距离</string>
@@ -704,7 +704,7 @@
     <string name="github_takes_no_more_requests_for">GitHub 暂时不再接受请求，请稍后再试</string>
     <string name="given_to_this_game_when_it" formatted="false">启动时传给此游戏的参数，与 Steam 的启动选项相同。含空格的值请加引号。%command% 之前的 NAME=value 用于设置环境变量。可用的选项取决于游戏本身。</string>
     <string name="gives_no_mac_files_of_this">%1$s 未提供此游戏的 Mac 文件</string>
-    <string name="gog_did_not_renew_the_sign">"GOG 未能续期登录： "</string>
+    <string name="gog_did_not_renew_the_sign">GOG 未能续期登录：</string>
     <string name="gog_has_no_mac_build_of">GOG 没有这款游戏可供逐文件安装的 Mac 版本（只有安装包，或者根本没有）。</string>
     <string name="good">良好</string>
     <string name="gpu_advice_noconform">为该游戏开启 Turnip 标志“noconform”。</string>
@@ -742,7 +742,7 @@
     <string name="gyroscope_while_it_is_on">按住或锁定按钮时使用陀螺仪</string>
     <string name="h_264_plays_everywhere_h_265">H.264 到处都能播放。H.265 的文件更小，但较旧的程序打不开它。</string>
     <string name="h_min_left">剩余 %1$s 小时 %2$s 分钟</string>
-    <string name="handing_it_to_android">正在交给 Android 处理…</string>
+    <string name="handing_it_to_android">正在交给 Android 安装…</string>
     <string name="has_no_app_folder_with_contents">在 %1$s 中向下 %2$s 层内没有包含 Contents/Info.plist 的 .app 文件夹。请选择存放该游戏 .app 的文件夹。</string>
     <string name="hdr10_on_the_screen_when_the">游戏请求时在屏幕上启用 HDR10。如果画面发灰或色彩发白，请关闭它。开启后，请在游戏设置中重新选择 HDR，或重启游戏。</string>
     <string name="hdr_output">HDR 输出</string>
@@ -764,10 +764,10 @@
     <string name="how_much_memory_the_game_may">游戏可使用的内存上限。低于 10 GB 时，游戏会开启低内存模式（资源缓存更短、植被更少，行人和车辆也更少）。在此基础上，纹理细节也会被限制：8 GB 时最高为“中”，6 GB 时最高为“低”，4 GB 时比“低”再低一档（每降一档，大型纹理所需的内存约减少到四分之一；游戏内菜单仍会显示你选择的档位），光线追踪的 BLAS 缓存则分别为 700 / 525 / 350 MiB。渲染目标、几何体和游戏的 CPU 内存不受此影响。自动：使用手机自身的 RAM（低于 10 GB 时套用最接近一档的限制）。在游戏启动时生效。</string>
     <string name="hud_background">HUD 下方的背景</string>
     <string name="hud_background_note">关闭后只保留数字，并带深色描边，在明亮的画面上也能看清。</string>
-    <string name="hud_batteries">手机里的电池</string>
-    <string name="hud_batteries_note">用于计算瓦数。“自动”会自行判断；如果数值只有应有值的一半，请选择“两块”。接上充电器时，“+”表示充入电池的功率，“−”表示电池反过来向充电器补充的功率，“旁路供电”表示手机绕过电池运行。</string>
-    <string name="hud_batteries_one">一块</string>
-    <string name="hud_batteries_two">两块</string>
+    <string name="hud_batteries">手机电芯数量</string>
+    <string name="hud_batteries_note">用于计算瓦数。“自动”会自行判断；如果数值只有应有值的一半，请选择“双电芯”。接上充电器时，“+”表示充入电池的功率，“−”表示电池反过来向充电器补充的功率，“旁路供电”表示手机直接由充电器供电，不经过电池。</string>
+    <string name="hud_batteries_one">单电芯</string>
+    <string name="hud_batteries_two">双电芯</string>
     <string name="hud_battery">电池电量</string>
     <string name="hud_battery_temp">电池温度</string>
     <string name="hud_bypass">旁路供电</string>
@@ -825,7 +825,7 @@
     <string name="in_menus">菜单内</string>
     <string name="in_one_pass_made_for_phone">%1$s×%2$s → %3$s×%4$s，单通道完成，专为手机 GPU 打造。</string>
     <string name="in_the_background">后台</string>
-    <string name="in_the_game_graphics_resolution_scaling">游戏内：图形 → 分辨率缩放 = AMD FSR 3，然后帧生成 = FSR 3。若使用 MetalFX 或 FSR 2 超分，帧生成器拿不到帧尺寸，它生成的额外帧只会是重复帧。游戏会自行控制这两帧的节奏。只要有帧生成在运行，系统允许时就会请求屏幕使用其最高刷新率。</string>
+    <string name="in_the_game_graphics_resolution_scaling">游戏内：图形 → 分辨率缩放 = AMD FSR 3，然后帧生成 = FSR 3。若使用 MetalFX 或 FSR 2 超分辨率，帧生成器拿不到帧尺寸，它生成的额外帧只会是重复帧。游戏会自行控制这两帧的节奏。只要有帧生成在运行，系统允许时就会请求屏幕使用其最高刷新率。</string>
     <string name="in_the_game_s_own_files">在游戏自己的文件中</string>
     <string name="in_this_image_is_built_for">此镜像中的 %1$s 仅为 %2$s 构建（搭载 Intel 处理器的 Mac）。Machlator 运行的是为 Apple Silicon（arm64）构建的游戏。此镜像未被改动。</string>
     <string name="in_use">使用中</string>
@@ -843,7 +843,7 @@
     <string name="installed_3">已安装 %1$s</string>
     <string name="installed_4">"已安装 · "</string>
     <string name="installed_5">已安装</string>
-    <string name="installed_add_ons_and_language">已安装；管理追加内容与语言包</string>
+    <string name="installed_add_ons_and_language">已安装；管理 DLC 与语言包</string>
     <string name="installed_but_file_s_differ_from">"已安装，但有 %1$s 个文件与发行商签名的文件不同，这些文件已按镜像原样安装。如果游戏没有声音或闪退，首先要怀疑的就是这些文件：\n"</string>
     <string name="installed_but_link_s_inside_the">"已安装，但游戏内有 %1$s 个链接无法复制；游戏可能会缺少它们：\n"</string>
     <string name="installed_check_and_repair_the_files">已安装；检查并修复文件</string>
@@ -856,7 +856,7 @@
     <string name="installing_the_driver">正在安装驱动</string>
     <string name="installing_the_npu_files">正在安装 NPU 文件</string>
     <string name="intel_only_needs_rosetta_will_not">仅限 Intel，需要 Rosetta：无法在此运行</string>
-    <string name="into">"安装到： "</string>
+    <string name="into">安装到：</string>
     <string name="invalid_path">路径无效：%1$s</string>
     <string name="invalid_path_in_the_archive">压缩包中的路径无效：%1$s</string>
     <string name="invert_left_right">反转左右</string>
@@ -888,10 +888,10 @@
     <string name="it_is_the_storage_itself">它就是存储空间本身</string>
     <string name="items">物品</string>
     <string name="items_2">物品</string>
-    <string name="its_centre_is_where_the_thumb">它的中心就是拇指落在该区域内的位置；屏幕上的方框就是该区域。</string>
+    <string name="its_centre_is_where_the_thumb">摇杆中心位于拇指在区域内的落点；屏幕上的方框就是该区域。</string>
     <string name="its_files_are_deleted_from_the">它的文件将从手机中删除。此操作无法撤销。</string>
     <string name="its_files_cannot_be_deleted_here">无法在这里删除它的文件：%1$s</string>
-    <string name="its_games_stay_in_the_library">"它的游戏会留在游戏库中，但在重新配对电脑之前无法启动： "</string>
+    <string name="its_games_stay_in_the_library">它的游戏会留在游戏库中，但在重新配对电脑之前无法启动：</string>
     <string name="its_path_leads_through_a_link">它的路径经过链接</string>
     <string name="its_real_path_cannot_be_read">无法读取它的真实路径</string>
     <string name="java_options">Java 选项</string>
@@ -902,7 +902,7 @@
     <string name="keep_the_changes">保留更改？</string>
     <string name="keep_the_hud_still">保持 HUD 静止</string>
     <string name="keep_the_image_needs_free">保留镜像（需要 %1$s 可用空间）</string>
-    <string name="keep_the_phone_s">保留手机上的</string>
+    <string name="keep_the_phone_s">保留手机上的存档</string>
     <string name="kept_unless_ticked_they_come_back">不勾选就保留：重新添加游戏时，它们会恢复。</string>
     <string name="key_2">按键</string>
     <string name="keyboard_2">键盘</string>
@@ -948,9 +948,9 @@
     <string name="linear">线性</string>
     <string name="link_s_cannot_be_followed_and">"%1$s 个链接无法解析，将被略过；游戏可能会缺少它们：\n"</string>
     <string name="links_inside_the_game_the_phone">游戏内的链接：%1$s。手机存储空间不支持链接，因此每个链接都会按其指向的内容复制一份安装（已计入上方的体积）。</string>
-    <string name="links_that_cannot_be_followed_and">"无法解析、将被略过的链接： "</string>
+    <string name="links_that_cannot_be_followed_and">无法解析、将被略过的链接：</string>
     <string name="little_free_space_the_cache_stays">可用空间不足（%1$s）：缓存会保持较小，游戏会更频繁地从电脑读取数据。请释放一些手机空间。</string>
-    <string name="lmb">LMB</string>
+    <string name="lmb">左键</string>
     <string name="load_from_a_file">从文件加载…</string>
     <string name="loading_the_game">正在加载游戏</string>
     <string name="log_last_lines">日志：最后几行</string>
@@ -1012,22 +1012,22 @@
     <string name="menus_right_click">菜单：右键点击</string>
     <string name="menus_the_next_tap_is_a">菜单：下一次点按即右键点击</string>
     <string name="metalfx_in_the_game">游戏内 MetalFX</string>
-    <string name="metalfx_upscaler">"MetalFX 超分器： "</string>
-    <string name="metalfx_upscaler_game">MetalFX 超分器（游戏内）</string>
+    <string name="metalfx_upscaler">MetalFX 超分辨率：</string>
+    <string name="metalfx_upscaler_game">MetalFX 超分辨率（游戏内）</string>
     <string name="microphone">麦克风</string>
     <string name="min">%1$s 分钟</string>
     <string name="min_left">剩余 %1$s 分钟</string>
     <string name="min_s">%1$s 分 %2$s 秒</string>
     <string name="minimal_stick_camera_six_buttons">精简：摇杆、视角、六个按键</string>
     <string name="minimal_wasd_mouse_four_keys">精简：WASD、鼠标、四个按键</string>
-    <string name="minimum">最低</string>
+    <string name="minimum">最少</string>
     <string name="mirror">镜像</string>
     <string name="mirroring_the_game_folder_and_fetching">正在建立游戏文件夹镜像并获取可执行文件…</string>
     <string name="mlr_logd_many_more_lines_in">MLR_LOGD：日志中输出更多行</string>
-    <string name="mmb">MMB</string>
+    <string name="mmb">中键</string>
     <string name="more">更多</string>
     <string name="more_changes">更多更改：%1$d</string>
-    <string name="more_fps_slower_controls_the_picture">更高帧率：该网络在 NPU 上与 GPU 并行运行。它生成的画面会晚一帧就绪，并被移动到新帧中物体所在的位置；自身没有运动的特效（烟雾、火花）会滞后一帧。NPU 尚未就绪时，由 GPU 承担这部分工作。</string>
+    <string name="more_fps_slower_controls_the_picture">帧率更高：该网络在 NPU 上与 GPU 并行运行。它生成的画面会晚一帧就绪，并被移动到新帧中物体所在的位置；自身没有运动的特效（烟雾、火花）会滞后一帧。NPU 尚未就绪时，由 GPU 承担这部分工作。</string>
     <string name="more_fps_slower_controls_the_picture_2">更高帧率。画面晚一帧就绪，并被移动到新帧中物体所在的位置；烟雾和火花会滞后一帧。关闭：在 GPU 上运行 FSR 4 Lite，没有上述效果。</string>
     <string name="more_n">还有 %1$d 项</string>
     <string name="more_waiting">" · 另有 %1$s 个等待中"</string>
@@ -1065,7 +1065,7 @@
     <string name="no_answer_from_the_pc_in">电脑没有及时响应：没有在电脑上输入验证码。</string>
     <string name="no_app_can_open">没有应用能打开 %1$s</string>
     <string name="no_app_can_take_the_file">没有应用能接收该文件</string>
-    <string name="no_app_found_in_the_shared">"共享文件夹中没有找到 .app（最多向下四层）： "</string>
+    <string name="no_app_found_in_the_shared">共享文件夹中没有找到 .app（最多向下四层）：</string>
     <string name="no_app_store_receipt_contents_masreceipt">没有 App Store 收据（Contents/_MASReceipt/receipt）：请从 Mac 上重新复制整个 .app，并连同 _MASReceipt 文件夹一起复制。</string>
     <string name="no_black_bars_a_game_that">无黑边。跟随屏幕尺寸的游戏会显示更多画面；其他游戏则放大到铺满屏幕。</string>
     <string name="no_connection_to_github">无法连接到 GitHub</string>
@@ -1083,7 +1083,7 @@
     <string name="no_logs_yet">暂无日志</string>
     <string name="no_lossless_dll">无 Lossless.dll</string>
     <string name="no_meta_json_and_no_so">没有 meta.json，也没有名称中含“vulkan”的 .so 文件</string>
-    <string name="no_npu">"，无 NPU： "</string>
+    <string name="no_npu">，无 NPU：</string>
     <string name="no_pc_answered_is_machlator_host">没有电脑响应。Machlator Host 在运行吗？如果网络屏蔽了广播，请在下方输入它的地址。</string>
     <string name="no_probe_one_is_still_pending">未进行探测：上一次探测尚未完成，或日志文件夹位置未知</string>
     <string name="no_read_permission">没有读取权限：%1$s</string>
@@ -1101,7 +1101,7 @@
     <string name="not_enough_free_space_on_the">存储空间不足。</string>
     <string name="not_enough_room">空间不足</string>
     <string name="not_enough_room_free_more_or">空间不足：请再腾出 %1$s，或选择其他文件夹。</string>
-    <string name="not_for_this_phone">"不适用于此手机： "</string>
+    <string name="not_for_this_phone">不适用于此手机：</string>
     <string name="not_granted">未授予</string>
     <string name="not_in_library">不在游戏库中</string>
     <string name="not_in_the_shader_warm_up">着色器预热运行中不可用。</string>
@@ -1109,7 +1109,7 @@
     <string name="not_installed_lsfg_frame_generation_is">未安装：LSFG 帧生成不可用</string>
     <string name="not_now">暂不</string>
     <string name="not_on_wi_fi">未连接 Wi-Fi</string>
-    <string name="not_possible_fsr_3_1_runs">"无法运行，已改用 FSR 3.1： "</string>
+    <string name="not_possible_fsr_3_1_runs">无法运行，已改用 FSR 3.1：</string>
     <string name="not_recognised">未识别</string>
     <string name="not_running">未运行</string>
     <string name="not_searched_yet">尚未搜索</string>
@@ -1126,10 +1126,10 @@
     <string name="nothing_yet">（暂无）</string>
     <string name="notice_game_running">游戏正在运行</string>
     <string name="notice_running_in">正在 %1$s 中运行</string>
-    <string name="now">"当前： "</string>
+    <string name="now">当前：</string>
     <string name="now_2">当前：%1$s，%2$s</string>
     <string name="now_is_not_possible_here_see">当前：%1$s（此处不支持 %2$s，详见日志），%3$s</string>
-    <string name="now_no_upscaler_the_frame_is">当前：未启用超分器，仅放大画面，%1$s</string>
+    <string name="now_no_upscaler_the_frame_is">当前：未启用超分辨率，仅放大画面，%1$s</string>
     <string name="now_up_to_free_on_the">当前：最多 %1$s（手机剩余空间 %2$s）。缓存是应用存储空间中的普通文件：只保存实际读取过的内容，最多到此大小，并且无论如何都会留出 %3$s 的可用空间。缓存满时，最久未被读取的部分会让出空间；缓存越大，从电脑读取的次数就越少。</string>
     <string name="npu_files">NPU 文件</string>
     <string name="npu_for_fsr_4_lite">用于 FSR 4 Lite 的 NPU</string>
@@ -1158,8 +1158,8 @@
     <string name="on_by_default_unreal_engine_4">默认开启。虚幻引擎 4 和 5：引擎自身的图形对象会像在 Mac 上一样被释放，因此它清楚纹理占用了多少内存，并让纹理保持清晰。用 nxnative 打包的游戏也会以同样方式释放旧纹理。如果游戏开始崩溃，可取消勾选并对比。</string>
     <string name="on_screen_controls">屏幕控件</string>
     <string name="on_screen_controls_a_usb_bluetooth">屏幕控件。USB / 蓝牙手柄会被自动识别，并隐藏屏幕控件。</string>
-    <string name="on_the_disk">"磁盘上： "</string>
-    <string name="on_the_disk_counting">磁盘上：正在统计…</string>
+    <string name="on_the_disk">磁盘上：</string>
+    <string name="on_the_disk_counting">磁盘占用：统计中…</string>
     <string name="on_the_game_believes_steam_is">开启：游戏会以为 Steam 正在运行，无需 Steam 客户端即可离线启动。成就和多人联机不可用。关闭：由游戏自身的检查决定（部分游戏会拒绝启动）。</string>
     <string name="on_the_game_works_through_the">开启：游戏通过 Steam 客户端运行（成就、好友、多人联机）。关闭：离线启动。</string>
     <string name="on_the_mac_the_game_was">在下载该游戏的那台 Mac 上：\n• 系统设置 → 网络 → Wi-Fi（MacBook）或以太网（iMac、Mac mini、Mac Studio）→ 详细信息… → 硬件 → MAC 地址（不是“私有 Wi-Fi 地址”）\n• 或在终端中运行：networksetup -getmacaddress en0\n只保存在本机上，并会为其他 App Store 游戏自动填入。</string>
@@ -1286,7 +1286,7 @@
     <string name="redo">重做</string>
     <string name="refresh">刷新</string>
     <string name="region">区域 %1$s</string>
-    <string name="reload">重新加载</string>
+    <string name="reload">换弹</string>
     <string name="remember_the_choice_it_can_be">记住所选（可在此界面中更改）</string>
     <string name="remove_2">移除</string>
     <string name="remove_and_delete">移除并删除</string>
@@ -1317,9 +1317,9 @@
     <string name="right_click">右键点击</string>
     <string name="right_stick">右摇杆</string>
     <string name="right_stick_of_the_gamepad_2">手柄右摇杆</string>
-    <string name="rmb">RMB</string>
+    <string name="rmb">右键</string>
     <string name="robustbufferaccess">robustBufferAccess</string>
-    <string name="room_needed">"所需空间： "</string>
+    <string name="room_needed">所需空间：</string>
     <string name="rotation_auto">自动</string>
     <string name="rotation_landscape">横屏</string>
     <string name="rotation_note">自动：启动器会随手机旋转。游戏始终以横屏运行。</string>
@@ -1335,15 +1335,15 @@
     <string name="s_3">%1$s s</string>
     <string name="s_servers_refuse_part_of_the">%1$s 的服务器拒绝提供部分游戏文件，重新请求后依然如此。请稍后再试或重新登录。</string>
     <string name="save">保存</string>
-    <string name="save_files_changed_both_on_the">%1$s 的存档文件在手机和云端都发生了变化。</string>
+    <string name="save_files_changed_both_on_the">%1$s 个存档文件在手机和云端都发生了改动。</string>
     <string name="save_to_a_file">保存到文件…</string>
     <string name="saves">存档</string>
     <string name="saves_and_settings_stay_files_you">存档和设置会保留。你在游戏内部自行添加的文件（例如模组）不会带过去。</string>
     <string name="saves_close_game_first">请先关闭游戏：游戏正在运行</string>
     <string name="saves_export_failed">导出失败：%1$s</string>
-    <string name="saves_exported">"存档已导出： "</string>
+    <string name="saves_exported">存档已导出：</string>
     <string name="saves_import_failed">导入失败：%1$s</string>
-    <string name="saves_imported">"存档已导入： "</string>
+    <string name="saves_imported">存档已导入：</string>
     <string name="saves_memory_in_games_that_keep">为把纹理保存在自有内存池（Metal placement heap）中的游戏节省内存：这类纹理会放进游戏放置它的那个池内（与在 Mac 上一样），而不是在池外额外分配内存。在《刺客信条：影》中最多可节省约 0.5 GB。这些纹理会失去 GPU 压缩，因此游戏可能稍微变慢。如果看到杂色方块或纹理错误，请关闭此选项。日志行“Placement heap textures in heap memory”会显示节省了多少内存。</string>
     <string name="saves_none_to_export">这个游戏还没有存档</string>
     <string name="saves_not_imported">未导入：%1$s</string>
@@ -1357,7 +1357,7 @@
     <string name="scene">场景</string>
     <string name="screen">屏幕</string>
     <string name="screen_2">屏幕</string>
-    <string name="screen_rate_for_the_game">游戏的屏幕刷新率</string>
+    <string name="screen_rate_for_the_game">游戏识别的屏幕刷新率</string>
     <string name="screen_rotation">屏幕旋转</string>
     <string name="search_again">重新搜索</string>
     <string name="search_by_name">按名称搜索</string>
@@ -1381,9 +1381,9 @@
     <string name="shaders">着色器</string>
     <string name="shaders_built_for_it">为它构建的着色器和管线也会一并删除：%1$s。</string>
     <string name="shaders_disabled_after_gpu_faults_the">GPU 故障后已禁用着色器：%1$s——画面不完整。重置：游戏页面 → “驱动与着色器”。</string>
-    <string name="shaders_disabled_after_gpu_faults_the_2">"GPU 故障后已禁用着色器：游戏内画面不完整（例如 cs:9e8b 是体积雾）。 "</string>
+    <string name="shaders_disabled_after_gpu_faults_the_2">GPU 故障后已禁用着色器：游戏内画面不完整（例如 cs:9e8b 是体积雾）。</string>
     <string name="shaders_stubbed_after_gpu_faults_the">GPU 故障后已用占位着色器替代：%1$s——画面不完整（重置：游戏页面 → 驱动与着色器）</string>
-    <string name="shaders_suspected_in_gpu_faults">"疑似由着色器引发 GPU 故障。 "</string>
+    <string name="shaders_suspected_in_gpu_faults">疑似导致 GPU 故障的着色器。</string>
     <string name="shape">形状</string>
     <string name="share">分享</string>
     <string name="share_layout_note">以文本或文件形式分享给其他游戏或玩家</string>
@@ -1419,7 +1419,7 @@
     <string name="signed_out">未登录</string>
     <string name="signing_in_to_steam">正在登录 Steam…</string>
     <string name="simulate_an_8_gb_phone">模拟 8 GB 手机</string>
-    <string name="size">"大小： "</string>
+    <string name="size">大小：</string>
     <string name="size_gb" formatted="false">%.1f GB</string>
     <string name="size_gb_of_gb" formatted="false">%.1f / %.1f GB</string>
     <string name="size_kb">%1$s KB</string>
@@ -1433,7 +1433,7 @@
     <string name="small_file">文件更小</string>
     <string name="smooth">平滑</string>
     <string name="smooth_and_precise_make_small_moves">“平滑”和“精确”会让中心附近的小幅移动更细腻。</string>
-    <string name="smoother_picture_but_the_response_comes">画面更流畅，但响应会晚一个游戏帧，而且帧生成会占用 GPU 时间。第一次用新的 DLL 启动 LSFG 时会翻译着色器（在后台进行，需要几秒钟）。模式：LSFG 的性能 / 质量神经网络。FSR 3.1 每个游戏帧生成一帧（×3 按 ×2 工作），没有光流缩放或模式选项，当游戏帧率高于屏幕刷新率的一半时不会生成帧，而且游戏界面在移动的背景上可能会闪烁（它看到的是带界面的那一帧）。以上这些也都可以在游戏内切换。</string>
+    <string name="smoother_picture_but_the_response_comes">画面更流畅，但响应会晚一个游戏帧，而且帧生成会占用 GPU 时间。第一次用新的 DLL 启动 LSFG 时会转译着色器（在后台进行，需要几秒钟）。模式：LSFG 的性能 / 质量神经网络。FSR 3.1 每个游戏帧生成一帧（×3 按 ×2 工作），没有光流缩放或模式选项，当游戏帧率高于屏幕刷新率的一半时不会生成帧，而且游戏界面在移动的背景上可能会闪烁（它看到的是带界面的那一帧）。以上这些也都可以在游戏内切换。</string>
     <string name="some_cache_files_could_not_be">部分缓存文件无法删除</string>
     <string name="some_files_of_the_game_differ">游戏的某些文件与发行商签名的版本不一致（镜像在签名后被改动过，或者已经损坏）。如果你信任这个镜像，请打开“设置 &gt; 安装与下载”中的“即使文件与签名不符也安装”，然后重新安装：这些文件会按镜像中的原样安装，游戏可能没有声音或闪退。</string>
     <string name="something_else_answered_at_this_address">这个地址上响应的是别的东西，不是 Machlator Host。</string>
@@ -1469,11 +1469,11 @@
     <string name="steam_cloud_sync_note">通过 Steam 启动前，较新的存档会从 Steam 云取回；游戏结束时，改动会写回 Steam 云。如果两边都有改动，Machlator 会询问要保留哪一份。被替换的副本会留在手机上。关闭：不改动存档。</string>
     <string name="steam_cloud_which_saves_to_keep">Steam 云：要保留哪份存档？</string>
     <string name="steam_did_not_answer_in_time">Steam 没有及时响应。请一分钟后再试。</string>
-    <string name="steam_did_not_let_in">"Steam 未允许登录： "</string>
+    <string name="steam_did_not_let_in">Steam 未允许登录：</string>
     <string name="steam_drm_free">免 Steam DRM</string>
     <string name="steam_for_games">Steam 游戏功能</string>
     <string name="steam_guard_code">Steam Guard 验证码</string>
-    <string name="steam_host">"Steam 主机服务： "</string>
+    <string name="steam_host">Steam 主机服务：</string>
     <string name="steam_is_waiting">Steam 正在等待确认</string>
     <string name="steam_named_no_content_server">Steam 未指定内容服务器</string>
     <string name="steam_persona_away">离开</string>
@@ -1481,7 +1481,7 @@
     <string name="steam_persona_invisible">隐身</string>
     <string name="steam_persona_offline">离线</string>
     <string name="steam_persona_online">在线</string>
-    <string name="steam_refused_the_logon">"Steam 拒绝登录： "</string>
+    <string name="steam_refused_the_logon">Steam 拒绝登录：</string>
     <string name="steam_refused_the_sign_in">Steam 拒绝了登录（%1$s）</string>
     <string name="steam_s_choice">" · Steam 的选择"</string>
     <string name="steam_s_list_does_not_have">Steam 的列表中没有这个游戏：请重新读取列表。</string>
@@ -1497,7 +1497,7 @@
     <string name="sticks_and_d_pads">摇杆与方向键</string>
     <string name="stop_the_steam_host">停止 Steam 主机服务</string>
     <string name="stopped">已停止</string>
-    <string name="stopped_2">"已停止： "</string>
+    <string name="stopped_2">已停止：</string>
     <string name="stopped_3">已停止</string>
     <string name="stopped_tap_for_details">已停止：点按查看详情</string>
     <string name="store">商店</string>
@@ -1568,7 +1568,7 @@
     <string name="textures_the_game_samples_but_never">游戏会采样、但从未拿到数据的纹理会显示为品红色，而不是黑色。</string>
     <string name="that_code_did_not_fit_once">这个验证码还是不对，请再试一次。</string>
     <string name="that_did_not_work">没有成功</string>
-    <string name="the_account_has_no_add_ons">该账号没有这个游戏的追加内容，游戏也没有语言包。</string>
+    <string name="the_account_has_no_add_ons">该账号没有这个游戏的 DLC，游戏也没有语言包。</string>
     <string name="the_account_has_no_games_for">该账号没有 Mac 游戏。</string>
     <string name="the_account_has_no_games_with">该账号没有带 arm64 Mac 版本的游戏。</string>
     <string name="the_account_has_no_licence_for">该账号没有这个游戏 Mac 文件的授权</string>
@@ -1591,7 +1591,7 @@
     <string name="the_detailed_hud_also_shows_the">HUD 还会显示管线编译器：已构建、等待中、编译中。</string>
     <string name="the_download_goes_on_with_the">启动器在后台运行且屏幕关闭时，下载仍会继续（见通知）。如果应用被完全关闭，下载会停止；之后点“继续”，会从原来的位置接着下载。</string>
     <string name="the_download_is_damaged_its_checksum">下载已损坏（校验和与 GitHub 上的不一致）</string>
-    <string name="the_download_stops_and_the_files">%1$s\n\n下载已停止，已下载的文件会被删除：\n%2$s</string>
+    <string name="the_download_stops_and_the_files">%1$s\n\n下载将停止，并删除已下载的文件：\n%2$s</string>
     <string name="the_downloads_list_holds_a_download">下载列表中有一项要下载到此文件夹的任务（%1$s）。请先在下载列表中移除它。</string>
     <string name="the_drive_answered_with_an_input">驱动器返回了输入/输出错误：它无法读取或写入该文件。请检查数据线和端口；如果再次出现，请在电脑上检查驱动器是否有错误。</string>
     <string name="the_drive_gives_back_other_data">驱动器读回的数据与写入的数据不一致，因此重新下载也没有用。它的文件系统已损坏，或者驱动器或其数据线有故障。请在电脑上检查该驱动器（在 Windows 中：运行 chkdsk /f）或将其格式化，然后继续；也可以把游戏下载到手机存储中。</string>
@@ -1608,7 +1608,7 @@
     <string name="the_driver_this_game_runs_on">这款游戏运行时使用的驱动。如果加载失败，游戏会改用系统驱动启动，日志中会说明原因。</string>
     <string name="the_edge_starts_at_of_the" formatted="false">边缘判定起点，占范围的百分比</string>
     <string name="the_figure_walks_where_the_left">角色朝左摇杆所指的方向行走：适用于用鼠标游玩的游戏。右摇杆：光标。</string>
-    <string name="the_file_and_the_shaders_translated">该文件以及由它翻译得到的着色器将从应用存储空间中删除。在重新选择该文件之前，LSFG 帧生成将不可用。</string>
+    <string name="the_file_and_the_shaders_translated">该文件以及由它转译得到的着色器将从应用存储空间中删除。在重新选择该文件之前，LSFG 帧生成将不可用。</string>
     <string name="the_file_cannot_be_opened">无法打开该文件</string>
     <string name="the_file_is_not_a_machlator">该文件不是 Machlator APK</string>
     <string name="the_file_is_not_there_any">文件已不存在：驱动器是不是断开了？</string>
@@ -1633,7 +1633,7 @@
     <string name="the_game_is_starting">游戏正在启动</string>
     <string name="the_game_is_still_running_return">游戏仍在运行。请通过它的通知回到游戏，或稍后再试。</string>
     <string name="the_game_is_told_its_window">游戏会收到窗口失去焦点的通知；大多数游戏会暂停，有些只会静音。</string>
-    <string name="the_game_itself_draws_the_scene">游戏自身把场景画得更小：它使用了动态分辨率或自带的超分器。</string>
+    <string name="the_game_itself_draws_the_scene">游戏自身把场景画得更小：它使用了动态分辨率或自带的超分辨率。</string>
     <string name="the_game_may_turn_the_screen">如果手机支持，游戏可以将屏幕切换到 HDR10。在部分手机上，画面会变成没有色彩的深灰色；这时请关闭此选项。关闭：游戏的 HDR 画面会被转换为普通（SDR）画面。</string>
     <string name="the_game_needs_an_ordinary_file">游戏会自行打开该文件，因此它必须是手机存储、存储卡或 U 盘中的普通文件。请在文件选择器中打开存储设备本身，而不是“下载”或“最近”，并在其中选择文件。</string>
     <string name="the_game_reads_gamepads_and_gets">游戏会读取手柄，你的手柄会原样传给游戏，屏幕上的手柄也一样。</string>
@@ -1643,7 +1643,7 @@
     <string name="the_game_s_compute_work_runs">游戏的计算工作仍像以前一样严格地依次执行，即使在游戏允许并行的地方也是如此。如果画面闪烁或有噪点，可以打开此项进行对比。</string>
     <string name="the_game_s_contents_info_plist">无法从电脑读取游戏的 Contents/Info.plist。</string>
     <string name="the_game_s_files_are_not">在 %1$s 处找不到游戏的文件</string>
-    <string name="the_game_s_files_have_a">游戏的文件带有 MetalFX 超分器，但目前尚未发现游戏使用过它。一旦游戏运行 MetalFX，这里就会出现 FSR 3.1 与 SGSR 2 之间的选择：如果游戏有该选项，请在游戏的图形设置中开启它。</string>
+    <string name="the_game_s_files_have_a">游戏的文件带有 MetalFX 超分辨率，但目前尚未发现游戏使用过它。一旦游戏运行 MetalFX，这里就会出现 FSR 3.1、SGSR 2 与 FSR 4 Lite 之间的选择：如果游戏有该选项，请在游戏的图形设置中开启它。</string>
     <string name="the_game_s_files_stay_on">游戏的文件会保留在手机上；之后可以重新添加游戏。</string>
     <string name="the_game_s_folder_could_not">无法写入游戏的文件夹%1$s。</string>
     <string name="the_game_s_folder_is_not">游戏的文件夹不存在</string>
@@ -1670,7 +1670,7 @@
     <string name="the_installation_stopped">安装已停止</string>
     <string name="the_installed_version_stays_as_it">已安装的版本会保持原样。</string>
     <string name="the_kernel_refused_the_gpu_turbo">内核拒绝了 GPU Turbo 请求（见日志）</string>
-    <string name="the_key_of_this_device_and">此设备的密钥和缓存的列表已被删除。已安装的游戏会保留。</string>
+    <string name="the_key_of_this_device_and">此设备的密钥和缓存的列表将被删除。已安装的游戏会保留。</string>
     <string name="the_latest_release_has_no_apk">最新发行版中没有可供此应用检查的 APK</string>
     <string name="the_launcher_ran_out_of_memory">启动器内存不足。请关闭其他应用后继续：已下载的内容会保留。</string>
     <string name="the_list_has_not_been_read">列表尚未读取。</string>
@@ -1700,8 +1700,8 @@
     <string name="the_publisher_says_apple_silicon_the">发行商称支持 Apple silicon，但商店中的文件仅支持 Intel</string>
     <string name="the_recording_did_not_start_the">录制未开始：游戏还没有显示画面。</string>
     <string name="the_recording_stopped_by_itself_what">录制已自行停止（%1$s）。已录制的部分已保存：%2$s</string>
-    <string name="the_release_is_not_newer_than">该发行版并不比当前这份副本新</string>
-    <string name="the_release_is_signed_with_another">该发行版的签名密钥与当前这份副本不同：Android 会拒绝安装</string>
+    <string name="the_release_is_not_newer_than">该版本并不比当前版本新</string>
+    <string name="the_release_is_signed_with_another">该版本使用的签名密钥与当前安装版本不同：Android 会拒绝安装</string>
     <string name="the_render_size_already_fills_the">渲染尺寸（%1$s×%2$s）已经铺满屏幕：没有可放大的空间。</string>
     <string name="the_room_ran_out_where_the">安装游戏的位置空间不足。</string>
     <string name="the_running_game_s_log_kept">" · 正在运行的游戏日志已保留"</string>
@@ -1709,13 +1709,13 @@
     <string name="the_same_test_at_4x4_pixels">同样的测试，但按 4×4 像素一组进行（像素着色器工作量只有原来的十六分之一）：画面柔和得多，能看出最多能获得多少提升。优先于 2×2 的测试。</string>
     <string name="the_saves_and_the_game_s">存档和游戏的设置，不包含缓存、日志或登录数据。导入前会先备份当前存档（保留最近 3 份）。同一个文件夹也位于系统“文件”应用的“Machlator”下；其中的文件只能在游戏关闭时修改。</string>
     <string name="the_screen_s_pass_is_cleared">屏幕的渲染通道会被清为品红色：游戏从未在其上绘制过的地方会保持品红色。</string>
-    <string name="the_shader_translator_s_warnings_in">在日志中记录着色器翻译器的警告，并将每个此类着色器的 AIR 和 SPIR-V 保存到转储文件夹中。</string>
+    <string name="the_shader_translator_s_warnings_in">在日志中记录着色器转译器的警告，并将每个此类着色器的 AIR 和 SPIR-V 保存到转储文件夹中。</string>
     <string name="the_sign_in_was_not_confirmed">登录未得到确认</string>
-    <string name="the_start_waits_only_for_a">" 启动只会等待其中的一部分，其余部分会在你游玩时构建。"</string>
+    <string name="the_start_waits_only_for_a">启动只等待其中一部分，其余部分会在游戏过程中构建。</string>
     <string name="the_steam_account_of_the_stores">“商店”标签页中的 Steam 账号。成就、好友和在线游玩都通过它实现。</string>
-    <string name="the_steam_client_is_not_downloaded">Steam 客户端未下载。</string>
-    <string name="the_steam_client_is_not_downloaded_2">Steam 客户端尚未下载（设置 → Steam）：在此之前，游戏会以离线方式启动。</string>
-    <string name="the_steam_client_is_not_downloaded_3">Steam 客户端未下载（设置 → Steam）。</string>
+    <string name="the_steam_client_is_not_downloaded">尚未下载 Steam 客户端。</string>
+    <string name="the_steam_client_is_not_downloaded_2">尚未下载 Steam 客户端（“设置 → Steam”）：在此之前游戏将以离线方式启动。</string>
+    <string name="the_steam_client_is_not_downloaded_3">尚未下载 Steam 客户端（“设置 → Steam”）。</string>
     <string name="the_steam_host_did_not_get">Steam 主机服务未能及时就绪（最后状态：%1$s）。</string>
     <string name="the_steam_host_stopped">Steam 主机服务已停止。</string>
     <string name="the_store_has_no_files_of">商店中没有这款游戏的 Mac 版文件。</string>
@@ -1836,7 +1836,7 @@
     <string name="turbo_button">连发键</string>
     <string name="turbo_repeats_while_held">连发：按住期间重复触发</string>
     <string name="turned_on_in_the_game_graphics">已在游戏内开启：图形 → 帧生成 → MetalFX。当前未生效。</string>
-    <string name="turnip_shaders_check_the_range_of">Turnip：着色器会像以前一样，自行检查从缓冲区纹理读取的每个值的范围，尽管驱动也会做这项检查。速度较慢；如果模型出现撕裂或被拉伸，可以开启此项进行对比。着色器会重新翻译一次。</string>
+    <string name="turnip_shaders_check_the_range_of">Turnip：着色器会像以前一样，自行检查从缓冲区纹理读取的每个值的范围，尽管驱动也会做这项检查。速度较慢；如果模型出现撕裂或被拉伸，可以开启此项进行对比。着色器会重新转译一次。</string>
     <string name="turns_off_turnip_s_lrz_an">关闭 Turnip 的 LRZ（早期 Z 测试）。如果游戏因为图形芯片卡死而关闭，可以尝试开启此项；可能会运行得更慢。对高通驱动无效。</string>
     <string name="type_this_code_in_the_machlator">在 %1$s 上的 Machlator Host 窗口中输入此代码。该代码用于证明：正在与那台电脑通信的是本机，中间没有其他设备。</string>
     <string name="unavailable_in_this_run_the_shader">本次运行中不可用：着色器预热不显示游戏画面。</string>
@@ -1855,9 +1855,9 @@
     <string name="updated">" · 已更新"</string>
     <string name="updating_2">"正在更新 "</string>
     <string name="uploading_your_saves_to_steam">正在将存档上传到 Steam 云：%1$s / %2$s</string>
-    <string name="upscaler">超分器</string>
-    <string name="upscaler_2">超分器</string>
-    <string name="upscaler_in_the_files_never_run">超分器（存在于文件中，从未运行）</string>
+    <string name="upscaler">超分辨率</string>
+    <string name="upscaler_2">超分辨率</string>
+    <string name="upscaler_in_the_files_never_run">超分辨率（存在于文件中，从未运行）</string>
     <string name="use">使用</string>
     <string name="use_2">使用</string>
     <string name="use_the_image_up_while_unpacking">解包时消耗镜像（需要 %1$s 可用空间）</string>
@@ -1869,7 +1869,7 @@
     <string name="version_and_updates">版本与更新</string>
     <string name="version_of_day">版本日期：%1$s</string>
     <string name="version_of_the_npu">NPU 版本</string>
-    <string name="vibration_on_a_press">按下时振动</string>
+    <string name="vibration_on_a_press">按下时振动强度</string>
     <string name="video_format">视频格式</string>
     <string name="video_quality">视频质量</string>
     <string name="video_recording_the_old_way">沿用 0.5.72 之前的视频录制方式：由手机编码器自行转换颜色。图形芯片繁忙时，视频中会丢失大部分帧。仅用于对比。</string>
@@ -1882,7 +1882,7 @@
     <string name="wait_for_shader_compiles">等待着色器编译</string>
     <string name="wait_for_wi_fi">等待 Wi‑Fi</string>
     <string name="wait_until_the_update_in_progress">请等待正在进行的更新完成。</string>
-    <string name="waiting_for_the_game_s_metalfx">正在等待游戏的 MetalFX 超分器</string>
+    <string name="waiting_for_the_game_s_metalfx">正在等待游戏的 MetalFX 超分辨率</string>
     <string name="waiting_for_the_store">正在等待商店</string>
     <string name="waiting_for_the_store_s_servers">正在等待商店服务器；重试时间：</string>
     <string name="waiting_for_the_store_s_servers_2">正在等待商店服务器</string>
@@ -1910,7 +1910,7 @@
     <string name="wheel_2">滚轮 ↓</string>
     <string name="wheel_3">滚轮</string>
     <string name="when_it_is_shown">何时显示</string>
-    <string name="when_metalfx_is_the_upscaler_chosen">在游戏图形菜单中选择 MetalFX 作为超分器时。FSR 3.1：AMD FidelityFX Super Resolution 3.1，画质更高、负载也更重，带锐化。SGSR 2：Snapdragon Game Super Resolution 2（高通），专为手机 GPU 打造，负载更轻，不带锐化。FSR 4 Lite：AMD 的 FSR 4 神经网络轻量版，三者中画面最稳定，计算量也最大；适用于较新的骁龙芯片。关闭：仅放大画面，更柔和，负载最小。也可在游戏内切换。</string>
+    <string name="when_metalfx_is_the_upscaler_chosen">在游戏图形菜单中选择 MetalFX 作为超分辨率时。FSR 3.1：AMD FidelityFX Super Resolution 3.1，画质更高、负载也更重，带锐化。SGSR 2：Snapdragon Game Super Resolution 2（高通），专为手机 GPU 打造，负载更轻，不带锐化。FSR 4 Lite：AMD 的 FSR 4 神经网络轻量版，三者中画面最稳定，计算量也最大；适用于较新的骁龙芯片。关闭：仅放大画面，更柔和，负载最小。也可在游戏内切换。</string>
     <string name="when_the_graphics_driver_fails_the">当图形驱动发生故障时，日志会指出它当时正在读取哪个画面或缓冲区，包括已经释放的。此功能不依赖 GPU 调试标记（breadcrumbs），因为后者带来的额外等待可能会掩盖故障。适用于最终丢失图形设备的游戏。</string>
     <string name="when_the_phone_is_about_to">当手机即将过热时，游戏会被限制在 30 fps，直到手机稍微降温。</string>
     <string name="where_free_there">位置：%1$s\n可用空间：%2$s</string>
@@ -1936,8 +1936,8 @@
     <string name="without_pipeline_precaching">不使用管线预缓存</string>
     <string name="without_steam_the_game_starts_offline">没有 Steam 时，游戏会以离线模式启动：没有成就、好友或在线游玩。</string>
     <string name="works_under_suspicion">可用，但有疑点</string>
-    <string name="works_when_graphics_frame_generation_metalfx">当游戏中选择图形 → 帧生成 → MetalFX 时生效。生成的帧不含界面，位于两个真实帧之间，并在新帧之前显示（与 MetalFX 的做法一致）；界面由游戏自己绘制在其上。MetalFX：按游戏的设计意图生成——有 MetalFX 超分器时，使用游戏的运动矢量和深度信息；没有时，依据视角运动。视角：仅依据视角运动（移动的物体会静止不动）。LSFG：在不含界面的帧上生成（需要 Lossless.dll）；上方的倍率可以保持关闭。FSR 3.1：AMD 的帧生成，作用于不含界面的帧，结合游戏的运动矢量和深度信息以及光流生成（使用 MetalFX 超分器时；否则与 MetalFX 相同）。也可在游戏内切换。</string>
-    <string name="works_when_metalfx_is_the_upscaler">当游戏图形菜单中选择 MetalFX 作为超分器时生效；当前未使用。</string>
+    <string name="works_when_graphics_frame_generation_metalfx">当游戏中选择图形 → 帧生成 → MetalFX 时生效。生成的帧不含界面，位于两个真实帧之间，并在新帧之前显示（与 MetalFX 的做法一致）；界面由游戏自己绘制在其上。MetalFX：按游戏的设计意图生成——有 MetalFX 超分辨率时，使用游戏的运动矢量和深度信息；没有时，依据视角运动。视角：仅依据视角运动（移动的物体会静止不动）。LSFG：在不含界面的帧上生成（需要 Lossless.dll）；上方的倍率可以保持关闭。FSR 3.1：AMD 的帧生成，作用于不含界面的帧，结合游戏的运动矢量和深度信息以及光流生成（使用 MetalFX 超分辨率时；否则与 MetalFX 相同）。也可在游戏内切换。</string>
+    <string name="works_when_metalfx_is_the_upscaler">当游戏图形菜单中选择 MetalFX 作为超分辨率时生效；当前未使用。</string>
     <string name="writes_to_the_log_every_10">每 10 秒向日志记录游戏、驱动和 Machlator 中哪些函数占用了 CPU 时间，按线程逐一列出。请留在同一场景游玩约一分钟，然后发送日志。会多占用几个百分点的 CPU。</string>
     <string name="writes_what_every_pass_of_the">把下一帧每个渲染通道绘制和读取的内容写入日志（PROBE / PROBETEX 行），用于排查黑屏或画面异常。面板会关闭；画面会卡顿几秒。</string>
     <string name="yes">确定</string>
