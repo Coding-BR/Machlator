@@ -999,7 +999,7 @@
     <string name="min_s">%1$s 分 %2$s 秒</string>
     <string name="minimal_stick_camera_six_buttons">精简：摇杆、视角、六个按键</string>
     <string name="minimal_wasd_mouse_four_keys">精简：WASD、鼠标、四个按键</string>
-    <string name="minimum">最低</string>
+    <string name="minimum">最少</string>
     <string name="mirror">镜像</string>
     <string name="mirroring_the_game_folder_and_fetching">正在建立游戏文件夹镜像并获取可执行文件…</string>
     <string name="mlr_logd_many_more_lines_in">MLR_LOGD：日志中输出更多行</string>
