@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../core/uncached_memory.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_crt.hpp"
@@ -2406,8 +2407,19 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTVNSt3__115basic_streambufIcNS_11char_traitsIcEEEE", ndk_ztv_streambuf);
     reg("__ZTTNSt3__118basic_stringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", ndk_ztt_sstream);
     reg("__ZNSt3__119__shared_weak_countD2Ev", &ThisReturning<&ndk_shared_weak_dtor>::call);
-    reg("__ZNSt3__119__shared_weak_count14__release_weakEv", &ndk_shared_weak_release);
-    reg("__ZNSt3__119__shared_weak_count4lockEv", &ndk_shared_weak_lock);
+    // The counters of a shared_ptr: { vptr; owners - 1; weak owners - 1 }. The game's own code changes them too, so in uncached
+    // GPU memory both have to go through the same lock (core/uncached_memory.hpp).
+    reg("__ZNSt3__119__shared_weak_count14__release_weakEv", +[](void* count) {
+        int64_t* const weak = static_cast<int64_t*>(count) + 2;
+        if (!core::uncached::holds(weak)) return ndk_shared_weak_release(count);
+        if (core::uncached::rmw(weak, [](int64_t v) { return v - 1; }) != 0) return;
+        (*reinterpret_cast<void (***)(void*)>(count))[4](count);  // __on_zero_shared_weak, behind two destructors and two others
+    });
+    reg("__ZNSt3__119__shared_weak_count4lockEv", +[](void* count) -> void* {
+        int64_t* const owners = static_cast<int64_t*>(count) + 1;
+        if (!core::uncached::holds(owners)) return ndk_shared_weak_lock(count);
+        return core::uncached::rmw(owners, [](int64_t v) { return v == -1 ? v : v + 1; }) == -1 ? nullptr : count;
+    });
     reg("__ZNKSt3__119__shared_weak_count13__get_deleterERKSt9type_info", &ndk_shared_weak_get_deleter);
     reg("__ZNSt3__112__get_sp_mutEPKv", &ndk_get_sp_mut);
     reg("__ZNSt3__18__sp_mut4lockEv", &ndk_sp_mut_lock);

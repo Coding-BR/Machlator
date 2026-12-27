@@ -57,6 +57,7 @@
 #include "../core/controller_use.hpp"
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
+#include "../core/uncached_memory.hpp"
 #include "../darwin/cold_memory.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/guest_pthread.hpp"
@@ -803,9 +804,10 @@ void* compat_osatomic_dequeue(void** head, size_t offset) {
 }
 void compat_osspinlock_lock(int32_t* lock) {
     auto* a = reinterpret_cast<std::atomic<int32_t>*>(lock);
+    const bool uncached = core::uncached::holds(lock);
     for (int spins = 0;; ++spins) {
         int32_t expected = 0;
-        if (a->compare_exchange_weak(expected, 1, std::memory_order_acquire)) return;
+        if (uncached ? core::uncached::cas(lock, 0, 1) : a->compare_exchange_weak(expected, 1, std::memory_order_acquire)) return;
         if (spins > 64) sched_yield();
     }
 }
@@ -818,18 +820,23 @@ void compat_osspinlock_unlock(int32_t* lock) {
 // 20261206_111717: both unresolved, the unresolved stub's return value kept a retry loop spinning until the player
 // closed the game). The whole family is given here, each as the atomic operation it names; the "Barrier" variants are
 // the same operation (every one of these is sequentially consistent). The value is the last argument, as on macOS.
+// In uncached GPU memory they are done under a lock (core/uncached_memory.hpp).
 void compat_os_memory_barrier() { std::atomic_thread_fence(std::memory_order_seq_cst); }
 bool compat_osatomic_cas32(int32_t old_value, int32_t new_value, int32_t* value) {
+    if (core::uncached::holds(value)) return core::uncached::cas(value, old_value, new_value);
     return reinterpret_cast<std::atomic<int32_t>*>(value)->compare_exchange_strong(old_value, new_value);
 }
 bool compat_osatomic_cas64(int64_t old_value, int64_t new_value, int64_t* value) {
+    if (core::uncached::holds(value)) return core::uncached::cas(value, old_value, new_value);
     return reinterpret_cast<std::atomic<int64_t>*>(value)->compare_exchange_strong(old_value, new_value);
 }
 // The results are the NEW values (OSAtomicAdd32 and friends), except the "Orig" bit operations.
 int32_t compat_osatomic_add32(int32_t amount, int32_t* value) {
+    if (core::uncached::holds(value)) return core::uncached::rmw(value, [=](int32_t v) { return v + amount; }) + amount;
     return reinterpret_cast<std::atomic<int32_t>*>(value)->fetch_add(amount) + amount;
 }
 int64_t compat_osatomic_add64(int64_t amount, int64_t* value) {
+    if (core::uncached::holds(value)) return core::uncached::rmw(value, [=](int64_t v) { return v + amount; }) + amount;
     return reinterpret_cast<std::atomic<int64_t>*>(value)->fetch_add(amount) + amount;
 }
 int32_t compat_osatomic_inc32(int32_t* value) { return compat_osatomic_add32(1, value); }
@@ -837,21 +844,27 @@ int32_t compat_osatomic_dec32(int32_t* value) { return compat_osatomic_add32(-1,
 int64_t compat_osatomic_inc64(int64_t* value) { return compat_osatomic_add64(1, value); }
 int64_t compat_osatomic_dec64(int64_t* value) { return compat_osatomic_add64(-1, value); }
 int32_t compat_osatomic_or32(uint32_t mask, uint32_t* value) {
+    if (core::uncached::holds(value)) return static_cast<int32_t>(core::uncached::rmw(value, [=](uint32_t v) { return v | mask; }) | mask);
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_or(mask) | mask);
 }
 int32_t compat_osatomic_and32(uint32_t mask, uint32_t* value) {
+    if (core::uncached::holds(value)) return static_cast<int32_t>(core::uncached::rmw(value, [=](uint32_t v) { return v & mask; }) & mask);
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_and(mask) & mask);
 }
 int32_t compat_osatomic_xor32(uint32_t mask, uint32_t* value) {
+    if (core::uncached::holds(value)) return static_cast<int32_t>(core::uncached::rmw(value, [=](uint32_t v) { return v ^ mask; }) ^ mask);
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_xor(mask) ^ mask);
 }
 int32_t compat_osatomic_or32_orig(uint32_t mask, uint32_t* value) {
+    if (core::uncached::holds(value)) return static_cast<int32_t>(core::uncached::rmw(value, [=](uint32_t v) { return v | mask; }));
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_or(mask));
 }
 int32_t compat_osatomic_and32_orig(uint32_t mask, uint32_t* value) {
+    if (core::uncached::holds(value)) return static_cast<int32_t>(core::uncached::rmw(value, [=](uint32_t v) { return v & mask; }));
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_and(mask));
 }
 int32_t compat_osatomic_xor32_orig(uint32_t mask, uint32_t* value) {
+    if (core::uncached::holds(value)) return static_cast<int32_t>(core::uncached::rmw(value, [=](uint32_t v) { return v ^ mask; }));
     return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_xor(mask));
 }
 

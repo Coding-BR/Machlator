@@ -137,6 +137,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
         str(R.string.crashes) to listOf(
             RuntimeSwitch("MACHLATOR_LOOP_GUARD", "1", str(R.string.switch_loop_guard)),
             RuntimeSwitch("MACHLATOR_ARM_FIXES", "0", str(R.string.switch_arm_fixes), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_UNCACHED_ATOMICS", "0", str(R.string.switch_uncached_atomics), onByDefault = true),
             RuntimeSwitch("MACHLATOR_ADDRESS_REPORT", "1", str(R.string.when_the_graphics_driver_fails_the)),
             RuntimeSwitch("MACHLATOR_GPU_FAULT_GO_ON", "0", str(R.string.switch_gpu_fault_go_on), onByDefault = true),
             RuntimeSwitch("MACHLATOR_RECORD_SURFACE", "1", str(R.string.video_recording_the_old_way)),

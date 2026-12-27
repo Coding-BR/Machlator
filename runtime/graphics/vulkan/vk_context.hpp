@@ -854,6 +854,7 @@ private:
     std::atomic<uint32_t> moved_stuck_{0};
     bool move_block_to(VkDeviceMemory mem, VkDeviceSize size, void* addr);
     bool placed_maps_hold();
+    void guard_uncached_memory(uint32_t vendor);
     bool gpl_fast_linking_ = false;
     bool has_cache_control_ = false;
     bool has_int_dot_ = false;

@@ -8,6 +8,7 @@
 #include "swift_program.hpp"
 #include "runner_markers.hpp"
 #include "turnip_options.hpp"
+#include "uncached_atomics.hpp"
 #include "verified_patch.hpp"
 
 #include <algorithm>
@@ -56,6 +57,7 @@
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "../core/trampoline_pool.hpp"
+#include "../core/uncached_memory.hpp"
 #include "../darwin/cold_memory.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/playfab_party_stub.hpp"
@@ -774,6 +776,11 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
         }
     }
 #endif
+    // An atomic instruction in uncached GPU memory that no stub stands in front of (code made at run time).
+    if (sig == SIGBUS && info && info->si_code == BUS_OBJERR && core::uncached::on() && core::uncached::on_bus_error(uctx_raw)) {
+        errno = saved_errno;
+        return;
+    }
     // A fault in the guest's JIT code that the guest's own handler turns into an exception (Mono: a managed
     // NullReferenceException): not a crash either.
     if (darwin::guest_fault_dispatch(sig, info, uctx_raw)) {
@@ -2791,6 +2798,7 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
     gi.ray_tracing = vk_ctx.supports_ray_query();
     if (profile) profile->patch_image(gi);
     strengthen_acquire_loads(main_img);
+    guard_uncached_atomics(main_img);
     objc::register_macho_objc_metadata(*main_img);
     run_classes_hooks(*main_img);
     if (profile) profile->image_ready(gi);
@@ -3071,6 +3079,7 @@ int run_game(const RunnerConfig& cfg) {
         run_image_hooks(img, cfg);
         profile_image(cfg, img);
         strengthen_acquire_loads(&img);
+        guard_uncached_atomics(&img);
         objc::register_macho_objc_metadata(img);
         run_classes_hooks(img);
         MLR_LOGI(kTag, "ObjC metadata of %s registered", img.parsed.path.c_str());

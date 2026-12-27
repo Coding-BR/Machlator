@@ -198,7 +198,10 @@ void step_locked(int64_t now) {
     bool busy = false, changed = false, held = false;
     const auto one = [&](const std::string& name, Shader& x, bool turn) {
         uint32_t* const at = words_of(slot_of(name));
-        const bool ran = x.reads == 0 || __atomic_exchange_n(&at[6], 0u, __ATOMIC_RELAXED) != 0;  // 0: it cannot tell
+        // A load and a store, no exchange: uncached GPU memory may have no atomics (core/uncached_memory.hpp).
+        const bool wrote = __atomic_load_n(&at[6], __ATOMIC_RELAXED) != 0;
+        if (wrote) __atomic_store_n(&at[6], 0u, __ATOMIC_RELAXED);
+        const bool ran = x.reads == 0 || wrote;  // 0: it cannot tell
         const auto was = x.search.trial();
         const bool was_found = x.search.found();
         if (!x.search.tick(now, dt, ran, turn)) return;

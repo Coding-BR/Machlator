@@ -32,6 +32,7 @@
 #include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
 #include "../../core/thread_annotations.hpp"
+#include "../../core/uncached_memory.hpp"
 #include "image_requirements.hpp"
 #include "gpu_addresses.hpp"
 #include "gpu_allocator.hpp"
@@ -1682,6 +1683,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // One device per process (the game's), so the global pointers may belong to it.
     load_vulkan_device_functions(device_);
     if (profile_.policy.arm.retry_waits) make_waits_patient();
+    guard_uncached_memory(props.vendorID);
     vkGetDeviceQueue(device_, graphics_qf_, 0, &graphics_queue_);
     if (has_mesh_shaders_) {
         draw_mesh_tasks_ = reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(
@@ -3483,6 +3485,26 @@ void* VkContext::map_block(VkDeviceMemory mem, VkDeviceSize size) {
     return p;
 }
 
+// Without memory that is both CPU-cached and coherent the game's buffers are uncached, and the CPU may have no atomic
+// instructions for them (core/uncached_memory.hpp). Samsung's Xclipse lists such memory, but a Galaxy A56 restarted at the
+// same place of the same game as the phones with Mali (issues 192 and 193: right after its 64 MiB buffer was made), so its
+// word is not taken; where it is true after all, a few atomics are only slower. Qualcomm's chips are left as they were: none
+// was seen to need it. MACHLATOR_UNCACHED_ATOMICS: 0 off, 1 on every chip.
+void VkContext::guard_uncached_memory(uint32_t vendor) {
+    constexpr VkMemoryPropertyFlags kCoherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    constexpr uint32_t kQualcomm = 0x5143, kSamsung = 0x144D;
+    const bool cached = find_memory_type(~0u, kCoherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != UINT32_MAX;
+    const char* const v = std::getenv("MACHLATOR_UNCACHED_ATOMICS");
+    if (!(v && *v ? *v != '0' : vendor == kSamsung || (!cached && vendor != kQualcomm))) return;
+    if (!core::uncached::enable()) {
+        MLR_LOGE(kTag, "No address space for the table of uncached memory: atomics of the game in GPU buffers may end it");
+        return;
+    }
+    note_uncached_maps(mem_props_);
+    MLR_LOGI(kTag, "%s: atomic instructions on GPU memory are done under a lock (MACHLATOR_UNCACHED_ATOMICS=0 turns that off)",
+             cached ? "The CPU may see GPU memory uncached here" : "The graphics driver has no memory that is both CPU-cached and coherent");
+}
+
 // Whether memory mapped at an address of ours is that memory, there and back again: init() decides by it which way is taken.
 bool VkContext::placed_maps_hold() {
     const VkDeviceSize size = std::max<VkDeviceSize>(64 << 10, placed_map_align_);
@@ -3556,6 +3578,7 @@ bool VkContext::move_block_to(VkDeviceMemory mem, VkDeviceSize size, void* addr)
         std::lock_guard lock(moved_mtx_);
         moved_[mem] = {addr, size, moved == MoveResult::kHole};
     }
+    note_map(mem, addr);
     mem_heaps_mapped_.fetch_add(size, std::memory_order_relaxed);
     return true;
 }
@@ -3576,12 +3599,14 @@ bool VkContext::map_block_at(VkDeviceMemory mem, VkDeviceSize size, void* addr) 
         if (r == VK_SUCCESS) vkUnmapMemory(device_, mem);
         return false;
     }
+    note_map(mem, addr);
     mem_heaps_mapped_.fetch_add(size, std::memory_order_relaxed);
     return true;
 }
 
 void VkContext::unmap_block_at(VkDeviceMemory mem, VkDeviceSize size) {
     if (device_ == VK_NULL_HANDLE || mem == VK_NULL_HANDLE) return;
+    note_map(mem, nullptr);
     if (placed_by_move_) {
         MovedMap m;
         {

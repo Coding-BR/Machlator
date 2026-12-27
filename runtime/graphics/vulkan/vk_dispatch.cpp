@@ -6,11 +6,14 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 #include "../../core/logger.hpp"
 #include "../../core/plain_float_mode.hpp"
+#include "../../core/uncached_memory.hpp"
 #include "patient_waits.hpp"
 
 #define MLR_VK_DEFINE_PFN(name) __attribute__((visibility("hidden"))) PFN_##name name = nullptr;
@@ -107,6 +110,62 @@ VKAPI_ATTR VkResult VKAPI_CALL plain_create_compute(VkDevice d, VkPipelineCache 
     const PlainFloatMode plain;
     return g_create_compute(d, c, n, ci, a, out);
 }
+
+// note_uncached_maps(): the driver's functions, the types whose memory the CPU sees uncached, and what there is of it.
+PFN_vkAllocateMemory g_allocate = nullptr;
+PFN_vkFreeMemory g_free = nullptr;
+PFN_vkMapMemory g_map = nullptr;
+PFN_vkUnmapMemory g_unmap = nullptr;
+uint32_t g_uncached_types = 0;
+struct Uncached {
+    VkDeviceSize size = 0;
+    void* at = nullptr;  // where the CPU sees it; null: nowhere
+};
+std::mutex g_uncached_mtx;
+auto& g_uncached = *new std::unordered_map<VkDeviceMemory, Uncached>;  // never destroyed: the game's threads outlive main
+
+VKAPI_ATTR VkResult VKAPI_CALL noted_allocate(VkDevice d, const VkMemoryAllocateInfo* ai, const VkAllocationCallbacks* a, VkDeviceMemory* out) {
+    const VkResult r = g_allocate(d, ai, a, out);
+    if (r != VK_SUCCESS || ((g_uncached_types >> ai->memoryTypeIndex) & 1u) == 0) return r;
+    for (auto* n = static_cast<const VkBaseInStructure*>(ai->pNext); n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) return r;  // the program's own pages
+    }
+    const std::lock_guard lock(g_uncached_mtx);
+    g_uncached[*out] = {ai->allocationSize, nullptr};
+    return r;
+}
+// The CPU loses sight of `memory`. Under g_uncached_mtx.
+void forget_map(Uncached& u) {
+    if (u.at) core::uncached::remove(u.at);
+    u.at = nullptr;
+}
+VKAPI_ATTR void VKAPI_CALL noted_free(VkDevice d, VkDeviceMemory memory, const VkAllocationCallbacks* a) {
+    {
+        const std::lock_guard lock(g_uncached_mtx);
+        if (const auto it = g_uncached.find(memory); it != g_uncached.end()) {
+            forget_map(it->second);
+            g_uncached.erase(it);
+        }
+    }
+    g_free(d, memory, a);
+}
+VKAPI_ATTR VkResult VKAPI_CALL noted_map(VkDevice d, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags,
+                                         void** out) {
+    const VkResult r = g_map(d, memory, offset, size, flags, out);
+    if (r != VK_SUCCESS || !*out) return r;
+    const std::lock_guard lock(g_uncached_mtx);
+    if (const auto it = g_uncached.find(memory); it != g_uncached.end()) {
+        forget_map(it->second);
+        it->second.at = *out;
+        core::uncached::add(*out, static_cast<size_t>(size == VK_WHOLE_SIZE ? it->second.size - offset : size));
+    }
+    return r;
+}
+VKAPI_ATTR void VKAPI_CALL noted_unmap(VkDevice d, VkDeviceMemory memory) {
+    note_map(memory, nullptr);
+    g_unmap(d, memory);
+}
+
 void compile_in_plain_mode() {
     if (!vkCreateGraphicsPipelines || !vkCreateComputePipelines || vkCreateGraphicsPipelines == &plain_create_graphics) return;
     g_create_graphics = std::exchange(vkCreateGraphicsPipelines, &plain_create_graphics);
@@ -124,6 +183,28 @@ void make_waits_patient() {
     g_fence_status = std::exchange(vkGetFenceStatus, &patient_fence_status);
     g_queue_idle = std::exchange(vkQueueWaitIdle, &patient_queue_idle);
     g_device_idle = std::exchange(vkDeviceWaitIdle, &patient_device_idle);
+}
+
+void note_uncached_maps(const VkPhysicalDeviceMemoryProperties& types) {
+    if (!vkAllocateMemory || !vkFreeMemory || !vkMapMemory || !vkUnmapMemory || vkMapMemory == &noted_map) return;
+    for (uint32_t i = 0; i < types.memoryTypeCount; ++i) {
+        if (types.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) g_uncached_types |= 1u << i;
+    }
+    g_allocate = std::exchange(vkAllocateMemory, &noted_allocate);
+    g_free = std::exchange(vkFreeMemory, &noted_free);
+    g_map = std::exchange(vkMapMemory, &noted_map);
+    g_unmap = std::exchange(vkUnmapMemory, &noted_unmap);
+}
+
+void note_map(VkDeviceMemory memory, void* at) {
+    if (g_uncached_types == 0) return;
+    const std::lock_guard lock(g_uncached_mtx);
+    const auto it = g_uncached.find(memory);
+    if (it == g_uncached.end()) return;
+    forget_map(it->second);
+    if (!at) return;
+    it->second.at = at;
+    core::uncached::add(at, static_cast<size_t>(it->second.size));
 }
 
 void set_device_dispatch(bool device_table) {
