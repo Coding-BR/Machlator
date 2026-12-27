@@ -245,6 +245,20 @@ void menu_handover() {
     check(h.ask(true, true, 5000) == Step::kStay && h.ask(true, true, 6300) == Step::kStay && !h.presses_start(6400),
           "a menu that stays is left alone, with the controller");
     check(h.ask(false, true, 6500) == Step::kStay && h.ask(true, false, 6600) == Step::kLeave, "the controller calls it off");
+
+    poe::MenuHandover c;
+    check(!c.click_waits(0, 0), "a click goes to a game that never asked");
+    c.ask(false, false, 1000);
+    check(c.click_waits(0, 1010), "a click waits while the game is on the controller");
+    c.ask(true, false, 1040);
+    check(c.click_waits(100, 1110) && !c.click_waits(130, 1140), "and goes on once the game stopped asking for it");
+    c.ask(false, false, 2000);
+    for (int64_t t = 2010; t < 3600; t += 40) c.ask(true, true, t);
+    check(c.click_waits(1590, 3600) && !c.click_waits(1600, 3610), "it does not wait for ever");
+    c.ask(true, true, 3620);
+    check(!c.click_waits(0, 3630), "nor does the next one");
+    c.ask(false, false, 3700);
+    check(c.click_waits(0, 3710), "until the controller was used again");
 }
 
 int print(const char* path) {

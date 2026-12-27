@@ -106,6 +106,11 @@ bool connected(void* /*driver*/, const uint32_t* id) {
     return g_handover.ask(pointer, pointer && escape_menu_open(), now_ms()) == MenuHandover::Step::kStay;
 }
 
+bool click_waits(int64_t waited_ms) {
+    const std::lock_guard lock(g_handover_mutex);
+    return g_handover.click_waits(waited_ms, now_ms());
+}
+
 // std::optional<uint32_t>: the kind of controller for the pictures of its buttons. Not told: the game then shows those of
 // an Xbox controller, which is what the buttons here are called.
 uint64_t device_type(void* /*driver*/, const uint32_t* /*id*/) { return 0; }
@@ -216,6 +221,7 @@ bool connect_driver(const loader::LoadedImage& img, const Build& build, bool run
         return false;
     }
     if (!replace_methods(img, places.driver_table)) return false;
+    if (g_menu.found()) frameworks::set_click_waits(&click_waits);
     MLR_LOGI(kTag, "The game's device manager asks the runtime for controllers now (driver's table +0x%llx, allocator +0x%llx)",
              static_cast<unsigned long long>(places.driver_table - img.base),
              static_cast<unsigned long long>(places.allocate - img.base));

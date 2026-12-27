@@ -549,6 +549,7 @@ struct PendingInputEvent {
     uint32_t text_cp = 0;
     bool repeat = false;
     bool android_text = false;  // from the Android keyboard (push_text)
+    int64_t pressed_ms = 0;
 };
 
 objc::ObjcClass* g_cls_nsevent = nullptr;
@@ -559,6 +560,13 @@ std::atomic<int> g_cursor_mode{kCursorUnknown};
 std::mutex g_input_mtx;
 std::vector<PendingInputEvent> g_input_queue;  // FIFO, popped from the front (short: coalesced, capped)
 size_t g_input_head = 0;
+std::atomic<bool (*)(int64_t)> g_click_waits{nullptr};
+
+int64_t steady_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 double g_cursor_x = -1.0, g_cursor_y = -1.0;   // < 0: not placed yet (centre)
 uint32_t g_mouse_buttons = 0;                  // bit MouseButton
 // -clickCount: presses of one button within the double-click time and near one another count up, as AppKit counts them.
@@ -850,6 +858,8 @@ void* input_next_event(uint64_t mask, bool dequeue) {
         while (at < g_input_queue.size() && g_input_queue[at].type < 64 && !(mask & (1ull << g_input_queue[at].type))) ++at;
         if (at >= g_input_queue.size()) return nullptr;
         e = g_input_queue[at];
+        const auto waits = g_click_waits.load(std::memory_order_acquire);
+        if (e.pressed_ms != 0 && waits && waits(steady_ms() - e.pressed_ms)) return nullptr;
         if (dequeue) {
             if (at == g_input_head) ++g_input_head;
             else g_input_queue.erase(g_input_queue.begin() + static_cast<ptrdiff_t>(at));
@@ -4594,6 +4604,8 @@ bool pointer_is_newest_input() {
     return g_newest_input.pointer();
 }
 
+void set_click_waits(bool (*waits)(int64_t waited_ms)) { g_click_waits.store(waits, std::memory_order_release); }
+
 bool gc_gamepad_read_by_game() { return g_gc_pad_read.load(std::memory_order_acquire); }
 void note_gamepad_read_by_game() { g_gc_pad_read.store(true, std::memory_order_release); }
 
@@ -4718,6 +4730,7 @@ void push_mouse_button(int button, bool down) {
         e.flags = g_modifier_flags;
         e.button = button;
         e.clicks = down ? count_click_locked(button, event_timestamp()) : button == g_click_button ? g_click_count : 1;
+        if (down) e.pressed_ms = steady_ms();
         input_enqueue_locked(e, false);
     }
     // MouseButton order (left, right, other) is GCMouseInput's left / right / middle (no auxiliary buttons there).
