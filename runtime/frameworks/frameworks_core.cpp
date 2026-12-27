@@ -60,6 +60,7 @@
 #include "av_objects.hpp"
 #include "host_net.hpp"
 #include "host_net_util.hpp"
+#include "app_activity.hpp"
 #include "newest_input.hpp"
 #include "pad_tap_logic.hpp"
 #include "responder_logic.hpp"
@@ -1274,6 +1275,19 @@ void* event_window(void* fallback) {
 }
 std::atomic<int> g_focus_change_pending{0};  // +1 become key / -1 resign key (Android resume / pause)
 
+AppActivity g_app_activity;
+
+void set_app_active(bool active) {
+    g_app_activity.set(active, [](const char* delegate_sel, const char* note_name) {
+        NSNotificationObj* n = make_notification(framework_string_constant(note_name), g_shared_app, nullptr);
+        const bool to_delegate = object_responds(g_app_delegate, delegate_sel);
+        if (to_delegate) objc::mlr_objc_msgSend(g_app_delegate, objc::register_selector(delegate_sel), n);
+        const size_t observers = post_new_notification(n);
+        MLR_LOGI(kTag, "AppKit: %s (delegate %s, %zu observer(s))", note_name,
+                 to_delegate ? "notified" : "does not implement it", observers);
+    });
+}
+
 void send_window_event(void* w, const char* delegate_sel, const char* note_name) {
     void* delegate = objc::mlr_objc_msgSend(w, objc::register_selector("delegate"));
     NSNotificationObj* n = make_notification(framework_string_constant(note_name), w, nullptr);
@@ -1358,6 +1372,7 @@ void deliver_pending_window_events() {
         if (prev != w) {
             if (prev) send_window_event(prev, "windowDidResignKey:", "NSWindowDidResignKeyNotification");
             g_window_occluded.store(false, std::memory_order_relaxed);
+            set_app_active(true);
             send_window_event(w, "windowDidChangeOcclusionState:", "NSWindowDidChangeOcclusionStateNotification");
             send_window_event(w, "windowDidBecomeKey:", "NSWindowDidBecomeKeyNotification");
         }
@@ -1368,11 +1383,13 @@ void deliver_pending_window_events() {
     const bool active = change > 0;
     g_window_occluded.store(!active, std::memory_order_relaxed);
     if (active) {
+        set_app_active(true);
         send_window_event(w, "windowDidChangeOcclusionState:", "NSWindowDidChangeOcclusionStateNotification");
         send_window_event(w, "windowDidBecomeKey:", "NSWindowDidBecomeKeyNotification");
     } else {
         send_window_event(w, "windowDidResignKey:", "NSWindowDidResignKeyNotification");
         send_window_event(w, "windowDidChangeOcclusionState:", "NSWindowDidChangeOcclusionStateNotification");
+        set_app_active(false);
     }
 }
 
