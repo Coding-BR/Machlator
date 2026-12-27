@@ -200,6 +200,16 @@ void* realloc_keeping_readable(void* p, size_t size) {
     return r;
 }
 
+int memalign_cleared(void** out, size_t align, size_t size) {
+    void* p = nullptr;
+    if (const int r = posix_memalign(&p, align, size)) return r;
+    char* start = nullptr;
+    size_t bytes = 0;
+    if (p && !mapping_of(p, &start, &bytes)) std::memset(p, 0, size);
+    *out = p;
+    return 0;
+}
+
 size_t freed_ranges_kept() {
     std::lock_guard lock(g_mtx);
     return kept().size();
@@ -213,6 +223,13 @@ void free_keeping_readable(void* p) {
 }
 void* realloc_keeping_readable(void* p, size_t size) {
     return g_zone_blocks.ours(p) ? zone_block_realloc(p, size) : std::realloc(p, size);
+}
+int memalign_cleared(void** out, size_t align, size_t size) {
+    void* p = nullptr;
+    if (const int r = posix_memalign(&p, align, size)) return r;
+    if (p) std::memset(p, 0, size);
+    *out = p;
+    return 0;
 }
 size_t freed_ranges_kept() { return 0; }
 
