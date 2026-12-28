@@ -1002,7 +1002,7 @@
     <string name="mali_drivers_note">本机配备 Mali GPU：目前游戏在它上面只能部分运行。如果游戏在场景出现时就退出，可以试试 PanVK 驱动。这些驱动由各自的作者提供，属于实验性内容；请获取 adrenotools 格式的包，并在此处安装。</string>
     <string name="map">地图</string>
     <string name="marked_buttons">带标记的按键</string>
-    <string name="marked_buttons_only_while_a_button">“带标记的按键”：仅在按住开启了“按住或锁定按钮时使用陀螺仪”的按键时生效，例如瞄准键。连接手柄时：按住其左扳机键期间生效。如果手柄自带陀螺仪，就使用它自己的陀螺仪；如果视角自行漂移，请把手柄放下两秒钟，它会重新找到静止位置。</string>
+    <string name="marked_buttons_only_while_a_button">“带标记的按键”：仅在按住开启了“按住或锁定按钮时使用陀螺仪”的按键时生效，例如瞄准键。连接手柄时：按住其左扳机键期间生效。如果手柄自带陀螺仪，就使用它自己的陀螺仪，否则使用手机的陀螺仪；如果视角自行漂移，请把手柄放下两秒钟，它会重新找到静止位置。</string>
     <string name="max_clock">最高频率</string>
     <string name="max_clock_the_highest_clock_heat">最高频率：发热所允许的最高频率。保持唤醒：GPU 永不休眠。这两种模式都会更热。</string>
     <string name="may_need_a_restart">可能需要重启游戏</string>
