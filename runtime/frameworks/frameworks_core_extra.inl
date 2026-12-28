@@ -4192,57 +4192,74 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
 
     // StoreKit (the original, Objective-C API): no App Store here. A products request is answered on the main queue
     // with no products and every identifier named as invalid, then -requestDidFinish:, as on a Mac whose store knows
-    // none of them; a receipt refresh ends at once (the receipt in the bundle is the one there is); the payment queue
-    // has no transactions, cannot make payments, and a restore ends with nothing restored.
+    // none of them; a receipt refresh fails (nothing was asked of a store, and a game told "done" would read the same
+    // receipt and ask again); the payment queue has no transactions, cannot make payments, and a restore ends with
+    // nothing restored. What a game reads of its receipt is not touched.
     // Why: Resident Evil 4 (Mac App Store, free download with the game as in-app purchases) makes an SKProductsRequest
     // on a job thread right after its logo movies and waits for the delegate. With the placeholder class
     // -initWithProductIdentifiers: answered nil, nothing was ever called back, and the game drew a black screen at
     // full speed for good (0.6.14 log 031016, Odin 3).
     {
+        static auto give_back = +[](void* o) { if (o) fw_msg<void>(o, "release"); };
         struct SKRequestObj : ObjcObject {
-            void* ids;       // SKProductsRequest: the NSSet of product identifiers, retained
-            void* delegate;  // not retained, as in StoreKit
-            bool cancelled;
+            void* ids = nullptr;       // SKProductsRequest: the NSSet of product identifiers, retained
+            void* delegate = nullptr;  // weak, as in StoreKit: a game may drop its delegate with the answer on its way
+            std::atomic<bool> cancelled{false};
+            ~SKRequestObj() {
+                objc::weak_store(&delegate, nullptr);
+                give_back(ids);
+            }
         };
         struct SKResponseObj : ObjcObject {
-            void* products;
-            void* invalid;
+            void* products = nullptr;  // both retained
+            void* invalid = nullptr;
+            ~SKResponseObj() {
+                give_back(products);
+                give_back(invalid);
+            }
         };
         struct SKPaymentObj : ObjcObject {
-            void* product_id;
-            int64_t quantity;
+            void* product_id = nullptr;  // retained
+            int64_t quantity = 1;
+            ~SKPaymentObj() { give_back(product_id); }
         };
         static ObjcClass* s_req = cls_or_new("SKRequest", nsobj, sizeof(SKRequestObj));
-        s_req->instance_size = sizeof(SKRequestObj);
         static ObjcClass* s_preq = cls_or_new("SKProductsRequest", s_req, sizeof(SKRequestObj));
-        s_preq->instance_size = sizeof(SKRequestObj);
         static ObjcClass* s_rreq = cls_or_new("SKReceiptRefreshRequest", s_req, sizeof(SKRequestObj));
-        s_rreq->instance_size = sizeof(SKRequestObj);
         static ObjcClass* s_resp = cls_or_new("SKProductsResponse", nsobj, sizeof(SKResponseObj));
-        s_resp->instance_size = sizeof(SKResponseObj);
+        for (ObjcClass* c : {s_req, s_preq, s_rreq}) objc::set_object_type<SKRequestObj>(c);
+        objc::set_object_type<SKResponseObj>(s_resp);
 
-        M(s_req, "setDelegate:", +[](SKRequestObj* r, SEL, void* d) { if (r) r->delegate = d; });
-        M(s_req, "delegate", +[](SKRequestObj* r, SEL) -> void* { return r ? r->delegate : nullptr; });
-        M(s_req, "cancel", +[](SKRequestObj* r, SEL) { if (r) r->cancelled = true; });
-        // -start of a plain SKRequest and of a receipt refresh: finished at once.
-        static auto finish_only = +[](SKRequestObj* r, SEL) {
+        M(s_req, "setDelegate:", +[](SKRequestObj* r, SEL, void* d) { if (r) objc::weak_store(&r->delegate, d); });
+        M(s_req, "delegate", +[](SKRequestObj* r, SEL) -> void* {
+            void* const d = r ? objc::weak_load_retained(&r->delegate) : nullptr;
+            give_back(d);  // the game's own reference keeps it
+            return d;
+        });
+        M(s_req, "cancel", +[](SKRequestObj* r, SEL) { if (r) r->cancelled.store(true); });
+        // -start of a receipt refresh (and of a plain SKRequest): SKErrorUnknown, what a Mac says that does not reach the store.
+        M(s_req, "start", +[](SKRequestObj* r, SEL) {
             if (!r) return;
-            MLR_LOGW(kTag, "StoreKit: %s started; no App Store here, it ends at once (requestDidFinish:)",
+            MLR_LOGW(kTag, "StoreKit: %s started; no App Store here, it fails (request:didFailWithError:)",
                      r->isa && r->isa->name ? r->isa->name : "SKRequest");
             fw_msg(r, "retain");
             darwin_dispatch_async_f(darwin_dispatch_main_q, r, +[](void* p) {
                 auto* r = static_cast<SKRequestObj*>(p);
-                void* d = r->delegate;
-                if (!r->cancelled && d && fw_responds(d, "requestDidFinish:")) fw_msg<void>(d, "requestDidFinish:", r);
-                fw_msg<void>(r, "release");
+                void* const d = objc::weak_load_retained(&r->delegate);
+                if (!r->cancelled.load() && d && fw_responds(d, "request:didFailWithError:")) {
+                    static void* const s_domain = make_nsstring("SKErrorDomain");
+                    auto* info = new_dict();
+                    info->kv["NSLocalizedDescription"] = make_nsstring("Cannot connect to the App Store");
+                    fw_msg<void>(d, "request:didFailWithError:", r, make_error(s_domain, 0 /* SKErrorUnknown */, info));
+                }
+                give_back(d);
+                give_back(r);
             });
-        };
-        M(s_req, "start", finish_only);
-        M(s_rreq, "start", finish_only);
+        });
         M(s_rreq, "initWithReceiptProperties:", +[](SKRequestObj* r, SEL, void*) -> void* { return r; });
 
         M(s_preq, "initWithProductIdentifiers:", +[](SKRequestObj* r, SEL, void* ids) -> void* {
-            if (r && ids) r->ids = fw_msg(ids, "retain");
+            if (r && ids) give_back(std::exchange(r->ids, fw_msg(ids, "retain")));
             return r;
         });
         M(s_preq, "start", +[](SKRequestObj* r, SEL) {
@@ -4250,9 +4267,11 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             fw_msg(r, "retain");
             darwin_dispatch_async_f(darwin_dispatch_main_q, r, +[](void* p) {
                 auto* r = static_cast<SKRequestObj*>(p);
-                void* d = r->delegate;
+                void* const d = objc::weak_load_retained(&r->delegate);
+                // The response's own reference: in an ARC program the array of -allObjects goes with the pool of this call,
+                // and a game may keep the response.
                 void* invalid = (r->ids && fw_responds(r->ids, "allObjects")) ? fw_msg(r->ids, "allObjects") : nullptr;
-                if (!invalid) invalid = new_array();
+                invalid = invalid ? fw_msg(invalid, "retain") : new_array();
                 std::string names;
                 const uint64_t n = fw_msg<uint64_t>(invalid, "count");
                 for (uint64_t i = 0; i < n && i < 32; ++i) {
@@ -4263,15 +4282,18 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 MLR_LOGW(kTag, "StoreKit: SKProductsRequest for %llu product(s) [%s]: no App Store here, the delegate "
                          "(%s) gets no products and all of them as invalid, then requestDidFinish:",
                          static_cast<unsigned long long>(n), names.c_str(), d ? "set" : "none");
-                if (!r->cancelled && d) {
-                    auto* resp = static_cast<SKResponseObj*>(objc::alloc_object(s_resp, sizeof(SKResponseObj)));
-                    resp->products = new_array();
-                    resp->invalid = invalid;
+                auto* resp = objc::make_object<SKResponseObj>(s_resp);
+                resp->products = new_array();
+                resp->invalid = invalid;
+                if (!r->cancelled.load() && d) {
                     if (fw_responds(d, "productsRequest:didReceiveResponse:"))
                         fw_msg<void>(d, "productsRequest:didReceiveResponse:", r, resp);
-                    if (fw_responds(d, "requestDidFinish:")) fw_msg<void>(d, "requestDidFinish:", r);
+                    // A game may cancel the request inside that call.
+                    if (!r->cancelled.load() && fw_responds(d, "requestDidFinish:")) fw_msg<void>(d, "requestDidFinish:", r);
                 }
-                fw_msg<void>(r, "release");
+                give_back(resp);
+                give_back(d);
+                give_back(r);
             });
         });
         M(s_resp, "products", +[](SKResponseObj* r, SEL) -> void* { return r ? r->products : nullptr; });
@@ -4322,18 +4344,19 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         M(s_q, "restoreCompletedTransactionsWithApplicationUsername:", +[](void* q, SEL, void*) { restore(q); });
 
         static ObjcClass* s_pay = cls_or_new("SKPayment", nsobj, sizeof(SKPaymentObj));
-        s_pay->instance_size = sizeof(SKPaymentObj);
         static ObjcClass* s_mpay = cls_or_new("SKMutablePayment", s_pay, sizeof(SKPaymentObj));
-        s_mpay->instance_size = sizeof(SKPaymentObj);
+        for (ObjcClass* c : {s_pay, s_mpay}) objc::set_object_type<SKPaymentObj>(c);
         CM(s_pay, "paymentWithProduct:", +[](ObjcClass* c, SEL, void* product) -> void* {
-            auto* p = static_cast<SKPaymentObj*>(objc::alloc_object(c, sizeof(SKPaymentObj)));
-            p->quantity = 1;
-            if (product && fw_responds(product, "productIdentifier")) p->product_id = fw_msg(product, "productIdentifier");
-            return p;
+            auto* p = objc::make_object<SKPaymentObj>(c);
+            void* const id = product && fw_responds(product, "productIdentifier") ? fw_msg(product, "productIdentifier") : nullptr;
+            if (id) p->product_id = fw_msg(id, "retain");
+            return objc::autorelease_made(p);
         });
         M(s_pay, "productIdentifier", +[](SKPaymentObj* p, SEL) -> void* { return p ? p->product_id : nullptr; });
         M(s_pay, "quantity", +[](SKPaymentObj* p, SEL) -> int64_t { return p ? p->quantity : 0; });
-        M(s_mpay, "setProductIdentifier:", +[](SKPaymentObj* p, SEL, void* id) { if (p) p->product_id = id ? fw_msg(id, "retain") : nullptr; });
+        M(s_mpay, "setProductIdentifier:", +[](SKPaymentObj* p, SEL, void* id) {
+            if (p) give_back(std::exchange(p->product_id, id ? fw_msg(id, "retain") : nullptr));
+        });
         M(s_mpay, "setQuantity:", +[](SKPaymentObj* p, SEL, int64_t q) { if (p) p->quantity = q; });
     }
 

@@ -272,6 +272,108 @@ struct Block {
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
+// StoreKit without a store: an answer to every request, in StoreKit's order and on the main queue, and nothing sold.
+static std::vector<std::string> g_store_said;
+static void* g_store_response = nullptr;  // the game keeps it
+static void* store_delegate() {
+    static objc::ObjcClass* c = [] {
+        auto* k = objc::register_class("TestStoreDelegate", static_cast<objc::ObjcClass*>(cls("NSObject")), sizeof(objc::ObjcObject));
+        objc::register_method(k, "productsRequest:didReceiveResponse:", reinterpret_cast<objc::IMP>(+[](void*, SEL, void*, void* r) {
+            g_store_said.push_back("response " + std::to_string(msg<uint64_t>(msg(r, "products"), "count")) + "/" +
+                                   std::to_string(msg<uint64_t>(msg(r, "invalidProductIdentifiers"), "count")));
+            g_store_response = msg(r, "retain");
+        }));
+        objc::register_method(k, "requestDidFinish:", reinterpret_cast<objc::IMP>(+[](void*, SEL, void*) { g_store_said.push_back("finish"); }));
+        objc::register_method(k, "request:didFailWithError:", reinterpret_cast<objc::IMP>(+[](void*, SEL, void*, void* e) {
+            g_store_said.push_back("fail " + text(msg(e, "domain")) + " " + std::to_string(msg<int64_t>(e, "code")));
+        }));
+        return k;
+    }();
+    return objc::alloc_object(c, sizeof(objc::ObjcObject));
+}
+static std::string store_said() {
+    std::string o;
+    for (auto& x : g_store_said) o += (o.empty() ? "" : ", ") + x;
+    g_store_said.clear();
+    return o;
+}
+static void* products_request(void* ids, void* delegate) {
+    void* r = msg(msg(cls("SKProductsRequest"), "alloc"), "initWithProductIdentifiers:", ids);
+    msg<void>(r, "setDelegate:", delegate);
+    return r;
+}
+static void test_storekit() {
+    const void* two[2] = {str("a.one"), str("a.two")};
+    void* ids = msg(cls("NSSet"), "setWithArray:", msg(cls("NSArray"), "arrayWithObjects:count:", static_cast<const void*>(two), uint64_t{2}));
+    msg(ids, "retain");
+    const int64_t ids_held = objc::retain_count(static_cast<objc::ObjcObject*>(ids));
+    void* d = store_delegate();
+
+    void* r = products_request(ids, d);
+    CHECK(msg(r, "delegate") == d);
+    msg<void>(r, "start");
+    CHECK_TEXT(store_said(), "");  // not inside -start
+    msg<void>(r, "release");       // a game that keeps no request of its own still gets the answer
+    darwin_dispatch_drain_main_queue();
+    CHECK_TEXT(store_said(), "response 0/2, finish");
+    CHECK(objc::retain_count(static_cast<objc::ObjcObject*>(ids)) == ids_held);  // the request and its set are gone
+    CHECK(objc::retain_count(static_cast<objc::ObjcObject*>(g_store_response)) == 1);  // the game's reference alone
+    msg<void>(g_store_response, "release");
+
+    r = products_request(ids, d);
+    msg<void>(r, "start");
+    msg<void>(r, "cancel");
+    darwin_dispatch_drain_main_queue();
+    CHECK_TEXT(store_said(), "");
+    msg<void>(r, "release");
+
+    // A receipt refresh says that it failed: a game told "done" would read the same receipt and ask again.
+    r = msg(msg(cls("SKReceiptRefreshRequest"), "alloc"), "initWithReceiptProperties:", static_cast<void*>(nullptr));
+    msg<void>(r, "setDelegate:", d);
+    msg<void>(r, "start");
+    darwin_dispatch_drain_main_queue();
+    CHECK_TEXT(store_said(), "fail SKErrorDomain 0");
+    msg<void>(r, "release");
+
+    CHECK(!msg<bool>(cls("SKPaymentQueue"), "canMakePayments"));
+    CHECK(msg<uint64_t>(msg(msg(cls("SKPaymentQueue"), "defaultQueue"), "transactions"), "count") == 0);
+    void* pay = msg(msg(cls("SKMutablePayment"), "alloc"), "init");
+    msg<void>(pay, "setProductIdentifier:", const_cast<void*>(two[0]));
+    CHECK_TEXT(text(msg(pay, "productIdentifier")), "a.one");
+    CHECK(msg<int64_t>(pay, "quantity") == 1);
+    msg<void>(pay, "release");
+
+    // An ARC program keeps the response past the pool of the answer: its lists are still there.
+    objc::set_arc_program(true);
+    {
+        objc::AutoreleasePoolScope inner;
+        r = products_request(ids, d);
+        msg<void>(r, "start");
+        darwin_dispatch_drain_main_queue();
+        msg<void>(r, "release");
+    }
+    std::vector<void*> fill;
+    for (int i = 0; i < 64; ++i) fill.push_back(msg(msg(cls("NSMutableArray"), "alloc"), "init"));
+    void* kept = msg(g_store_response, "invalidProductIdentifiers");
+    CHECK(std::find(fill.begin(), fill.end(), kept) == fill.end());
+    CHECK(msg<uint64_t>(kept, "count") == 2);
+    for (void* a : fill) msg<void>(a, "release");
+    msg<void>(g_store_response, "release");
+    objc::set_arc_program(false);
+    CHECK_TEXT(store_said(), "response 0/2, finish");
+
+    // The delegate goes while the answer is on its way.
+    void* gone = store_delegate();
+    r = products_request(ids, gone);
+    msg<void>(r, "start");
+    msg<void>(gone, "release");
+    CHECK(msg(r, "delegate") == nullptr);
+    darwin_dispatch_drain_main_queue();
+    CHECK_TEXT(store_said(), "");
+    msg<void>(r, "release");
+    msg<void>(d, "release");
+}
+
 static void test_literals() {
     // __objc_arrayobj of an image, with the class pointer already bound.
     static void* objects[] = {str("one"), str("two"), str("three")};
@@ -3039,6 +3141,7 @@ int main(int argc, char** argv) {
     fw::register_foundation_extras(g_resolver);
     objc::AutoreleasePoolScope pool;
     test_literals();
+    test_storekit();
     test_nsdata_no_copy();
     test_protocols();
     test_dictionary_keys();
