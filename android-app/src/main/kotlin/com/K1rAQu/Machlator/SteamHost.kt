@@ -1,8 +1,13 @@
 package com.K1rAQu.Machlator
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.IBinder
 import android.util.Log
 import java.io.File
@@ -191,9 +196,9 @@ object SteamHostJni {
 }
 
 class SteamHostService : Service() {
-    /** Nothing is called through it: the game's binding is what keeps this process alive (SteamHost.holdForGame). */
+    /** Nothing is called through it: the game's binding holds the process at the game's priority (SteamHost.holdForGame). */
     private val binder = android.os.Binder()
-    override fun onBind(intent: Intent?): IBinder = binder
+    override fun onBind(intent: Intent?): IBinder? = binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == SteamHost.ACTION_STOP) {
@@ -211,6 +216,7 @@ class SteamHostService : Service() {
         val steamId = intent.getLongExtra(SteamHost.EXTRA_STEAM_ID, 0L)
         val appId = intent.getIntExtra(SteamHost.EXTRA_APP_ID, 0)
         val log = intent.getStringExtra(SteamHost.EXTRA_LOG_PATH) ?: File(SteamHost.dir(this), "steam_host.log").path
+        goForeground()
         worker = Thread({
             val home = File(SteamRuntime.root(this), "home").apply { mkdirs() }
             val ca = File(home, "cacert.pem")
@@ -224,10 +230,47 @@ class SteamHostService : Service() {
             Log.i("MLR_STEAM", "steam host ended: $rc")
             runCatching { SteamHost.chooseServerForNextTime(this, server) }.onFailure { Log.w("MLR_STEAM", "steam host: another server: $it") }
             // The client cannot be unloaded: the process ends with it, and the next start is a fresh one.
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             stopSelf()
             android.os.Process.killProcess(android.os.Process.myPid())
         }, "mlr-steam-host").apply { start() }
         return START_NOT_STICKY
+    }
+
+    /**
+     * A plain background service (and a cached process once the launcher is left) is stopped by Android within
+     * minutes on its own, and that takes the signed-in client down with it; as a foreground service the host stays
+     * up between games. Same start() path as GameKeepAliveService: if startForeground is refused, the host still
+     * runs as long as the system allows.
+     */
+    private fun goForeground() {
+        try {
+            L10n.load(this)
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(NotificationChannel(CHANNEL_ID, str(R.string.steam_host_running), NotificationManager.IMPORTANCE_LOW).apply {
+                setShowBadge(false)
+            })
+            val open = PendingIntent.getActivity(this, 0,
+                Intent(this, LibraryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val notice = Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle(str(R.string.steam_host_running))
+                .setContentText(str(R.string.steam_host_running_note))
+                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setOngoing(true)
+                .setContentIntent(open)
+                .build()
+            // mediaPlayback, like GameKeepAliveService: dataSync is capped at a few hours a day on Android 15+, and a
+            // host kept up between games would be stopped by that limit.
+            startForeground(NOTIFICATION_ID, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } catch (e: Exception) {
+            Log.w("MLR_STEAM", "steam host: foreground notification refused: $e")
+        }
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "machlator_steam_host"
+        private const val NOTIFICATION_ID = 2078
     }
 
     private var worker: Thread? = null

@@ -133,7 +133,8 @@
         <service
             android:name=".SteamHostService"
             android:exported="false"
-            android:process=":steam" />
+            android:process=":steam"
+            android:foregroundServiceType="mediaPlayback" />
 
         <!-- authorities = "<package>.logs" (LogFileProvider.authority): tools/build_apk.py rewrites it for the variant
              built under another package name. -->

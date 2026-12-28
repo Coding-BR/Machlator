@@ -1494,6 +1494,8 @@
     <string name="steam_for_games">Steam for games</string>
     <string name="steam_guard_code">Steam Guard code</string>
     <string name="steam_host">"Steam host: "</string>
+    <string name="steam_host_running">Steam host running</string>
+    <string name="steam_host_running_note">Valve\'s Steam client is signed in for games. Tap to open Machlator.</string>
     <string name="steam_is_waiting">Steam is waiting</string>
     <string name="steam_named_no_content_server">Steam named no content server</string>
     <string name="steam_persona_away">Away</string>

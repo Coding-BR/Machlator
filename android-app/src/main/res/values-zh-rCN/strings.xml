@@ -1485,6 +1485,8 @@
     <string name="steam_for_games">Steam 游戏功能</string>
     <string name="steam_guard_code">Steam Guard 验证码</string>
     <string name="steam_host">Steam 主机服务：</string>
+    <string name="steam_host_running">Steam 主机服务运行中</string>
+    <string name="steam_host_running_note">Valve 的 Steam 客户端已登录，可供游戏使用。点按返回 Machlator。</string>
     <string name="steam_is_waiting">Steam 正在等待确认</string>
     <string name="steam_named_no_content_server">Steam 未指定内容服务器</string>
     <string name="steam_persona_away">离开</string>
