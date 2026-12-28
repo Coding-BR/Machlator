@@ -18,6 +18,7 @@
 #include "core/device_info.hpp"
 #include "core/logger.hpp"
 #include "darwin/thread_placement.hpp"
+#include "audio/audio_shim.hpp"
 #include "frameworks/frameworks_core.hpp"
 #include "frameworks/host_net.hpp"
 #include "frameworks/steam_cloud.hpp"
@@ -1054,6 +1055,14 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetAppFocused(JNIEnv* /*env*/, jcla
         machlator::gfx::metal::on_app_background();
         machlator::vfs::flush();  // a game run from a PC: which cache blocks are present
     }
+}
+
+// The game's screen is hidden / back (GameActivity.onStop / onStart): while hidden the game's sound is silent and its
+// frame loop waits for the surface, so nothing plays on behind other apps (fork, 2026-12-25).
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetBackgroundPaused(JNIEnv* /*env*/, jclass /*clazz*/, jboolean paused) {
+    machlator::audio::set_background_paused(paused == JNI_TRUE);
+    machlator::gfx::metal::set_background_paused(paused == JNI_TRUE);
 }
 
 // Android onTrimMemory: the runtime gives back GPU memory it holds without using (docs/runtime-audit.md V1).

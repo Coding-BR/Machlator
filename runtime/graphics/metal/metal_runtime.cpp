@@ -362,6 +362,13 @@ bool note_direct_pipeline(const std::string& name) { return !vk_direct::list_as_
 bool direct_pipeline_noted(const std::string& name) { return vk_direct::is_listed(name); }
 std::string mtl_device_name() { return device_name_text(dev_supports_raytracing(nullptr, nullptr)); }
 
+void set_background_paused(bool paused) {
+    if (g_background_paused.exchange(paused, std::memory_order_relaxed) == paused) return;
+    MLR_LOGI(kTag, "Game screen %s", paused ? "hidden: drawable requests wait until it is back (the game stands still in the background)"
+                                            : "back: drawable requests wait up to 1 s again");
+    g_surface_cv.notify_all();
+}
+
 void surface_lost() {
     ANativeWindow* stale = nullptr;
     {

@@ -54,6 +54,18 @@ class GameKeepAliveService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * The player swiped the app away in the recent apps: the game ends with it. Without this the foreground service
+     * kept the game's process, and its sound, until the app was stopped in the phone's settings (fork, 2026-12-25).
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        Log.i(TAG, "the app's task was removed: the game's process ends")
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
+        GameClosing.mark(this)
+        android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             L10n.load(this)

@@ -142,6 +142,7 @@ std::atomic<uint64_t> g_swapchain_gen{0};
 // inside it, so that a present waiting for the lock (which is what frees an image) runs between the attempts.
 std::mutex g_swapchain_op_mtx;
 std::mutex g_surface_mtx;
+std::atomic<bool> g_background_paused{false};  // the game's screen is hidden (set_background_paused)
 std::condition_variable g_surface_cv;       // layer_next_drawable waiting for a surface (wait_for_surface)
 ANativeWindow* g_pending_window = nullptr;  // acquired reference, waiting to be swapped in
 ANativeWindow* g_current_window = nullptr;  // reference owned by the Metal layer (replacement windows only)
@@ -458,6 +459,10 @@ bool wait_for_surface() {
     {
         std::unique_lock lk(g_surface_mtx);
         got = g_surface_cv.wait_for(lk, std::chrono::seconds(1), [] { return g_pending_window != nullptr; });
+        // The game's screen is hidden (set_background_paused): the request waits for the surface as long as it is,
+        // so the game's frame loop stands still in the background instead of running on at a frame a second.
+        while (!got && g_background_paused.load(std::memory_order_relaxed))
+            got = g_surface_cv.wait_for(lk, std::chrono::seconds(1), [] { return g_pending_window != nullptr; });
     }
     g_away_requests.fetch_add(1, std::memory_order_relaxed);
     g_away_wait_ns.fetch_add(static_cast<uint64_t>(mono_now_ns() - t0), std::memory_order_relaxed);
