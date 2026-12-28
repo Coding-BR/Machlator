@@ -284,6 +284,10 @@ object SteamHost {
 
     fun signedIn(ctx: Context) = credentials(ctx) != null
 
+    /** The signed-in account's SteamID64 from the kept refresh token; null when not signed in or not readable. */
+    fun steamId(ctx: Context): Long? =
+        credentials(ctx)?.second?.let { SteamRuntimePackage.jwtSubject(it)?.toLongOrNull() }?.takeIf { it != 0L }
+
     private const val KEY_AUTO_SIGN_IN = "auto_sign_in"
 
     /** Sign the host in when the app starts (user, 2026-12-10: on unless switched off in the Steam settings). */
