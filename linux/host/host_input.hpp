@@ -53,6 +53,7 @@ private:
 };
 
 // Controllers through SDL2's game controller API (opened at run time; without it there is no controller input).
+// `profile`: of a game whose own controller support the player asked for; it is on while a controller is connected. Else null.
 void start_gamepad_thread(game::GameProfile* profile);
 
 }  // namespace machlator::linux_host

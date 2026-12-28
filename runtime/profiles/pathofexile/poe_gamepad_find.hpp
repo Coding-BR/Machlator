@@ -48,10 +48,11 @@ struct Places {
     size_t code_count = 0;           // of them used
 };
 
+// Path of Exile 2: how to see that the escape menu is open (poe_menu_handover.hpp says what for).
 struct MenuPlaces {
-    uint64_t screens = 0;
-    uint32_t active = 0;
-    uint32_t escape_menu = 0;
+    uint64_t screens = 0;      // where the pointer to the object with all screens is
+    uint32_t active = 0;       // in it: first and end of the open ones, 16 bytes each, a pointer first
+    uint32_t escape_menu = 0;  // in it: the pointer to the menu
     bool found() const { return screens != 0; }
 };
 
@@ -64,11 +65,12 @@ constexpr size_t kManagerTag = 16;          // mov w0, #tag
 constexpr size_t kManagerAllocate = 21;     // bl allocate(tag, 0x108, 0x10, 0, 1)
 constexpr size_t kManagerDriverTable = 36;  // adrp + add: the driver's table
 
-constexpr size_t kOpenMenuScreens = 42;
-constexpr size_t kOpenMenuEscape = 44;
-constexpr size_t kOpenMenuShow = 71;
-constexpr size_t kScreensPage = 5;
-constexpr size_t kShowActive = 7;
+// Words of the piece that opens the menu, and of the two functions it calls.
+constexpr size_t kOpenMenuScreens = 42;  // calls the function that gives the object with the screens
+constexpr size_t kOpenMenuEscape = 44;   // loads the menu from it
+constexpr size_t kOpenMenuShow = 71;     // calls the function that shows a screen
+constexpr size_t kScreensPage = 5;       // in the first: the object's pointer
+constexpr size_t kShowActive = 7;        // in the second: loads the list of open screens
 
 constexpr uint32_t pair_offset(uint32_t w) { return (w >> 15 & 0x3Fu) * 8; }
 

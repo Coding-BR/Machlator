@@ -8,6 +8,9 @@
 
 namespace machlator::linux_host {
 
+// A finger as the mouse, as in the APK (ControlsEngine.kt): the pointer goes there at once, the button down follows a moment later,
+// or as soon as the finger moves away. A menu that takes a click only on the entry the pointer is over sees it there first. A quick
+// tap waits the same time and is held for a moment: a game that asks for the button once a frame sees it down.
 class TouchClick {
 public:
     using Time = std::chrono::steady_clock::time_point;

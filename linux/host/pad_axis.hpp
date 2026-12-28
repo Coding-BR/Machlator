@@ -5,6 +5,8 @@
 
 namespace machlator::linux_host {
 
+// SDL scales a stick that rests at 0 to -1, so every frame said that the sticks were in use, and a game that changes between mouse
+// and controller by itself (Path of Exile 2) went back to the controller right after each touch.
 constexpr int kStickRest = 128;
 
 inline float stick_axis(int16_t v) {

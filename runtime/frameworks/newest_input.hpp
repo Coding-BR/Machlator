@@ -4,6 +4,8 @@
 
 namespace machlator::frameworks {
 
+// What the player used last: the controller, or the pointer (mouse, finger). The pointer does not take over while something on the
+// controller is held, nor for a shake: it has to travel some points, or click.
 class NewestInput {
 public:
     void pad(bool in_use) {

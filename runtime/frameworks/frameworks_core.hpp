@@ -98,7 +98,10 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st);
 // The state last set (any thread): what the player holds now, whether or not the game has read it yet. Used by the
 // game frame generation (metal_runtime_mtlfx.inl), which must not continue a camera turn the player has let go of.
 VirtualGamepadState current_virtual_gamepad_state();
+// The player used the mouse or a finger after the controller (newest_input.hpp). Any thread.
 bool pointer_is_newest_input();
+// A press of a mouse button stays in the queue, with everything behind it, while `waits` says so (asked each time the game looks
+// for events, with the time since the press): for a game that is still changing over to the pointer. One such function, null = none.
 void set_click_waits(bool (*waits)(int64_t waited_ms));
 
 // What an engine module tells the frameworks about its engine, from an image hook (engine_module.hpp) when its library is

@@ -361,7 +361,10 @@ int main(int argc, char** argv) {
     }
 
     window.start_input_thread();
-    start_gamepad_thread(profile);
+    // The panel's switch "The game's own gamepad controls" (Android): Path of Exile's program holds them, its Mac build does not
+    // offer them. As there they are off until the player asks: the game is online, and its program in memory is changed for it.
+    const char* own_pad = std::getenv("MACHLATOR_OWN_GAMEPAD");
+    start_gamepad_thread(own_pad && own_pad[0] == '1' ? profile : nullptr);
     machlator::linux_host::init_host_net();
     machlator::linux_host::cloud_pull(data_dir);
     machlator::game::set_game_end_hook(&machlator::linux_host::cloud_push);

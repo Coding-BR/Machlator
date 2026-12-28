@@ -564,7 +564,7 @@ struct PendingInputEvent {
     uint32_t text_cp = 0;
     bool repeat = false;
     bool android_text = false;  // from the Android keyboard (push_text)
-    int64_t pressed_ms = 0;
+    int64_t pressed_ms = 0;     // steady_ms() of a button down (set_click_waits), 0 = something else
 };
 
 objc::ObjcClass* g_cls_nsevent = nullptr;
@@ -714,7 +714,7 @@ uint64_t move_type_locked() {
     return kEvMouseMoved;
 }
 
-std::mutex g_newest_input_mtx;
+std::mutex g_newest_input_mtx;  // a leaf: taken under g_input_mtx and under g_gp_mtx
 NewestInput g_newest_input;
 
 void enqueue_move_locked(double dx, double dy) {
@@ -4604,7 +4604,10 @@ void request_display_resize(uint32_t width, uint32_t height) {
     wake_main_run_loop();
 }
 
-void set_virtual_gamepad_state(const VirtualGamepadState& st) {
+void set_virtual_gamepad_state(const VirtualGamepadState& given) {
+    // A stick at rest is 0 and not -0, which the axes that are turned round (up is down on Android) come as.
+    VirtualGamepadState st = given;
+    for (float* axis : {&st.lx, &st.ly, &st.rx, &st.ry}) *axis += 0.0f;
     {
         std::lock_guard lock(g_gp_mtx);
         const VirtualGamepadState& o = g_gp_pending;

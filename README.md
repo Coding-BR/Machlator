@@ -244,6 +244,9 @@ it as `machlator-linux-arm64.tar.gz`; extract it into Steam's `compatibilitytool
   `systemd-run --user --collect --expand-environment=no -- "$@"`), which waits for the game to end, then syncs and logs
   to `logs/cloud-helper.txt` in the game's `machlator` folder. Its contract is in the comment above `start_helper` in
   `linux/host/host_autocloud.cpp`.
+- `MACHLATOR_OWN_GAMEPAD=1 %command%` is the APK's "The game's own gamepad controls": Path of Exile and Path of Exile 2 have
+  controls for a controller that their Mac versions do not offer. Off by default: the games are online and their program is
+  changed in memory for it, so you turn it on at your own risk.
 - `MACHLATOR_GAME_MEMORY_MB=<MiB> %command%` in a game's launch options is the APK's "Memory for the game": what the
   game is told it has (Cyberpunk 2077's profile sizes its texture and ray tracing budgets from it).
 - Cyberpunk 2077 from Steam (2.51) reaches its menus and character creation on an Adreno 830 with 8 GB; entering the

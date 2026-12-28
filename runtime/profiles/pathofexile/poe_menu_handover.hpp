@@ -4,6 +4,14 @@
 
 namespace machlator::profiles::pathofexile {
 
+// Path of Exile 2, from the controller back to the pointer. The game does that by itself on a click no menu wants, or when its
+// controller is gone; with a menu open every click belongs to the menu, and a finger could pick nothing after one press on the
+// controller. So the controller is "gone" while the pointer is the input used last (ask), with two exceptions:
+//   * the escape menu keeps the controller's layout when the controller goes while it is open: the game gets a press of the menu
+//     button first (presses_start), and the pointer takes over once the menu is closed;
+//   * a click that comes while the game still follows the controller opens its chat, and with the chat open it does not change over:
+//     the click waits in the queue (click_waits) until the game has stopped asking for the controller.
+// A menu that does not close and a game that does not let go are given up after a moment.
 class MenuHandover {
 public:
     enum class Step { kStay, kLeave };
@@ -36,11 +44,11 @@ public:
     }
 
 private:
-    static constexpr int64_t kPressMs = 120;
-    static constexpr int64_t kPeriodMs = 400;
-    static constexpr int64_t kSettleMs = 250;
-    static constexpr int64_t kGiveUpMs = 1200;
-    static constexpr int64_t kStillAskingMs = 100;
+    static constexpr int64_t kPressMs = 120;        // the menu button is down for so long,
+    static constexpr int64_t kPeriodMs = 400;       // again after this while the menu is there,
+    static constexpr int64_t kGiveUpMs = 1200;      // and no more after this
+    static constexpr int64_t kSettleMs = 250;       // between the menu's end and the controller's
+    static constexpr int64_t kStillAskingMs = 100;  // the game asks each frame while it follows the controller
     static constexpr int64_t kLongestWaitMs = 1600;
     bool closing_ = false;
     bool waited_out_ = false;

@@ -87,17 +87,20 @@ int64_t now_ms() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+// Looked at when the game asks for its controller.
 bool escape_menu_open() {
     const uint8_t* screens = *reinterpret_cast<const uint8_t* const*>(g_menu.screens);
     if (!screens) return false;
     const auto field = [screens](size_t at) { return *reinterpret_cast<const uint64_t*>(screens + at); };
-    const uint64_t menu = field(g_menu.escape_menu), last = field(g_menu.active + 8);
-    for (uint64_t at = field(g_menu.active); menu && at < last; at += 16) {
+    const uint64_t menu = field(g_menu.escape_menu), first = field(g_menu.active), last = field(g_menu.active + 8);
+    if (!menu || !first || last - first > 256 * 16) return false;  // not the list it is taken for
+    for (uint64_t at = first; at < last; at += 16) {
         if (*reinterpret_cast<const uint64_t*>(at) == menu) return true;
     }
     return false;
 }
 
+// "Gone" while the player uses the mouse or a finger: the game goes back to them then (poe_menu_handover.hpp).
 bool connected(void* /*driver*/, const uint32_t* id) {
     if (!present(id)) return false;
     if (!g_menu.found()) return true;
