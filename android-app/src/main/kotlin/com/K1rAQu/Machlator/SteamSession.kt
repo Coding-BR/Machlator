@@ -23,19 +23,15 @@ import `in`.dragonbra.javasteam.steam.handlers.steamuser.SteamUser
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.callback.LoggedOffCallback
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.callback.LoggedOnCallback
 import `in`.dragonbra.javasteam.networking.steam3.ProtocolTypes
-import `in`.dragonbra.javasteam.steam.discovery.ServerQuality
 import `in`.dragonbra.javasteam.steam.discovery.ServerRecord
 import `in`.dragonbra.javasteam.steam.steamclient.SteamClient
 import `in`.dragonbra.javasteam.steam.steamclient.callbackmgr.CallbackManager
 import `in`.dragonbra.javasteam.steam.steamclient.callbacks.ConnectedCallback
 import `in`.dragonbra.javasteam.steam.steamclient.callbacks.DisconnectedCallback
 import `in`.dragonbra.javasteam.types.KeyValue
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
-import java.util.EnumSet
 
 /**
  * EXPERIMENTAL (branch experimental/steam): a session with the Steam network through the JavaSteam library, as far as
@@ -45,7 +41,8 @@ import java.util.EnumSet
  * calls them from a worker thread. Signing in is done by
  * scanning a code with the Steam mobile app or with a name and password the player types (passed to the library, never stored), and what is kept afterwards is the refresh token Steam issues.
  */
-class SteamSession(private val log: (String) -> Unit = {}) {
+class SteamSession(/** The server to connect to ([SteamCm]); null = the one Steam names. */ private val server: String? = null,
+                   private val log: (String) -> Unit = {}) : SteamCm.Attempt {
 
     /** A depot of an app: a set of files for some platform. */
     class Depot(val id: Int, val os: String, val arch: String, val bytes: Long, val language: String,
@@ -161,6 +158,7 @@ class SteamSession(private val log: (String) -> Unit = {}) {
     private val user = client.getHandler(SteamUser::class.java)!!
     private val apps = client.getHandler(SteamApps::class.java)!!
     @Volatile private var running = false
+    @Volatile private var closed = false
     /** True from a successful logon until the connection is lost or closed. */
     @Volatile var alive = false
         private set
@@ -192,138 +190,44 @@ class SteamSession(private val log: (String) -> Unit = {}) {
     }
 
     /**
-     * CM endpoints for direct connections, especially from mainland China where a single high-numbered WebSocket CM
-     * may be blocked or throttled while another CM (often on 443, or the older TCP 27017 network) still answers.
-     * JavaSteam's own directory call asks for a short list and tries only one server per connect, so the list is
-     * fetched here with a larger count and both directories (GetCMListForConnect and the legacy GetCMList).
+     * Begins to connect to [server], or to the one Steam's directory names; [await] says how it went. On a thread of its own:
+     * the library asks the directory first and holds its lock until the answer, for as long as a silent network takes.
      */
-    private fun fetchCmCandidates(): List<ServerRecord> {
-        val out = ArrayList<ServerRecord>()
-        fun get(url: String): String? = try {
-            val c = URL(url).openConnection() as HttpURLConnection
-            c.connectTimeout = 3_500; c.readTimeout = 3_500
-            c.setRequestProperty("User-Agent", "Valve/Steam Android")
-            try { c.inputStream.bufferedReader().use { it.readText() } } finally { c.disconnect() }
-        } catch (e: Exception) {
-            log("steam: CM directory $url: ${e.javaClass.simpleName}: ${e.message}")
-            null
-        }
-        fun addWeb(endpoint: String) {
-            val ep = endpoint.trim()
-            if (ep.isEmpty() || ':' !in ep) return
-            runCatching { out.add(ServerRecord.createWebSocketServer(ep)) }
-        }
-        fun addTcp(endpoint: String) {
-            val ep = endpoint.trim()
-            val at = ep.lastIndexOf(':')
-            if (at <= 0) return
-            val port = ep.substring(at + 1).toIntOrNull() ?: return
-            val host = ep.substring(0, at).trim('[', ']')
-            if (host.isEmpty() || port !in 1..65535) return
-            runCatching { out.add(ServerRecord.createServer(host, port, ProtocolTypes.TCP)) }
-        }
-        val api = "https://api.steampowered.com/ISteamDirectory"
-        get("$api/GetCMListForConnect/v1/?cellid=0&maxcount=100")?.let { body ->
-            Regex("\"endpoint\"\\s*:\\s*\"([^\"]+)\"").findAll(body).forEach { addWeb(it.groupValues[1]) }
-        }
-        get("$api/GetCMList/v1/?cellid=0&maxcount=100")?.let { body ->
-            fun array(name: String): List<String> {
-                val m = Regex("\"$name\"\\s*:\\s*\\[(.*?)]", RegexOption.DOT_MATCHES_ALL).find(body) ?: return emptyList()
-                return Regex("\"([^\"]+)\"").findAll(m.groupValues[1]).map { it.groupValues[1] }.toList()
-            }
-            array("serverlist").forEach { addTcp(it) }
-            array("serverlist_websockets").forEach { addWeb(it) }
-        }
-        val unique = out.distinctBy { "${it.host}:${it.port}:${it.protocolTypes}" }
-        // The order matters for the first tries: 443 WebSocket works through most Chinese networks; the legacy
-        // TCP CM port is the next best fallback; the remaining WebSocket ports come last.
-        return unique.sortedBy { r ->
-            when {
-                r.protocolTypes.contains(ProtocolTypes.WEB_SOCKET) && r.port == 443 -> 0
-                r.port == 443 -> 1
-                r.protocolTypes.contains(ProtocolTypes.TCP) -> 2
-                else -> 3
-            }
-        }
-    }
-
-    /** Connects to a Steam server. False when none answered in time. */
-    @Synchronized
-    fun connect(timeoutSec: Long = 30): Boolean {
-        if (client.isConnected) return true
+    fun begin(): SteamSession {
+        connected = CompletableFuture()
         if (!running) {
             running = true
             pump = Thread({ while (running) manager.runWaitCallbacks(500L) }, "mlr-steam").apply { isDaemon = true; start() }
         }
-        val deadline = System.nanoTime() + timeoutSec * 1_000_000_000L
-        val protocols = EnumSet.of(ProtocolTypes.WEB_SOCKET, ProtocolTypes.TCP)
-
-        fun recordOf(endpoint: String): ServerRecord? {
-            val (host, port) = SteamCm.hostPort(endpoint) ?: return null
-            return runCatching {
-                if (port == 443) ServerRecord.createWebSocketServer(endpoint)
-                else ServerRecord.createServer(host, port, ProtocolTypes.TCP)
-            }.getOrNull()
-        }
-
-        fun tryList(records: List<ServerRecord>, limit: Int): Boolean {
-            if (records.isEmpty()) return false
-            client.servers.replaceList(records)
-            var attempt = 0
-            for (server in records) {
-                if (attempt >= limit || System.nanoTime() >= deadline) break
-                connected = CompletableFuture()
-                log("steam: connecting to ${server.host}:${server.port} (${server.protocolTypes})")
-                try { client.connect(server) } catch (e: Exception) {
-                    log("steam: connect ${server.host}:${server.port}: $e")
-                    runCatching { client.servers.tryMark(server.endpoint, server.protocolTypes, ServerQuality.BAD) }
-                    attempt++
-                    continue
-                }
-                val leftMs = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
-                val slice = minOf(leftMs, 5_000L)
-                val ok = try { connected.get(slice, TimeUnit.MILLISECONDS) } catch (e: TimeoutException) {
-                    log("steam: ${server.host}:${server.port} did not answer in ${slice / 1000}s")
-                    false
-                } catch (e: Exception) {
-                    log("steam: ${server.host}:${server.port}: $e")
-                    false
-                }
-                if (ok) return true
-                runCatching { client.servers.tryMark(server.endpoint, server.protocolTypes, ServerQuality.BAD) }
-                runCatching { client.disconnect() }
-                attempt++
+        Thread({
+            try {
+                if (!closed) client.connect(server?.let(::record))
+            } catch (e: Exception) {
+                log("steam: connect: $e")
+                connected.complete(false)
             }
-            return false
-        }
-
-        // 1) Fast path: probe well-known CM endpoints in parallel (about a second) and connect to one that answered.
-        val reachable = SteamCm.reachable(SteamCm.SEED_ENDPOINTS)
-        if (reachable.isNotEmpty()) {
-            log("steam: CM probes ${reachable.size}/${SteamCm.SEED_ENDPOINTS.size} reachable: ${reachable.joinToString()}")
-            val records = reachable.mapNotNull { recordOf(it) }
-            if (tryList(records, 6)) return true
-        } else {
-            log("steam: no seeded CM answered the parallel probe")
-        }
-        if (System.nanoTime() >= deadline) return false
-
-        // 2) Full directory (larger list, both endpoints), then try candidates that the probe list did not cover.
-        val candidates = fetchCmCandidates()
-        if (candidates.isNotEmpty()) {
-            log("steam: CM candidates ${candidates.size} (" +
-                "${candidates.count { it.port == 443 }} on 443, " +
-                "${candidates.count { it.protocolTypes.contains(ProtocolTypes.TCP) }} legacy TCP)")
-            if (tryList(candidates, 12)) return true
-        } else {
-            log("steam: CM directory gave no servers; using JavaSteam's defaults")
-        }
-        log("steam: no CM server left to try")
-        return false
+            if (closed) runCatching { client.disconnect() }
+        }, "mlr-steam-connect").apply { isDaemon = true; start() }
+        return this
     }
 
-    fun close() {
-        try { client.disconnect() } catch (_: Exception) {}
+    private fun record(server: String): ServerRecord {
+        val (host, port) = SteamCm.hostPort(server) ?: throw IllegalArgumentException("not a server: $server")
+        return if (server.startsWith(SteamCm.PLAIN)) ServerRecord.createServer(host, port, ProtocolTypes.TCP) else ServerRecord.createWebSocketServer("$host:$port")
+    }
+
+    override fun await(ms: Long): Boolean? = try { connected.get(ms, TimeUnit.MILLISECONDS) } catch (_: TimeoutException) { null }
+
+    /** Connects to a Steam server. False when none answered in time. */
+    fun connect(timeoutSec: Long = 30): Boolean = begin().await(timeoutSec * 1000) == true
+
+    override fun close() {
+        closed = true
+        alive = false
+        connected.complete(false)
+        loggedOn.complete(EResult.NoConnection)
+        // Not waited for: the library's lock may be held by an attempt that still waits for the directory.
+        Thread({ runCatching { client.disconnect() } }, "mlr-steam-close").apply { isDaemon = true; start() }
         running = false
     }
 
@@ -453,32 +357,23 @@ class SteamSession(private val log: (String) -> Unit = {}) {
      */
     @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
     fun contentServers(timeoutSec: Long = 30, cellId: Int? = null): List<Server> {
-        fun query(cell: Int?): List<Server> = runBlocking {
-            withTimeout(timeoutSec * 1000) { content.getServersForSteamPipe(cell, 20, GlobalScope).await() }
+        fun ask(cell: Int?): List<Server> {
+            val all = runBlocking { withTimeout(timeoutSec * 1000) { content.getServersForSteamPipe(cell, null, GlobalScope).await() } }
+            val usable = all.filter { (it.type == "SteamCache" || it.type == "CDN") && !it.steamChinaOnly && it.allowedAppIds.isEmpty() }
+            log("steam: ${all.size} content servers for cell ${cell ?: "of the logon ($logonCell)"}, ${usable.size} usable: " +
+                usable.sortedBy { it.weightedLoad }.joinToString(" ") { "${it.host}[cell ${it.cellId}, load ${it.load}]" })
+            return usable
         }
-        fun usableOf(list: List<Server>) = list.filter {
-            (it.type == "SteamCache" || it.type == "CDN") && !it.steamChinaOnly && it.allowedAppIds.isEmpty()
+        var list = ask(cellId)
+        if (list.isNotEmpty() && list.all { ofSteamChina(it.host) }) {
+            log("steam: only servers of Steam China, which refuse the files of ordinary games: asking for Hong Kong's")
+            runCatching { ask(HONG_KONG) }.onFailure { log("steam: Hong Kong's servers: $it") }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { list = it }
         }
-        // Steam China partner CDNs (clngaa / pphimalayanrt / eccdnx) answer 403 for ordinary global Steam depots.
-        fun mainlandPartner(host: String?): Boolean {
-            val h = host?.lowercase() ?: return false
-            return h.endsWith("clngaa.com") || h.endsWith("pphimalayanrt.com") || h.endsWith("eccdnx.com")
-        }
-        val all = query(cellId)
-        var usable = usableOf(all)
-        // When the logon cell is in mainland China, Steam's short default answer can contain only those partner
-        // CDNs, which refuse global game chunks. Ask for a larger list; if it is still only partners, ask Hong Kong
-        // (cell 33) for the global Steam content network (steamcontent.com / akamai / alibaba).
-        if (usable.isNotEmpty() && usable.all { mainlandPartner(it.host) }) {
-            log("steam: only mainland-China partner CDNs for cell ${cellId ?: logonCell}; asking Hong Kong (33)")
-            val hk = runCatching { usableOf(query(33)) }.getOrDefault(emptyList())
-            if (hk.isNotEmpty()) usable = hk
-        }
-        val ordered = usable.sortedWith(compareBy({ mainlandPartner(it.host) }, { it.weightedLoad }))
-        log("steam: ${all.size} content servers for cell ${cellId ?: "of the logon ($logonCell)"}, ${ordered.size} usable: " +
-            ordered.joinToString(" ") { "${it.host}[cell ${it.cellId}, load ${it.load}]" })
-        return ordered
+        return list.sortedWith(compareBy({ ofSteamChina(it.host) }, { it.weightedLoad }))
     }
+
+    /** One of Steam China's partners: they answer 403 for the files of games from the ordinary Steam. */
+    private fun ofSteamChina(host: String?) = host != null && STEAM_CHINA.any { host.lowercase().endsWith(it) }
 
     /** A token some content servers want beside the request; null when Steam gives none (most servers need none). */
     @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
@@ -543,6 +438,9 @@ class SteamSession(private val log: (String) -> Unit = {}) {
         /** Results that say nothing about the account's rights. */
         private val NOT_NOW = setOf(EResult.Busy, EResult.Timeout, EResult.ServiceUnavailable, EResult.NoConnection, EResult.RateLimitExceeded,
             EResult.TryAnotherCM, EResult.NotLoggedOn, EResult.ConnectFailed, EResult.RemoteCallFailed, EResult.ServiceReadOnly)
+        private val STEAM_CHINA = listOf("clngaa.com", "pphimalayanrt.com", "eccdnx.com")
+        /** Steam's number of the download region Hong Kong. */
+        private const val HONG_KONG = 33
         const val MAC_UNKNOWN = 0
         const val MAC_INTEL = 1
         const val MAC_ARM = 2

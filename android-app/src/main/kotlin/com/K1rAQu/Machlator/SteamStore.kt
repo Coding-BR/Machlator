@@ -163,7 +163,7 @@ object SteamStore {
         val name = p.getString("account", null)
         val token = p.getString("token", null)
         if (name == null || token == null) throw IllegalStateException(str(R.string.not_signed_in_to_steam_2))
-        val s = connect()
+        val s = connect(ctx)
         val r = s.logOn(name, token)
         if (r != "OK") {
             if (r == "InvalidPassword" || r == "AccessDenied" || r == "Expired" || r == "InvalidSignature") {
@@ -194,13 +194,23 @@ object SteamStore {
     /** Steam's own download regions with names; empty until read once after a logon. */
     fun namedRegions(ctx: Context): List<SteamRegions.Region> = SteamRegions.decode(settings(ctx).getString("cell_names", "") ?: "")
 
-    private fun connect(): SteamSession {
+    /** Through the server Steam names; through another when that one does not answer ([SteamCm]). */
+    private fun connect(ctx: Context): SteamSession {
         session?.close()
         sessionReady = false
-        val s = SteamSession(::log)
-        session = s
-        if (!s.connect()) throw IllegalStateException(str(R.string.no_connection_to_steam))
-        return s
+        var mine: SteamSession? = null
+        val givenUp = { mine != null && session !== mine }  // the sign-in was cancelled, or another took its place
+        val kept = SteamHost.serverFile(ctx)
+        val found = SteamCm.connect({ server -> SteamSession(server, ::log).also { mine = it; session = it }.begin() },
+            SteamCm.remembered(kept), listOf({ SteamCm.reachable() }, SteamCm::directory), ::log, givenUp)
+        if (found == null || givenUp()) {
+            found?.attempt?.close()
+            throw IllegalStateException(str(R.string.no_connection_to_steam))
+        }
+        session = found.attempt
+        if (found.server != null) log("steam: connected through ${found.server}")
+        runCatching { SteamCm.remember(kept, found.server) }.onFailure { log("steam: the server is not kept: $it") }
+        return found.attempt
     }
 
     private fun worker(name: String, work: () -> Unit) {
@@ -241,7 +251,7 @@ object SteamStore {
         changed()
         worker("signin") {
             try {
-                val s = connect()
+                val s = connect(app)
                 val signed = s.signInWithPassword(device(), name, password,
                     askCode = { mailedTo, wrong ->
                         if (gen != generation) null else {
@@ -274,7 +284,7 @@ object SteamStore {
         changed()
         worker("qr") {
             try {
-                val s = connect()
+                val s = connect(app)
                 val signed = s.signInWithQr(device()) { url ->
                     if (gen == generation) { qrUrl = url; auth = Auth.QR; changed() }
                 } ?: throw IllegalStateException(str(R.string.the_sign_in_was_not_confirmed))

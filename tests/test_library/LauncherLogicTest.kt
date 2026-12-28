@@ -25,6 +25,7 @@ import com.K1rAQu.Machlator.NxNativeFiles
 import com.K1rAQu.Machlator.PadGeometry
 import com.K1rAQu.Machlator.ProcessEnd
 import com.K1rAQu.Machlator.RunRecord
+import com.K1rAQu.Machlator.SteamCm
 import com.K1rAQu.Machlator.StoreInstalls
 import com.K1rAQu.Machlator.RunningGameNotice
 import com.K1rAQu.Machlator.RuntimeVars
@@ -638,6 +639,99 @@ private fun httpsTests() {
     Https.log = {}
 }
 
+/** An attempt to connect to a server that answers after [afterMs]; null = never, and [refuses] at once. */
+private class FakeAttempt(val server: String?, private val afterMs: Long?, private val refuses: Boolean = false) : SteamCm.Attempt {
+    private val from = System.nanoTime()
+    @Volatile var closed = false
+    override fun await(ms: Long): Boolean? {
+        val end = System.nanoTime() + ms * 1_000_000L
+        while (true) {
+            if (closed || refuses) return false
+            if (afterMs != null && System.nanoTime() - from >= afterMs * 1_000_000L) return true
+            if (System.nanoTime() >= end) return null
+            Thread.sleep(1)
+        }
+    }
+    override fun close() { closed = true }
+}
+
+private fun steamCmTests() {
+    val made = ArrayList<FakeAttempt>()
+    var listsAsked = 0
+    fun run(known: String? = null, near: List<String> = emptyList(), far: List<String> = emptyList(), totalMs: Long = 600,
+            givenUp: () -> Boolean = { false }, how: (String?) -> FakeAttempt): String? {
+        made.clear(); listsAsked = 0
+        val found = SteamCm.connect({ s -> how(s).also { made += it } }, known, listOf({ listsAsked++; near }, { listsAsked++; far }), {},
+            givenUp, totalMs, usualMs = 60, otherMs = 40)
+        // Only the one that is used stays open.
+        check("steam servers: the others are closed", made.all { it.closed == (it !== found?.attempt) })
+        return found?.let { it.server ?: "usual" }
+    }
+    eq("steam servers: the usual one answers: no other is asked", run { FakeAttempt(it, 5) }, "usual")
+    eq("steam servers: nor looked for", listsAsked to made.size, 0 to 1)
+    eq("steam servers: the usual one is silent", run(near = listOf("a:443", "b:443")) { FakeAttempt(it, if (it == "b:443") 5 else null) }, "b:443")
+    eq("steam servers: the usual one refuses", run(near = listOf("a:443")) { FakeAttempt(it, 5, refuses = it == null) }, "a:443")
+    eq("steam servers: only the directory's list helps", run(far = listOf("far:443")) { FakeAttempt(it, if (it == "far:443") 5 else null) }, "far:443")
+    eq("steam servers: a slow network has the whole time for the usual one", run(near = listOf("a:443", "b:443"), far = listOf("a:443", "c:443")) {
+        FakeAttempt(it, if (it == null) 300 else null) }, "usual")
+    eq("steam servers: none is tried twice", made.map { it.server }, made.map { it.server }.distinct())
+    eq("steam servers: nothing answers", run(near = listOf("a:443"), totalMs = 200) { FakeAttempt(it, null) }, null)
+    eq("steam servers: the one that is known comes first", run(known = "k:443") { FakeAttempt(it, 5) }, "k:443")
+    eq("steam servers: and alone", made.size, 1)
+    eq("steam servers: a known one that is silent now", run(known = "k:443", near = listOf("k:443")) { FakeAttempt(it, if (it == null) 5 else null) }, "usual")
+    val from = System.nanoTime()
+    eq("steam servers: a cancelled sign-in looks for no other", run(near = listOf("a:443"), totalMs = 20_000,
+        givenUp = { System.nanoTime() - from > 20_000_000L }) { FakeAttempt(it, null) }, null)
+    eq("steam servers: and is over at once", made.size to (System.nanoTime() - from < 5_000_000_000L), 1 to true)
+
+    eq("steam servers: a server", SteamCm.hostPort("cmp1-hkg1.steamserver.net:443"), "cmp1-hkg1.steamserver.net" to 443)
+    eq("steam servers: of the older kind", SteamCm.hostPort("${SteamCm.PLAIN}[2001:db8::1]:27017"), "2001:db8::1" to 27017)
+    eq("steam servers: no server", listOf("host", ":443", "host:0", "host:x", "host:70000").map { SteamCm.hostPort(it) }, List(5) { null })
+    check("steam servers: every one of ours is one", SteamCm.NEARBY.all { SteamCm.hostPort(it) != null })
+    eq("steam servers: the directory's answer", SteamCm.parse("""{"response":{"serverlist":[
+        {"endpoint":"a:27019","legacy_endpoint":"a:27019","type":"websockets","realm":"steamglobal"},
+        {"endpoint":"1.2.3.4:27017","type":"netfilter","realm":"steamglobal"}, {"endpoint":"cn:443","type":"websockets","realm":"steamchina"},
+        {"endpoint":"b:443","type":"websockets","realm":"steamglobal"}, {"endpoint":"b:443","type":"websockets"}, {"endpoint":"broken"}],"success":true}}"""),
+        listOf("b:443", "a:27019", "${SteamCm.PLAIN}1.2.3.4:27017"))
+    eq("steam servers: a page of something else", SteamCm.parse("<html>{}</html>"), emptyList<String>())
+    eq("steam servers: those that answer, the quickest first, plain ones last",
+        SteamCm.reachable(listOf("slow:443", "${SteamCm.PLAIN}old:27017", "dead:443", "quick:443", "never:443", "other:27019"), maxWaitMs = 700) { s, _ ->
+            if (s == "never:443") try { Thread.sleep(5_000) } catch (_: InterruptedException) { return@reachable false }
+            if (s == "slow:443") Thread.sleep(200)
+            s != "dead:443"
+        }, listOf("quick:443", "slow:443", "other:27019", "${SteamCm.PLAIN}old:27017"))
+
+    val dir = java.nio.file.Files.createTempDirectory("steamcm").toFile()
+    try {
+        val f = java.io.File(dir, "steam/cm_server")
+        val day = 24L * 3600 * 1000
+        eq("steam servers: nothing kept", SteamCm.remembered(f, 0), null)
+        SteamCm.remember(f, "a:443", now = day)
+        eq("steam servers: kept", SteamCm.remembered(f, 2 * day), "a:443")
+        SteamCm.remember(f, "a:443", now = 5 * day)
+        eq("steam servers: for a week from the first time", listOf(7, 8, 9).map { SteamCm.remembered(f, it * day) }, listOf("a:443", null, null))
+        eq("steam servers: not with a clock set back", SteamCm.remembered(f, 0), null)
+        SteamCm.remember(f, "b:443", now = 9 * day)
+        eq("steam servers: another takes its place", SteamCm.remembered(f, 9 * day), "b:443")
+        SteamCm.remember(f, null)
+        check("steam servers: forgotten", !f.exists() && dir.walk().none { it.name.endsWith(".tmp") })
+        f.writeText("rubbish")
+        eq("steam servers: a damaged file", SteamCm.remembered(f), null)
+
+        val config = java.io.File(dir, "Steam/config/steamconsole.cfg")
+        SteamCm.forceForClient(dir, "a:443")
+        eq("steam servers: Valve's client is told", config.readText(), "cm_force_change a:443\n")
+        SteamCm.forceForClient(dir, "${SteamCm.PLAIN}a:27017")
+        check("steam servers: only of a web socket", !config.exists())
+        SteamCm.forceForClient(dir, "a:443")
+        SteamCm.forceForClient(dir, null)
+        check("steam servers: and chooses by itself again", !config.exists())
+        config.writeText("log_something 1\n")
+        SteamCm.forceForClient(dir, "a:443")
+        SteamCm.forceForClient(dir, null)
+        eq("steam servers: a file with other commands stays", config.readText(), "log_something 1\n")
+    } finally { dir.deleteRecursively() }
+}
 private fun npuPacksTests() {
     val files = java.io.File(System.getProperty("java.io.tmpdir"), "mlr_packs_${System.nanoTime()}").apply { mkdirs() }
     val arm = 183
@@ -980,6 +1074,7 @@ fun main(args: Array<String>) {
     npuFilesTests()
     nfruFileTests()
     httpsTests()
+    steamCmTests()
     npuPacksTests()
     launchOptionsTests()
     runtimeVarsTests()

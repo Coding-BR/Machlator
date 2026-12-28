@@ -215,11 +215,14 @@ class SteamHostService : Service() {
             val home = File(SteamRuntime.root(this), "home").apply { mkdirs() }
             val ca = File(home, "cacert.pem")
             runCatching { SteamHost.writeCaBundle(ca) }.onFailure { Log.w("MLR_STEAM", "steam host: CA bundle: $it") }
-            runCatching { SteamHost.prepareCmOverride(home) }.onFailure { Log.w("MLR_STEAM", "steam host: CM override: $it") }
+            val server = SteamCm.remembered(SteamHost.serverFile(this))
+            SteamCm.forceForClient(home, server)
+            if (server != null) Log.i("MLR_STEAM", "steam host: Steam's own choice of a server did not answer lately; using $server")
             val rc = runCatching {
                 SteamHostJni.run(lib, home.path, ca.path, account, token, steamId, appId, SteamHost.statusFile(this).path, log)
             }.getOrElse { Log.e("MLR_STEAM", "steam host: $it"); -1 }
             Log.i("MLR_STEAM", "steam host ended: $rc")
+            runCatching { SteamHost.chooseServerForNextTime(this, server) }.onFailure { Log.w("MLR_STEAM", "steam host: another server: $it") }
             // The client cannot be unloaded: the process ends with it, and the next start is a fresh one.
             stopSelf()
             android.os.Process.killProcess(android.os.Process.myPid())
@@ -245,32 +248,19 @@ object SteamHost {
     fun dir(ctx: Context) = File(SteamRuntime.root(ctx), "host").apply { mkdirs() }
     fun statusFile(ctx: Context) = File(dir(ctx), "status")
 
+    /** The server that answered when the one Steam names did not ([SteamCm]): for the launcher's sign-in and for this one. */
+    fun serverFile(ctx: Context) = File(SteamRuntime.root(ctx), "cm_server")
+
     /**
-     * Valve's Android client picks its own CM list and on some mainland-China networks keeps failing on every
-     * endpoint it tries, while a reachable CM exists (very often a WebSocket CM on port 443). Its client reads
-     * steamconsole.cfg and executes `cm_force_change <host:port>`, so before starting the host we test the
-     * WebSocket CM directory ourselves and force a CM that actually answers a TLS handshake. With no reachable
-     * candidate the override is removed and Valve's own selection is left untouched.
+     * After a run of the host. Valve's client chooses its server by itself, and on some networks none of those it takes
+     * answers: the next start ("Try again") is given one that does. One that was given and did not help is forgotten.
      */
-    fun prepareCmOverride(home: File) {
-        val files = listOf(File(home, "Steam/config/steamconsole.cfg"), File(home, "Steam/steamconsole.cfg"))
-        fun clear() {
-            for (f in files) runCatching {
-                if (f.isFile && f.readText().trim().startsWith("cm_force_change")) f.delete()
-            }
-        }
-        // Probe the seeded CM list in parallel (about a second) instead of waiting for the blocked directory API.
-        val found = SteamCm.reachable(SteamCm.SEED_ENDPOINTS).firstOrNull { it.endsWith(":443") }
-        if (found == null) {
-            clear()
-            Log.i("MLR_STEAM", "steam host: no reachable WebSocket CM found; leaving Valve's CM choice alone")
-            return
-        }
-        for (f in files) runCatching {
-            f.parentFile?.mkdirs()
-            f.writeText("cm_force_change $found\n")
-        }.onFailure { Log.w("MLR_STEAM", "steam host: write ${f.path}: $it") }
-        Log.i("MLR_STEAM", "steam host: forcing reachable CM $found for Valve's client")
+    fun chooseServerForNextTime(ctx: Context, used: String?) {
+        val s = status(ctx)
+        if (s["state"] != "login_failed" || s["detail"] != "timeout") return
+        val other = if (used == null) SteamCm.reachable().firstOrNull { it.endsWith(":443") } else null
+        SteamCm.remember(serverFile(ctx), other)
+        Log.i("MLR_STEAM", "steam host: no answer from ${used ?: "the servers Valve's client chose"}; next time ${other ?: "its own choice"}")
     }
 
     /** The host's status file as keys and values ("state": starting, signing_in, ready, login_failed, failed, stopped). */
