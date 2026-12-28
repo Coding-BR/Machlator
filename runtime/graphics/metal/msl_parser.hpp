@@ -88,9 +88,8 @@ static_assert(std::is_trivially_destructible_v<Expr>);
 struct Declarator {
     SrcLoc loc;
     std::string name;
-    bool is_array = false;
-    ExprP array_size;  // null for `x[]` (size from the initializer)
-    ExprP init;        // `= expr` / `= { ... }`
+    std::vector<ExprP> bounds;  // N and M of `x[N][M]`; the first null for `x[]` (size from the initializer)
+    ExprP init;                 // `= expr` / `= { ... }`
     bool has_ctor = false;
     std::vector<ExprP> ctor_args;  // `sampler s(filter::linear, ...)`
     std::vector<Attr> attrs;
@@ -116,8 +115,7 @@ struct StructMember {
     SrcLoc loc;
     TypeRef type;
     std::string name;
-    bool is_array = false;
-    ExprP array_size;
+    std::vector<ExprP> bounds;  // as a Declarator's
     std::vector<Attr> attrs;
 };
 
@@ -126,7 +124,9 @@ struct Param {
     TypeRef type;
     std::string name;
     std::vector<Attr> attrs;
-    ExprP array_size;      // `thread T (&x)[N]`, a reference to an array (type: a reference to T)
+    // `thread T (&x)[N][M]`: a reference to an array (type: a reference to T). `constant T x[N][M]`: a pointer to its rows,
+    // the first bound is not kept (type: a pointer to T).
+    std::vector<ExprP> bounds;
     bool is_pack = false;  // `A... a` of a `typename... A` template: every further argument (the last parameter)
 };
 

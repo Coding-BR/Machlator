@@ -571,42 +571,70 @@ public:
     // `metal::array<T, N> name` (ANGLE writes it through its `ANGLE_tensor` macro, for uniform arrays and
     // arrayed varyings) is laid out like the C array `T name[N]`: the declaration is rewritten to that form,
     // which the rest of the compiler already handles. Only declarations are rewritten: a type followed by a name.
+    // `array<array<T, N>, M> name` is `T name[M][N]`, `array<T, N> name[K]` is `T name[K][N]`.
     static std::vector<Token> lower_metal_array_decls(const std::vector<Token>& in) {
         auto punct = [&](size_t k, const char* t) {
             return k < in.size() && in[k].kind == Token::Punct && in[k].text == t;
         };
+        struct ArrayType { size_t type, comma, close; };  // `array<T, N>`: where T begins, the comma, the '>'
+        auto array_type = [&](size_t a, ArrayType& r) {
+            if (a < in.size() && in[a].kind == Token::Ident && in[a].text == "metal" && punct(a + 1, "::")) a += 2;
+            if (a >= in.size() || in[a].kind != Token::Ident || in[a].text != "array" || !punct(a + 1, "<")) return false;
+            r = {a + 2, 0, 0};
+            int depth = 0;
+            for (size_t j = a + 2; j < in.size(); ++j) {
+                if (in[j].kind != Token::Punct) continue;
+                const std::string_view t = in[j].text;
+                if (t == "<" || t == "(") ++depth;
+                else if (t == ")") --depth;
+                else if (t == ">" && depth > 0) --depth;
+                else if (t == "," && depth == 0 && !r.comma) r.comma = j;
+                else if (t == ">" && depth == 0) { r.close = j; break; }
+                else if (t == ";" || t == "{" || t == "}") break;
+            }
+            return r.comma && r.close;
+        };
         std::vector<Token> out;
         out.reserve(in.size());
         for (size_t i = 0; i < in.size(); ++i) {
-            size_t a = i;
-            if (in[i].kind == Token::Ident && in[i].text == "metal" && punct(i + 1, "::")) a = i + 2;
-            if (a < in.size() && in[a].kind == Token::Ident && in[a].text == "array" && punct(a + 1, "<")) {
-                int depth = 0;
-                size_t comma = 0, close = 0;
-                for (size_t j = a + 2; j < in.size(); ++j) {
-                    if (in[j].kind != Token::Punct) continue;
-                    const std::string_view t = in[j].text;
-                    if (t == "<" || t == "(") ++depth;
-                    else if (t == ")") --depth;
-                    else if (t == ">" && depth > 0) --depth;
-                    else if (t == "," && depth == 0 && !comma) comma = j;
-                    else if (t == ">" && depth == 0) { close = j; break; }
-                    else if (t == ";" || t == "{" || t == "}") break;
-                }
+            std::vector<ArrayType> arrays(1);  // the outermost first
+            if (array_type(i, arrays[0])) {
+                for (ArrayType inner; array_type(arrays.back().type, inner) && inner.close + 1 == arrays.back().comma;) arrays.push_back(inner);
                 // `constant array<T, N>& name` (SPIRV-Cross hands resource arrays to helpers by reference) is
-                // `constant T name[N]`, the form C arrays already take.
+                // `constant T name[N]`, the form C arrays already take; `thread array<T, N>& name` is `thread T (&name)[N]`.
+                const size_t close = arrays[0].close;
                 size_t name_at = close + 1;
-                if (punct(name_at, "&")) ++name_at;
-                if (comma && close && name_at < in.size() && in[name_at].kind == Token::Ident) {
-                    for (size_t k = a + 2; k < comma; ++k) out.push_back(in[k]);
+                const bool ref = punct(name_at, "&");
+                if (ref) ++name_at;
+                if (name_at < in.size() && in[name_at].kind == Token::Ident) {
+                    const auto put = [&](const char* text) {
+                        Token t = in[close];
+                        t.text = text;
+                        out.push_back(t);
+                    };
+                    bool thread = false;
+                    for (size_t k = out.size(); ref && k > 0 && out[k - 1].kind == Token::Ident && is_qualifier(out[k - 1].text); --k) {
+                        thread = thread || out[k - 1].text == "thread";
+                    }
+                    for (size_t k = arrays.back().type; k < arrays.back().comma; ++k) out.push_back(in[k]);
+                    if (thread) put("(");
+                    if (thread) put("&");
                     out.push_back(in[name_at]);
-                    Token lb = in[close], rb = in[close];
-                    lb.text = "[";
-                    rb.text = "]";
-                    out.push_back(lb);
-                    for (size_t k = comma + 1; k < close; ++k) out.push_back(in[k]);
-                    out.push_back(rb);
+                    if (thread) put(")");
                     i = name_at;
+                    while (punct(i + 1, "[") && !punct(i + 2, "[")) {  // the name's own bounds are the outer ones
+                        int depth = 0;
+                        do {
+                            ++i;
+                            depth += punct(i, "[") ? 1 : punct(i, "]") ? -1 : 0;
+                            out.push_back(in[i]);
+                        } while (depth > 0 && i + 1 < in.size());
+                    }
+                    for (const ArrayType& t : arrays) {
+                        put("[");
+                        for (size_t k = t.comma + 1; k < t.close; ++k) out.push_back(in[k]);
+                        put("]");
+                    }
                     continue;
                 }
             }
@@ -1061,19 +1089,10 @@ private:
                 m.loc = cur().loc;
                 m.type = t;
                 m.name = ident();
-                // The bound before or after the attribute: `float d [[clip_distance]] [2];` (Civilization VI).
-                auto bound = [&] {
-                    if (!is("[") || peek_is(1, "[")) return;
-                    if (m.is_array) error("multi-dimensional arrays are not supported");
-                    next();
-                    m.is_array = true;
-                    if (!is("]")) m.array_size = ternary();
-                    expect("]");
-                    if (is("[") && !peek_is(1, "[")) error("multi-dimensional arrays are not supported");
-                };
-                bound();
+                // The bounds before or after the attribute: `float d [[clip_distance]] [2];` (Civilization VI).
+                array_bounds(m.bounds);
                 m.attrs = parse_attrs();
-                bound();
+                array_bounds(m.bounds);
                 s.members.push_back(std::move(m));
                 if (!accept(",")) break;
             }
@@ -1133,21 +1152,31 @@ private:
         prog_.globals.push_back(std::move(st));
     }
 
-    // `[N]` (one or more) after an array parameter's name: the parameter becomes a pointer.
-    void skip_param_array_bounds(Param& p) {
-        if (p.type.addrspace.empty() || p.type.is_ptr || p.type.is_ref)
-            error("array parameters are supported for device / constant / threadgroup buffers only");
+    // `[N][M]`, if there is one here; `[[` opens an attribute. Only the first may be empty.
+    void array_bounds(std::vector<ExprP>& out) {
         while (is("[") && !peek_is(1, "[")) {
             next();
-            int depth = 1;
-            while (depth > 0) {
-                if (cur().kind == Token::End) error("unterminated array bound");
-                if (is("[")) ++depth;
-                else if (is("]")) --depth;
-                next();
-            }
+            if (is("]") && !out.empty()) error("only the first bound of an array may be left out");
+            out.push_back(is("]") ? ExprP() : ternary());
+            expect("]");
+        }
+    }
+
+    // `[N]` after an array parameter's name: the parameter becomes a pointer, with `[N][M]` one to arrays of M.
+    void param_array_bounds(Param& p) {
+        if (p.type.addrspace.empty() || p.type.is_ptr || p.type.is_ref)
+            error("array parameters are supported for device / constant / threadgroup buffers only");
+        next();
+        int depth = 1;
+        while (depth > 0) {
+            if (cur().kind == Token::End) error("unterminated array bound");
+            if (is("[")) ++depth;
+            else if (is("]")) --depth;
+            next();
         }
         p.type.is_ptr = true;
+        array_bounds(p.bounds);
+        if (!p.bounds.empty() && !p.bounds[0]) error("only the first bound of an array may be left out");
     }
 
     void parse_texture_wrapper(SrcLoc tl, const std::vector<std::string>& tparams,
@@ -1259,9 +1288,8 @@ private:
                         p.type.is_ref = true;
                         p.name = ident();
                         expect(")");
-                        expect("[");
-                        p.array_size = ternary();
-                        expect("]");
+                        array_bounds(p.bounds);
+                        p.attrs = parse_attrs();
                         f.params.push_back(std::move(p));
                         if (!accept(",")) break;
                         continue;
@@ -1273,9 +1301,9 @@ private:
                     // `const constant float4 CB0_cb0 [[ buffer(0) ]] [2]` (C++ allows both places). The bound is
                     // skipped: Metal does not check it either. Only for an address-space type (a buffer argument).
                     const bool array_first = is("[") && !peek_is(1, "[");
-                    if (array_first) skip_param_array_bounds(p);
+                    if (array_first) param_array_bounds(p);
                     p.attrs = parse_attrs();
-                    if (!array_first && is("[") && !peek_is(1, "[")) skip_param_array_bounds(p);
+                    if (!array_first && is("[") && !peek_is(1, "[")) param_array_bounds(p);
                     f.params.push_back(std::move(p));
                     if (!accept(",")) break;
                 }
@@ -1303,13 +1331,7 @@ private:
             Declarator d;
             d.loc = cur().loc;
             d.name = ident();
-            if (is("[") && !peek_is(1, "[")) {
-                next();
-                d.is_array = true;
-                if (!is("]")) d.array_size = ternary();
-                expect("]");
-                if (is("[") && !peek_is(1, "[")) error("multi-dimensional arrays are not supported");
-            }
+            array_bounds(d.bounds);
             d.attrs = parse_attrs();
             if (accept("=")) {
                 d.init = is("{") ? init_list() : assignment();

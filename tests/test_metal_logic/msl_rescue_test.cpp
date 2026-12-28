@@ -25,7 +25,7 @@ static void expect(const char* what, const std::string& source, const std::vecto
 
 int main() {
     const std::string head = "#include <metal_stdlib>\nusing namespace metal;\n";
-    expect("a kernel with what the parser refuses", head + R"(
+    expect("a kernel whose variables are named as stages are", head + R"(
 struct Cluster { float4 vertex; uint object[4][8]; };
 kernel void main0(texturecube<float, access::write> t [[texture(0)]], constant Cluster& object [[buffer(0)]],
                   uint3 p [[thread_position_in_grid]]) {

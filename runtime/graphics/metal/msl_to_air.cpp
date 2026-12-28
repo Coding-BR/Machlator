@@ -134,7 +134,9 @@ bool stmt_names(const Stmt& s, const std::string& name) {
     }
     for (const auto& d : s.decls) {
         if (d.init && expr_names(*d.init, name)) return true;
-        if (d.array_size && expr_names(*d.array_size, name)) return true;
+        for (const auto& b : d.bounds) {
+            if (b && expr_names(*b, name)) return true;
+        }
         for (const auto& a : d.ctor_args) {
             if (a && expr_names(*a, name)) return true;
         }
@@ -543,6 +545,30 @@ private:
         t.n = n;
         return intern(t);
     }
+    // `T x[N][M]`: N arrays of M.
+    int t_array(int elem, const std::vector<ExprP>& bounds, SrcLoc l) {
+        for (size_t k = bounds.size(); k-- > 0;) {
+            const int64_t n = const_int(*bounds[k], "array size");
+            if (n <= 0) fail(l, "array size must be positive");
+            elem = t_array(elem, static_cast<uint32_t>(n));
+        }
+        return elem;
+    }
+    // An array or a struct: a matrix and a packed vector are values of one piece.
+    bool is_aggregate(int t) const { return ty(t).k == MType::Struct || (ty(t).k == MType::Array && !ty(t).mat && !ty(t).packed); }
+    // What an array, or one of arrays, is made of and how many it has of it; {t, 0} for anything else.
+    std::pair<int, uint32_t> array_items(int t) const {
+        uint32_t n = 0;
+        for (; ty(t).k == MType::Array && is_aggregate(t); t = ty(t).elem) n = std::max(n, 1u) * ty(t).n;
+        return {t, n};
+    }
+    // The types of an array's elements or of a struct's members.
+    std::vector<int> element_types(int t) const {
+        if (ty(t).k == MType::Array) return std::vector<int>(ty(t).n, ty(t).elem);
+        std::vector<int> out;
+        for (const auto& m : structs_[static_cast<size_t>(ty(t).sid)].members) out.push_back(m.type);
+        return out;
+    }
     // floatCxR / halfCxR: C columns of R lanes (an array of column vectors: same layout as Metal's matrices).
     int t_mat(SK s, uint32_t cols, uint32_t rows) {
         MType t;
@@ -629,7 +655,11 @@ private:
             case MType::Array:
                 if (x.mat) return std::string(sk_name(ty(x.elem).s)) + std::to_string(x.n) + "x" + std::to_string(ty(x.elem).n);
                 if (x.packed) return std::string("packed_") + sk_name(x.s) + std::to_string(x.n);
-                return type_str(x.elem) + "[" + std::to_string(x.n) + "]";
+                {
+                    std::string bounds;  // float[4][8]: four arrays of eight
+                    for (; ty(t).k == MType::Array && is_aggregate(t); t = ty(t).elem) bounds += "[" + std::to_string(ty(t).n) + "]";
+                    return type_str(t) + bounds;
+                }
             case MType::Struct: return structs_[static_cast<size_t>(x.sid)].name;
             case MType::Texture: return "texture";
             case MType::Sampler: return "sampler";
@@ -2129,6 +2159,7 @@ private:
     }
     // The type of a helper's parameter; of a `thread T&` one, T.
     int param_type(const Param& p);
+    int param_element(const Param& p);
     const FunctionDecl* find_method(int t, const std::string& name, size_t argc) const {
         const std::vector<FunctionDecl>* ms = structs_[static_cast<size_t>(ty(t).sid)].methods;
         if (!ms) return nullptr;
@@ -2185,6 +2216,7 @@ private:
     void stmt(const Stmt& s);
     void decl(const Stmt& s, bool global);
     void init_memory(uint32_t ptr, int t, const Expr& init);
+    void init_flat(uint32_t ptr, int t, const Expr& list, size_t& next);
 
     // ---- entry ----
     void collect_structs();
@@ -2192,6 +2224,9 @@ private:
     int instantiate_struct(const StructDecl& d, const TypeRef& r);
     int template_int(const std::string& s, SrcLoc l);
     uint32_t const_aggregate(int t, const Expr& e);
+    uint32_t const_flat(int t, const Expr& list, size_t& next);
+    bool flat_list(int t, const Expr& list) const;
+    size_t listed(int t, const Expr& list);
     void argument_buffer_meta(AirParamMeta& meta, const Param& p, int st);
     void collect_globals(const SrcLoc* before = nullptr);
     size_t next_global_ = 0;
@@ -2325,13 +2360,8 @@ int Compiler::member_type(const StructMember& mb) {
         fail(mb.loc, "struct member of type " + type_str(t) + " is not supported");
     }
     if (mt.k == MType::Struct && structs_[static_cast<size_t>(mt.sid)].open) fail(mb.loc, "struct member of the incomplete type " + type_str(t));
-    if (mb.is_array) {
-        if (!mb.array_size) fail(mb.loc, "struct member array without a size");
-        const int k = const_int(*mb.array_size, "array size");
-        if (k <= 0) fail(mb.loc, "array size must be positive");
-        t = t_array(t, static_cast<uint32_t>(k));
-    }
-    return t;
+    if (!mb.bounds.empty() && !mb.bounds[0]) fail(mb.loc, "struct member array without a size");
+    return t_array(t, mb.bounds, mb.loc);
 }
 
 // An integer template argument as written: a literal, a template parameter in scope or an integer constant.
@@ -2468,6 +2498,34 @@ static bool elided_braces(const Expr& list, bool one_array_member) {
            !(list.kids.size() == 1 && (list.kids[0]->kind == Expr::InitList || !list.kids[0]->designator.empty()));
 }
 
+// Whether `{ kids }` for the array or struct `t` leaves out the braces of the arrays and structs in it: `uint a[2][3] =
+// {1, 2, 3, 4, 5, 6}`, `uint a[2][3] = {0}`. Its values then go to the numbers in the order these lie in.
+bool Compiler::flat_list(int t, const Expr& list) const {
+    const std::vector<int> elems = element_types(t);
+    if (elems.empty() || list.kids.empty()) return false;
+    const Expr::Kind first = list.kids[0]->kind;
+    const bool number = first == Expr::IntLit || first == Expr::FloatLit || first == Expr::BoolLit;
+    return (list.kids.size() > elems.size() || (number && is_aggregate(elems[0]))) &&
+           std::all_of(list.kids.begin(), list.kids.end(), [](const auto& k) { return k->kind != Expr::InitList && k->designator.empty(); });
+}
+
+// The first bound of `T x[] = { ... }`, `t` being T.
+size_t Compiler::listed(int t, const Expr& list) {
+    const auto [of, count] = array_items(t);
+    const bool flat = count && ty(of).k != MType::Struct && flat_list(t_array(t, 1), list);
+    return flat ? (list.kids.size() + count - 1) / count : list.kids.size();
+}
+
+uint32_t Compiler::const_flat(int t, const Expr& list, size_t& next) {
+    if (next >= list.kids.size()) return c_null(air_t(t));
+    if (!is_aggregate(t)) return const_aggregate(t, *list.kids[next++]);
+    AirValue agg;
+    agg.kind = AirValue::Const;
+    agg.type_id = air_t(t);
+    for (const int et : element_types(t)) agg.elems.push_back(const_flat(et, list, next));
+    return add_value(std::move(agg));
+}
+
 // The value of a constant initializer of any type.
 uint32_t Compiler::const_aggregate(int t, const Expr& e) {
     if (is_packed(t)) return convert({const_aggregate(plain_of(t), e), plain_of(t)}, t, e.loc).v;
@@ -2485,18 +2543,19 @@ uint32_t Compiler::const_aggregate(int t, const Expr& e) {
         return construct(t, args, e.loc).v;
     }
     if (mt.k != MType::Array && mt.k != MType::Struct) fail(e.loc, "{ ... } initializer of " + type_str(t));
-    std::vector<int> elems;
-    if (mt.k == MType::Array) {
-        elems.assign(mt.n, mt.elem);
-    } else {
-        for (const auto& m : structs_[static_cast<size_t>(mt.sid)].members) elems.push_back(m.type);
-    }
+    const std::vector<int> elems = element_types(t);
     AirValue agg;
     agg.kind = AirValue::Const;
     agg.type_id = air_t(t);
     if (mt.k == MType::Struct && elided_braces(e, elems.size() == 1 && ty(elems[0]).k == MType::Array)) {
         agg.elems.push_back(const_aggregate(elems[0], e));
         return add_value(std::move(agg));
+    }
+    if (is_aggregate(t) && flat_list(t, e)) {
+        size_t next = 0;
+        const uint32_t v = const_flat(t, e, next);
+        if (next < e.kids.size()) fail(e.loc, "too many initializers");
+        return v;
     }
     if (e.kids.size() > elems.size()) fail(e.loc, "too many initializers");
     for (size_t k = 0; k < elems.size(); ++k) {
@@ -2665,7 +2724,7 @@ void Compiler::decl(const Stmt& s, bool global) {
         const MType rt = ty(base);
         for (const auto& d : s.decls) {
             cur_loc_ = d.loc;
-            if (!d.init || d.is_array || d.has_ctor || d.init->kind == Expr::InitList) {
+            if (!d.init || !d.bounds.empty() || d.has_ctor || d.init->kind == Expr::InitList) {
                 fail(d.loc, "reference '" + d.name + "' needs an initializer");
             }
             const LV x = eval(*d.init);
@@ -2690,7 +2749,7 @@ void Compiler::decl(const Stmt& s, bool global) {
         if (s.type.is_ptr || s.type.is_ref) fail(s.loc, "pointers / references to " + w.name + " are not supported");
         for (const auto& d : s.decls) {
             cur_loc_ = d.loc;
-            if (!d.has_ctor || d.ctor_args.size() != 1 || d.is_array) {
+            if (!d.has_ctor || d.ctor_args.size() != 1 || !d.bounds.empty()) {
                 fail(d.loc, w.name + " '" + d.name + "' must be constructed from one texture");
             }
             const LV tex = eval(*d.ctor_args[0]);
@@ -2727,7 +2786,7 @@ void Compiler::decl(const Stmt& s, bool global) {
         if (pt.k != MType::BufPtr) fail(s.loc, "pointer of type " + type_str(base) + " is not supported");
         for (const auto& d : s.decls) {
             cur_loc_ = d.loc;
-            if (d.is_array || d.has_ctor || !d.attrs.empty()) fail(d.loc, "pointer '" + d.name + "': only `T *p [= q];`");
+            if (!d.bounds.empty() || d.has_ctor || !d.attrs.empty()) fail(d.loc, "pointer '" + d.name + "': only `T *p [= q];`");
             Sym sym;
             if (pt.as != 3 && s.type.name.rfind("packed_", 0) != 0 && fn_body_ && changed_in_branch(*fn_body_, d.name, false)) {
                 sym.k = Sym::Var;
@@ -2797,19 +2856,14 @@ void Compiler::decl(const Stmt& s, bool global) {
         if (!is_num(base) && !is_packed(base) && ty(base).k != MType::Struct && !is_mat(base) && !(is_simd_mat(base) && !global)) {
             fail(d.loc, "variables of type " + type_str(base) + " are not supported");
         }
-        int t = base;
-        if (d.is_array) {
-            uint32_t n = 0;
-            if (d.array_size) {
-                const int k = const_int(*d.array_size, "array size");
-                if (k <= 0) fail(d.loc, "array size must be positive");
-                n = static_cast<uint32_t>(k);
-            } else if (d.init && d.init->kind == Expr::InitList) {
-                n = static_cast<uint32_t>(d.init->kids.size());
-            } else {
-                fail(d.loc, "array without a size");
-            }
-            t = t_array(base, n);
+        const bool sized = d.bounds.empty() || d.bounds[0];
+        if (!sized && (!d.init || d.init->kind != Expr::InitList)) fail(d.loc, "array without a size");
+        const std::vector<ExprP> inner(d.bounds.begin() + (sized ? 0 : 1), d.bounds.end());
+        int t = t_array(base, inner, d.loc);
+        if (!sized) {
+            const size_t n = listed(t, *d.init);
+            if (n == 0) fail(d.loc, "array size must be positive");
+            t = t_array(t, static_cast<uint32_t>(n));
         }
         if (global) {
             if (s.type.addrspace != "constant" && !s.type.is_constexpr) {
@@ -2914,7 +2968,7 @@ void Compiler::decl(const Stmt& s, bool global) {
 void Compiler::function_constant_decl(const Stmt& s, const Declarator& d, int base) {
     const Attr& a = d.attrs[0];
     if (s.type.addrspace != "constant") fail(d.loc, "a function constant must be in the constant address space");
-    if (d.init || d.is_array) fail(d.loc, "a function constant has no initializer and is not an array");
+    if (d.init || !d.bounds.empty()) fail(d.loc, "a function constant has no initializer and is not an array");
     if (!is_num(base)) fail(d.loc, "function constants of type " + type_str(base) + " are not supported");
     if (a.args.size() != 1) fail(a.loc, "function_constant() takes one index");
     const int index = const_int(*a.args[0], "function constant index");
@@ -2988,6 +3042,15 @@ bool Compiler::function_constant_present(const Attr& a, const char* of) {
     return is_float_sk(sk(c.t)) ? x.f != 0.0 : x.i != 0;
 }
 
+// The values of `list` from `next` on into `t`; what is left out of it is zero already.
+void Compiler::init_flat(uint32_t ptr, int t, const Expr& list, size_t& next) {
+    if (!is_aggregate(t)) return init_memory(ptr, t, *list.kids[next++]);
+    const std::vector<int> elems = element_types(t);
+    for (size_t k = 0; k < elems.size() && next < list.kids.size(); ++k) {
+        init_flat(i_gep(ptr, air_t(t), {c_i32(0), c_i32(static_cast<uint32_t>(k))}), elems[k], list, next);
+    }
+}
+
 void Compiler::init_memory(uint32_t ptr, int t, const Expr& init) {
     if (is_packed(t)) {
         std::vector<RVal> args;
@@ -3016,6 +3079,17 @@ void Compiler::init_memory(uint32_t ptr, int t, const Expr& init) {
         return;
     }
     const MType mt = ty(t);
+    const auto wraps_array = [&] {
+        const auto& members = structs_[static_cast<size_t>(mt.sid)].members;
+        return members.size() == 1 && ty(members[0].type).k == MType::Array;
+    };
+    if (is_aggregate(t) && flat_list(t, init) && !(mt.k == MType::Struct && wraps_array())) {
+        i_store(ptr, c_null(air_t(t)));
+        size_t next = 0;
+        init_flat(ptr, t, init, next);
+        if (next < init.kids.size()) fail(init.loc, "too many initializers");
+        return;
+    }
     if (mt.k == MType::Array) {
         if (init.kids.size() > mt.n) fail(init.loc, "too many initializers");
         if (init.kids.size() < mt.n) i_store(ptr, c_null(air_t(t)));  // the elements left out are zero
@@ -4091,6 +4165,20 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
     const bool flat = tt.tex == TexKind::T2D || tt.tex == TexKind::T2DArray || tt.tex == TexKind::Depth2D ||
                       tt.tex == TexKind::Depth2DArray;
     const int f1 = t_scalar(SK::Float), u1 = t_scalar(SK::UInt);
+    // read() and write() take the texel (uint3 of a 3D texture, else uint2), of a cube the face, of an array the layer. A cube
+    // is read and written as the 2D array of its faces (which its texture and storage views in those tables are): six layers a cube.
+    const size_t places = 1u + (cube ? 1u : 0u) + (arrayed ? 1u : 0u);
+    auto texel = [&](size_t at) {
+        std::vector<uint32_t> out{tex.v, convert(rv(*plain[at]), t_vec(SK::UInt, tt.tex == TexKind::T3D ? 3 : 2), plain[at]->loc).v};
+        if (places == 1) return out;
+        RVal layer = convert(rv(*plain[at + 1]), u1, plain[at + 1]->loc);
+        if (cube && arrayed) {
+            const RVal first = arith("*", convert(rv(*plain[at + 2]), u1, plain[at + 2]->loc), {c_i32(6), u1}, l);
+            layer = arith("+", first, layer, l);
+        }
+        out.push_back(layer.v);
+        return out;
+    };
     auto coord_t = [&]() -> int {
         switch (tt.tex) {
             case TexKind::T3D:
@@ -4342,18 +4430,15 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
             if (tt.tex == TexKind::Depth2DMS) return {i_extract(texel, c_i32(0), a_scalar(tt.s)), t_scalar(tt.s)};
             return {texel, ret4};
         }
-        if (!flat && tt.tex != TexKind::T3D) {
+        if (!flat && !cube && tt.tex != TexKind::T3D) {
             fail(l, "read() on this texture type is not supported");
         }
-        const size_t base_n = arrayed ? 2u : 1u;
-        if (plain.size() != base_n && plain.size() != base_n + 1) fail(l, "read() takes the coordinate, [layer,] [lod]");
-        const RVal coord = convert(rv(*plain[0]), t_vec(SK::UInt, tt.tex == TexKind::T3D ? 3 : 2), plain[0]->loc);
-        std::vector<uint32_t> av{tex.v, coord.v};
-        if (arrayed) av.push_back(convert(rv(*plain[1]), u1, plain[1]->loc).v);
-        const uint32_t lodv = plain.size() > base_n ? convert(rv(*plain[base_n]), u1, plain[base_n]->loc).v : c_i32(0);
+        if (plain.size() != places && plain.size() != places + 1) fail(l, "read() takes the coordinate, [face,] [layer,] [lod]");
+        std::vector<uint32_t> av = texel(0);
+        const uint32_t lodv = plain.size() > places ? convert(rv(*plain[places]), u1, plain[places]->loc).v : c_i32(0);
         // (tex, uint2, [layer,] uint lod, i32 access) -- access 0: a sampled texture, 3: read_write
         av.insert(av.end(), {lodv, c_i32(tt.n == 3 ? 3 : 0)});
-        const char* fn = tt.tex == TexKind::T3D ? "air.read_texture_3d." : arrayed ? "air.read_texture_2d_array." : "air.read_texture_2d.";
+        const char* fn = tt.tex == TexKind::T3D ? "air.read_texture_3d." : places > 1 ? "air.read_texture_2d_array." : "air.read_texture_2d.";
         if (wide) {  // the texel's two words
             const int u4 = t_vec(SK::UInt, 4), w1 = t_scalar(SK::ULong);
             const RVal two{i_call(std::string(fn) + "u.v4i32", air_t(u4), av), u4};
@@ -4367,17 +4452,15 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
     }
     if (method == "write") {
         if (lod != Lod::Implicit || component != nullptr || has_offset) fail(l, "write() takes no options");
-        if (tt.tex != TexKind::T2D && tt.tex != TexKind::T2DArray && tt.tex != TexKind::T3D) {
+        if (tt.tex != TexKind::T2D && tt.tex != TexKind::T2DArray && tt.tex != TexKind::T3D && (!cube || depth)) {
             fail(l, "write() on this texture type is not supported");
         }
         // Fragment / vertex functions may write textures too (Vulkan: fragmentStoresAndAtomics /
         // vertexPipelineStoresAndAtomics, enabled where the device has them).
-        const size_t base_n = arrayed ? 3u : 2u;
-        if (plain.size() != base_n && plain.size() != base_n + 1) fail(l, "write() takes the value, the coordinate, [layer,] [lod]");
+        const size_t base_n = 1 + places;
+        if (plain.size() != base_n && plain.size() != base_n + 1) fail(l, "write() takes the value, the coordinate, [face,] [layer,] [lod]");
         const RVal color = convert(rv(*plain[0]), ret4, plain[0]->loc);
-        const RVal coord = convert(rv(*plain[1]), t_vec(SK::UInt, tt.tex == TexKind::T3D ? 3 : 2), plain[1]->loc);
-        std::vector<uint32_t> av{tex.v, coord.v};
-        if (arrayed) av.push_back(convert(rv(*plain[2]), u1, plain[2]->loc).v);
+        std::vector<uint32_t> av = texel(1);
         const uint32_t lodv = plain.size() > base_n ? convert(rv(*plain[base_n]), u1, plain[base_n]->loc).v : c_i32(0);
         if (wide) {
             const RVal x = convert(swizzle_rv(color, {0}), t_scalar(SK::ULong), l), zero{c_i32(0), u1};
@@ -4388,7 +4471,7 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         }
         // (tex, uint2 / uint3, [layer,] color, uint lod, i32 access) -- access 1: write
         av.insert(av.end(), {color.v, lodv, c_i32(1)});
-        const char* fn = tt.tex == TexKind::T3D ? "air.write_texture_3d." : arrayed ? "air.write_texture_2d_array." : "air.write_texture_2d.";
+        const char* fn = tt.tex == TexKind::T3D ? "air.write_texture_3d." : places > 1 ? "air.write_texture_2d_array." : "air.write_texture_2d.";
         i_call(fn + elem_sfx, a_void(), av);
         return {~0u, t_void()};
     }
@@ -4435,13 +4518,17 @@ static TypeRef referenced_type(const TypeRef& t) {
     return r;
 }
 
-int Compiler::param_type(const Param& p) {
-    if (!p.array_size) return resolve_type(referenced_type(p.type));
+// The type of the elements of an array parameter.
+int Compiler::param_element(const Param& p) {
     TypeRef one = p.type;
-    one.is_ref = false;
-    const int n = const_int(*p.array_size, "array size");
-    if (n <= 0) fail(p.loc, "array size must be positive");
-    const int arr = t_array(resolve_type(one, is_thread_ref(p.type) ? Place::Value : Place::Pointee), static_cast<uint32_t>(n));
+    one.is_ref = one.is_ptr = false;
+    return resolve_type(one, is_thread_ref(p.type) ? Place::Value : Place::Pointee);
+}
+
+int Compiler::param_type(const Param& p) {
+    if (p.bounds.empty()) return resolve_type(referenced_type(p.type));
+    if (!p.bounds[0]) fail(p.loc, "reference to an array without a size");
+    const int arr = t_array(param_element(p), p.bounds, p.loc);
     if (is_thread_ref(p.type)) return arr;
     MType r = ty(resolve_type(p.type));
     r.elem = arr;
@@ -4473,14 +4560,31 @@ bool Compiler::deduce_template(const FunctionDecl& f, const std::vector<RVal>& a
     for (size_t i = 0; i < f.params.size() && i < args.size(); ++i) {
         if (f.params[i].is_pack) break;
         const TypeRef pt = referenced_type(f.params[i].type);
+        int at = args[i].t;
+        if (pt.is_ptr && at >= 0 && (is_ptr_t(at) || (ty(at).k == MType::Array && !is_packed(at)))) at = ty(at).elem;
+        for (const ExprP& b : f.params[i].bounds) {  // `thread T (&x)[A][B]`: A, B and T of the array
+            const bool fits = at >= 0 && ty(at).k == MType::Array && is_aggregate(at) &&
+                              (!b || b->kind != Expr::IntLit || b->int_value == ty(at).n);
+            if (!fits) {
+                why = "'" + f.params[i].name + "' of '" + f.name + "' takes another array";
+                return false;
+            }
+            if (b && b->kind == Expr::Ident && is_vp(b->name) && !bind(values, b->name, static_cast<int>(ty(at).n))) return false;
+            at = ty(at).elem;
+        }
+        if (!f.params[i].bounds.empty() && pt.targs.empty() && !is_tp(pt.name)) {
+            const int want = param_element(f.params[i]);
+            if (at != want && plain_of(at) != want) {
+                why = "'" + f.params[i].name + "' of '" + f.name + "' takes another array";
+                return false;
+            }
+            continue;
+        }
         if (pt.is_ptr) {  // `constant P* p` takes what the pointer points to (nxnative's dm_pool_mark)
-            int to = args[i].t;
-            if (to >= 0 && (is_ptr_t(to) || (ty(to).k == MType::Array && !is_packed(to)))) to = ty(to).elem;
-            if (pt.targs.empty() && is_tp(pt.name) && to >= 0 && !bind(types, pt.name, to)) return false;
+            if (pt.targs.empty() && is_tp(pt.name) && at >= 0 && !bind(types, pt.name, at)) return false;
             continue;
         }
         if (i < f.torder.size() && named && !named->targs.empty() && types.count(pt.name)) continue;  // named: converted to
-        const int at = args[i].t;
         if (pt.targs.empty() && is_tp(pt.name)) {
             if (!bind(types, pt.name, at)) return false;
         } else if (!pt.targs.empty() && is_tp(pt.targs[0]) && at >= 0 && ty(at).k == MType::Texture) {
@@ -4547,7 +4651,7 @@ const FunctionDecl* Compiler::pick_helper(const std::string& n, const std::vecto
             for (size_t i = 0; i < fixed && exact; ++i) {
                 const TypeRef pt = referenced_type(f.params[i].type);
                 const bool templated = std::find(f.tparams.begin(), f.tparams.end(), pt.name) != f.tparams.end() ||
-                                       !pt.targs.empty() || pt.is_ref || pt.is_ptr;
+                                       !pt.targs.empty() || pt.is_ref || pt.is_ptr || !f.params[i].bounds.empty();
                 if (!templated) {
                     exact = param_type(f.params[i]) == args[i].t;
                     rank += 3;
@@ -4606,6 +4710,7 @@ LV Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::vec
             if (lvs[i].k == LV::Mem || lvs[i].k == LV::StageIn) vals[i] = read(lvs[i], call.kids[i + 1]->loc);
             continue;
         }
+        if (!f.params[i].bounds.empty()) continue;  // bound below
         const MType::K k = ty(param_type(f.params[i])).k;
         if (lvs[i].k == LV::Handle) continue;  // bound below
         if (is_thread_ref(f.params[i].type) && lvs[i].k == LV::Mem && lvs[i].swz.empty()) continue;  // bound below
@@ -5008,10 +5113,12 @@ bool Compiler::helper_must_be_guarded(const FunctionDecl& f, const StructDecl* o
 
 // `s.p` or `s.p[i]` where the struct declares a pointer, an array of pointers: indexing it leaves the struct.
 bool Compiler::pointer_member(const Expr& e) const {
-    const Expr& m = e.kind == Expr::Index ? *e.kids[0] : e;
-    return m.kind == Expr::Member && std::any_of(prog_.structs.begin(), prog_.structs.end(), [&](const StructDecl& d) {
+    const Expr* m = &e;
+    size_t depth = 0;
+    for (; m->kind == Expr::Index; m = m->kids[0].get()) ++depth;
+    return m->kind == Expr::Member && std::any_of(prog_.structs.begin(), prog_.structs.end(), [&](const StructDecl& d) {
         return std::any_of(d.members.begin(), d.members.end(), [&](const StructMember& mb) {
-            return mb.name == m.name && mb.type.is_ptr && mb.is_array == (e.kind == Expr::Index);
+            return mb.name == m->name && mb.type.is_ptr && mb.bounds.size() == depth;
         });
     });
 }
@@ -5948,12 +6055,11 @@ void Compiler::argument_buffer_meta(AirParamMeta& meta, const Param& p, int st) 
     meta.arg_name = p.name;
     meta.arg_size = static_cast<uint32_t>(air_type_byte_size(m_, sa));
     for (size_t i = 0; i < members.size(); ++i) {
-        const bool arr = ty(members[i].type).k == MType::Array && !is_mat(members[i].type);
-        const int et = arr ? ty(members[i].type).elem : members[i].type;
+        const auto [et, count] = array_items(members[i].type);
         AirParamMeta::StructMember sm;
         sm.offset = static_cast<uint32_t>(air_struct_field_offset(m_, sa, static_cast<uint32_t>(i)));
         sm.size = static_cast<uint32_t>(air_type_byte_size(m_, air_t(et)));
-        sm.count = arr ? ty(members[i].type).n : 0;
+        sm.count = count;
         const TypeRef& tr = members[i].decl->type;
         sm.type = tr.name;
         if (ty(et).k == MType::Texture && !tr.targs.empty()) sm.type += "<" + tr.targs[0] + ", " + (tr.targs.size() > 1 ? tr.targs[1].substr(8) : "sample") + ">";
@@ -6127,7 +6233,7 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
     std::vector<ParamSym> psyms;
     std::set<std::string> used_slots;
     for (const Param& p : f.params) {
-        const int t = resolve_type(p.type);
+        const int t = param_type(p);
         const MType mt = ty(t);
         ParamSym ps;
         ps.name = p.name;

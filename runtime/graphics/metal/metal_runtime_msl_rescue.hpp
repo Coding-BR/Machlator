@@ -1,6 +1,6 @@
 #pragma once
 
-// The functions of a Metal source this compiler refuses (msl_parser.cpp: arrays of arrays, for one), read from their
+// The functions of a Metal source this compiler refuses (ray tracing, for one), read from their
 // declarations alone. Metal compiled that source, so the program has no way for a library that is none: Godot makes its
 // pipelines from it and ends when one of them is bound. With the names there is a library, and its functions become stubs
 // when they are asked for, as a function of a .metallib that cannot be translated does. No Vulkan here, so

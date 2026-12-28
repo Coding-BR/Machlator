@@ -2,7 +2,7 @@
 """Runs exec/source_exec.metal, compiled from source by the MSL compiler, and compares what it writes with the values
 computed here: addresses in argument buffers, byte pointers, 64-bit and small integers, struct templates, parameter packs,
 operands that must not be evaluated, the choice among overloads and templates, bytes of threadgroup words, packed vectors
-in structs. Then exec/multisample.metal
+in structs. Then exec/arrays_exec.metal (arrays_exec.py): arrays of arrays; and exec/multisample.metal
 (multisample_exec.py): a target with four samples a pixel.
 
 The module comes from msl_bench (run_msl_bench.py builds it). It is executed on Mesa's software driver inside WSL (gcc,
@@ -20,6 +20,7 @@ import zlib
 from functools import reduce
 from pathlib import Path
 
+import arrays_exec
 import multisample_exec
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,8 +50,8 @@ def main() -> int:
         print("no WSL here: not run")
         return 0
     r = subprocess.run([sys.executable, "-I", str(SRC.parent / "run_msl_bench.py"), str(SRC)], capture_output=True, text=True, errors="replace")
-    spv = next(iter((WORK / "spv").glob("source_exec.k@none.spv")), None)
-    if r.returncode or not spv:
+    spv, arrays = (next(iter((WORK / "spv").glob(f"{n}@none.spv")), None) for n in ("source_exec.k", "arrays_exec.arrays"))
+    if r.returncode or not spv or not arrays:
         print(r.stdout + r.stderr)
         return 1
 
@@ -84,7 +85,7 @@ def main() -> int:
             bits(1.0), bits(4.0), bits(4.0), bits(2.0), bits(2.0), bits(1.0), 0x40003C00, 0x02014000, 0x00000409,
             24 + 400 + 120000, 20 + 2, 9 * 16 + 2]
     exe = f"/tmp/machlator_spv_exec_source_{zlib.crc32(str(ROOT).encode()):08x}"  # one per tree: they run side by side
-    r = wsl(f"cc -O1 -DRESULT_WORDS=96 -o {exe} '{posix(ROOT)}/tests/test_shaders/spv_exec.c' -lvulkan")
+    r = wsl(f"cc -O1 -DRESULT_WORDS={arrays_exec.WORDS} -o {exe} '{posix(ROOT)}/tests/test_shaders/spv_exec.c' -lvulkan")
     if r.returncode:
         print(r.stderr)
         return 1
@@ -103,6 +104,7 @@ def main() -> int:
         bad += 1
         print("written past the results")
     print(f"{len(want)} values: " + ("FAILED" if bad else "PASSED"))
+    bad += arrays_exec.run(arrays, exe, icd, WORK, wsl, posix)
     return 1 if multisample_exec.run(WORK / "spv", wsl, posix) or bad else 0
 
 
