@@ -1467,6 +1467,18 @@ void make_immortal(ObjcObject* obj) {
     if (count) count->fetch_add(kImmortalCount, std::memory_order_relaxed);
 }
 
+// A game class that implements -dealloc (e.g. Godot's MDLibrary, whose -dealloc removes its ShaderCacheEntry).
+// The object life cycle switch exists for objects in the game's own memory, whose -dealloc would give the memory back
+// to the game's allocator; an object the runtime allocated is freed by the runtime, and its -dealloc still has to run
+// even with the switch off: without it, caches keyed by weak references keep entries whose object is gone (Godot's
+// Metal shader cache then hands a nil library to the next shader, and the compute pipeline it makes is nil).
+bool has_game_dealloc(const ObjcClass* cls) {
+    for (const ObjcClass* c = cls; c; c = c->superclass) {
+        if (c->own_dealloc && c->from_game) return true;
+    }
+    return false;
+}
+
 void release_object(ObjcObject* obj) {
     if (!is_valid_heap_objc_ptr(obj)) return;
     if (GameObjTrailer* const t = game_obj(obj)) {
@@ -1483,7 +1495,17 @@ void release_object(ObjcObject* obj) {
         if (before == kImmortalCount) note_released_too_often(obj, hdr, __builtin_return_address(0));
         if (before == 1) {
             weak_clear_for(obj, hdr->flags);
-            if (hdr->cls && hdr->cls->lifecycle_in_chain && g_lifecycle.load(std::memory_order_relaxed)) {
+            const bool lifecycle_on = g_lifecycle.load(std::memory_order_relaxed);
+            if (hdr->cls && hdr->cls->lifecycle_in_chain &&
+                (lifecycle_on || has_game_dealloc(hdr->cls))) {
+                if (!lifecycle_on && hdr->cls->from_game) {
+                    static std::atomic<uint32_t> s_logs{0};
+                    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                        MLR_LOGI(kTag, "ObjC: -dealloc of %s runs at its last release (object life cycle is off; a class "
+                                 "of the game with its own -dealloc, on an object the runtime allocated)",
+                                 hdr->cls->name ? hdr->cls->name : "?");
+                    }
+                }
                 // The class's own -dealloc took the object over (no [super dealloc]): its memory is not ours to free.
                 if (!run_dealloc(obj, hdr)) return;
             }
