@@ -527,10 +527,10 @@ object MachlatorJni {
     external fun nativeSetDiscordStub(on: Boolean)
 
     // Game setting "Steam DRM-free": true = the offline Steam API shim pretends SteamAPI_Init succeeded, so games that
-    // refuse to start without Steam can run offline. steamId is the launcher's signed-in SteamID64 (0 = none), used for
-    // the shim's GetSteamID() so the game's Steam save folder matches Steam mode. Before nativeRunGame.
+    // refuse to start without Steam can run offline. The shim answers with this Steam ID (0 = the runtime's own) and
+    // Steam's name of this language ("" = english): SteamOffline. Before nativeRunGame.
     @JvmStatic
-    external fun nativeSetSteamDrmFree(on: Boolean, steamId: Long)
+    external fun nativeSetSteamDrmFree(on: Boolean, steamId: Long, language: String)
 
     // Game setting "HDR output" (off by default): true = an HDR10 window when the game asks for HDR and the phone can
     // show it; false = the game is told the screen is SDR, its PQ frames are tone-mapped to SDR. Before nativeRunGame.

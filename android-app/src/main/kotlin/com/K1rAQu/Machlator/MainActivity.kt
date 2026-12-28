@@ -751,7 +751,11 @@ class MainActivity : Activity(), TurnedScreen {
             putExtra(GameActivity.EXTRA_LSFG_DLL, setup.lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, setup.gameRamMb)
             putExtra(GameActivity.EXTRA_DISCORD_STUB, setup.discordStub)
-            putExtra(GameActivity.EXTRA_STEAM_DRM_FREE, setup.steamDrmFree && steamApp == 0)
+            if (setup.steamDrmFree && steamApp == 0) {
+                putExtra(GameActivity.EXTRA_STEAM_DRM_FREE, true)
+                putExtra(GameActivity.EXTRA_STEAM_OFFLINE_ID, SteamOffline.steamId(dataDir, SteamHost.steamId(this@MainActivity)))
+                putExtra(GameActivity.EXTRA_STEAM_OFFLINE_LANGUAGE, SteamOffline.language(L10n.playerLocale()))
+            }
             putExtra(GameActivity.EXTRA_MAC_ADDRESS, if (setup.isAppStoreGame()) setup.macAddress else "")
             if (!psoWarmupOnly) relaunchArgs?.let { putExtra(GameActivity.EXTRA_GAME_ARGS, it) }
         }

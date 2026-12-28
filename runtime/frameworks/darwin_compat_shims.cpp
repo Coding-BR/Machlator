@@ -3649,7 +3649,8 @@ int32_t compat_audio_object_listener(uint32_t, const void*, void*, void*) { retu
 // Steam API (libsteam_api.dylib is never mapped): no Steam client, the game runs offline
 // =====================================================================================================================
 bool g_steam_drm_free = false;
-uint64_t g_steam_drm_free_steam_id = 0;
+uint64_t g_steam_offline_id = 76561198000000001ULL;  // the player's own when the launcher gives it (SteamOffline.OWN_ID there)
+std::string g_steam_offline_language = "english";
 
 bool compat_steam_restart_app(uint32_t appid) {
     MLR_LOGI(kTag, "SteamAPI_RestartAppIfNecessary(%u) -> false (no Steam client here)", appid);
@@ -3856,25 +3857,30 @@ uint32_t compat_steam_drm_auth_ticket(void*, void*, int32_t, uint32_t* pcb) {
 }
 // Flat-API stubs for the functions Steamworks.NET P/Invokes after a successful init.
 bool compat_steam_drm_true_v(void*) { return g_steam_drm_free; }
-uint64_t compat_steam_drm_steamid(void*) {
-    if (!g_steam_drm_free) return 0;
-    return g_steam_drm_free_steam_id ? g_steam_drm_free_steam_id : 76561198000000001ULL;
-}
+uint64_t compat_steam_drm_steamid(void*) { return g_steam_drm_free ? g_steam_offline_id : 0; }
 const char* compat_steam_drm_name(void*) { return "Player"; }
 const char* compat_steam_drm_lang(void*) { return "english"; }
-const char* compat_steam_drm_ui_lang(void*) { return "schinese"; }
+const char* compat_steam_drm_ui_lang(void*) { return g_steam_offline_language.c_str(); }
 bool compat_steam_drm_false_v(void*) { return false; }
 void compat_steam_drm_void_v(void*) {}
 bool compat_steam_drm_set_rich(void*, const char*, const char*) { return g_steam_drm_free; }
 int compat_steam_drm_zero_v(void*) { return 0; }
 int compat_steam_drm_zero_vi(void*, int) { return 0; }
-// ISteamUGC::GetNumSubscribedItems / GetSubscribedItems: offline no Workshop items are installed.
+// ISteamUGC::GetNumSubscribedItems / GetSubscribedItems: no Workshop items.
 uint32_t compat_steam_drm_ugc_num_items(void*) { return 0; }
 uint32_t compat_steam_drm_ugc_items(void*, uint64_t*, uint32_t) { return 0; }
-// ISteamRemoteStorage file listing/ages and ISteamUserStats global-stats request: offline nothing is stored or
-// requested.
-int32_t compat_steam_drm_file_count(void*) { return 0; }
+// ISteamRemoteStorage: the cloud is off and has no files. FileWriteAsync and FileReadAsync are left out: their answers come
+// as call results, which never come here, and a game could wait for one.
 int64_t compat_steam_drm_file_timestamp(void*, const char*) { return 0; }
+const char* compat_steam_drm_file_name_and_size(void*, int32_t, int32_t* size) {
+    if (size) *size = 0;
+    return "";
+}
+bool compat_steam_drm_quota(void*, uint64_t* total, uint64_t* available) {
+    if (total) *total = 0;
+    if (available) *available = 0;
+    return false;
+}
 uint64_t compat_steam_drm_request_global_stats(void*, int32_t) { return 0; }
 // ISteamApps::GetCurrentBetaName: not on a beta branch; write an empty name when a buffer is given.
 bool compat_steam_drm_beta_name(void*, char* name, int size) {
@@ -6419,21 +6425,25 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ISteamRemoteStorage_EndFileWriteBatch", &compat_steam_drm_true_v);
     // SteamManager.Awake() calls this right after init; offline -> availability "unknown" (0), no auth attempted.
     reg(st, "_SteamAPI_ISteamNetworkingSockets_InitAuthentication", &compat_steam_drm_zero_v);
-    // Slay the Spire 2's SteamInitializer calls InitRelayNetworkAccess() right after Steamworks init; without the
-    // export Steamworks.NET threw EntryPointNotFoundException and the platform startup task failed.
+    // What Slay the Spire 2 asks for as it starts, through Steamworks.NET: a name that is missing is an
+    // EntryPointNotFoundException there, and the game's start ended with it. The relay network, the Workshop's items (mods),
+    // Steam's language (the game's own is GetCurrentGameLanguage), the statistics of all players, the name of the beta branch.
     reg(st, "_SteamAPI_ISteamNetworkingUtils_InitRelayNetworkAccess", &compat_steam_drm_void_v);
-    // Slay the Spire 2's ModManager.ReadSteamMods() counts Workshop items at startup and then asks for the list;
-    // offline there are none.
     reg(st, "_SteamAPI_ISteamUGC_GetNumSubscribedItems", &compat_steam_drm_ugc_num_items);
     reg(st, "_SteamAPI_ISteamUGC_GetSubscribedItems", &compat_steam_drm_ugc_items);
-    // LocManager asks for the Steam UI language when it initializes.
     reg(st, "_SteamAPI_ISteamUtils_GetSteamUILanguage", &compat_steam_drm_ui_lang);
-    // Steam cloud save sync and SteamStatsManager probe file counts/timestamps/global stats at startup.
-    reg(st, "_SteamAPI_ISteamRemoteStorage_GetFileCount", &compat_steam_drm_file_count);
-    reg(st, "_SteamAPI_ISteamRemoteStorage_GetFileTimestamp", &compat_steam_drm_file_timestamp);
     reg(st, "_SteamAPI_ISteamUserStats_RequestGlobalStats", &compat_steam_drm_request_global_stats);
-    // PlatformUtil.GetPlatformBranch() asks whether the game is running on a Steam beta branch.
     reg(st, "_SteamAPI_ISteamApps_GetCurrentBetaName", &compat_steam_drm_beta_name);
+    // The cloud's files, to list, look at and delete them: a game with a copy of its saves there does it at any time.
+    reg(st, "_SteamAPI_ISteamRemoteStorage_GetFileCount", &compat_steam_drm_zero_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_GetFileNameAndSize", &compat_steam_drm_file_name_and_size);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_GetFileSize", &compat_steam_drm_zero_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_GetFileTimestamp", &compat_steam_drm_file_timestamp);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_FilePersisted", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_FileForget", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_FileDelete", &compat_steam_drm_false_v);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_GetQuota", &compat_steam_drm_quota);
+    reg(st, "_SteamAPI_ISteamRemoteStorage_SetCloudEnabledForApp", &compat_steam_drm_void_v);
     }
 
     // --- Run loops and threads --------------------------------------------------------------------------------------
@@ -6535,18 +6545,16 @@ bool set_mac_address(const std::string& text) {
 
 void set_free_display_link(bool on) { g_free_display_link.store(on, std::memory_order_relaxed); }
 
-void set_steam_drm_free(bool on, uint64_t steam_id) {
+void set_steam_drm_free(bool on, uint64_t steam_id, const std::string& language) {
     g_steam_drm_free = on;
-    g_steam_drm_free_steam_id = on ? steam_id : 0;
-    if (on) {
-        steam_drm_init_fake_object();
-        if (steam_id) {
-            MLR_LOGI(kTag, "Steam DRM-free: the offline Steam API shim will pretend init succeeded (save account %llu)",
-                     static_cast<unsigned long long>(steam_id));
-        } else {
-            MLR_LOGI(kTag, "Steam DRM-free: the offline Steam API shim will pretend init succeeded");
-        }
-    }
+    if (!on) return;
+    const bool own = steam_id == 0 || steam_id == g_steam_offline_id;
+    if (!own) g_steam_offline_id = steam_id;
+    if (!language.empty()) g_steam_offline_language = language;
+    steam_drm_init_fake_object();
+    // The number itself stays out of the log: players publish these.
+    MLR_LOGI(kTag, "Steam DRM-free: the offline Steam API shim will pretend init succeeded; the game gets %s and Steam's language %s",
+             own ? "the runtime's own Steam ID" : "the player's Steam ID", g_steam_offline_language.c_str());
 }
 
 bool guest_image_loaded(const char* needle) {

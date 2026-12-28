@@ -762,15 +762,8 @@ class StoreTab(
         }
     }
 
-    /** Steam's names of languages for the phone's language; the game itself is English. */
-    private fun systemLanguage(): String = when (Locale.getDefault().language) {
-        "ru" -> "russian"; "uk" -> "ukrainian"; "de" -> "german"; "fr" -> "french"; "it" -> "italian"; "pl" -> "polish"; "ja" -> "japanese"
-        "ko" -> "koreana"; "tr" -> "turkish"; "cs" -> "czech"; "hu" -> "hungarian"; "nl" -> "dutch"; "sv" -> "swedish"; "th" -> "thai"
-        "es" -> if (Locale.getDefault().country in setOf("ES", "")) "spanish" else "latam"
-        "pt" -> if (Locale.getDefault().country == "BR") "brazilian" else "portuguese"
-        "zh" -> if (Locale.getDefault().country in setOf("TW", "HK")) "tchinese" else "schinese"
-        else -> ""
-    }
+    /** Steam's name of the phone's language, for a language pack; none for English, which the game itself is. */
+    private fun systemLanguage(): String = SteamOffline.language(Locale.getDefault()).takeIf { it != "english" } ?: ""
 
     /**
      * Before a game with add-ons or language packs is installed: which of them to take. The choice is kept for the

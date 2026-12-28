@@ -64,9 +64,9 @@ jstring utf8_to_jstring(JNIEnv* env, const std::string& s) {
 bool g_discord_stub = true;
 // Game setting "Steam DRM-free" (MachlatorJni.nativeSetSteamDrmFree, before nativeRunGame): RunnerConfig::steam_drm_free.
 bool g_steam_drm_free = false;
-// The launcher's signed-in SteamID64 for the offline steam shim (0 = none): makes the game's steam/<id>/ save folder
-// match Steam mode.
-uint64_t g_steam_drm_free_steam_id = 0;
+// What the offline Steam API says then: the player's Steam ID (0 = the runtime's own) and Steam's language ("" = english).
+uint64_t g_steam_offline_id = 0;
+std::string g_steam_offline_language;
 // Game setting "HDR output" (MachlatorJni.nativeSetHdrOutput, before nativeRunGame): RunnerConfig::hdr_output.
 bool g_hdr_output = false;
 // Game setting "Mac's network address" (MachlatorJni.nativeSetMacAddress, before nativeRunGame): RunnerConfig::mac_address.
@@ -581,9 +581,10 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetDiscordStub(JNIEnv* /*env*/, jcl
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetSteamDrmFree(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on, jlong steam_id) {
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetSteamDrmFree(JNIEnv* env, jclass /*clazz*/, jboolean on, jlong steam_id, jstring language) {
     g_steam_drm_free = (on == JNI_TRUE);
-    g_steam_drm_free_steam_id = (on == JNI_TRUE && steam_id > 0) ? static_cast<uint64_t>(steam_id) : 0;
+    g_steam_offline_id = steam_id > 0 ? static_cast<uint64_t>(steam_id) : 0;
+    g_steam_offline_language = jstring_to_std(env, language);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -855,7 +856,8 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
     cfg.gpu_breadcrumbs = (gpu_breadcrumbs == JNI_TRUE);
     cfg.discord_stub = g_discord_stub;
     cfg.steam_drm_free = g_steam_drm_free;
-    cfg.steam_drm_free_steam_id = g_steam_drm_free_steam_id;
+    cfg.steam_offline_id = g_steam_offline_id;
+    cfg.steam_offline_language = g_steam_offline_language;
     cfg.hdr_output = g_hdr_output;
     cfg.mac_address = g_mac_address;
     cfg.game_gamepad = g_game_gamepad;

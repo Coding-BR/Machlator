@@ -30,9 +30,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
 bool set_mac_address(const std::string& text);
 
 // Game setting "Steam DRM-free": the offline Steam API shim pretends SteamAPI_Init succeeded (returns true / OK),
-// so a game that refuses to start without Steam can run offline. steam_id (0 = none) is the launcher's signed-in
-// SteamID64, returned by the shim's GetSteamID() so Steam-keyed save folders match Steam mode. Before the game starts.
-void set_steam_drm_free(bool on, uint64_t steam_id = 0);
+// so a game that refuses to start without Steam can run offline. `steam_id`: the player's (0 = one of the shim's own);
+// `language`: Steam's name of the player's language ("" = "english"). Before the game starts.
+void set_steam_drm_free(bool on, uint64_t steam_id = 0, const std::string& language = {});
 
 // Launcher Debug switch "Free-running frame timer": CVDisplayLink ticks from a timer of its own again, as before
 // 0.3.69, instead of on the panel's refreshes (vsync_pacer.hpp). Before the game starts.

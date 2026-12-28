@@ -26,6 +26,7 @@ import com.K1rAQu.Machlator.PadGeometry
 import com.K1rAQu.Machlator.ProcessEnd
 import com.K1rAQu.Machlator.RunRecord
 import com.K1rAQu.Machlator.SteamCm
+import com.K1rAQu.Machlator.SteamOffline
 import com.K1rAQu.Machlator.StoreInstalls
 import com.K1rAQu.Machlator.RunningGameNotice
 import com.K1rAQu.Machlator.RuntimeVars
@@ -42,6 +43,9 @@ private fun check(what: String, ok: Boolean, detail: String = "") {
 }
 
 private fun <T> eq(what: String, got: T, want: T) = check(what, got == want, "got <$got>, want <$want>")
+
+/** The launcher's own languages (L10n.LANGUAGES, but for "System"), which run_launcher_logic_test.py reads there. */
+private val L10N_TAGS = System.getProperty("launcher.languages").split(",").toTypedArray()
 
 private val APP = "/storage/emulated/0/Games/Demo/Demo.app"
 private val MACOS = "$APP/Contents/MacOS"
@@ -655,6 +659,40 @@ private class FakeAttempt(val server: String?, private val afterMs: Long?, priva
     override fun close() { closed = true }
 }
 
+private fun steamOfflineTests() {
+    val own = SteamOffline.OWN_ID
+    val a = 76561197960265729L + 1000
+    val b = a + 1
+    val support = "home/Library/Application Support"
+    // One game with these files in its data folder: what it is told by the starts after one another.
+    fun starts(files: List<String>, vararg accounts: Long?): List<Long> {
+        val dir = java.nio.file.Files.createTempDirectory("steamoffline").toFile()
+        try {
+            for (f in files) java.io.File(dir, f).let { if (f.endsWith("/")) it.mkdirs() else { it.parentFile.mkdirs(); it.writeText("x") } }
+            return accounts.map { SteamOffline.steamId(dir, it) }
+        } finally { dir.deleteRecursively() }
+    }
+    eq("steam offline: signed out", starts(emptyList(), null, null), listOf(own, own))
+    eq("steam offline: the account's", starts(emptyList(), a), listOf(a))
+    eq("steam offline: it stays after signing out", starts(emptyList(), a, null, a), listOf(a, a, a))
+    eq("steam offline: another account's", starts(emptyList(), a, b, null), listOf(a, b, b))
+    eq("steam offline: signed in later, nothing saved yet", starts(emptyList(), null, a, null), listOf(own, a, a))
+    val old = "$support/HelloGames/NMS/st_$own/save.hg"
+    eq("steam offline: the saves of before are found", starts(listOf(old), a, null, a), listOf(own, own, own))
+    eq("steam offline: also beside those of Steam mode", starts(listOf(old, "$support/HelloGames/NMS/st_$a/save.hg"), a), listOf(own))
+    eq("steam offline: Steam mode's alone", starts(listOf("$support/SlayTheSpire2/steam/$a/profile1/saves/progress.save"), a), listOf(a))
+    eq("steam offline: the account's number, or in hexadecimal",
+        listOf("userdata/39734273/slot0.sav", "0110000102 5E4C01.sl2".replace(" ", ""), "saves/1100001025e4c01_1").map { starts(listOf("$support/Game/$it"), a).single() }, List(3) { own })
+    eq("steam offline: what is no save", listOf("$support/Game/$own/", "$support/Game/shader_cache/$own/1.bin", "$support/Game/139734273.dat", "logs/$own.txt")
+        .map { starts(listOf(it), a).single() }, List(4) { a })
+    eq("steam offline: a damaged note", starts(listOf("steam_offline_id"), a, null), listOf(a, a))
+
+    fun named(vararg tags: String) = tags.map { SteamOffline.language(java.util.Locale.forLanguageTag(it)) }
+    eq("steam offline: languages of the launcher", named(*L10N_TAGS), listOf("english", "schinese", "brazilian", "spanish", "ukrainian", "russian"))
+    eq("steam offline: languages of phones", named("de-DE", "es-ES", "es-MX", "pt-PT", "zh-Hans-CN", "zh-Hant-TW", "zh-HK", "ko-KR", "id-ID", "nb-NO", "en-GB", "ka-GE"),
+        listOf("german", "spanish", "latam", "portuguese", "schinese", "tchinese", "tchinese", "koreana", "indonesian", "norwegian", "english", "english"))
+}
+
 private fun steamCmTests() {
     val made = ArrayList<FakeAttempt>()
     var listsAsked = 0
@@ -1075,6 +1113,7 @@ fun main(args: Array<String>) {
     nfruFileTests()
     httpsTests()
     steamCmTests()
+    steamOfflineTests()
     npuPacksTests()
     launchOptionsTests()
     runtimeVarsTests()

@@ -108,6 +108,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_STEAM_CLOUD_SAVES = "steam_cloud_saves"
         const val EXTRA_DISCORD_STUB = "discord_stub"         // a bundled Discord SDK replaced by the runtime's stub
         const val EXTRA_STEAM_DRM_FREE = "steam_drm_free"    // offline Steam API pretends init succeeded
+        const val EXTRA_STEAM_OFFLINE_ID = "steam_offline_id"              // what it says then (SteamOffline): the player's Steam ID
+        const val EXTRA_STEAM_OFFLINE_LANGUAGE = "steam_offline_language"  // and Steam's language
         const val EXTRA_MAC_ADDRESS = "mac_address"           // Mac App Store game: en0 address of the Mac it came from
         const val EXTRA_GAME_ARGS = "game_args"               // arguments another app of the game gave it ([Relaunch])
 
@@ -1966,10 +1968,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         MachlatorJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))
         MachlatorJni.nativeSetDiscordStub(intent.getBooleanExtra(EXTRA_DISCORD_STUB, true))
-        val steamDrmFree = intent.getBooleanExtra(EXTRA_STEAM_DRM_FREE, false)
-        // Use the launcher's signed-in SteamID for the offline Steam shim too: the game puts its saves under
-        // steam/<SteamID>/, and Steam mode uses the same account folder, so the two launch modes share saves.
-        MachlatorJni.nativeSetSteamDrmFree(steamDrmFree, if (steamDrmFree) SteamHost.steamId(this) ?: 0L else 0L)
+        MachlatorJni.nativeSetSteamDrmFree(intent.getBooleanExtra(EXTRA_STEAM_DRM_FREE, false), intent.getLongExtra(EXTRA_STEAM_OFFLINE_ID, 0L),
+            intent.getStringExtra(EXTRA_STEAM_OFFLINE_LANGUAGE) ?: "")
         MachlatorJni.nativeSetHdrOutput(!psoWarmupOnly && live.hdrOutput)
         MachlatorJni.nativeSetGameGamepad(!psoWarmupOnly && live.ownGamepad)
         MachlatorJni.nativeSetStartVars(GameGraphics.startVars(live, intent.getStringExtra(EXTRA_PROFILE_ID) ?: ""))
