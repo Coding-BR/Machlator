@@ -295,22 +295,25 @@ object SteamHost {
     fun serverFile(ctx: Context) = File(SteamRuntime.root(ctx), "cm_server")
 
     /**
-     * After a run of the host. Valve's client chooses its server by itself, and on some networks none of those it takes
-     * answers: the next start is given a web-socket server that answers, rotating through others while retries fail
-     * instead of returning to the first one that stalled. Cleared once a host signs in.
+     * After a run of the host that failed to connect or timed out. A forced server that failed is dropped and the
+     * next start goes back to Valve's own choice; only when Valve's own choice failed too is another web-socket
+     * server forced (skipping ones that recently failed). The failure history is cleared once a host signs in.
      */
     fun chooseServerForNextTime(ctx: Context, used: String?) {
         val s = status(ctx)
         if (s["state"] != "login_failed" || (s["detail"] != "timeout" && s["detail"] != "no_connection")) return
+        moveToAnotherServer(ctx, used, "no answer from")
+    }
+
+    private fun moveToAnotherServer(ctx: Context, used: String?, why: String) {
         val avoidFile = File(dir(ctx), "cm_avoid")
         val failed = runCatching {
             avoidFile.takeIf { it.isFile }?.readLines()?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
         }.getOrDefault(emptyList())
         val next = SteamCm.nextAfterFailure(SteamCm.reachable(), used, failed)
-        val other = next?.first
-        if (next != null) runCatching { avoidFile.writeText(next.second.joinToString("\n", postfix = "\n")) }
-        SteamCm.remember(serverFile(ctx), other)
-        Log.i("MLR_STEAM", "steam host: no answer from ${used ?: "the servers Valve's client chose"}; next time ${other ?: "its own choice"}")
+        runCatching { avoidFile.writeText(next.second.joinToString("\n", postfix = "\n")) }
+        SteamCm.remember(serverFile(ctx), next.first)
+        Log.i("MLR_STEAM", "steam host: $why ${used ?: "Valve's choice"}; next time ${next.first ?: "Valve's own choice"}")
     }
 
     private fun clearServerAvoid(ctx: Context) {
@@ -562,16 +565,7 @@ object SteamHost {
     /** Kills a host stuck before it reached Steam, records the failure and moves to another CM for the next start. */
     private fun abortStalledHost(ctx: Context) {
         val used = SteamCm.remembered(serverFile(ctx))
-        val avoidFile = File(dir(ctx), "cm_avoid")
-        val failed = runCatching {
-            avoidFile.takeIf { it.isFile }?.readLines()?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
-        }.getOrDefault(emptyList())
-        val next = SteamCm.nextAfterFailure(SteamCm.reachable(), used, failed)
-        if (next != null) {
-            runCatching { avoidFile.writeText(next.second.joinToString("\n", postfix = "\n")) }
-            SteamCm.remember(serverFile(ctx), next.first)
-        }
-        Log.w("MLR_STEAM", "steam host: stalled in ${status(ctx)["state"] ?: "?"} with ${used ?: "Valve's choice"}: killed; next time ${next?.first ?: "its own choice"}")
+        moveToAnotherServer(ctx, used, "stalled, moving on from")
         for (pid in steamPids(ctx)) runCatching { android.os.Process.killProcess(pid) }
         val gone = System.currentTimeMillis() + 4_000
         while (steamPids(ctx).isNotEmpty() && System.currentTimeMillis() < gone) Thread.sleep(100)

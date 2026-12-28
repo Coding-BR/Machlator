@@ -172,17 +172,20 @@ object SteamCm {
     }
 
     /**
-     * The web-socket server to force on Valve's client after a host that gave [used] no answer, and the new list of
-     * recently failed servers to leave out next time. [reachable]: servers that answer now, quickest first. Never
-     * returns one already in [failed] while another answers; once every one has failed, starts over at the quickest.
+     * After a host that gave [used] no answer: the server to force on Valve's client next (null = no override, let
+     * Valve's client choose by itself as usual), and the new list of recently failed forced servers. An HTTPS answer
+     * on port 443 does not mean the CM takes a logon, and forced web sockets have stalled where Valve's own routing
+     * connected at once: a failed forced server hands the next attempt back to Valve's choice instead of bouncing
+     * between forced servers; when Valve's choice fails too, another web socket not tried lately is forced.
      */
-    fun nextAfterFailure(reachable: List<String>, used: String?, failed: List<String>): Pair<String, List<String>>? {
+    fun nextAfterFailure(reachable: List<String>, used: String?, failed: List<String>): Pair<String?, List<String>> {
         val websockets = reachable.filter { !it.startsWith(PLAIN) && it.endsWith(":443") }
         val history = (if (used != null) failed + used else failed).distinct().takeLast(8)
+        if (used != null) return null to history
         val fresh = websockets.firstOrNull { it !in history }
-        val pick = fresh ?: websockets.firstOrNull() ?: return null
-        val nextFailed = if (fresh != null) (history + pick).takeLast(8) else listOf(pick)
-        return pick to nextFailed
+        if (fresh != null) return fresh to (history + fresh).takeLast(8)
+        val first = websockets.firstOrNull() ?: return null to emptyList()
+        return first to listOf(first)
     }
 
     private const val FORCE = "cm_force_change"
