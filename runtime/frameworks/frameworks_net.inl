@@ -1303,12 +1303,24 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
         if (out) *out = nullptr;
         return -4;
     });
-    for (const char* name : {"_SecIdentityCopyPrivateKey", "_SecKeychainItemCopyKeychain", "_SecIdentityCopyCertificate"}) {
+    for (const char* name : {"_SecIdentityCopyPrivateKey", "_SecIdentityCopyCertificate"}) {
         reg(name, +[](const void*, void** out) -> int32_t {
             if (out) *out = nullptr;
             return -25300;  // errSecItemNotFound
         });
     }
+    // A certificate or identity handle is released through SafeKeychainItemHandle, whose finalizer asks which keychain
+    // the item belongs to. There is no keychain here, but saying "not found" throws out of the finalizer and ends the
+    // process (.NET's X509Certificate2 on macOS does this for every certificate it lets go of). Answer with a keychain
+    // object that belongs to no file; the caller only releases it again.
+    reg("_SecKeychainItemCopyKeychain", +[](const void* item, void** out) -> int32_t {
+        if (out) *out = nullptr;
+        if (!item || !out) return -50;  // errSecParam
+        auto* k = objc::make_object<KeychainFileObj>(g_cls_keychain);
+        k->roots = false;
+        *out = k;
+        return 0;
+    });
     reg("_SecItemImport", +[](const void*, const void*, uint32_t*, uint32_t*, uint32_t, const void*, void*, void** items) -> int32_t {
         if (items) *items = nullptr;
         return -4;
