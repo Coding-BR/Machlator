@@ -109,7 +109,7 @@ object HostNet {
     /** [progress]: the runtime's HostHttpProgress for this request, 0 when it wants none (see [readAll]). */
     @JvmStatic
     fun perform(method: ByteArray, url: ByteArray, names: Array<ByteArray>, values: Array<ByteArray>, body: ByteArray?, timeoutMs: Int,
-                followRedirects: Boolean, progress: Long): Result {
+                connectTimeoutMs: Int, followRedirects: Boolean, progress: Long): Result {
         val m = String(method, Charsets.UTF_8).uppercase()
         val u = String(url, Charsets.UTF_8)
         if (!u.startsWith("https://", true) && !u.startsWith("http://", true)) return fail(-1002, "not an http(s) URL")
@@ -120,7 +120,7 @@ object HostNet {
             headers += n to String(values.getOrNull(i) ?: ByteArray(0), Charsets.UTF_8)
         }
         return try {
-            request(m, u, headers, body, timeoutMs, followRedirects, progress)
+            request(m, u, headers, body, timeoutMs, connectTimeoutMs, followRedirects, progress)
         } catch (e: Throwable) {
             errorOf(e)
         }
@@ -128,13 +128,13 @@ object HostNet {
 
     /** Sends the request, and the ones its answers point to ([HttpRedirect]). */
     private fun request(method: String, url: String, headers: ArrayList<Pair<String, String>>, body: ByteArray?, timeoutMs: Int,
-                        followRedirects: Boolean, progress: Long): Result {
+                        connectTimeoutMs: Int, followRedirects: Boolean, progress: Long): Result {
         var m = method
         var u = url
         var send = body
         var hops = 0
         while (true) {
-            val conn = open(m, u, headers, send, timeoutMs)
+            val conn = open(m, u, headers, send, timeoutMs, connectTimeoutMs)
             val code = conn.responseCode
             if (code < 0) return fail(-1011, "not an HTTP response")
             val next = if (followRedirects) HttpRedirect.next(code, m, u, conn.getHeaderField("Location")) else null
@@ -155,10 +155,12 @@ object HostNet {
     @Volatile private var toldPlainHttp = false
 
     /** One request, sent. */
-    private fun open(m: String, u: String, headers: List<Pair<String, String>>, body: ByteArray?, timeoutMs: Int): HttpURLConnection {
+    private fun open(m: String, u: String, headers: List<Pair<String, String>>, body: ByteArray?, timeoutMs: Int,
+                     connectTimeoutMs: Int): HttpURLConnection {
         val conn = Https.open(u)
         val timeout = timeoutMs.coerceIn(1000, 600_000)
-        conn.connectTimeout = timeout
+        val connectTimeout = (if (connectTimeoutMs > 0) connectTimeoutMs else timeoutMs).coerceIn(1000, 600_000)
+        conn.connectTimeout = connectTimeout
         conn.readTimeout = timeout
         conn.instanceFollowRedirects = false
         conn.useCaches = false

@@ -444,7 +444,8 @@ void host_http_impl(const machlator::frameworks::HostHttpRequest& req, machlator
     jobject r = env->CallStaticObjectMethod(
         g_hostnet_cls, g_hostnet_perform, to_bytes(env, req.method), to_bytes(env, req.url), to_byte_arrays(env, names),
         to_byte_arrays(env, values), req.body.empty() ? nullptr : to_bytes(env, req.body.data(), req.body.size()),
-        static_cast<jint>(req.timeout_ms), static_cast<jboolean>(req.follow_redirects ? JNI_TRUE : JNI_FALSE),
+        static_cast<jint>(req.timeout_ms), static_cast<jint>(req.connect_timeout_ms),
+        static_cast<jboolean>(req.follow_redirects ? JNI_TRUE : JNI_FALSE),
         static_cast<jlong>(reinterpret_cast<intptr_t>(req.progress.get())));
     if (env->ExceptionCheck() || !r) {
         const std::string exc = take_jni_exception(env);
@@ -538,7 +539,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetHostNet(JNIEnv* env, jclass /*cl
         jclass rc = env->FindClass("com/K1rAQu/Machlator/HostNet$Result");
         if (c && rc) {
             g_hostnet_perform = env->GetStaticMethodID(
-                c, "perform", "([B[B[[B[[B[BIZJ)Lcom/K1rAQu/Machlator/HostNet$Result;");
+                c, "perform", "([B[B[[B[[B[BIIZJ)Lcom/K1rAQu/Machlator/HostNet$Result;");
             g_hostnet_verify = env->GetStaticMethodID(c, "verifyChain", "([[B[B[[BZ)Ljava/lang/String;");
             g_res_status = env->GetFieldID(rc, "status", "I");
             g_res_url = env->GetFieldID(rc, "url", "Ljava/lang/String;");

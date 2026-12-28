@@ -55,6 +55,7 @@ namespace fs = std::filesystem;
 constexpr const char* kTag = "MLR_CLOUD";
 constexpr uint64_t kMaxFile = 1ull << 30;
 constexpr int kStallSeconds = 60;  // a transfer with no byte moving for this long fails (Steam's HTTP client)
+constexpr int kHostConnectSeconds = 15;  // a cloud endpoint that does not answer its connection is given up on sooner
 constexpr uint32_t kAllPlatforms = 0xffffffffu, kMacOS = 2;
 
 using Clock = std::chrono::steady_clock;
@@ -709,23 +710,19 @@ public:
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - host_now).count();
             req.timeout_ms = static_cast<int>(std::clamp<long long>(left > 0 ? left : 1000,
                                                                    1000, kStallSeconds * 1000LL));
+            req.connect_timeout_ms = std::min(req.timeout_ms, kHostConnectSeconds * 1000);
             req.follow_redirects = method == kGet;
             HostHttpResponse resp;
             host_http_request(req, resp);
-            if (resp.error != 0) {
-                // A response the host bridge cannot buffer (its 256 MiB cap) falls back to Steam's own client;
-                // other failures are real network/TLS failures and are reported at once.
-                if (resp.message.find("larger than") == std::string::npos) {
-                    MLR_LOGW(kTag, "Steam Cloud: %s through Android's HTTP stack failed: %s", req.method.c_str(),
-                             resp.message.c_str());
-                    status = 0;
-                    return false;
-                }
-            } else {
+            if (resp.error == 0) {
                 status = resp.status;
                 out.assign(resp.body.begin(), resp.body.end());
                 return true;
             }
+            // Android's client resolved the URL to one connection (an address that does not answer, or a body it cannot
+            // buffer): Valve's own HTTP client gets the turn at once, with its own DNS and retries.
+            MLR_LOGW(kTag, "Steam Cloud: %s through Android's HTTP stack failed (%s); trying Valve's HTTP client",
+                     req.method.c_str(), resp.message.c_str());
         }
 #endif
         // Only the fallback path reaches Valve's ISteamHTTP and pipe; the HostNet path above runs concurrently.

@@ -34,7 +34,8 @@ struct HostHttpRequest {
     std::string url;
     HttpHeaders headers;
     std::vector<uint8_t> body;
-    int timeout_ms = 60000;
+    int timeout_ms = 60000;       // the whole request, and its connection when connect_timeout_ms is 0
+    int connect_timeout_ms = 0;   // only making the connection; 0: the same as timeout_ms
     bool follow_redirects = true;  // Foundation does; libcurl is told by its caller (curl_shims.cpp follows them itself)
     std::shared_ptr<HostHttpProgress> progress;  // optional: filled while the body is read
 };
