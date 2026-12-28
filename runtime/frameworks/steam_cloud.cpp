@@ -1019,6 +1019,8 @@ void mirror_put(Session& s, const std::string& tail, const std::string& body, ui
         return;
     }
     s.mirror_changed = true;
+    MLR_LOGI(kTag, "Steam Cloud: %s in Valve's Remote Storage copy differs from the game and the cloud: updated it there",
+             tail.c_str());
 }
 
 // The game's files in its Steam Cloud. `files`: those the Mac rules place in the home; `others`: the names of the rest
