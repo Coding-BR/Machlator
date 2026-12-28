@@ -14,7 +14,6 @@ namespace machlator::darwin {
 // minute later; other C libraries free as they do.
 void free_keeping_readable(void* p);
 void* realloc_keeping_readable(void* p, size_t size);
-int memalign_cleared(void** out, size_t align, size_t size);
 
 // Blocks of a malloc zone the program made itself (malloc_create_zone). The large ones come from one stretch of memory
 // (large_blocks.hpp) and not from malloc, where each costs two or three of the process's 65530 mappings. free and realloc
@@ -30,6 +29,12 @@ struct ZoneBlocks {
     uint64_t blocks = 0, bytes = 0, peak_blocks = 0, peak_bytes = 0, refused = 0;
 };
 ZoneBlocks zone_blocks_stats();
+
+// posix_memalign for the game, its errors too, with a blank block. macOS clears a block when it is freed, so a program finds zeros in
+// a new one until it writes there; glibc and Android's allocator (Android turns its own clearing off for apps) hand out what the
+// last owner left. Path of Exile 2 makes every C++ object this way and leaves a pointer of its inventory unset: with old text in it
+// the game crashed when the inventory was opened with a controller. A large block takes no memory for pages nobody has touched.
+int memalign_cleared(void** out, size_t align, size_t size);
 
 // For tests: the ranges kept now.
 size_t freed_ranges_kept();

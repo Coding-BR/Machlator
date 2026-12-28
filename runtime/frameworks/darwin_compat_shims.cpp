@@ -1412,7 +1412,7 @@ void* zone_calloc(DarwinMallocZone* z, size_t a, size_t b) {
 void* zone_valloc(DarwinMallocZone* z, size_t n) {
     if (own_zone(z)) return darwin::zone_block_memalign(static_cast<size_t>(getpagesize()), n);
     void* p = nullptr;
-    return posix_memalign(&p, static_cast<size_t>(getpagesize()), n) == 0 ? p : nullptr;
+    return darwin::memalign_cleared(&p, static_cast<size_t>(getpagesize()), n) == 0 ? p : nullptr;
 }
 void zone_free(DarwinMallocZone*, void* p) { darwin::free_keeping_readable(p); }
 void* zone_realloc(DarwinMallocZone* z, void* p, size_t n) {
@@ -1422,7 +1422,7 @@ void zone_destroy(DarwinMallocZone*) {}
 void* zone_memalign(DarwinMallocZone* z, size_t align, size_t n) {
     if (own_zone(z)) return darwin::zone_block_memalign(align, n);
     void* p = nullptr;
-    return posix_memalign(&p, std::max<size_t>(align, sizeof(void*)), n) == 0 ? p : nullptr;
+    return darwin::memalign_cleared(&p, std::max<size_t>(align, sizeof(void*)), n) == 0 ? p : nullptr;
 }
 void zone_free_definite(DarwinMallocZone*, void* p, size_t) { darwin::free_keeping_readable(p); }
 size_t zone_pressure_relief(DarwinMallocZone*, size_t) { return 0; }
