@@ -1110,6 +1110,7 @@
     <string name="nothing_is_being_downloaded">Nada está sendo baixado.</string>
     <string name="nothing_to_enlarge_in_this_run">Nada a ampliar nesta execução</string>
     <string name="nothing_yet">(nada ainda)</string>
+    <string name="notice_closing">Salvando e fechando…</string>
     <string name="notice_game_running">Um jogo está em execução</string>
     <string name="notice_running_in">Em execução em %1$s</string>
     <string name="now">"Agora: "</string>
@@ -1468,6 +1469,8 @@
     <string name="stick_mouse">Analógico: mouse</string>
     <string name="stick_wasd">Analógico: WASD</string>
     <string name="sticks_and_d_pads">Analógicos e direcionais</string>
+    <string name="stop_the_game_in_the_background">Parar o jogo em segundo plano</string>
+    <string name="stop_the_game_in_the_background_note">Com outro aplicativo na frente ou a tela apagada, o jogo fica parado até você voltar. Jogos online podem perder a conexão, e o carregamento também para. Desativado: o jogo continua sem som.</string>
     <string name="stop_the_steam_host">Parar o host Steam</string>
     <string name="stopped">Parado</string>
     <string name="stopped_2">"Parado: "</string>

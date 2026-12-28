@@ -1142,6 +1142,7 @@
     <string name="nothing_is_being_downloaded">Nothing is being downloaded.</string>
     <string name="nothing_to_enlarge_in_this_run">Nothing to enlarge in this run</string>
     <string name="nothing_yet">(nothing yet)</string>
+    <string name="notice_closing">Saving and closing…</string>
     <string name="notice_game_running">A game is running</string>
     <string name="notice_running_in">Running in %1$s</string>
     <string name="now">"Now: "</string>
@@ -1513,6 +1514,8 @@
     <string name="stick_mouse">Stick: mouse</string>
     <string name="stick_wasd">Stick: WASD</string>
     <string name="sticks_and_d_pads">Sticks and d-pads</string>
+    <string name="stop_the_game_in_the_background">Stop the game in the background</string>
+    <string name="stop_the_game_in_the_background_note">With another app in front or the screen off, the game stands still until you are back. Online games may lose their connection, and loading stops too. Off: the game goes on without sound.</string>
     <string name="stop_the_steam_host">Stop the Steam host</string>
     <string name="stopped">Stopped</string>
     <string name="stopped_2">"Stopped: "</string>

@@ -1112,6 +1112,7 @@
     <string name="nothing_is_being_downloaded">No se está descargando nada.</string>
     <string name="nothing_to_enlarge_in_this_run">Nada que ampliar en esta ejecución</string>
     <string name="nothing_yet">(nada todavía)</string>
+    <string name="notice_closing">Guardando y cerrando…</string>
     <string name="notice_game_running">Hay un juego en ejecución</string>
     <string name="notice_running_in">En ejecución en %1$s</string>
     <string name="now">"Ahora: "</string>
@@ -1472,6 +1473,8 @@
     <string name="stick_mouse">Joystick: ratón</string>
     <string name="stick_wasd">Joystick: WASD</string>
     <string name="sticks_and_d_pads">Joysticks y crucetas</string>
+    <string name="stop_the_game_in_the_background">Detener el juego en segundo plano</string>
+    <string name="stop_the_game_in_the_background_note">Con otra aplicación delante o la pantalla apagada, el juego se queda quieto hasta que vuelvas. Los juegos en línea pueden perder la conexión y las cargas también se detienen. Desactivado: el juego sigue sin sonido.</string>
     <string name="stop_the_steam_host">Detener el host Steam</string>
     <string name="stopped">Detenido</string>
     <string name="stopped_2">"Detenido: "</string>

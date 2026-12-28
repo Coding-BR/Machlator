@@ -81,9 +81,6 @@ void get_pipeline_hud_stats(PipelineHudStats& out);
 // the new window (acquired by the caller, ownership passes to the Metal layer; it is swapped in on the render thread),
 // nextDrawable waits up to 1 s for it and returns nil, as Metal does when no drawable comes.
 void surface_lost();
-// The game's screen is hidden / back (GameActivity.onStop / onStart). While hidden, a drawable request waits for the
-// surface without the 1 s limit. Any thread.
-void set_background_paused(bool paused);
 void surface_available(ANativeWindow* window);
 // The same window now has buffers of another size (the launcher switched between "render size, the phone scales" and
 // "output size, the runtime upscales"): the swapchain is rebuilt at that size at the next drawable, and frames are

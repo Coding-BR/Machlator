@@ -41,6 +41,7 @@
 #include "audio_converter.hpp"
 #include "audio_mixer.hpp"
 #include "av_graph.hpp"
+#include "hidden_sound.hpp"
 #include "pi_mutex.hpp"
 
 namespace machlator::frameworks {
@@ -156,15 +157,17 @@ struct RenderMark {
 // speaker at full system volume. The gain applies to every AAudio stream; above kKnee a soft limiter bends the
 // samples toward 1.0 instead of clipping them.
 std::atomic<float> g_output_gain{2.0f};
-// The game's screen is hidden (the app is in the background): every output stream plays silence and takes nothing from
-// the game, so its sound stands still with its picture instead of playing on behind other apps (fork, 2026-12-25).
-std::atomic<bool> g_background_paused{false};
 
 // Set when the app is ending (NSApp -run returns): no audio callback may enter the game's code after that, because
 // the game is about to free the objects those callbacks read while the AAudio threads are still running.
 std::atomic<bool> g_audio_exit{false};
 
+// The last step of every output: the gain, or silence while the game's screen is hidden (hidden_sound.hpp).
 void apply_output_gain(float* buf, size_t n) {
+    if (hidden_sound() != HiddenSound::kHeard) {
+        std::memset(buf, 0, n * sizeof(float));
+        return;
+    }
     const float g = g_output_gain.load(std::memory_order_relaxed);
     if (g == 1.0f) return;
     constexpr float kKnee = 0.8f;
@@ -277,7 +280,7 @@ aaudio_data_callback_result_t aaudio_callback(
     }
     const RenderMark mark(g);
     if (g) g->buffer.callback(stream);
-    if (g && g_background_paused.load(std::memory_order_relaxed)) {
+    if (g && hidden_sound() == HiddenSound::kHeld) {
         std::memset(audio_data, 0, out_bytes);
         return g->disposed.load() ? AAUDIO_CALLBACK_RESULT_STOP : AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
@@ -1020,7 +1023,7 @@ aaudio_data_callback_result_t aq_aaudio_callback(AAudioStream*, void* user, void
     }
     float* out = static_cast<float*>(audio_data);
     const uint32_t ch = q->channels;
-    if (g_background_paused.load(std::memory_order_relaxed)) {
+    if (hidden_sound() == HiddenSound::kHeld) {
         if (num_frames > 0) std::memset(audio_data, 0, static_cast<size_t>(num_frames) * ch * sizeof(float));
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
@@ -1547,7 +1550,7 @@ aaudio_data_callback_result_t av_aaudio_callback(
     auto& st = av_audio_state();
     float* out = static_cast<float*>(audio_data);
     if (num_frames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
-    if (g_background_paused.load(std::memory_order_relaxed)) {
+    if (hidden_sound() == HiddenSound::kHeld) {
         std::memset(audio_data, 0, static_cast<size_t>(num_frames) * kAvOutChannels * sizeof(float));
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
@@ -2170,9 +2173,11 @@ void set_output_gain_percent(int percent) {
 
 void note_output_mode(const char* text) { g_mode_note.store(text, std::memory_order_relaxed); }
 
-void set_background_paused(bool paused) {
-    if (g_background_paused.exchange(paused, std::memory_order_relaxed) != paused)
-        MLR_LOGI(kTag, "Audio output: %s", paused ? "silent, the game's screen is hidden" : "playing again, the game's screen is back");
+void set_screen_hidden(HiddenSound sound) {
+    if (!set_hidden_sound(sound, monotonic_ns() / 1000)) return;
+    MLR_LOGI(kTag, "Audio output: %s", sound == HiddenSound::kHeard   ? "heard again, the game's screen is back"
+                                       : sound == HiddenSound::kMuted ? "silent, the game's screen is hidden; the game goes on"
+                                                                      : "held, the game's screen is hidden and the game stands still");
 }
 
 // --- AudioUnit properties (AUHAL output unit) ---

@@ -50,6 +50,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         /** nativeRunGame returned: nothing native may be called any more, from any screen of this process. */
         @Volatile
         private var gameReturned = false
+        /** The game is on its way out: the player quit or swiped it away, or it ended and its saves are being uploaded. */
+        @Volatile
+        private var gameQuitting = false
+        /** The game's screen is hidden: another app is over it, or the phone's own screen is off (onStop, onStart). */
+        private var screenHidden = false
+        /** What the runtime was last told about that (MachlatorJni.HIDDEN_*). */
+        private var hiddenSent = MachlatorJni.HIDDEN_NO
+        /** The task the game's screen belongs to (swipedAway). */
+        private var gameTask = -1
 
         /** After the system reports the end of this screen's coming up (and of the turn): the last frames of it. */
         private const val SCREEN_SETTLE_MS = 120L
@@ -119,6 +128,91 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         private const val UPLOAD_MS = 30 * 60_000L
         private const val STOP_UPLOAD_MS = 60_000L
         private const val LOG_ROWS = 3
+
+        /**
+         * A hidden game is silent (UI thread). It goes on without its picture, so that a load or an online match survives a
+         * call or a messenger; or it stands still, when the player chose that for this game (OverlayPrefs.stillWhenHidden).
+         * One on its way out needs its last frames, whatever was chosen.
+         */
+        private fun applyHidden() {
+            if (!gameRunning || gameReturned) return
+            val a = front
+            val how = when {
+                !screenHidden || a?.psoWarmupOnly == true -> MachlatorJni.HIDDEN_NO
+                gameQuitting -> MachlatorJni.HIDDEN_ENDING
+                a != null && a.live.overlay.stillWhenHidden -> MachlatorJni.HIDDEN_STILL
+                else -> MachlatorJni.HIDDEN_SILENT
+            }
+            if (how == hiddenSent) return
+            hiddenSent = how
+            MachlatorJni.nativeSetScreenHidden(how)
+        }
+
+        // The end of the process, from whichever screen it was begun, or from none.
+        private val endHandler = Handler(Looper.getMainLooper())
+        private val endProcess = Runnable { Process.killProcess(Process.myPid()) }
+
+        /** The game's end, off the UI thread (quitGame, swipedAway): it saves and ends, then the runtime writes what it holds. */
+        private fun endGame(warmupOnly: Boolean) {
+            try {
+                if (gameRunning && !gameReturned && !warmupOnly) {
+                    MachlatorJni.nativeStopRecording(5000)  // the video first: the game may end faster than it is written
+                    MachlatorJni.nativeRequestQuit()
+                    val until = SystemClock.elapsedRealtime() + QUIT_GAME_MS
+                    while (!gameReturned && SystemClock.elapsedRealtime() < until && MachlatorJni.nativeQuitState() != 2) Thread.sleep(50)
+                    // Told that it ends, the game returns from its main() on its own when its loop was AppKit's.
+                    val grace = SystemClock.elapsedRealtime() + 1000L
+                    while (!gameReturned && MachlatorJni.nativeQuitState() == 2 && SystemClock.elapsedRealtime() < grace) Thread.sleep(50)
+                }
+                val done = gameRunning && !gameReturned && MachlatorJni.nativeQuitState() == 2
+                if (gameRunning && !gameReturned) MachlatorJni.nativeShutdown()
+                if (gameRunning && !gameReturned && !warmupOnly) MachlatorJni.nativeCloudUpload(done)
+            } catch (_: Throwable) {
+            }
+        }
+
+        /**
+         * The player swiped the app away in the recent apps (GameKeepAliveService.onTaskRemoved, UI thread): the game ends
+         * as by the panel's "Exit", only with no screen to show it on. Up to 0.6.51 the service went on holding the process,
+         * and the game played on until the app was stopped in the phone's settings. [closing] is called when it is so.
+         */
+        fun swipedAway(ctx: Context, closing: () -> Unit) {
+            // The system says this for every task of the app that goes: the game's own must be gone.
+            val tasks = (ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).appTasks.orEmpty()
+            if (tasks.any { t -> runCatching { t.taskInfo.taskId }.getOrNull() == gameTask }) return
+            android.util.Log.i("MLR_START", "the app was swiped away: the game ends")
+            closing()
+            if (gameQuitting) return  // already on its way out: that goes on without its screen
+            gameQuitting = true
+            GameClosing.mark(ctx)
+            screenHidden = true
+            applyHidden()
+            endHandler.postDelayed(endProcess, QUIT_GAME_MS + 6000L)
+            Thread({
+                endGame(warmupOnly = false)
+                endHandler.post {
+                    GameKeepAliveService.stop(ctx)
+                    endProcess.run()
+                }
+            }, "MachlatorQuit").start()
+        }
+
+        private var staysForUpload = false
+
+        /** The process stays for an upload at the game's end, with a screen or without one. */
+        private fun stayForUpload(ctx: Context) {
+            if (staysForUpload) return
+            staysForUpload = true
+            // The upload has limits of its own (a transfer that stands still fails after a minute); this is the last one.
+            endHandler.removeCallbacks(endProcess)
+            endHandler.postDelayed(endProcess, UPLOAD_MS)
+            object : Runnable {
+                override fun run() {  // a start asked for meanwhile goes on waiting for this process
+                    GameClosing.mark(ctx)
+                    endHandler.postDelayed(this, 5000L)
+                }
+            }.run()
+        }
 
         /** 16:9 render resolutions offered by the launcher: label, width, height. */
         val RESOLUTIONS: List<Triple<String, Int, Int>> = listOf(
@@ -2046,16 +2140,20 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         applyGyro()
     }
 
-    // The game's screen is no longer visible (home, another app, the screen off): the game stands still and is silent
-    // until it is back. A shader warm-up run goes on: it is left to work in the background on purpose.
+    // The game's screen can no longer be seen (home, another app, the phone's screen off): see applyHidden.
     override fun onStop() {
         super.onStop()
-        if (launched && !gameReturned && !psoWarmupOnly) MachlatorJni.nativeSetBackgroundPaused(true)
+        if (front !== this) return  // an older screen of this run goes; the one in front speaks for the game
+        screenHidden = true
+        applyHidden()
     }
 
     override fun onStart() {
         super.onStart()
-        if (launched) MachlatorJni.nativeSetBackgroundPaused(false)
+        front = this
+        gameTask = taskId
+        screenHidden = false
+        applyHidden()  // also from a screen the system made anew: the runtime still has what the old one told it
     }
 
     override fun onResume() {
@@ -2172,7 +2270,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val text = if (f[1] <= 0) str(R.string.asking_steam_cloud) else str(R.string.uploading_your_saves_to_steam, f[1], f[2])
         runOnUiThread {
             val a = front ?: this
-            if (a.isDestroyed) return@runOnUiThread
+            if (a.isDestroyed) {
+                if (f[0] == 1) stayForUpload(applicationContext)  // swiped away: the upload goes on without a screen
+                return@runOnUiThread
+            }
             if (f[0] == 1) a.uploadAtEnd(text) else a.uploadAtStart(text, over = f[1] < 0)
         }
     }
@@ -2206,21 +2307,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 quitting = true
                 showClosing()
             }
-            // The upload has limits of its own (a transfer that stands still fails after a minute); this is the last one.
-            perfHandler.removeCallbacks(endProcess)
-            perfHandler.postDelayed(endProcess, UPLOAD_MS)
-            object : Runnable {
-                override fun run() {  // a start asked for meanwhile goes on waiting for this process
-                    GameClosing.mark(this@GameActivity)
-                    perfHandler.postDelayed(this, 5000L)
-                }
-            }.run()
+            stayForUpload(applicationContext)
         }
         loadingView.closingStep(text, str(R.string.what_is_not_uploaded_yet_goes), str(R.string.do_not_wait)) {
             MachlatorJni.nativeStopCloudUpload()
             // Closing what is open at Steam takes a moment more.
-            perfHandler.removeCallbacks(endProcess)
-            perfHandler.postDelayed(endProcess, STOP_UPLOAD_MS)
+            endHandler.removeCallbacks(endProcess)
+            endHandler.postDelayed(endProcess, STOP_UPLOAD_MS)
         }
     }
 
@@ -2476,8 +2569,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         return runCatching { File(dir, "machlator_probe").writeText(label + "\n"); true }.getOrDefault(false)
     }
 
-    private var quitting = false
-    private val endProcess = Runnable { Process.killProcess(Process.myPid()) }
+    private var quitting: Boolean
+        get() = gameQuitting
+        set(v) { gameQuitting = v }
 
     /**
      * Ends the game process. The runtime first writes the pipeline cache (if it gained entries) and the tail of the
@@ -2492,24 +2586,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // For the launcher: a start asked for in the next seconds waits for this process instead of being refused.
         GameClosing.mark(this)
         showClosing()
-        perfHandler.postDelayed(endProcess, QUIT_GAME_MS + 6000L)
+        applyHidden()
+        endHandler.postDelayed(endProcess, QUIT_GAME_MS + 6000L)
         if (uploadsAtStart) MachlatorJni.nativeStopCloudUpload()
         Thread({
-            try {
-                if (launched && !gameReturned && !psoWarmupOnly) {
-                    MachlatorJni.nativeStopRecording(5000)  // the video first: the game may end faster than it is written
-                    MachlatorJni.nativeRequestQuit()
-                    val until = SystemClock.elapsedRealtime() + QUIT_GAME_MS
-                    while (!gameReturned && SystemClock.elapsedRealtime() < until && MachlatorJni.nativeQuitState() != 2) Thread.sleep(50)
-                    // Told that it ends, the game returns from its main() on its own when its loop was AppKit's.
-                    val grace = SystemClock.elapsedRealtime() + 1000L
-                    while (!gameReturned && MachlatorJni.nativeQuitState() == 2 && SystemClock.elapsedRealtime() < grace) Thread.sleep(50)
-                }
-                val done = launched && !gameReturned && MachlatorJni.nativeQuitState() == 2
-                if (launched && !gameReturned) MachlatorJni.nativeShutdown()
-                if (launched && !gameReturned && !psoWarmupOnly) MachlatorJni.nativeCloudUpload(done)
-            } catch (_: Throwable) {
-            }
+            endGame(psoWarmupOnly)
             GameKeepAliveService.stop(this)
             runOnUiThread {
                 finish()

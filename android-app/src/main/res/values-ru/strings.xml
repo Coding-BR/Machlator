@@ -1151,6 +1151,7 @@
     <string name="nothing_is_being_downloaded">Сейчас ничего не загружается.</string>
     <string name="nothing_to_enlarge_in_this_run">В этом запуске увеличивать нечего</string>
     <string name="nothing_yet">(пока пусто)</string>
+    <string name="notice_closing">Сохраняется и закрывается…</string>
     <string name="notice_game_running">Игра запущена</string>
     <string name="notice_running_in">Запущена в %1$s</string>
     <string name="now">"Сейчас: "</string>
@@ -1515,6 +1516,8 @@
     <string name="stick_mouse">Стик: мышь</string>
     <string name="stick_wasd">Стик: WASD</string>
     <string name="sticks_and_d_pads">Стики и крестовины</string>
+    <string name="stop_the_game_in_the_background">Останавливать игру в фоне</string>
+    <string name="stop_the_game_in_the_background_note">Пока открыто другое приложение или экран выключен, игра стоит на месте до вашего возвращения. Сетевые игры могут потерять соединение, загрузка тоже останавливается. Если выключено, игра продолжает работать без звука.</string>
     <string name="stop_the_steam_host">Остановить хост Steam</string>
     <string name="stopped">Остановлена</string>
     <string name="stopped_2">"Остановлена: "</string>

@@ -1133,6 +1133,7 @@
     <string name="nothing_is_being_downloaded">当前没有正在下载的内容。</string>
     <string name="nothing_to_enlarge_in_this_run">本次运行没有可放大的内容</string>
     <string name="nothing_yet">（暂无）</string>
+    <string name="notice_closing">正在保存并关闭…</string>
     <string name="notice_game_running">游戏正在运行</string>
     <string name="notice_running_in">正在 %1$s 中运行</string>
     <string name="now">当前：</string>
@@ -1504,6 +1505,8 @@
     <string name="stick_mouse">摇杆：鼠标</string>
     <string name="stick_wasd">摇杆：WASD</string>
     <string name="sticks_and_d_pads">摇杆与方向键</string>
+    <string name="stop_the_game_in_the_background">在后台暂停游戏</string>
+    <string name="stop_the_game_in_the_background_note">切换到其他应用或屏幕关闭时，游戏会停住，直到你返回。在线游戏可能会断开连接，加载也会停止。关闭此项：游戏继续运行，但没有声音。</string>
     <string name="stop_the_steam_host">停止 Steam 主机服务</string>
     <string name="stopped">已停止</string>
     <string name="stopped_2">已停止：</string>

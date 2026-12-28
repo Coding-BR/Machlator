@@ -1132,6 +1132,7 @@
     <string name="nothing_is_being_downloaded">Зараз нічого не завантажується.</string>
     <string name="nothing_to_enlarge_in_this_run">У цьому запуску збільшувати нічого</string>
     <string name="nothing_yet">(поки порожньо)</string>
+    <string name="notice_closing">Зберігається й закривається…</string>
     <string name="notice_game_running">Гру запущено</string>
     <string name="notice_running_in">Запущено в %1$s</string>
     <string name="now">"Зараз: "</string>
@@ -1484,6 +1485,8 @@
     <string name="stick_mouse">Стік: миша</string>
     <string name="stick_wasd">Стік: WASD</string>
     <string name="sticks_and_d_pads">Стіки й хрестовини</string>
+    <string name="stop_the_game_in_the_background">Зупиняти гру у фоні</string>
+    <string name="stop_the_game_in_the_background_note">Поки відкрито інший застосунок або екран вимкнено, гра стоїть на місці до вашого повернення. Мережеві ігри можуть втратити з\'єднання, завантаження теж зупиняється. Якщо вимкнено, гра працює далі без звуку.</string>
     <string name="stop_the_steam_host">Зупинити хост Steam</string>
     <string name="stopped">Зупинено</string>
     <string name="stopped_2">"Зупинено: "</string>

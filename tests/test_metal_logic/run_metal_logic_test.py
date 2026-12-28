@@ -20,6 +20,7 @@ TESTS = {
     "args_refs": ["tests/test_metal_logic/args_refs_test.cpp"],
     "args_spare": ["tests/test_metal_logic/args_spare_test.cpp"],
     "begun_pipelines": ["tests/test_metal_logic/begun_pipelines_test.cpp"],
+    "away_wait": ["tests/test_metal_logic/away_wait_test.cpp"],
     "bake_skip": ["tests/test_metal_logic/bake_skip_test.cpp"],
     "buffer_mirror": ["tests/test_metal_logic/buffer_mirror_test.cpp"],
     "cmd_parts": ["tests/test_metal_logic/cmd_parts_test.cpp"],

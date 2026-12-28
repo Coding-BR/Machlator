@@ -29,6 +29,7 @@
 #include "graphics/fsr4lite/fsr4lite_host.hpp"
 #include "graphics/nfru/nfru_host.hpp"
 #include "graphics/metal/compile_governor.hpp"
+#include "graphics/metal/metal_runtime_away.hpp"
 #include "graphics/metal/metal_runtime_device_readings.hpp"
 #include "graphics/metal/metal_api.hpp"
 #include "graphics/metal/metal_runtime_program.hpp"
@@ -1057,12 +1058,14 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetAppFocused(JNIEnv* /*env*/, jcla
     }
 }
 
-// The game's screen is hidden / back (GameActivity.onStop / onStart): while hidden the game's sound is silent and its
-// frame loop waits for the surface, so nothing plays on behind other apps (fork, 2026-12-25).
+// The game's screen is hidden / back (GameActivity.applyHidden, MachlatorJni.HIDDEN_*): 0 = it is shown; hidden, its sound
+// is silent and the game 1 = goes on, 2 = stands still until the screen is back, 3 = has been asked to end.
 extern "C" JNIEXPORT void JNICALL
-Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetBackgroundPaused(JNIEnv* /*env*/, jclass /*clazz*/, jboolean paused) {
-    machlator::audio::set_background_paused(paused == JNI_TRUE);
-    machlator::gfx::metal::set_background_paused(paused == JNI_TRUE);
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetScreenHidden(JNIEnv* /*env*/, jclass /*clazz*/, jint how) {
+    using machlator::audio::HiddenSound;
+    using machlator::gfx::metal::AwayWait;
+    machlator::audio::set_screen_hidden(how == 0 ? HiddenSound::kHeard : how == 2 ? HiddenSound::kHeld : HiddenSound::kMuted);
+    machlator::gfx::metal::set_away_wait(how == 2 ? AwayWait::kUntilBack : how == 3 ? AwayWait::kShort : AwayWait::kASecond);
 }
 
 // Android onTrimMemory: the runtime gives back GPU memory it holds without using (docs/runtime-audit.md V1).

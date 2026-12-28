@@ -14,6 +14,7 @@
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
 #include "metal_bg3fx.hpp"
+#include "metal_runtime_away.hpp"
 #include "metal_runtime_begun_pipelines.hpp"
 #include "metal_runtime_buffer_mirror.hpp"
 #include "metal_runtime_compute_run.hpp"
@@ -362,11 +363,16 @@ bool note_direct_pipeline(const std::string& name) { return !vk_direct::list_as_
 bool direct_pipeline_noted(const std::string& name) { return vk_direct::is_listed(name); }
 std::string mtl_device_name() { return device_name_text(dev_supports_raytracing(nullptr, nullptr)); }
 
-void set_background_paused(bool paused) {
-    if (g_background_paused.exchange(paused, std::memory_order_relaxed) == paused) return;
-    MLR_LOGI(kTag, "Game screen %s", paused ? "hidden: drawable requests wait until it is back (the game stands still in the background)"
-                                            : "back: drawable requests wait up to 1 s again");
+void set_away_wait(AwayWait how) {
+    {
+        std::lock_guard lock(g_surface_mtx);  // a request between its look at this and its wait would miss the news
+        if (g_away_wait.exchange(how, std::memory_order_relaxed) == how) return;
+    }
     g_surface_cv.notify_all();
+    MLR_LOGI(kTag, "Without a surface a drawable request waits %s",
+             how == AwayWait::kUntilBack ? "until the screen is back: the game stands still"
+             : how == AwayWait::kShort   ? "50 ms: the game is ending"
+                                         : "up to 1 s");
 }
 
 void surface_lost() {
@@ -394,7 +400,7 @@ void surface_lost() {
     // no wait at all on the usual phone, whose drawables are composited).
     const bool released = release_lost_swapchain(100'000'000);
     MLR_LOGI(kTag, "Surface lost (app in background): swapchain %s before surfaceDestroyed returned (%.1f ms on the "
-             "activity's thread), rendering continues without presenting; drawable requests wait up to 1 s each",
+             "activity's thread), nothing is presented until there is a new one",
              released ? "released" : "already gone", static_cast<double>(mono_now_ns() - t0) / 1e6);
 }
 
