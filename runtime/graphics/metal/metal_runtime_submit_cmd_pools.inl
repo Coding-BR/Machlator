@@ -260,9 +260,20 @@ bool staging_acquire(VkDeviceSize need, vk::VkAllocatedBuffer& out) {
     while (sz < need && sz < kStagingMaxPooledBytes) sz <<= 1;
     if (sz < need) sz = need;
     out = {};
-    if (!g_vk->create_buffer(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, out) ||
-        !out.mapped) {
+    // Staging buffers go in CPU-cached coherent memory (the type with HOST_CACHED), not the write-combined host
+    // type find_memory_type takes first (Turnip lists the WC type first): memcpy into WC memory measured 2.9 GB/s
+    // and into cached memory 3.8 GB/s on a Snapdragon 8 Gen 2 device, and the 1105 MiB arena upload frame went from
+    // 574-698 ms to 457 ms. create_buffer falls back to the plain coherent type when the driver has no cached one.
+    // MACHLATOR_STAGING_CACHED=0 uses the write-combined type again.
+    static const bool staging_cached = [] {
+        const char* e = std::getenv("MACHLATOR_STAGING_CACHED");
+        const bool on = !(e && *e == '0');
+        MLR_LOGI(kTag, "staging buffers: CPU-cached coherent memory %s (MACHLATOR_STAGING_CACHED)", on ? "on" : "off");
+        return on;
+    }();
+    const VkMemoryPropertyFlags staging_props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                               (staging_cached ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0);
+    if (!g_vk->create_buffer(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging_props, out) || !out.mapped) {
         g_vk->destroy_buffer(out);
         return false;
     }
