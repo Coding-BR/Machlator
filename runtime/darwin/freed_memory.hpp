@@ -14,6 +14,7 @@ namespace machlator::darwin {
 // minute later; other C libraries free as they do.
 void free_keeping_readable(void* p);
 void* realloc_keeping_readable(void* p, size_t size);
+int memalign_cleared(void** out, size_t align, size_t size);
 
 // Blocks of a malloc zone the program made itself (malloc_create_zone). The large ones come from one stretch of memory
 // (large_blocks.hpp) and not from malloc, where each costs two or three of the process's 65530 mappings. free and realloc

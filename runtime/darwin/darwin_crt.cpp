@@ -455,7 +455,7 @@ void* darwin_aligned_alloc(size_t alignment, size_t size) {
     void* p = nullptr;
     const size_t align = std::max<size_t>(alignment, sizeof(void*));
     const size_t n = size ? size : 1;
-    const int r = posix_memalign(&p, align, n);
+    const int r = memalign_cleared(&p, align, n);
     if (r != 0) {
         *darwin___error() = linux_errno_to_darwin(r);
         return nullptr;
@@ -469,7 +469,6 @@ void* darwin_aligned_alloc(size_t alignment, size_t size) {
     // addTemporalUpscalingEffect allocates a 16-byte struct with aligned_alloc(16, 16) without zeroing it and then
     // assigns an ARC strong pointer at +0 (which calls objc_release on the stale word -> SIGSEGV on the unmapped
     // safe-linked pointer).
-    std::memset(p, 0, n);
     return p;
 }
 
@@ -1777,7 +1776,7 @@ void register_darwin_symbols(
         if (!r && n != 0) free_keeping_readable(p);
         return r;
     });
-    reg("_posix_memalign", &posix_memalign);
+    reg("_posix_memalign", &memalign_cleared);
     reg("_aligned_alloc", &darwin_aligned_alloc);
     reg("_memset_pattern16", &darwin_memset_pattern16);
     reg("_bzero", &darwin_bzero);

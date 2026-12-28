@@ -10,11 +10,13 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "../../runtime/darwin/freed_memory.hpp"
 
 using machlator::darwin::freed_ranges_kept;
 using machlator::darwin::free_keeping_readable;
+using machlator::darwin::memalign_cleared;
 using machlator::darwin::realloc_keeping_readable;
 
 static int g_bad = 0, g_n = 0;
@@ -76,6 +78,35 @@ int main() {
     grown = realloc_keeping_readable(grown, 200);
     check(grown != nullptr, "realloc_keeping_readable of a heap block");
     free_keeping_readable(grown);
+
+    const auto blank = [](size_t align, size_t size) {
+        bool all = true;
+        for (int round = 0; round < 8; ++round) {
+            void* p = nullptr;
+            if (memalign_cleared(&p, align, size) != 0 || !p) return false;
+            all &= reinterpret_cast<uintptr_t>(p) % align == 0;
+            const auto* bytes = static_cast<const unsigned char*>(p);
+            for (size_t i = 0; i < size; ++i) all &= bytes[i] == 0;
+            std::memset(p, 0x20, size);
+            free_keeping_readable(p);
+        }
+        return all;
+    };
+    void* used[2] = {};
+    bool recycled = false;
+    for (void*& p : used) {
+        if (posix_memalign(&p, 16, 0x690) != 0) return 1;
+        recycled = static_cast<const unsigned char*>(p)[0x628] == 0x20;
+        std::memset(p, 0x20, 0x690);
+        std::free(p);
+    }
+    check(recycled, "glibc's posix_memalign returns a block with what its last owner wrote");
+    check(blank(16, 0x690), "memalign_cleared: a small block is blank each time");
+    check(blank(4096, 100000), "memalign_cleared: a page-aligned block is blank each time");
+    check(blank(16, 4u << 20), "memalign_cleared: a block with its own mapping is blank each time");
+    void* untouched = &g_bad;
+    check(memalign_cleared(&untouched, 3, 64) == 22 && untouched == &g_bad,
+          "memalign_cleared: a bad alignment is refused and leaves the pointer alone");
 
     std::printf("%d/%d\n", g_n - g_bad, g_n);
     return g_bad ? 1 : 0;
