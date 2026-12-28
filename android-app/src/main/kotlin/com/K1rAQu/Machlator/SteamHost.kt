@@ -253,14 +253,25 @@ object SteamHost {
 
     /**
      * After a run of the host. Valve's client chooses its server by itself, and on some networks none of those it takes
-     * answers: the next start ("Try again") is given one that does. One that was given and did not help is forgotten.
+     * answers: the next start is given a web-socket server that answers, rotating through others while retries fail
+     * instead of returning to the first one that stalled. Cleared once a host signs in.
      */
     fun chooseServerForNextTime(ctx: Context, used: String?) {
         val s = status(ctx)
-        if (s["state"] != "login_failed" || s["detail"] != "timeout") return
-        val other = if (used == null) SteamCm.reachable().firstOrNull { it.endsWith(":443") } else null
+        if (s["state"] != "login_failed" || (s["detail"] != "timeout" && s["detail"] != "no_connection")) return
+        val avoidFile = File(dir(ctx), "cm_avoid")
+        val failed = runCatching {
+            avoidFile.takeIf { it.isFile }?.readLines()?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        }.getOrDefault(emptyList())
+        val next = SteamCm.nextAfterFailure(SteamCm.reachable(), used, failed)
+        val other = next?.first
+        if (next != null) runCatching { avoidFile.writeText(next.second.joinToString("\n", postfix = "\n")) }
         SteamCm.remember(serverFile(ctx), other)
         Log.i("MLR_STEAM", "steam host: no answer from ${used ?: "the servers Valve's client chose"}; next time ${other ?: "its own choice"}")
+    }
+
+    private fun clearServerAvoid(ctx: Context) {
+        runCatching { File(dir(ctx), "cm_avoid").delete() }
     }
 
     /** The host's status file as keys and values ("state": starting, signing_in, ready, login_failed, failed, stopped). */
@@ -279,15 +290,22 @@ object SteamHost {
 
     /** A short line on the host for the launcher. */
     fun describe(ctx: Context): String {
-        if (!alive(ctx)) return str(R.string.not_running)
         val s = status(ctx)
+        // A host that failed to log on writes its failure state and then exits; keep that reason instead of
+        // replacing it with "not running" when its process has already gone.
+        val failedState = s["state"] in setOf("login_failed", "failed", "stopped")
+        if (!alive(ctx) && !failedState) return str(R.string.not_running)
         return when (s["state"]) {
             "starting" -> str(R.string.starting_2)
             "signing_in" -> str(R.string.signing_in_to_steam)
             "ownership" -> str(R.string.signed_in_asking_steam_for_the)
             "ready" -> str(R.string.signed_in_ready_for_games)
             "reconnecting" -> str(R.string.connection_lost_reconnecting)
-            "login_failed" -> str(R.string.steam_refused_the_sign_in, s["detail"])
+            "login_failed" -> when (s["detail"]) {
+                "timeout" -> str(R.string.steam_did_not_answer_in_time)
+                "no_connection" -> str(R.string.steam_could_not_reach_a_server)
+                else -> str(R.string.steam_refused_the_sign_in, s["detail"])
+            }
             "failed" -> str(R.string.failed, s["detail"])
             "stopped" -> str(R.string.stopped_3)
             else -> s["state"] ?: "?"
@@ -433,8 +451,14 @@ object SteamHost {
     }
 
     fun stop(ctx: Context) {
-        if (!alive(ctx)) return
+        if (!alive(ctx) && steamPids(ctx).isEmpty()) return
         runCatching { ctx.startService(Intent(ctx, SteamHostService::class.java).setAction(ACTION_STOP)) }
+    }
+
+    /** Every ":steam" process of this app, found by name (works even when the status file is stale or missing). */
+    fun steamPids(ctx: Context): List<Int> {
+        val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        return am.runningAppProcesses?.filter { it.processName.endsWith(":steam") }?.map { it.pid }.orEmpty()
     }
 
     /** The player signed out of Steam: the host, signed in with the same account, goes too (also one still starting,
@@ -462,8 +486,14 @@ object SteamHost {
             val alive = alive(ctx)
             if (alive) seenAlive = true
             when (s["state"]) {
-                "ready" -> if (alive) return null
-                "failed", "login_failed", "stopped" -> return describe(ctx)
+                "ready" -> if (alive) { clearServerAvoid(ctx); return null }
+                "failed", "login_failed", "stopped" -> {
+                    // chooseServerForNextTime runs in the host's service as it ends; give it a moment before the
+                    // caller starts the host again (bounded, and only while the host process is still alive).
+                    val giveIt = System.currentTimeMillis() + 3_000
+                    while (alive(ctx) && System.currentTimeMillis() < giveIt) Thread.sleep(100)
+                    return describe(ctx)
+                }
             }
             if (seenAlive && !alive) return str(R.string.the_steam_host_stopped)
             // The stage for the game's screen; the host process itself takes a moment to appear.

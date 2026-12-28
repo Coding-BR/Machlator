@@ -2420,10 +2420,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // the host at this point (this is the game's process, before the runtime starts): it is started anew at once.
         if (SteamHost.alive(this) && SteamHost.status(this)["state"] == "reconnecting") {
             startNote("Steam: the host runs but has lost its sign-in (state reconnecting): started anew")
-            SteamHost.stop(this)
-            val until = SystemClock.elapsedRealtime() + 5000
-            while (SteamHost.alive(this) && SystemClock.elapsedRealtime() < until) Thread.sleep(200)
+            stopSteamHostFully(5_000)
         }
+        var autoRetries = 0
         while (true) {
             steamSkipped = false
             val cannot = SteamHost.start(this, app, hostLog)
@@ -2458,6 +2457,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
             val why = failed ?: str(R.string.the_steam_client_is_not_downloaded)
             val st = SteamHost.status(this)
+            if (failed != null && autoRetries < 2 && st["state"] == "login_failed" &&
+                (st["detail"] == "timeout" || st["detail"] == "no_connection")) {
+                autoRetries++
+                startNote("Steam: logon failed (${st["detail"]}); trying another server automatically ($autoRetries/2)")
+                stopSteamHostFully(5_000)
+                continue
+            }
             startNote("Steam: not signed in after ${(SystemClock.elapsedRealtime() - t0) / 1000} s: host " +
                 "${if (SteamHost.alive(this)) "running" else "not running"}, state ${st["state"] ?: "none"}" +
                 "${st["detail"]?.let { " ($it)" } ?: ""}; shown to the player: $why")
@@ -2469,10 +2475,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
             when (askOnStartScreen(str(R.string.could_not_sign_in_to_steam), why, offlineHint, choices)) {
                 StoreAnswer.RETRY -> {
+                    autoRetries = 0
                     // A host that failed may still be on its way out: it goes first, the next start is a fresh one.
-                    SteamHost.stop(this)
-                    val until = SystemClock.elapsedRealtime() + 5000
-                    while (SteamHost.alive(this) && SystemClock.elapsedRealtime() < until) Thread.sleep(200)
+                    stopSteamHostFully(5_000)
                 }
                 StoreAnswer.WITHOUT -> return true
                 else -> return false  // CLOSE (the cloud saves' answers are not offered here)
@@ -2496,12 +2501,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         SteamHost.letGo(this)
+        var autoRetries = 0
         while (true) {
             showSignIn(title, str(R.string.starting_the_steam_client), str(R.string.the_steam_account_of_the_stores))
             val t0 = SystemClock.elapsedRealtime()
-            SteamHost.stop(this)
-            while (SteamHost.alive(this) && SystemClock.elapsedRealtime() - t0 < 10_000) Thread.sleep(100)
-            val why = if (SteamHost.alive(this)) SteamHost.describe(this)
+            SteamHost.letGo(this)
+            stopSteamHostFully(5_000)
+            val why = if (SteamHost.steamPids(this).isNotEmpty()) SteamHost.describe(this)
                 else runCatching { SteamHost.start(this, app, hostLog) ?: SteamHost.waitReady(applicationContext, 60_000) }
                     .getOrElse { it.toString() }
             val s = (SystemClock.elapsedRealtime() - t0) / 1000
@@ -2520,13 +2526,32 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 return true
             }
             startNote("Steam Cloud: the Steam client did not come back in $s s: $why")
+            if (autoRetries < 2) {
+                // A CM that passed Valve's connection can still stall during logon; retry on another one before asking.
+                autoRetries++
+                startNote("Steam Cloud: retrying the Steam client automatically on another server ($autoRetries/2)")
+                continue
+            }
             if (askOnStartScreen(str(R.string.could_not_sign_in_to_steam), why, "",
-                    listOf(str(R.string.try_again) to StoreAnswer.RETRY, str(R.string.close) to StoreAnswer.CLOSE)) == StoreAnswer.RETRY) continue
+                    listOf(str(R.string.try_again) to StoreAnswer.RETRY, str(R.string.close) to StoreAnswer.CLOSE)) == StoreAnswer.RETRY) {
+                autoRetries = 0
+                continue
+            }
             GameKeepAliveService.stop(this)
             runOnUiThread { finish(); Process.killProcess(Process.myPid()) }
             Thread.sleep(10_000)  // the game must not begin in the moment that takes
             return false
         }
+    }
+
+    /** Stops the Steam host and makes sure no ":steam" process is left holding the loopback ports (a stuck log-off). */
+    private fun stopSteamHostFully(maxWaitMs: Long) {
+        SteamHost.stop(this)
+        val until = SystemClock.elapsedRealtime() + maxWaitMs
+        while (SteamHost.steamPids(this).isNotEmpty() && SystemClock.elapsedRealtime() < until) Thread.sleep(100)
+        for (pid in SteamHost.steamPids(this)) runCatching { Process.killProcess(pid) }
+        val deadUntil = SystemClock.elapsedRealtime() + 4_000
+        while (SteamHost.steamPids(this).isNotEmpty() && SystemClock.elapsedRealtime() < deadUntil) Thread.sleep(100)
     }
 
     /** What the runtime needs to give the game Valve's client; set before the runtime starts. */

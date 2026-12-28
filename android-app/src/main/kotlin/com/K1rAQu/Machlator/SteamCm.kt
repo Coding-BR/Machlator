@@ -171,6 +171,20 @@ object SteamCm {
         if (!tmp.renameTo(file)) { file.delete(); tmp.renameTo(file) }
     }
 
+    /**
+     * The web-socket server to force on Valve's client after a host that gave [used] no answer, and the new list of
+     * recently failed servers to leave out next time. [reachable]: servers that answer now, quickest first. Never
+     * returns one already in [failed] while another answers; once every one has failed, starts over at the quickest.
+     */
+    fun nextAfterFailure(reachable: List<String>, used: String?, failed: List<String>): Pair<String, List<String>>? {
+        val websockets = reachable.filter { !it.startsWith(PLAIN) && it.endsWith(":443") }
+        val history = (if (used != null) failed + used else failed).distinct().takeLast(8)
+        val fresh = websockets.firstOrNull { it !in history }
+        val pick = fresh ?: websockets.firstOrNull() ?: return null
+        val nextFailed = if (fresh != null) (history + pick).takeLast(8) else listOf(pick)
+        return pick to nextFailed
+    }
+
     private const val FORCE = "cm_force_change"
 
     /**
