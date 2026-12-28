@@ -44,6 +44,7 @@ void set_cloud_host_refresh_sink(CloudHostRefreshSink) {}
 
 #include "../core/logger.hpp"
 #include "frameworks_core.hpp"
+#include "host_net.hpp"
 #include "steam_bridge.hpp"
 
 namespace machlator::frameworks {
@@ -662,6 +663,7 @@ public:
     // A Cloud service method: its EResult (1: OK, the answer in `out`; 0: no answer in time, or before the player's
     // stop unless `past_stop`).
     int call(const char* method, const std::string& body, Fields& out, Clock::time_point until, bool past_stop = false) {
+        std::lock_guard<std::mutex> lock(pipe_mu_);
         const uint64_t h = fn<uint64_t, const char*, const void*, uint32_t, uint64_t>(um_, 0)(
             um_, method, body.data(), static_cast<uint32_t>(body.size()), ++context_);
         if (!h) return 0;
@@ -683,6 +685,51 @@ public:
     // player's stop. It fails by itself after kStallSeconds without a byte moving.
     bool http(int method, const std::string& url, const Headers& headers, const std::string* body, int& status,
               std::string& out, Clock::time_point until) {
+#ifdef __ANDROID__
+        // Steam Cloud transfers go straight through Android's HTTP stack instead of Valve's ISteamHTTP client in
+        // the host process. On mainland-China networks this avoids an extra loopback hop and the host client's own
+        // HTTP/DNS path, and it uses the phone's TLS and network. The Steam Cloud URLs are HTTPS; cleartext ones and
+        // very large bodies keep the client's own path.
+        const auto host_now = Clock::now();
+        if (host_now >= until) {
+            status = 0;
+            return false;
+        }
+        if (host_http_available() && url.rfind("https://", 0) == 0 &&
+            !(body && body->size() > (128ull << 20))) {
+            HostHttpRequest req;
+            req.method = method == kPut ? "PUT" : method == kGet ? "GET" : "POST";
+            req.url = url;
+            req.headers = headers;
+            if (body && std::none_of(headers.begin(), headers.end(),
+                                     [](const auto& h) { return same(h.first, "Content-Type"); })) {
+                req.headers.emplace_back("Content-Type", "application/octet-stream");
+            }
+            if (body) req.body.assign(body->begin(), body->end());
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - host_now).count();
+            req.timeout_ms = static_cast<int>(std::clamp<long long>(left > 0 ? left : 1000,
+                                                                   1000, kStallSeconds * 1000LL));
+            req.follow_redirects = method == kGet;
+            HostHttpResponse resp;
+            host_http_request(req, resp);
+            if (resp.error != 0) {
+                // A response the host bridge cannot buffer (its 256 MiB cap) falls back to Steam's own client;
+                // other failures are real network/TLS failures and are reported at once.
+                if (resp.message.find("larger than") == std::string::npos) {
+                    MLR_LOGW(kTag, "Steam Cloud: %s through Android's HTTP stack failed: %s", req.method.c_str(),
+                             resp.message.c_str());
+                    status = 0;
+                    return false;
+                }
+            } else {
+                status = resp.status;
+                out.assign(resp.body.begin(), resp.body.end());
+                return true;
+            }
+        }
+#endif
+        // Only the fallback path reaches Valve's ISteamHTTP and pipe; the HostNet path above runs concurrently.
+        std::lock_guard<std::mutex> lock(pipe_mu_);
         const uint32_t h = fn<uint32_t, int, const char*>(http_, 0)(http_, method, url.c_str());
         if (!h) return false;
         fn<bool, uint32_t, uint32_t>(http_, 2)(http_, h, kStallSeconds);
@@ -739,6 +786,7 @@ private:
     void *rs_ = nullptr, *um_ = nullptr, *http_ = nullptr;
     int32_t pipe_ = 0, user_ = 0;
     uint64_t steam_id_ = 0, context_ = 0;
+    std::mutex pipe_mu_;
     bool off_ = false;
 };
 
@@ -1447,6 +1495,27 @@ Put put_in_batch(Client& steam, const Session& s, uint64_t batch, const Local& l
     return !answered || r == 0 ? Put::kNoAnswer : Put::kFailed;
 }
 
+// Runs [count] independent transfer jobs on up to [workers] threads at once. HTTP transfers through Android's own
+// network stack overlap; Valve RPC calls are serialized inside Client::call.
+template <typename F>
+void parallel_run(size_t count, size_t workers, F&& job) {
+    if (count == 0) return;
+    workers = std::max<size_t>(1, std::min(count, workers));
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> pool;
+    pool.reserve(workers);
+    for (size_t t = 0; t < workers; ++t) {
+        pool.emplace_back([&]() {
+            while (true) {
+                const size_t i = next.fetch_add(1);
+                if (i >= count || g_stop.load()) break;
+                job(i);
+            }
+        });
+    }
+    for (auto& th : pool) th.join();
+}
+
 void upload(const Session& s, Client& steam, const Listing& cloud, State& state, const std::set<std::string>& kept,
             bool at_end) {
     const auto t0 = Clock::now();
@@ -1525,20 +1594,46 @@ void upload(const Session& s, Client& steam, const Listing& cloud, State& state,
     } told{at_end};
 
     // 2. The cloud's copies that will be replaced, onto the phone. One that cannot be had: nothing goes up this time.
+    // Copies are fetched at once (up to 4) instead of waiting out each server's round trip one after another.
     const fs::path backup = backup_root(s.data_dir) / "cloud" / stamp();
     size_t backed_up = 0;
+    struct KeepCopy {
+        const Remote* c;
+        fs::path to;
+        std::string body;
+    };
+    std::vector<KeepCopy> copies;
     for (const auto& [name, ups] : groups) {
         for (const Up& u : ups) {
             if (!u.c || kept.count(u.l->key)) continue;
-            std::string body;
-            if (!fetch(steam, *u.c, body) || !put_file(backup / u.l->path.lexically_relative(s.home), body, u.c->time)) {
-                MLR_LOGW(kTag, "Steam Cloud upload: the cloud's %s could not be kept here first: nothing uploaded%s",
-                         u.c->name.c_str(), g_stop.load() ? " (stopped by the player)" : "");
-                return;
-            }
-            ++backed_up;
+            copies.push_back({u.c, backup / u.l->path.lexically_relative(s.home), {}});
         }
     }
+#ifdef __ANDROID__
+    std::vector<int> copy_ok(copies.size(), 0);
+    parallel_run(copies.size(), 4, [&](size_t i) {
+        copy_ok[i] = fetch(steam, *copies[i].c, copies[i].body) &&
+                             put_file(copies[i].to, copies[i].body, copies[i].c->time)
+                         ? 1 : 0;
+    });
+    for (size_t i = 0; i < copies.size(); ++i) {
+        if (!copy_ok[i]) {
+            MLR_LOGW(kTag, "Steam Cloud upload: the cloud's %s could not be kept here first: nothing uploaded%s",
+                     copies[i].c->name.c_str(), g_stop.load() ? " (stopped by the player)" : "");
+            return;
+        }
+        ++backed_up;
+    }
+#else
+    for (auto& it : copies) {
+        if (!fetch(steam, *it.c, it.body) || !put_file(it.to, it.body, it.c->time)) {
+            MLR_LOGW(kTag, "Steam Cloud upload: the cloud's %s could not be kept here first: nothing uploaded%s",
+                     it.c->name.c_str(), g_stop.load() ? " (stopped by the player)" : "");
+            return;
+        }
+        ++backed_up;
+    }
+#endif
     if (backed_up) drop_old_cloud_backups(s.data_dir);
 
     // 3. A batch per folder.
@@ -1579,7 +1674,34 @@ void upload(const Session& s, Client& steam, const Listing& cloud, State& state,
             complete_batch(steam, s, batch, false);
             break;
         }
+        // Files in the batch transfer their bodies at once (their HTTPS round trips overlap; each Begin/Commit RPC
+        // is serialized inside Client::call), and the results are recorded in the batch's order afterwards.
         bool all = true, answered = true;
+#ifdef __ANDROID__
+        std::vector<Put> results(ups.size(), Put::kFailed);
+        parallel_run(ups.size(), 4, [&](size_t i) {
+            const Up& u = ups[i];
+            results[i] = put_in_batch(steam, s, batch, *u.l, name(u), u.c ? u.c->platforms : u.l->map->platforms);
+        });
+        done += ups.size();
+        tell_upload(at_end, static_cast<int>(done), files);
+        for (size_t i = 0; i < ups.size(); ++i) {
+            const Up& u = ups[i];
+            const Put r = results[i];
+            if (r != Put::kDone) {
+                all = false;
+                if (r == Put::kNoAnswer) answered = false;
+                ++failed;
+                continue;
+            }
+            ++up;
+            bytes_up += u.l->size;
+            state.base[u.l->key] = u.l->sha;
+            state.sent[u.l->key] = {u.l->sha, u.l->time};
+            MLR_LOGI(kTag, "Steam Cloud upload: %s uploaded (%llu bytes)%s", name(u).c_str(),
+                     static_cast<unsigned long long>(u.l->size), u.c ? ", the cloud's older copy backed up" : "");
+        }
+#else
         for (const Up& u : ups) {
             if (g_stop.load() || !answered) {
                 all = false;
@@ -1600,6 +1722,7 @@ void upload(const Session& s, Client& steam, const Listing& cloud, State& state,
             MLR_LOGI(kTag, "Steam Cloud upload: %s uploaded (%llu bytes)%s", name(u).c_str(),
                      static_cast<unsigned long long>(u.l->size), u.c ? ", the cloud's older copy backed up" : "");
         }
+#endif
         const int r = complete_batch(steam, s, batch, all);
         save_state(s.data_dir, state, s.ufs);
         if (r != 1 && r != 9) {  // its record is kept: no other batch is begun over it

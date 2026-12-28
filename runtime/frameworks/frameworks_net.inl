@@ -1126,6 +1126,8 @@ int32_t sec_keychain_item_free_content(void*, void* data) {
 
 void host_http_request(const HostHttpRequest& req, HostHttpResponse& resp) { perform_host_request(req, resp); }
 
+bool host_http_available() { return g_host_http.load(std::memory_order_acquire) != nullptr; }
+
 void set_host_net(HostHttpFn http, HostTrustFn trust) {
     g_host_http.store(http, std::memory_order_release);
     g_host_trust.store(trust, std::memory_order_release);

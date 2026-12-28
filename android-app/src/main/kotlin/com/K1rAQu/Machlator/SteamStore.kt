@@ -724,8 +724,28 @@ object SteamStore {
         file.delete()
         err.delete()
         val app = ctx.applicationContext
+        val t0 = System.currentTimeMillis()
+        // App's ufs rules change rarely: serve a copy kept for at most a day at once, without waiting for the
+        // launcher's Steam session to reconnect and run two PICS requests; refresh a day-old copy in the background.
+        val cache = File(File(app.filesDir, "steam_cloud_rules_cache"), "$appId.vdf")
+        if (cache.isFile && cache.length() > 0) {
+            val copied = runCatching {
+                val part = File(dataDir, "steam_cloud_rules.vdf.part")
+                cache.copyTo(part, overwrite = true)
+                if (!part.renameTo(file)) throw IllegalStateException("cannot write ${file.path}")
+            }
+            if (copied.isSuccess) {
+                log("cloud rules of $appId: from cache in ${System.currentTimeMillis() - t0} ms")
+                if (System.currentTimeMillis() - cache.lastModified() < 24L * 3600 * 1000) return
+                Thread({
+                    Thread.sleep(5_000)
+                    refreshCloudRulesCache(app, appId, cache)
+                }, "mlr-steam-cloud-rules-refresh").start()
+                return
+            }
+        }
         Thread({
-            val t0 = System.currentTimeMillis()
+            val start = System.currentTimeMillis()
             try {
                 val ufs = session(app).cloudRules(appId)
                 val text = StringBuilder()
@@ -733,12 +753,40 @@ object SteamStore {
                 val part = File(dataDir, "steam_cloud_rules.vdf.part")
                 part.writeText(text.toString())
                 if (!part.renameTo(file)) throw IllegalStateException("cannot write ${file.path}")
-                log("cloud rules of $appId: ${if (ufs == null) "none" else "${ufs.children.size} keys"} in ${System.currentTimeMillis() - t0} ms")
+                if (ufs != null) cacheCloudRules(cache, text.toString())
+                log("cloud rules of $appId: ${if (ufs == null) "none" else "${ufs.children.size} keys"} in ${System.currentTimeMillis() - start} ms")
             } catch (e: Throwable) {
                 log("cloud rules of $appId: $e")
                 runCatching { err.writeText(e.toString()) }
             }
         }, "mlr-steam-cloud-rules").start()
+    }
+
+    /** Writes the rules cache atomically: a half-written cache must never be served to the next start. */
+    private fun cacheCloudRules(cache: File, text: String) {
+        runCatching {
+            cache.parentFile?.mkdirs()
+            val tmp = File(cache.parentFile, cache.name + ".part")
+            tmp.writeText(text)
+            if (!tmp.renameTo(cache)) {
+                cache.delete()
+                if (!tmp.renameTo(cache)) tmp.delete()
+            }
+        }
+    }
+
+    /** Refreshes a stale cached rules copy for the next start; the running game keeps the copy it already got. */
+    private fun refreshCloudRulesCache(app: Context, appId: Int, cache: File) {
+        val start = System.currentTimeMillis()
+        try {
+            val ufs = session(app).cloudRules(appId) ?: return
+            val text = StringBuilder()
+            vdf(ufs, text, 0)
+            cacheCloudRules(cache, text.toString())
+            log("cloud rules of $appId: cache refreshed (${ufs.children.size} keys) in ${System.currentTimeMillis() - start} ms")
+        } catch (e: Throwable) {
+            log("cloud rules of $appId: cache refresh failed: $e")
+        }
     }
 
     /** Text KeyValues, quoted, with \\ \" \n \t escaped (what steam_cloud.cpp reads). */

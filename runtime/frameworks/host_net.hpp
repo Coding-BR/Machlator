@@ -97,6 +97,9 @@ using HostTrustFn = bool (*)(const HostTrustQuery& q, std::string& why);
 // One request on the calling thread, logged under MLR_NET (method, host and path only).
 void host_http_request(const HostHttpRequest& req, HostHttpResponse& resp);
 
+// Whether a host HTTP provider (Android's stack) is installed.
+bool host_http_available();
+
 // Set by the launcher before the game starts (nullptr = no provider).
 void set_host_net(HostHttpFn http, HostTrustFn trust);
 
