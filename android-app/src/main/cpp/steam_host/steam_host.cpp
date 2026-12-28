@@ -387,9 +387,9 @@ int run_host(const std::string& lib_dir, const std::string& home, const std::str
     bool logged_on = false;
     // A CM that stalls can give no callback at all (neither connected nor connect failure): switching credentials
     // cannot help while the transport is not even up, so give each phase a bound instead of waiting 45 s for one.
-    constexpr int kConnectBudgetSec = 10;
-    constexpr int kTokenWaitSec = 10;
-    constexpr int kAttemptCapSec = 24;
+    constexpr int kConnectBudgetSec = 20;
+    constexpr int kTokenWaitSec = 15;
+    constexpr int kAttemptCapSec = 36;
     while (!g_stop.load()) {
         CallbackMsg msg {};
         while (get_callback(pipe, &msg)) {

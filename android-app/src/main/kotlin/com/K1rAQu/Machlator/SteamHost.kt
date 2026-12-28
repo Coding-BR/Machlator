@@ -474,18 +474,25 @@ object SteamHost {
 
     /**
      * Waits (off the UI thread) until the host is ready or has failed, at most [timeoutMs]. Returns null when ready,
-     * else the host's own words on why not.
+     * else the host's own words on why not. With [stallMs] > 0, a host that stays in starting/signing_in that long
+     * without reaching the network is killed (a blackholed CM can block the client's own callback calls, so the
+     * process's deadline never runs), recorded as no_connection and moved to another server.
      */
-    fun waitReady(ctx: Context, timeoutMs: Long, skipped: () -> Boolean = { false }, onStage: ((String) -> Unit)? = null): String? {
+    fun waitReady(ctx: Context, timeoutMs: Long, skipped: () -> Boolean = { false }, onStage: ((String) -> Unit)? = null,
+                  stallMs: Long = 0): String? {
         val until = System.currentTimeMillis() + timeoutMs
         var seenAlive = false
         var last = ""
+        var lastState = ""
+        var stateSince = System.currentTimeMillis()
         while (System.currentTimeMillis() < until) {
             if (skipped()) return str(R.string.skipped)
             val s = status(ctx)
             val alive = alive(ctx)
             if (alive) seenAlive = true
-            when (s["state"]) {
+            val state = s["state"] ?: ""
+            if (state != lastState) { lastState = state; stateSince = System.currentTimeMillis() }
+            when (state) {
                 "ready" -> if (alive) { clearServerAvoid(ctx); return null }
                 "failed", "login_failed", "stopped" -> {
                     // chooseServerForNextTime runs in the host's service as it ends; give it a moment before the
@@ -495,6 +502,11 @@ object SteamHost {
                     return describe(ctx)
                 }
             }
+            if (stallMs > 0 && alive && (state == "starting" || state == "signing_in") &&
+                System.currentTimeMillis() - stateSince >= stallMs) {
+                abortStalledHost(ctx)
+                return describe(ctx)
+            }
             if (seenAlive && !alive) return str(R.string.the_steam_host_stopped)
             // The stage for the game's screen; the host process itself takes a moment to appear.
             val stage = if (!alive) str(R.string.starting_the_steam_client_2) else describe(ctx)
@@ -502,6 +514,25 @@ object SteamHost {
             Thread.sleep(300)
         }
         return str(R.string.the_steam_host_did_not_get, last)
+    }
+
+    /** Kills a host stuck before it reached Steam, records the failure and moves to another CM for the next start. */
+    private fun abortStalledHost(ctx: Context) {
+        val used = SteamCm.remembered(serverFile(ctx))
+        val avoidFile = File(dir(ctx), "cm_avoid")
+        val failed = runCatching {
+            avoidFile.takeIf { it.isFile }?.readLines()?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        }.getOrDefault(emptyList())
+        val next = SteamCm.nextAfterFailure(SteamCm.reachable(), used, failed)
+        if (next != null) {
+            runCatching { avoidFile.writeText(next.second.joinToString("\n", postfix = "\n")) }
+            SteamCm.remember(serverFile(ctx), next.first)
+        }
+        Log.w("MLR_STEAM", "steam host: stalled in ${status(ctx)["state"] ?: "?"} with ${used ?: "Valve's choice"}: killed; next time ${next?.first ?: "its own choice"}")
+        for (pid in steamPids(ctx)) runCatching { android.os.Process.killProcess(pid) }
+        val gone = System.currentTimeMillis() + 4_000
+        while (steamPids(ctx).isNotEmpty() && System.currentTimeMillis() < gone) Thread.sleep(100)
+        runCatching { statusFile(ctx).writeText("state=login_failed\ndetail=no_connection\n") }
     }
 
     /** The phone's trusted certificate authorities in one PEM file, for the client's HTTPS. */

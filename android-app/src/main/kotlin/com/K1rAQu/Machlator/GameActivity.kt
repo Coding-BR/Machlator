@@ -2429,10 +2429,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             val failed = cannot ?: run {
                 showSignIn(title, str(R.string.starting_the_steam_client), hint,
                     listOf(str(R.string.start_without_steam) to { steamSkipped = true }))
-                SteamHost.waitReady(applicationContext, 60_000, { steamSkipped }) { stage ->
+                SteamHost.waitReady(applicationContext, 60_000, { steamSkipped }, { stage ->
                     val s = (SystemClock.elapsedRealtime() - t0) / 1000
                     runOnUiThread { front?.takeIf { it.storeSigningIn && !it.isDestroyed }?.loadingView?.signInDetail(str(R.string.s_2, stage, s)) }
-                }
+                }, stallMs = 26_000)
             }
             if (steamSkipped) {
                 startNote("Steam: skipped on the start screen after ${(SystemClock.elapsedRealtime() - t0) / 1000} s " +
@@ -2508,7 +2508,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             SteamHost.letGo(this)
             stopSteamHostFully(5_000)
             val why = if (SteamHost.steamPids(this).isNotEmpty()) SteamHost.describe(this)
-                else runCatching { SteamHost.start(this, app, hostLog) ?: SteamHost.waitReady(applicationContext, 60_000) }
+                else runCatching { SteamHost.start(this, app, hostLog) ?: SteamHost.waitReady(applicationContext, 60_000, stallMs = 26_000) }
                     .getOrElse { it.toString() }
             val s = (SystemClock.elapsedRealtime() - t0) / 1000
             if (why == null) {
