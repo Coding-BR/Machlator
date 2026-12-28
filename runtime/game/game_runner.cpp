@@ -3100,7 +3100,7 @@ int run_game(const RunnerConfig& cfg) {
     // The Mac's en0 address for a Mac App Store game's receipt check (game setting; empty = no en0 in IOKit).
     frameworks::set_mac_address(cfg.mac_address);
     // Steam DRM-free: the offline Steam API shim pretends init succeeded (game setting; before register_host_symbols).
-    frameworks::set_steam_drm_free(cfg.steam_drm_free);
+    frameworks::set_steam_drm_free(cfg.steam_drm_free, cfg.steam_drm_free_steam_id);
     register_host_symbols(resolver, dyld, paths.exe_path, vk_ctx, cfg.discord_stub);
     // The engine module of this game, if its bundle is recognised: after the core's shims, it fills only the names
     // nobody else provides.

@@ -1966,7 +1966,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         MachlatorJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))
         MachlatorJni.nativeSetDiscordStub(intent.getBooleanExtra(EXTRA_DISCORD_STUB, true))
-        MachlatorJni.nativeSetSteamDrmFree(intent.getBooleanExtra(EXTRA_STEAM_DRM_FREE, false))
+        val steamDrmFree = intent.getBooleanExtra(EXTRA_STEAM_DRM_FREE, false)
+        // Use the launcher's signed-in SteamID for the offline Steam shim too: the game puts its saves under
+        // steam/<SteamID>/, and Steam mode uses the same account folder, so the two launch modes share saves.
+        MachlatorJni.nativeSetSteamDrmFree(steamDrmFree, if (steamDrmFree) SteamHost.steamId(this) ?: 0L else 0L)
         MachlatorJni.nativeSetHdrOutput(!psoWarmupOnly && live.hdrOutput)
         MachlatorJni.nativeSetGameGamepad(!psoWarmupOnly && live.ownGamepad)
         MachlatorJni.nativeSetStartVars(GameGraphics.startVars(live, intent.getStringExtra(EXTRA_PROFILE_ID) ?: ""))
