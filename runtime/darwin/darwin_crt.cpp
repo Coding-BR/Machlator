@@ -2105,8 +2105,8 @@ void register_darwin_symbols(
     init_guest_locale();
     reg("_setlocale", errno_synced<&guest_setlocale, Fails::kNull>);
     reg("_newlocale", errno_synced<&guest_newlocale, Fails::kNull>);
-    reg("_duplocale", errno_synced<&duplocale, Fails::kNull>);
-    reg("_freelocale", &freelocale);
+    reg("_duplocale", errno_synced<&guest_duplocale, Fails::kNull>);
+    reg("_freelocale", errno_synced<&guest_freelocale, Fails::kMinusOne>);
     reg("_uselocale", &uselocale);  // LC_GLOBAL_LOCALE is -1 in both systems
     reg("_localeconv", &localeconv);
     reg("_abort", &std::abort);

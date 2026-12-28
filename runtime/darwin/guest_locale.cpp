@@ -136,7 +136,10 @@ char* guest_setlocale(int category, const char* name) {
             if (!chosen[i]) return nullptr;
         }
         for (int i = first; i <= last; ++i) {
+#if !defined(__BIONIC__)
+            // Bionic has one setting for all categories, ASCII or UTF-8: for a moment every thread would be without UTF-8.
             if (i != kDarwinCtype) ::setlocale(kCategories[i].host, chosen[i]->host.c_str());
+#endif
             s.names[i] = chosen[i]->guest;
         }
         ::setlocale(LC_CTYPE, choose(kDarwinCtype, s.names[kDarwinCtype])->host.c_str());
@@ -159,28 +162,53 @@ std::string host_charset_name(const char* name) {
 
 locale_t guest_newlocale(int mask, const char* name, locale_t base) {
     mask &= kDarwinAllMask;
+    std::array<std::optional<Choice>, kDarwinLast> chosen;
+    for (int i = 1; i < kDarwinLast; ++i) {
+        if (!(mask & kCategories[i].guest_mask)) continue;
+        chosen[i] = choose(i, name ? name : "C");
+        if (!chosen[i]) {
+            errno = ENOENT;
+            return nullptr;
+        }
+    }
+#if defined(__BIONIC__)
+    // A locale of Bionic says ASCII or UTF-8 and nothing else, and its newlocale neither reads nor frees `base`: built category
+    // by category as below, every object but the last would be lost (224 bytes a call).
+    (void)base;
+    return ::newlocale(LC_ALL_MASK, kUtf8Locale, nullptr);
+#else
     locale_t made;
-    if (mask == kDarwinAllMask) {
+    if (mask == kDarwinAllMask) {  // `base` does not count
         made = ::newlocale(LC_ALL_MASK, "C", nullptr);
         if (made) {
             if (locale_t utf8 = ::newlocale(LC_CTYPE_MASK, kUtf8Locale, made)) made = utf8;
         }
     } else {
-        made = ::duplocale(base ? base : ::uselocale(nullptr));
+        made = guest_duplocale(base);
     }
-    if (!made || mask == 0) return made;
-    for (int i = 1; i < kDarwinLast; ++i) {
-        if (!(mask & kCategories[i].guest_mask)) continue;
-        const std::optional<Choice> chosen = choose(i, name ? name : "C");
-        locale_t next = chosen ? ::newlocale(kCategories[i].host_mask, chosen->host.c_str(), made) : nullptr;
+    for (int i = 1; made && i < kDarwinLast; ++i) {
+        if (!chosen[i]) continue;
+        locale_t next = ::newlocale(kCategories[i].host_mask, chosen[i]->host.c_str(), made);
         if (!next) {
+            const int why = errno;
             ::freelocale(made);
-            errno = chosen ? errno : ENOENT;
-            return nullptr;
+            errno = why;
         }
         made = next;
     }
     return made;
+#endif
+}
+
+locale_t guest_duplocale(locale_t from) { return ::duplocale(from ? from : ::uselocale(nullptr)); }
+
+int guest_freelocale(locale_t l) {
+    if (!l || l == LC_GLOBAL_LOCALE) {
+        errno = EINVAL;
+        return -1;
+    }
+    ::freelocale(l);
+    return 0;
 }
 
 }  // namespace machlator::darwin

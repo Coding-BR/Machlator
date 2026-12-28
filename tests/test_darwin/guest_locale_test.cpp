@@ -2,6 +2,7 @@
 
 #include <iconv.h>
 #include <langinfo.h>
+#include <malloc.h>
 
 #include <clocale>
 #include <cstdio>
@@ -84,7 +85,9 @@ static void check_charsets() {
 int main() {
     check_charsets();
     for (const char* v : {"LC_ALL", "LC_CTYPE", "LC_NUMERIC", "LANG"}) ::unsetenv(v);
-    CHECK(narrow(L"é") == "FAILED");
+#if defined(__GLIBC__)
+    CHECK(narrow(L"é") == "FAILED");  // Android starts in UTF-8
+#endif
     init_guest_locale();
     CHECK(converts());
     CHECK(current(kAll) == "C");
@@ -114,6 +117,7 @@ int main() {
     ::setenv("LANG", "nonsense", 1);
     CHECK(guest_setlocale(kAll, "") != nullptr && current(kAll) == "C" && converts());
 
+#if defined(__GLIBC__)  // Android has no locale but its own two
     if (locale_t german = ::newlocale(LC_NUMERIC_MASK, "de_DE.UTF-8", nullptr)) {
         ::freelocale(german);
         const struct { int guest, guest_mask, host; } pairs[] = {
@@ -144,6 +148,7 @@ int main() {
     } else {
         std::printf("no German locale here: decimal comma not checked\n");
     }
+#endif
 
     for (const char* name : {"C", "en_US.UTF-8", "UTF-8"}) {
         locale_t made = guest_newlocale(1 << 1, name, nullptr);
@@ -163,6 +168,25 @@ int main() {
     ::uselocale(before);
     ::freelocale(plain);
     CHECK(guest_newlocale(1 << 1, "no such locale", nullptr) == nullptr);
+
+    // A copy of no locale is one of the current locale; the host's duplocale would read through the pointer.
+    locale_t copied = guest_duplocale(nullptr);
+    CHECK(copied != nullptr);
+    before = ::uselocale(copied);
+    CHECK(converts());
+    ::uselocale(before);
+    CHECK(guest_freelocale(copied) == 0);
+    CHECK(guest_freelocale(nullptr) == -1 && guest_freelocale(LC_GLOBAL_LOCALE) == -1);
+    // Nothing is left behind, whatever the C library does with `base`. (With LOCPATH set glibc's own newlocale leaves some.)
+    for (const int mask : {0x3f, 1 << 1, (1 << 1) | (1 << 4), 0}) {
+        if (std::getenv("LOCPATH")) break;
+        const auto rounds = [mask](int n) {
+            for (int i = 0; i < n; ++i) guest_freelocale(guest_newlocale(mask, "en_US.UTF-8", nullptr));
+            return ::mallinfo().uordblks;
+        };
+        const auto first = rounds(100);
+        CHECK(rounds(20000) - first < 20000);
+    }
 
     std::printf("guest locale: %s\n", g_failed ? "FAILED" : "passed");
     return g_failed != 0;
