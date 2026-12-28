@@ -61,7 +61,7 @@ constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xE00002C7);
 
 // IOHIDElementType / IOHIDElementCollectionType / IOHIDReportType / IOHIDValueScaleType.
 constexpr uint32_t kTypeMisc = 1, kTypeButton = 2, kTypeCollection = 513;
-constexpr uint32_t kCollectionApplication = 1;
+constexpr uint32_t kCollectionPhysical = 0, kCollectionApplication = 1, kCollectionLogical = 2;
 constexpr uint32_t kReportInput = 0, kReportOutput = 1;
 constexpr uint32_t kScaleCalibrated = 0, kScalePhysical = 1;
 
@@ -76,7 +76,7 @@ constexpr uint32_t kVendorId = 0x045E, kProductId = 0x028E, kVersion = 0x0114, k
 constexpr const char* kProductName = "Xbox 360 Wired Controller";
 constexpr const char* kManufacturer = "Microsoft";
 constexpr uint32_t kUsagePageDesktop = 0x01, kUsageGamePad = 0x05, kUsageJoystick = 0x04, kUsageMultiAxis = 0x08;
-constexpr uint32_t kUsageHatSwitch = 0x39;
+constexpr uint32_t kUsagePointer = 0x01, kUsageCountedBuffer = 0x3A, kUsageHatSwitch = 0x39;
 constexpr uint32_t kUsagePageButton = 0x09;
 constexpr uint32_t kLocationId = 0x14200000;
 
@@ -266,7 +266,8 @@ struct QueueObj : objc::ObjcObject {
 };
 
 struct DeviceObj : objc::ObjcObject {
-    std::vector<ElementObj*> elements;  // [0] is the application collection
+    std::vector<ElementObj*> elements;  // hierarchy order, as IOKit's CopyMatchingElements lists them; [0] the application
+    std::vector<ElementObj*> inputs;    // buttons, axes, hat in hid_pad::values order: what hid_gamepad_feed updates
     hid_pad::Order order = hid_pad::Order::kDriver;  // the one the elements are listed in, for as long as it lives
     std::map<std::string, void*> props;  // created once, Get rule
     ValueCallback value_cb = nullptr;
@@ -333,30 +334,90 @@ ValueObj* new_value(ElementObj* e, int64_t v, uint64_t ts) {
 DeviceObj* device_locked() {
     if (g_device) return g_device;
     auto* d = objc::make_object<DeviceObj>(g_cls_device);
-    auto* app = new_element(1, kTypeCollection, kUsagePageDesktop, kUsageGamePad, 0, 0, 0);
-    app->collection_type = kCollectionApplication;
-    d->elements.push_back(app);
-    uint32_t cookie = 2;
     d->order = g_order;
-    for (size_t i = 0; i < hid_pad::kButtonCount; ++i) {
-        d->elements.push_back(new_element(cookie++, kTypeButton, kUsagePageButton, hid_pad::buttons(d->order)[i].usage, 0, 1, 1));
+    const bool java = java_game();
+    // Real macOS 360Controller elements are nested in collections. IOKit creates the collections first, then the input
+    // elements, and flattens the tree depth first: physical collections (X, Y and Rx, Ry) come before the buttons, and
+    // the triggers (Z, Rz) after them. InControl's Xbox360DriverMacNativeProfile indexes analog axes in that order:
+    // X, Y, Rx, Ry, Z, Rz. A flat 360 descriptor order would hand it the resting triggers (-1.0) as the left stick.
+    const bool mac_tree = d->order == hid_pad::Order::kDriver && !java;
+    uint32_t cookie = 1;
+    auto* app = new_element(cookie++, kTypeCollection, kUsagePageDesktop, kUsageGamePad, 0, 0, 0);
+    app->collection_type = kCollectionApplication;
+    ElementObj* logical = nullptr;
+    ElementObj* left = nullptr;
+    ElementObj* right = nullptr;
+    if (mac_tree) {
+        logical = new_element(cookie++, kTypeCollection, kUsagePageDesktop, kUsageCountedBuffer, 0, 0, 0);
+        logical->collection_type = kCollectionLogical;
+        left = new_element(cookie++, kTypeCollection, kUsagePageDesktop, kUsagePointer, 0, 0, 0);
+        left->collection_type = kCollectionPhysical;
+        right = new_element(cookie++, kTypeCollection, kUsagePageDesktop, kUsagePointer, 0, 0, 0);
+        right->collection_type = kCollectionPhysical;
     }
+    std::vector<ElementObj*> buttons;
+    for (size_t i = 0; i < hid_pad::kButtonCount; ++i) {
+        buttons.push_back(new_element(cookie++, kTypeButton, kUsagePageButton, hid_pad::buttons(d->order)[i].usage, 0, 1, 1));
+    }
+    std::vector<ElementObj*> axes;
     for (size_t i = 0; i < hid_pad::axis_count(d->order); ++i) {
         const hid_pad::AxisDef& a = hid_pad::axes(d->order)[i];
-        d->elements.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, a.usage, a.lmin, a.lmax, a.size));
+        axes.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, a.usage, a.lmin, a.lmax, a.size));
     }
+    d->inputs = buttons;
+    d->inputs.insert(d->inputs.end(), axes.begin(), axes.end());
     // Mirror the D-pad as a standard HID Hat Switch (usage 0x39, logical 0..7, null=8) so callers
     // that poll glfwGetJoystickHats() (e.g. Project Zomboid's LWJGLx Controller) see D-pad presses too.
-    const bool java = java_game();
-    if (java) d->elements.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, kUsageHatSwitch, 0, 7, 8));
-    std::vector<void*> kids;
-    for (size_t i = 1; i < d->elements.size(); ++i) {
-        d->elements[i]->parent = app;
-        kids.push_back(d->elements[i]);
+    if (java) {
+        d->inputs.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, kUsageHatSwitch, 0, 7, 8));
     }
-    app->children = cf_array(kids);
+    if (mac_tree) {
+        auto axis_at = [&](uint32_t usage) -> ElementObj* {
+            for (size_t i = 0; i < axes.size(); ++i) {
+                if (hid_pad::axes(d->order)[i].usage == usage) return axes[i];
+            }
+            return nullptr;
+        };
+        ElementObj* lx = axis_at(0x30);
+        ElementObj* ly = axis_at(0x31);
+        ElementObj* rx = axis_at(0x33);
+        ElementObj* ry = axis_at(0x34);
+        ElementObj* lt = axis_at(0x32);
+        ElementObj* rt = axis_at(0x35);
+        left->children = cf_array(std::vector<void*>{lx, ly});
+        right->children = cf_array(std::vector<void*>{rx, ry});
+        std::vector<void*> logical_kids = {left, right};
+        for (ElementObj* b : buttons) logical_kids.push_back(b);
+        logical_kids.push_back(lt);
+        logical_kids.push_back(rt);
+        logical->children = cf_array(logical_kids);
+        app->children = cf_array(std::vector<void*>{logical});
+        for (ElementObj* b : buttons) b->parent = logical;
+        lt->parent = logical;
+        rt->parent = logical;
+        lx->parent = left;
+        ly->parent = left;
+        rx->parent = right;
+        ry->parent = right;
+        logical->parent = app;
+        left->parent = logical;
+        right->parent = logical;
+        d->elements = {app, logical, left, lx, ly, right, rx, ry};
+        d->elements.insert(d->elements.end(), buttons.begin(), buttons.end());
+        d->elements.push_back(lt);
+        d->elements.push_back(rt);
+    } else {
+        std::vector<void*> kids;
+        for (ElementObj* e : d->inputs) {
+            e->parent = app;
+            kids.push_back(e);
+        }
+        app->children = cf_array(kids);
+        d->elements.push_back(app);
+        d->elements.insert(d->elements.end(), d->inputs.begin(), d->inputs.end());
+    }
     const uint64_t ts = darwin_mach_absolute_time();
-    for (ElementObj* e : d->elements) {
+    for (ElementObj* e : d->inputs) {
         if (e->type != kTypeCollection) {
             const int64_t init_v = (e->page == kUsagePageDesktop && e->usage == kUsageHatSwitch) ? 8 : 0;
             e->value = init_v;
@@ -615,8 +676,8 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
         const Report report = hid_pad::report(st);
         bool changed = report != d->report;
         d->report = report;
-        for (size_t i = 0; i < nv.count && 1 + i < d->elements.size(); ++i) {
-            ElementObj* e = d->elements[1 + i];
+        for (size_t i = 0; i < nv.count && i < d->inputs.size(); ++i) {
+            ElementObj* e = d->inputs[i];
             if (e->value == nv.v[i]) continue;
             changed = true;
             e->value = nv.v[i];
