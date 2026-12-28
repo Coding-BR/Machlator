@@ -791,87 +791,11 @@ void keep_source_text(MlrMTLLibrary* lib, const std::string& source, const msl::
     g_msl_text_kept.fetch_add(lib->source_text->kept_bytes(), std::memory_order_relaxed);
 }
 
-// Entry points of a source whose MSL front end stopped at a construct it does not support. The parser gives no
-// entries then, but the game still makes pipelines from the library; the functions become stubs when newFunctionWithName:
-// compiles them (metal_shaders.cpp), as an AIR function that lowering fails does. Without them the library is nil and
-// Godot later binds a null compute pipeline (Slay the Spire 2 crashed on its first treasure chest: the cubemap and
-// volumetric fog shaders failed to parse at startup, and the chest's compute pipeline was created from one of them).
-std::vector<msl::MslEntryPoint> recover_msl_entries(const std::string& source) {
-    std::vector<msl::MslEntryPoint> out;
-    auto is_id = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
-    auto skip_space_and_comments = [&](size_t& p) {
-        for (;;) {
-            while (p < source.size() && std::isspace(static_cast<unsigned char>(source[p]))) ++p;
-            if (p + 1 < source.size() && source[p] == '/' && source[p + 1] == '/') {
-                while (p < source.size() && source[p] != '\n') ++p;
-            } else if (p + 1 < source.size() && source[p] == '/' && source[p + 1] == '*') {
-                p += 2;
-                while (p + 1 < source.size() && !(source[p] == '*' && source[p + 1] == '/')) ++p;
-                p = std::min(source.size(), p + 2);
-            } else {
-                break;
-            }
-        }
-    };
-    for (size_t i = 0; i < source.size();) {
-        if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '/') {
-            while (i < source.size() && source[i] != '\n') ++i;
-            continue;
-        }
-        if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < source.size() && !(source[i] == '*' && source[i + 1] == '/')) ++i;
-            i = std::min(source.size(), i + 2);
-            continue;
-        }
-        if (source[i] == '"' || source[i] == '\'') {
-            const char quote = source[i++];
-            while (i < source.size() && source[i] != quote) {
-                if (source[i] == '\\' && i + 1 < source.size()) ++i;
-                ++i;
-            }
-            if (i < source.size()) ++i;
-            continue;
-        }
-        if (!std::isalpha(static_cast<unsigned char>(source[i])) && source[i] != '_') {
-            ++i;
-            continue;
-        }
-        const size_t word_begin = i;
-        while (i < source.size() && is_id(source[i])) ++i;
-        const std::string_view qualifier(source.data() + word_begin, i - word_begin);
-        ShaderStage stage = ShaderStage::Unknown;
-        if (qualifier == "vertex") stage = ShaderStage::Vertex;
-        else if (qualifier == "fragment") stage = ShaderStage::Fragment;
-        else if (qualifier == "kernel") stage = ShaderStage::Compute;
-        else if (qualifier == "mesh") stage = ShaderStage::Mesh;
-        else if (qualifier == "object") stage = ShaderStage::Object;
-        if (stage == ShaderStage::Unknown) continue;
-        size_t j = i;
-        skip_space_and_comments(j);
-        std::string name;
-        while (j < source.size() && source[j] != '(' && source[j] != ';' && source[j] != '{' && source[j] != '}') {
-            if (std::isalpha(static_cast<unsigned char>(source[j])) || source[j] == '_') {
-                const size_t b = j;
-                while (j < source.size() && is_id(source[j])) ++j;
-                name.assign(source, b, j - b);
-            } else {
-                ++j;
-            }
-        }
-        if (j >= source.size() || source[j] != '(' || name.empty()) continue;
-        const bool seen = std::any_of(out.begin(), out.end(), [&](const msl::MslEntryPoint& e) {
-            return e.name == name && e.stage == stage;
-        });
-        if (!seen) out.push_back({name, stage});
-    }
-    return out;
-}
-
-// A library made from MSL source: its entry points are compiled once here (an error gives nil and an NSError, as
-// Metal does; check_source), and the library keeps the source once (keep_source_text). A function is compiled to
-// SPIR-V by newFunctionWithName: through the shader disk cache. A source an earlier run compiled is not compiled here again
-// (g_known_sources), and what the compile gave serves the function when it is made soon (msl::keep_checked_function).
+// A library made from MSL source: its entry points are compiled once here (check_source), and the library keeps the source
+// once (keep_source_text). A source that does not compile gives a library of stubs (metal_runtime_msl_rescue.hpp); one
+// without any function gives nil and an NSError, as Metal does. A function is compiled to SPIR-V by newFunctionWithName:
+// through the shader disk cache. A source an earlier run compiled is not compiled here again (g_known_sources), and what the
+// compile gave serves the function when it is made soon (msl::keep_checked_function).
 MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** error) {
     const std::string source(src);
     msl::MslOptions opts;
@@ -934,16 +858,11 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
                      failed_entry.empty() ? "" : ", entry ", failed_entry.c_str(), err.c_str(),
                      msl_error_line(source, err, 600).c_str(), msl_source_head(src, 6, 400).c_str());
         }
-        std::vector<msl::MslEntryPoint> fallback_entries = entries;
-        for (const msl::MslEntryPoint& e : recover_msl_entries(source)) {
-            const bool seen = std::any_of(fallback_entries.begin(), fallback_entries.end(), [&](const msl::MslEntryPoint& f) {
-                return f.name == e.name && f.stage == e.stage;
-            });
-            if (!seen) fallback_entries.push_back(e);
-        }
-        if (!fallback_entries.empty()) {
+        // The entry points are known when only the compile of one failed.
+        const std::vector<msl::MslEntryPoint> named = entries.empty() ? msl::declared_entries(source, opts.defines) : entries;
+        if (!named.empty()) {
             auto* lib = alloc_mtl_library();
-            for (const msl::MslEntryPoint& e : fallback_entries) {
+            for (const msl::MslEntryPoint& e : named) {
                 MetallibFunction fn;
                 msl::make_msl_function(source, opts, e, fn);
                 lib->parsed.functions.push_back(std::move(fn));

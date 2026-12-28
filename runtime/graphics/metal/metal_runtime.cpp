@@ -8,6 +8,7 @@
 #include "indexed_draw_split.hpp"
 #include "metal_runtime_msl_entries.hpp"
 #include "metal_runtime_msl_known.hpp"
+#include "metal_runtime_msl_rescue.hpp"
 #include "metal_runtime_recent_functions.hpp"
 #include "metal_runtime_shaders_ahead.hpp"
 #include "metal_runtime_source_text.hpp"

@@ -101,6 +101,7 @@ struct ObjcClass {
     bool host_alloc = false;
     bool from_game = false;  // registered from a game image (register_macho_objc_metadata)
     bool game_memory = false;  // its instances lie in memory of the game's own allocator (add_game_memory_root)
+    bool dealloc_always = false;  // the last release sends -dealloc whatever the life cycle switch says (add_dealloc_root)
     // Programs written in Swift (set_raw_class_identity): the class object in the image, which is what the program sees
     // of this class; whether its objects count their references themselves (Swift's own do); a class made at run time
     // whose name is asked for when it is needed.
@@ -358,6 +359,14 @@ ObjcObject* autorelease_fresh(ObjcObject* obj);
 void add_game_memory_root(const char* class_name);
 // For the registration and the tests: instances of `cls` are such objects. Before any instance exists.
 void mark_game_memory_class(ObjcClass* cls);
+
+// Classes of a game whose -dealloc its program cannot do without: the named root and the game's classes derived from it. The
+// last release of an object of theirs sends -dealloc and runs the destructors, whatever the switch says. Only objects in the
+// runtime's memory: a class with an +alloc / +allocWithZone: of its own is left out, for its -dealloc gives the memory to the
+// game's allocator, which does not know it. Call before the game's images are registered.
+void add_dealloc_root(const char* class_name);
+// For the registration and the tests; false for a class that is left out. Before any instance exists.
+bool mark_dealloc_class(ObjcClass* cls);
 
 // --- Frame autorelease pool (0.1.74; switched on by an engine module) ----------------------------------------------
 // A thread that presents frames gets a pool of the runtime's own, nested in the game's pools and renewed after each

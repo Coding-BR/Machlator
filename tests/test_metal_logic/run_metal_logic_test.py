@@ -72,6 +72,8 @@ TESTS = {
     "metal4_tables": ["tests/test_metal_logic/metal4_tables_test.cpp"],
     "msl_entries": ["tests/test_metal_logic/msl_entries_test.cpp"],
     "msl_known": ["tests/test_metal_logic/msl_known_test.cpp"],
+    "msl_rescue": ["tests/test_metal_logic/msl_rescue_test.cpp", "runtime/graphics/metal/msl_preprocess.cpp",
+                   "runtime/graphics/metal/msl_lexer.cpp"],
     "nfru_net": ["tests/test_metal_logic/nfru_net_test.cpp"],      # the neural frame generator's: its file,
     "nfru_queue": ["tests/test_metal_logic/nfru_queue_test.cpp"],  # and the order between the GPU and the NPU
     "one_piece": ["tests/test_metal_logic/one_piece_test.cpp"],

@@ -992,6 +992,7 @@ std::atomic<uint32_t> g_game_mem_count{0};
 std::atomic<uint64_t> g_game_mem_mask{0};
 std::atomic<uint64_t> g_game_mem_made{0}, g_game_mem_freed{0};
 std::vector<std::string> g_game_mem_roots;  // written before any image is registered
+std::vector<std::string> g_dealloc_roots;   // the same
 
 inline uint64_t game_mem_bit(const void* isa) {
     return 1ULL << ((static_cast<uint64_t>(reinterpret_cast<uintptr_t>(isa)) * kImpHashMul) >> 58);
@@ -1027,6 +1028,16 @@ void mark_game_memory_class(ObjcClass* cls) {
     g_game_mem_classes[n] = cls;
     g_game_mem_count.store(n + 1, std::memory_order_release);
     g_game_mem_mask.fetch_or(game_mem_bit(cls), std::memory_order_release);
+}
+
+void add_dealloc_root(const char* class_name) {
+    if (class_name) g_dealloc_roots.emplace_back(class_name);
+}
+
+bool mark_dealloc_class(ObjcClass* cls) {
+    if (!cls || cls->custom_alloc || cls->custom_alloc_with_zone) return false;
+    cls->dealloc_always = true;
+    return true;
 }
 
 // --- Object life cycle of the game's classes (objc_runtime.hpp) ------------------------------------------------------
@@ -1467,18 +1478,6 @@ void make_immortal(ObjcObject* obj) {
     if (count) count->fetch_add(kImmortalCount, std::memory_order_relaxed);
 }
 
-// A game class that implements -dealloc (e.g. Godot's MDLibrary, whose -dealloc removes its ShaderCacheEntry).
-// The object life cycle switch exists for objects in the game's own memory, whose -dealloc would give the memory back
-// to the game's allocator; an object the runtime allocated is freed by the runtime, and its -dealloc still has to run
-// even with the switch off: without it, caches keyed by weak references keep entries whose object is gone (Godot's
-// Metal shader cache then hands a nil library to the next shader, and the compute pipeline it makes is nil).
-bool has_game_dealloc(const ObjcClass* cls) {
-    for (const ObjcClass* c = cls; c; c = c->superclass) {
-        if (c->own_dealloc && c->from_game) return true;
-    }
-    return false;
-}
-
 void release_object(ObjcObject* obj) {
     if (!is_valid_heap_objc_ptr(obj)) return;
     if (GameObjTrailer* const t = game_obj(obj)) {
@@ -1495,17 +1494,8 @@ void release_object(ObjcObject* obj) {
         if (before == kImmortalCount) note_released_too_often(obj, hdr, __builtin_return_address(0));
         if (before == 1) {
             weak_clear_for(obj, hdr->flags);
-            const bool lifecycle_on = g_lifecycle.load(std::memory_order_relaxed);
             if (hdr->cls && hdr->cls->lifecycle_in_chain &&
-                (lifecycle_on || has_game_dealloc(hdr->cls))) {
-                if (!lifecycle_on && hdr->cls->from_game) {
-                    static std::atomic<uint32_t> s_logs{0};
-                    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
-                        MLR_LOGI(kTag, "ObjC: -dealloc of %s runs at its last release (object life cycle is off; a class "
-                                 "of the game with its own -dealloc, on an object the runtime allocated)",
-                                 hdr->cls->name ? hdr->cls->name : "?");
-                    }
-                }
+                (hdr->cls->dealloc_always || g_lifecycle.load(std::memory_order_relaxed))) {
                 // The class's own -dealloc took the object over (no [super dealloc]): its memory is not ours to free.
                 if (!run_dealloc(obj, hdr)) return;
             }
@@ -3476,7 +3466,7 @@ void note_class_traits(const PendingClass& pc, TraitCounts& n) {
     n.with_lifecycle += any ? 1 : 0;
     n.with_ctor += ctor ? 1 : 0;
     // Class methods of the game's classes in the chain (a +alloc of the runtime's classes: host_alloc, above).
-    bool alloc = false, awz = false, game_root = false;
+    bool alloc = false, awz = false, game_root = false, dealloc_root = false;
     {
         std::lock_guard lock(g_objc_mtx);
         for (const ObjcClass* c = pc.host; c && c != g_ns_object_class; c = c->superclass) {
@@ -3484,6 +3474,7 @@ void note_class_traits(const PendingClass& pc, TraitCounts& n) {
             alloc = alloc || c->isa->methods.count("alloc") != 0;
             awz = awz || c->isa->methods.count("allocWithZone:") != 0;
             for (const std::string& r : g_game_mem_roots) game_root = game_root || (c->name && r == c->name);
+            for (const std::string& r : g_dealloc_roots) dealloc_root = dealloc_root || (c->name && r == c->name);
         }
     }
     if (pc.host->raw) {
@@ -3500,6 +3491,9 @@ void note_class_traits(const PendingClass& pc, TraitCounts& n) {
     if (game_root && (alloc || awz)) {
         mark_game_memory_class(pc.host);
         n.in_game_memory += pc.host->game_memory ? 1 : 0;
+    }
+    if (dealloc_root && mark_dealloc_class(pc.host)) {
+        MLR_LOGI(kTag, "ObjC: the last release of a %s sends its -dealloc", pc.host->name ? pc.host->name : "?");
     }
 }
 }  // namespace

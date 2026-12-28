@@ -152,6 +152,7 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/engines/ubisoft/onlinecore_storekit.cpp"
     "${RUNTIME_DIR}/engines/java/java_vm.cpp"
     "${RUNTIME_DIR}/engines/dotnet/native_aot.cpp"
+    "${RUNTIME_DIR}/engines/godot/godot_metal.cpp"
     "${RUNTIME_DIR}/engines/eon/eon_port.cpp"
     "${RUNTIME_DIR}/engines/nxnative/nxnative_launch.cpp"
     "${RUNTIME_DIR}/engines/nxnative/nxnative_module.cpp"
