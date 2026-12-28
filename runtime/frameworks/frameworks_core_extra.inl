@@ -4190,6 +4190,153 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         });
     }
 
+    // StoreKit (the original, Objective-C API): no App Store here. A products request is answered on the main queue
+    // with no products and every identifier named as invalid, then -requestDidFinish:, as on a Mac whose store knows
+    // none of them; a receipt refresh ends at once (the receipt in the bundle is the one there is); the payment queue
+    // has no transactions, cannot make payments, and a restore ends with nothing restored.
+    // Why: Resident Evil 4 (Mac App Store, free download with the game as in-app purchases) makes an SKProductsRequest
+    // on a job thread right after its logo movies and waits for the delegate. With the placeholder class
+    // -initWithProductIdentifiers: answered nil, nothing was ever called back, and the game drew a black screen at
+    // full speed for good (0.6.14 log 031016, Odin 3).
+    {
+        struct SKRequestObj : ObjcObject {
+            void* ids;       // SKProductsRequest: the NSSet of product identifiers, retained
+            void* delegate;  // not retained, as in StoreKit
+            bool cancelled;
+        };
+        struct SKResponseObj : ObjcObject {
+            void* products;
+            void* invalid;
+        };
+        struct SKPaymentObj : ObjcObject {
+            void* product_id;
+            int64_t quantity;
+        };
+        static ObjcClass* s_req = cls_or_new("SKRequest", nsobj, sizeof(SKRequestObj));
+        s_req->instance_size = sizeof(SKRequestObj);
+        static ObjcClass* s_preq = cls_or_new("SKProductsRequest", s_req, sizeof(SKRequestObj));
+        s_preq->instance_size = sizeof(SKRequestObj);
+        static ObjcClass* s_rreq = cls_or_new("SKReceiptRefreshRequest", s_req, sizeof(SKRequestObj));
+        s_rreq->instance_size = sizeof(SKRequestObj);
+        static ObjcClass* s_resp = cls_or_new("SKProductsResponse", nsobj, sizeof(SKResponseObj));
+        s_resp->instance_size = sizeof(SKResponseObj);
+
+        M(s_req, "setDelegate:", +[](SKRequestObj* r, SEL, void* d) { if (r) r->delegate = d; });
+        M(s_req, "delegate", +[](SKRequestObj* r, SEL) -> void* { return r ? r->delegate : nullptr; });
+        M(s_req, "cancel", +[](SKRequestObj* r, SEL) { if (r) r->cancelled = true; });
+        // -start of a plain SKRequest and of a receipt refresh: finished at once.
+        static auto finish_only = +[](SKRequestObj* r, SEL) {
+            if (!r) return;
+            MLR_LOGW(kTag, "StoreKit: %s started; no App Store here, it ends at once (requestDidFinish:)",
+                     r->isa && r->isa->name ? r->isa->name : "SKRequest");
+            fw_msg(r, "retain");
+            darwin_dispatch_async_f(darwin_dispatch_main_q, r, +[](void* p) {
+                auto* r = static_cast<SKRequestObj*>(p);
+                void* d = r->delegate;
+                if (!r->cancelled && d && fw_responds(d, "requestDidFinish:")) fw_msg<void>(d, "requestDidFinish:", r);
+                fw_msg<void>(r, "release");
+            });
+        };
+        M(s_req, "start", finish_only);
+        M(s_rreq, "start", finish_only);
+        M(s_rreq, "initWithReceiptProperties:", +[](SKRequestObj* r, SEL, void*) -> void* { return r; });
+
+        M(s_preq, "initWithProductIdentifiers:", +[](SKRequestObj* r, SEL, void* ids) -> void* {
+            if (r && ids) r->ids = fw_msg(ids, "retain");
+            return r;
+        });
+        M(s_preq, "start", +[](SKRequestObj* r, SEL) {
+            if (!r) return;
+            fw_msg(r, "retain");
+            darwin_dispatch_async_f(darwin_dispatch_main_q, r, +[](void* p) {
+                auto* r = static_cast<SKRequestObj*>(p);
+                void* d = r->delegate;
+                void* invalid = (r->ids && fw_responds(r->ids, "allObjects")) ? fw_msg(r->ids, "allObjects") : nullptr;
+                if (!invalid) invalid = new_array();
+                std::string names;
+                const uint64_t n = fw_msg<uint64_t>(invalid, "count");
+                for (uint64_t i = 0; i < n && i < 32; ++i) {
+                    void* s = fw_msg(invalid, "objectAtIndex:", i);
+                    if (!names.empty()) names += ", ";
+                    names += instance_of(s, g_cls_nsstring) ? cf_string_utf8(s) : std::string("?");
+                }
+                MLR_LOGW(kTag, "StoreKit: SKProductsRequest for %llu product(s) [%s]: no App Store here, the delegate "
+                         "(%s) gets no products and all of them as invalid, then requestDidFinish:",
+                         static_cast<unsigned long long>(n), names.c_str(), d ? "set" : "none");
+                if (!r->cancelled && d) {
+                    auto* resp = static_cast<SKResponseObj*>(objc::alloc_object(s_resp, sizeof(SKResponseObj)));
+                    resp->products = new_array();
+                    resp->invalid = invalid;
+                    if (fw_responds(d, "productsRequest:didReceiveResponse:"))
+                        fw_msg<void>(d, "productsRequest:didReceiveResponse:", r, resp);
+                    if (fw_responds(d, "requestDidFinish:")) fw_msg<void>(d, "requestDidFinish:", r);
+                }
+                fw_msg<void>(r, "release");
+            });
+        });
+        M(s_resp, "products", +[](SKResponseObj* r, SEL) -> void* { return r ? r->products : nullptr; });
+        M(s_resp, "invalidProductIdentifiers", +[](SKResponseObj* r, SEL) -> void* { return r ? r->invalid : nullptr; });
+
+        static ObjcClass* s_q = cls_or_new("SKPaymentQueue", nsobj);
+        static std::mutex s_q_mtx;
+        static std::vector<void*> s_observers;  // not retained
+        CM(s_q, "defaultQueue", +[](ObjcClass*, SEL) -> void* {
+            static ObjcObject* s_queue = objc::alloc_object(s_q, sizeof(ObjcObject));
+            return s_queue;
+        });
+        CM(s_q, "canMakePayments", +[](ObjcClass*, SEL) -> bool { return false; });
+        M(s_q, "addTransactionObserver:", +[](void*, SEL, void* o) {
+            if (!o) return;
+            std::lock_guard l(s_q_mtx);
+            if (std::find(s_observers.begin(), s_observers.end(), o) == s_observers.end()) s_observers.push_back(o);
+        });
+        M(s_q, "removeTransactionObserver:", +[](void*, SEL, void* o) {
+            std::lock_guard l(s_q_mtx);
+            s_observers.erase(std::remove(s_observers.begin(), s_observers.end(), o), s_observers.end());
+        });
+        M(s_q, "transactions", +[](void*, SEL) -> void* {
+            static void* const s_none = new_array();
+            return s_none;
+        });
+        M(s_q, "storefront", +[](void*, SEL) -> void* { return nullptr; });
+        M(s_q, "finishTransaction:", +[](void*, SEL, void*) {});
+        M(s_q, "addPayment:", +[](void*, SEL, void*) {
+            MLR_LOGW(kTag, "StoreKit: -[SKPaymentQueue addPayment:]: no App Store here, nothing can be bought; no "
+                     "transaction is made");
+        });
+        static auto restore = +[](void* q) {
+            MLR_LOGW(kTag, "StoreKit: restoreCompletedTransactions: no App Store here, the restore ends with nothing "
+                     "restored");
+            darwin_dispatch_async_f(darwin_dispatch_main_q, q, +[](void* q) {
+                std::vector<void*> obs;
+                {
+                    std::lock_guard l(s_q_mtx);
+                    obs = s_observers;
+                }
+                for (void* o : obs)
+                    if (fw_responds(o, "paymentQueueRestoreCompletedTransactionsFinished:"))
+                        fw_msg<void>(o, "paymentQueueRestoreCompletedTransactionsFinished:", q);
+            });
+        };
+        M(s_q, "restoreCompletedTransactions", +[](void* q, SEL) { restore(q); });
+        M(s_q, "restoreCompletedTransactionsWithApplicationUsername:", +[](void* q, SEL, void*) { restore(q); });
+
+        static ObjcClass* s_pay = cls_or_new("SKPayment", nsobj, sizeof(SKPaymentObj));
+        s_pay->instance_size = sizeof(SKPaymentObj);
+        static ObjcClass* s_mpay = cls_or_new("SKMutablePayment", s_pay, sizeof(SKPaymentObj));
+        s_mpay->instance_size = sizeof(SKPaymentObj);
+        CM(s_pay, "paymentWithProduct:", +[](ObjcClass* c, SEL, void* product) -> void* {
+            auto* p = static_cast<SKPaymentObj*>(objc::alloc_object(c, sizeof(SKPaymentObj)));
+            p->quantity = 1;
+            if (product && fw_responds(product, "productIdentifier")) p->product_id = fw_msg(product, "productIdentifier");
+            return p;
+        });
+        M(s_pay, "productIdentifier", +[](SKPaymentObj* p, SEL) -> void* { return p ? p->product_id : nullptr; });
+        M(s_pay, "quantity", +[](SKPaymentObj* p, SEL) -> int64_t { return p ? p->quantity : 0; });
+        M(s_mpay, "setProductIdentifier:", +[](SKPaymentObj* p, SEL, void* id) { if (p) p->product_id = id ? fw_msg(id, "retain") : nullptr; });
+        M(s_mpay, "setQuantity:", +[](SKPaymentObj* p, SEL, int64_t q) { if (p) p->quantity = q; });
+    }
+
     // --- RE Village (RE Engine, 0.2.16 log 000404): selectors met at start ---------------------------------------------
     // -[NSData initWithBytes:length:] (0x10831c914): the receiver is an +alloc'ed NSData / NSMutableData; it gets a
     // copy of the bytes, as +dataWithBytes:length: makes.
