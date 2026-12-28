@@ -408,6 +408,19 @@ int run_host(const std::string& lib_dir, const std::string& home, const std::str
         }
         if (b_logged_on(pipe, user)) { logged_on = true; break; }
         const auto now = std::chrono::steady_clock::now();
+        // A refused logon is acted on at once, even if the server dropped the connection right after refusing.
+        if (refused && !token.empty()) {
+            // The credentials the client kept are no longer good (a changed password, "sign out everywhere"); the
+            // launcher's own session may be. Once: use_token empties the token.
+            logf("cached credentials refused (EResult %d): trying the refresh token", refused);
+            refused = 0;
+            use_token();
+            vcall<int>(cuser, slots.log_on, steam_id);
+            token_attempt = true;
+            phase_start = now;
+            continue;
+        }
+        if (refused) break;
         if (!connected) {
             if (now - attempt_start >= std::chrono::seconds(kAttemptCapSec) ||
                 now - phase_start >= std::chrono::seconds(kConnectBudgetSec)) {
@@ -419,25 +432,12 @@ int run_host(const std::string& lib_dir, const std::string& home, const std::str
                 // Cached credentials that are silently ignored by Steam (no answer, no refusal callback) once the
                 // connection is up: hand over the launcher's refresh token rather than waiting out the timeout.
                 logf("cached credentials got no answer 3 s after connecting: trying the refresh token");
-                refused = 0;
                 use_token();
                 vcall<int>(cuser, slots.log_on, steam_id);
                 token_attempt = true;
                 phase_start = now;
                 continue;
             }
-            if (refused && !token.empty()) {
-                // The credentials the client kept are no longer good (a changed password, "sign out everywhere"); the
-                // launcher's own session may be. Once: use_token empties the token.
-                logf("cached credentials refused (EResult %d): trying the refresh token", refused);
-                refused = 0;
-                use_token();
-                vcall<int>(cuser, slots.log_on, steam_id);
-                token_attempt = true;
-                phase_start = now;
-                continue;
-            }
-            if (refused) break;
             if (now - attempt_start >= std::chrono::seconds(kAttemptCapSec) ||
                 (token_attempt && now - phase_start >= std::chrono::seconds(kTokenWaitSec))) break;
         }
