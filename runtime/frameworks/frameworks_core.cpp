@@ -1,4 +1,5 @@
 #include "frameworks_core.hpp"
+#include "../x86/x86_sig.hpp"
 #include "image_decode.hpp"
 #include "index_runs.hpp"
 

@@ -1,4 +1,5 @@
 #include "objc_runtime.hpp"
+#include "../x86/x86_sig.hpp"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -4234,7 +4235,14 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     }
 
     auto reg = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("libobjc.A.dylib", name, reinterpret_cast<void*>(ptr));
+        using F = std::remove_pointer_t<decltype(ptr)>;
+        const char* notation = ::machlator::x86::notation_of<F>();
+        int variadic = 0;
+        if constexpr (::machlator::x86::is_variadic_v<F>) {
+            notation = ::machlator::x86::variadic_named_notation_of<F>();
+            variadic = ::machlator::x86::variadic_mode_of(name);
+        }
+        resolver.register_host_library_symbol("libobjc.A.dylib", name, reinterpret_cast<void*>(ptr), notation, variadic);
     };
 
     reg("_OBJC_CLASS_$_NSObject", g_ns_object_class);

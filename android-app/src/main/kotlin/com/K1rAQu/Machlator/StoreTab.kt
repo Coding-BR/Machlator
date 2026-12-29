@@ -931,8 +931,8 @@ class StoreTab(
             setPadding(0, dp(6), 0, 0)
         })
         // A wrapper with its own translator for arm64 (newer eON ports): nothing speaks against trying it.
-        val tryWrapper = exe?.info?.hasArm64 == true && wrapper?.translatesForArm == true
-        val arm = exe?.info?.hasArm64 == true && (wrapper == null || tryWrapper)
+        val tryWrapper = exe?.info?.runsHere == true && wrapper?.translatesForArm == true
+        val arm = exe?.info?.runsHere == true && (wrapper == null || tryWrapper)
         when {
             tryWrapper -> line(str(R.string.a_windows_game_in_an_eon), Ui.WARN)
             // A second check beside the executable's: an arm64 executable may be the wrapper itself.

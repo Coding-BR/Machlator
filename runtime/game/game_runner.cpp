@@ -92,6 +92,7 @@
 #include "../loader/macho_functions.hpp"
 #include "../loader/macho_unwind.hpp"
 #include "../loader/symbol_resolver.hpp"
+#include "../x86/x86_bridge.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
 
@@ -1630,6 +1631,11 @@ struct ExecState {
 ExecState g_exec;  // only the game's main thread touches it; others read tid
 constexpr int kMaxExecs = 8;  // a program that starts itself again and again ends as an error, not as a hang
 
+// What the runner can start: arm64 natively, x86_64 through libocerz.so.
+bool startable_program(ProgramKind kind) {
+    return kind == ProgramKind::kArm64 || kind == ProgramKind::kX86_64;
+}
+
 int exec_prepare(const std::string& asked, std::vector<std::string> argv, std::vector<std::string> envp, bool has_env) {
     if (g_exec.tid != gettid()) {
         MLR_LOGW(kTag, "exec('%s') from thread %d, not from the game's main thread: refused (ENOTSUP)", asked.c_str(),
@@ -1640,7 +1646,7 @@ int exec_prepare(const std::string& asked, std::vector<std::string> argv, std::v
     const std::string path = normalize_program_path(asked, getcwd(cwd, sizeof(cwd)) ? cwd : "");
     vfs::ensure_file(path);  // a network game: the file may not be on the phone yet
     const ProgramKind kind = probe_program(path);
-    if (kind != ProgramKind::kArm64) {
+    if (!startable_program(kind)) {
         MLR_LOGW(kTag, "exec('%s'): %s, the calling program gets an error", path.c_str(), program_kind_text(kind));
         switch (kind) {
             case ProgramKind::kMissing: return darwin::kDarwinENOENT;
@@ -1743,7 +1749,7 @@ int spawn_prepare(const std::string& host, const std::vector<std::string>& argv)
     }
     vfs::ensure_file(target);
     const ProgramKind kind = probe_program(target);
-    if (kind != ProgramKind::kArm64) {
+    if (!startable_program(kind)) {
         MLR_LOGW(kTag, "spawn('%s'): %s, not started", target.c_str(), program_kind_text(kind));
         return kind == ProgramKind::kMissing ? darwin::kDarwinENOENT
                : kind == ProgramKind::kOtherCpu ? darwin::kDarwinEBADARCH
@@ -2814,20 +2820,10 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
 // value argument; e.g. -meshQualityLevel=Console_XboxSeriesS (Config::MeshQualityLevel: Default / Console /
 // Console_XboxSeriesS), -texQualityLevel=..., -renderPreset=...
 // `exec`: the program was started by another one through exec, with those arguments; null for the launcher's start.
-bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, const MarkerSettings& m,
-                   const ExecRequest* exec, loader::DyldRuntime& dyld, TrampolinePool& trampolines, int& ret) {
-    auto* entry = reinterpret_cast<int (*)(int, char**, char**, char**)>(main_img->entry_point());
-    const size_t stack_sz = 64ULL * 1024 * 1024;
-    void* stack_mem = mmap(nullptr, stack_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (stack_mem == MAP_FAILED) {
-        MLR_LOGE(kTag, "Failed to mmap 64 MiB stack");
-        return false;
-    }
-    const size_t stack_pg = static_cast<size_t>(getpagesize());
-    mprotect(stack_mem, stack_pg, PROT_NONE);
-    const uintptr_t stack_top = (reinterpret_cast<uintptr_t>(stack_mem) + stack_sz) & ~0xFULL;
-
-    std::string exe_copy = exe_path;
+// argv of the program about to start (argv[0] first): the executable, the marker's arguments,
+// the player's, the exec'd program's, the launch script's, the store's, and what the engine's
+// launch hooks add.  Shared by the arm64 entry and the x86_64 one.
+std::vector<std::string> collect_game_argv(const std::string& exe_path, const MarkerSettings& m, const ExecRequest* exec) {
     std::string argv0 = exe_path;
     std::vector<std::string> args = m.game_args;
     {
@@ -2877,9 +2873,65 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
         la.args = &args;
         run_launch_args_hooks(la);
     }
+    std::vector<std::string> out;
+    out.reserve(args.size() + 1);
+    out.push_back(std::move(argv0));
+    for (std::string& a : args) out.push_back(std::move(a));
+    return out;
+}
+
+// Runs an x86_64 Mach-O through libocerz.so on the runner's own path: the same argv the arm64
+// entry gets, then ocerz_android_run (identity memory and the TSO mode are set by x86::run).
+// The guest's exec goes through Machlator's exec shim, whose commit longjmps back here; the
+// program it asked for is then loaded by run_game's loop, as on the arm64 path.
+bool run_x86_main(const std::string& exe_path, const MarkerSettings& m, const ExecRequest* exec, int& ret) {
+    const std::vector<std::string> args = collect_game_argv(exe_path, m, exec);
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    // main()'s own list of the variables, as the kernel hands it over.
+    std::vector<char*> envp;
+    for (char** e = environ; e && *e; ++e) envp.push_back(*e);
+    envp.push_back(nullptr);
+    MLR_LOGI(kTag, "x86_64 program: %s (%zu arguments) -> ocerz_android_run", exe_path.c_str(), args.size() - 1);
+    volatile int rc = 0;  // modified between setjmp and a possible longjmp (exec_commit)
+    if (setjmp(g_exec.back) == 0) {
+        g_exec.tid = gettid();
+        rc = x86::run(exe_path, static_cast<int>(argv.size()) - 1, argv.data(), envp.data());
+    }
+    g_exec.tid = 0;
+    if (g_exec.requested) {
+        ret = 0;
+        return true;  // the loop loads the program exec asked for
+    }
+    if (rc == x86::kUnavailable) return false;
+    if (rc < 0) {
+        MLR_LOGE(kTag, "x86_64 program %s could not be set up (ocerz_android_run returned %d)", exe_path.c_str(), rc);
+        return false;
+    }
+    ret = rc;
+    return true;
+}
+
+bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, const MarkerSettings& m,
+                   const ExecRequest* exec, loader::DyldRuntime& dyld, TrampolinePool& trampolines, int& ret) {
+    auto* entry = reinterpret_cast<int (*)(int, char**, char**, char**)>(main_img->entry_point());
+    const size_t stack_sz = 64ULL * 1024 * 1024;
+    void* stack_mem = mmap(nullptr, stack_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack_mem == MAP_FAILED) {
+        MLR_LOGE(kTag, "Failed to mmap 64 MiB stack");
+        return false;
+    }
+    const size_t stack_pg = static_cast<size_t>(getpagesize());
+    mprotect(stack_mem, stack_pg, PROT_NONE);
+    const uintptr_t stack_top = (reinterpret_cast<uintptr_t>(stack_mem) + stack_sz) & ~0xFULL;
+
+    std::string exe_copy = exe_path;
+    const std::vector<std::string> game_args = collect_game_argv(exe_path, m, exec);
     std::vector<char*> game_argv;
-    game_argv.push_back(argv0.data());
-    for (std::string& a : args) game_argv.push_back(a.data());
+    game_argv.reserve(game_args.size() + 1);
+    for (const std::string& a : game_args) game_argv.push_back(const_cast<char*>(a.c_str()));
     game_argv.push_back(nullptr);
     const int game_argc = static_cast<int>(game_argv.size()) - 1;
     // main()'s own list of the variables, as the kernel hands it over: a later setenv may move `environ`.
@@ -3030,7 +3082,7 @@ int run_game(const RunnerConfig& cfg) {
     bool other_first = run_start_program_hooks(paths.exe_path, first);
     if (other_first) {
         vfs::ensure_file(first.path);
-        if (const ProgramKind kind = probe_program(first.path); kind != ProgramKind::kArm64) {
+        if (const ProgramKind kind = probe_program(first.path); !startable_program(kind)) {
             MLR_LOGE(kTag, "'%s' cannot be started in place of the app's main program: %s", first.path.c_str(),
                      program_kind_text(kind));
             other_first = false;
@@ -3124,6 +3176,10 @@ int run_game(const RunnerConfig& cfg) {
     // HTTP, certificate checks and the keychain on the host's network (frameworks_net.inl): last, so they replace the
     // offline fallbacks of the same names above.
     frameworks::register_host_net_shims(resolver);
+    // The x86_64 translator (libocerz.so): its bridge gets the same shims, so a translated x86_64 game finds them by the
+    // names its imports are bound to.  Optional: a build without the library just logs and goes on.
+    if (x86::attach(resolver))
+        MLR_LOGI(kTag, "x86 bridge: %d symbols", x86::stats().registered);
     if (warm_up_pso_library(cfg, engine ? engine->shader_libraries(paths.bundle_dir) : std::vector<std::string>{})) {
         // As after a game's main(): a thread may still be inside the driver's compiler with a kernel that takes it half a
         // minute, and the device must not go from under it (SIGABRT in Mali's driver, "mutex_lock called on a destroyed
@@ -3185,9 +3241,16 @@ int run_game(const RunnerConfig& cfg) {
         else darwin::start_cold_memory(cfg.data_dir);
     }
     for (bool by_exec = other_first;; by_exec = true) {
-        loader::LoadedImage* main_img = load_game_image(paths.exe_path, dyld, vk_ctx, cfg, markers, profile);
-        if (main_img) note_swiftui_program(resolver, paths.exe_path);
-        if (!main_img || !run_game_main(main_img, paths.exe_path, markers, by_exec ? &exec : nullptr, dyld, trampolines, ret)) {
+        bool started = false;
+        if (probe_program(paths.exe_path) == ProgramKind::kX86_64) {
+            // An x86_64 program: AArchX translates it; the runtime's shims reach it through x86::attach above.
+            started = run_x86_main(paths.exe_path, markers, by_exec ? &exec : nullptr, ret);
+        } else {
+            loader::LoadedImage* main_img = load_game_image(paths.exe_path, dyld, vk_ctx, cfg, markers, profile);
+            if (main_img) note_swiftui_program(resolver, paths.exe_path);
+            started = main_img && run_game_main(main_img, paths.exe_path, markers, by_exec ? &exec : nullptr, dyld, trampolines, ret);
+        }
+        if (!started) {
             // Code of a program that already ran may still be reached (see GameWorld): its world stays.
             if (by_exec) (void)world.release();
             return 1;

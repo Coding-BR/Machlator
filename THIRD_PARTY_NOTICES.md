@@ -34,6 +34,7 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
 | Component | Licence | Where | In the APK |
 |---|---|---|---|
 | LSFG frame-generation engine | GPL-3.0 | `runtime/third_party/lsfg/` | yes, as the separate `libmlr_lsfg.so` |
+| AArchX (x86_64 → ARM64 translator, Android port) | **LGPL-2.1-or-later** | `runtime/third_party/aarchx/` | yes, as the separate `libocerz.so` |
 | DXVK DXBC → SPIR-V translator 2.6.2 | zlib | `runtime/third_party/dxbc/` | yes, inside `libmlr_lsfg.so` |
 | Khronos SPIR-V headers (`spirv.hpp`, `GLSL.std.450.h`) | Khronos (MIT-style) | `runtime/third_party/dxbc/include/spirv/thirdparty/` | compiled in |
 | AMD FidelityFX Super Resolution 1 (EASU, RCAS) | MIT | `runtime/graphics/metal/shaders/mtlfx_rcas.comp`, `fsr1_easu.frag`, `fsr1_rcas.frag` | yes, as SPIR-V inside `libmachlator.so` |
@@ -407,6 +408,27 @@ THE SOFTWARE.
 - Licence: Apache License v2.0 with LLVM Exceptions, <https://llvm.org/LICENSE.txt>. The LLVM exception allows
   portions of the runtime that are embedded in object code to be redistributed without the attribution requirements
   of the Apache licence. They are listed here for completeness.
+
+---
+
+## AArchX: LGPL-2.1-or-later
+
+AArchX (<https://github.com/mont127/AArchX>) is a from-scratch x86-64 to arm64 translator for macOS, an open-source
+alternative to Rosetta 2. Machlator carries its translation core (decoder, lifter, arm64 code generator, JIT, signal
+handling) as `runtime/third_party/aarchx/`, ported to Android: the macOS-only parts of the original (dyld shared
+cache, the BSD/Mach syscall layer, the Objective-C bridge, the native-mode bridge, the translation cache) are left out
+and replaced by `src/android_*.c` there. It is built as its own library, `libocerz.so` (target `aarchx`,
+`build_aarchx`), not linked into `libmachlator.so`; the launcher opens it with `dlopen` when it has to try a Mac game
+whose binaries are x86_64 only.
+
+Changes from the upstream sources: `include/ocerz/android_compat.h` added (macOS API shims), conditional compilation
+for the macOS headers in `jit.c` / `mem.c` / `cpu.c` / `loader.c` / `interp_ext.c` / `tcache.c` / `vm.c` / `abi.c` /
+`types.h`, `vm.c` signal handling switched to `sigaltstack`, plus the Android glue (`src/android_stubs.c`,
+`src/android_syscall.c`, `src/android_run.c`, `src/android_bridge.c`) and `tools/macho2elf.py` (Mach-O assembler
+syntax to ELF, for `leaf.s` and `abicall.s`).
+
+AArchX is licensed under the GNU Lesser General Public License, version 2.1 or (at your option) any later version; the
+text is shipped in the APK as `AArchX-LGPL-2.1.txt` (source: `runtime/third_party/aarchx/LICENSE`).
 
 ---
 

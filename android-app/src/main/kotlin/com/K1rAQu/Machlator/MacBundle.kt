@@ -293,6 +293,9 @@ object MachO {
     class Info(val cpuTypes: List<Int>, val universal: Boolean) {
         val isMachO: Boolean get() = cpuTypes.isNotEmpty()
         val hasArm64: Boolean get() = CPU_ARM64 in cpuTypes
+        val hasX86_64: Boolean get() = CPU_X86_64 in cpuTypes
+        /** arm64 runs natively; a pure x86_64 program runs through libocerz.so. */
+        val runsHere: Boolean get() = hasArm64 || hasX86_64
 
         fun describe(): String = when {
             !isMachO -> "not a Mach-O executable"
@@ -368,6 +371,35 @@ object MachO {
     }
 
     /** Where [f]'s arm64 code begins: 0 in a thin file; null when it has none. */
+    /**
+     * The Mach-O file type (MH_EXECUTE, MH_DYLIB ...) of [file]'s code this phone can start: the arm64 slice when
+     * there is one (a universal file's arm64 slice), else the x86_64 code (a thin x86_64 file, or a universal file
+     * with only x86_64).  null when the file has neither, or cannot be read.
+     */
+    fun runnableFileType(file: File): Int? = try {
+        RandomAccessFile(file, "r").use { f ->
+            val head = ByteArray(4096)
+            val n = f.read(head)
+            val info = probe(head, n)
+            if (!info.runsHere) return null
+            val cpu = if (info.hasArm64) CPU_ARM64 else CPU_X86_64
+            val sliceAt: Long = if (!info.universal) 0L else {
+                val wide = be32(head, 0) == 0xCAFEBABF.toInt()
+                val record = if (wide) 32 else 20
+                val i = info.cpuTypes.indexOf(cpu)
+                val o = 8 + i * record + 8  // cputype, cpusubtype, then the slice's offset
+                if (wide) (be32(head, o).toLong() shl 32) or (be32(head, o + 4).toLong() and 0xFFFFFFFFL)
+                else be32(head, o).toLong() and 0xFFFFFFFFL
+            }
+            val h = ByteArray(16)
+            f.seek(sliceAt)
+            if (f.read(h) < 16 || Integer.reverseBytes(be32(h, 0)) != 0xFEEDFACF.toInt()) return null
+            Integer.reverseBytes(be32(h, 12))
+        }
+    } catch (_: Exception) {
+        null
+    }
+
     private fun arm64Slice(f: RandomAccessFile): Long? {
         val head = ByteArray(4096)
         val n = f.read(head)
@@ -555,8 +587,8 @@ object MacBundles {
             if (!f.isFile || out.containsKey(f.absolutePath) || f.absoluteFile == guideLauncher) return
             // Programs only: Contents/MacOS also holds libraries (Civilization VI: libtbb.dylib, GameCore_XP2.dll).
             if (f.absoluteFile == mainExe) {
-                if (!runCatching { MachO.probe(f).hasArm64 }.getOrDefault(false)) return
-            } else if (runCatching { MachO.arm64FileType(f) }.getOrNull() != MachO.MH_EXECUTE) return
+                if (!runCatching { MachO.probe(f).runsHere }.getOrDefault(false)) return
+            } else if (runCatching { MachO.runnableFileType(f) }.getOrNull() != MachO.MH_EXECUTE) return
             val lower = name.lowercase()
             out[f.absolutePath] = LaunchTarget(f.absoluteFile, name, f.absoluteFile == mainExe, HELPER_WORDS.any { lower.contains(it) })
         }
@@ -586,7 +618,7 @@ object MacBundles {
                 rel.split('/').filter { it.isNotEmpty() && it != "." }
                     .fold(app as File?) { dir, part -> if (part == "..") null else child(dir, part) }
             }
-            .firstOrNull { it.isFile && MachO.probe(it).hasArm64 }
+            .firstOrNull { it.isFile && MachO.probe(it).runsHere }
     }
 
     /** The executable Info.plist names (CFBundleExecutable) when [app] has a Game Guide launcher that is not the game. */
@@ -614,7 +646,7 @@ object MacBundles {
      * this does not see through still works: the runtime carries the exec out (game_runner.cpp).
      */
     private fun startedProgram(app: File, launcher: File): File? {
-        if (launcher.length() !in 1L..STUB_MAX_BYTES || MachO.arm64FileType(launcher) != MachO.MH_EXECUTE) return null
+        if (launcher.length() !in 1L..STUB_MAX_BYTES || MachO.runnableFileType(launcher) != MachO.MH_EXECUTE) return null
         val text = runCatching { String(launcher.readBytes(), Charsets.ISO_8859_1) }.getOrNull() ?: return null
         if (!STARTS_PROGRAM.containsMatchIn(text)) return null
         val named = APP_PROGRAM.findAll(text).map { it.groupValues[1] to it.groupValues[2] }.distinct().toList()
@@ -728,7 +760,7 @@ object MacBundles {
                 "немає виконуваного файлу Contents/MacOS/$exeName")
             !arch.isMachO -> Triple("$shownExe is not a Mach-O executable", "$shownExe — не исполняемый файл Mach-O",
                 "$shownExe — не виконуваний файл Mach-O")
-            !arch.hasArm64 -> Triple("the executable${if (script != null) " $shownExe (started by ${script.name})" else ""} is ${arch.describe()} only: an Apple Silicon (arm64) build is needed",
+            !arch.runsHere -> Triple("the executable${if (script != null) " $shownExe (started by ${script.name})" else ""} is ${arch.describe()} only: an Apple Silicon (arm64) build is needed",
                 "исполняемый файл${if (script != null) " $shownExe (его запускает ${script.name})" else ""} собран только под ${arch.describe()}: нужна сборка для Apple Silicon (arm64)",
                 "виконуваний файл${if (script != null) " $shownExe (його запускає ${script.name})" else ""} зібрано лише під ${arch.describe()}: потрібна збірка для Apple Silicon (arm64)")
             wrapper != null && !wrapper.translatesForArm -> Triple(WrapperCheck.problemText(wrapper), null, null)

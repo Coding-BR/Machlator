@@ -63,6 +63,7 @@ RES_DIR = APP_DIR / "src" / "main" / "res"
 LICENSE_FILES = [
     (ROOT / "LICENSE", "LICENSE.txt"),
     (ROOT / "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
+    (ROOT / "runtime" / "third_party" / "aarchx" / "LICENSE", "AArchX-LGPL-2.1.txt"),
     (ROOT / "runtime" / "third_party" / "lsfg" / "LICENSE", "GPL-3.0.txt"),
     (ROOT / "runtime" / "third_party" / "dxbc" / "LICENSE.md", "DXVK-zlib.txt"),
     (ROOT / "runtime" / "third_party" / "fsr3" / "LICENSE.txt", "AMD-FidelityFX-MIT.txt"),
@@ -258,6 +259,32 @@ def link_and_strip(objs: list[Path], link_flags: list[str], name: str, version_n
     run([CLANGXX, TARGET, "-shared", *[str(o) for o in objs], *link_flags, "-o", unstripped])
     run([LLVM_STRIP, "--strip-unneeded", "-o", out, unstripped])
     print(f">> {name}: {out.stat().st_size} bytes in the APK, symbols in {unstripped}")
+
+
+def build_aarchx(out: Path, version_name: str) -> None:
+    """Compiles and links libocerz.so, the x86_64 guest translator (AArchX core, Android port).
+
+    The sources are in runtime/third_party/aarchx/ (vendored, LGPL-2.1): the modules that translate
+    and run x86_64 code, with the Android glue (android_compat.h, android_stubs.c, android_syscall.c,
+    android_run.c, android_bridge.c) in place of the macOS-only parts of the original.  The two .s
+    files are Mach-O assembler syntax and are converted to ELF by the vendored tools/macho2elf.py.
+    """
+    folder = ROOT / "runtime" / "third_party" / "aarchx"
+    base = [*ARCH_FLAGS, "-fPIC", "-w", "-DNDEBUG", "-gline-tables-only", "-fno-omit-frame-pointer",
+            f"-I{folder / 'include'}"]
+    sources = sorted((folder / "src").glob("*.c"))
+    # CLANGXX is clang++: -x c is what makes it compile the C files as C
+    objs = compile_units(sources, ["-x", "c", "-std=gnu11", "-O2", *base], {}, "aarchx")
+    for name in ("leaf", "abicall"):
+        elf = WORK / f"aarchx_{name}.s"
+        run([sys.executable, str(folder / "tools" / "macho2elf.py"),
+             str(folder / "src" / f"{name}.s"), str(elf)])
+        obj = OBJ_CACHE / "aarchx" / f"{name}.o"
+        obj.parent.mkdir(parents=True, exist_ok=True)
+        run([str(CLANGXX), TARGET, *base, "-Wno-unused-command-line-argument", "-c", str(elf), "-o", str(obj)])
+        objs.append(obj)
+    link_and_strip(objs, ["-nostdlib++", "-ldl", "-llog", "-lm", "-Wl,--no-undefined"], "libocerz.so", version_name,
+                   out)
 
 
 def build_lsfg(out: Path, version_name: str) -> None:
@@ -615,6 +642,11 @@ def main() -> int:
     # A library of its own with its own C++ runtime; libmachlator.so opens it with dlopen when the player supplied a
     # Lossless.dll, so a build problem or a missing file here can never keep the game from starting.
     build_lsfg(WORK / "lib" / "arm64-v8a" / "libmlr_lsfg.so", version_name)
+
+    # 1e. libocerz.so: the x86_64 guest translator (AArchX core, Android port). A library of its own so that a build
+    # problem here can never keep an arm64 game from starting; the launcher opens it with dlopen when a game whose
+    # binaries are x86_64 only is to be tried.
+    build_aarchx(WORK / "lib" / "arm64-v8a" / "libocerz.so", version_name)
 
     # 1d. libmlr_steamhost.so: the Steam host of the ":steam" process (android-app/src/main/cpp/steam_host/). It loads
     # Valve's libsteamclient.so, which the player downloads in the launcher; nothing of Valve's is in the APK.

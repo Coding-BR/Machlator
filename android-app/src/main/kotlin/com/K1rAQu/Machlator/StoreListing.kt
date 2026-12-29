@@ -66,6 +66,8 @@ object StoreListing {
 
     /** The reason kept for a game with no .app among its files (StoreDownload.look). */
     const val REASON_NO_APP = "no .app among the files"
+    /** Kept with INTEL_ONLY for a pure x86_64 executable that the x86 translator can run. */
+    const val REASON_X86_64 = "x86_64 (runs through libocerz)"
 
     /**
      * [result]: what a look found, null when there was none; [wrapper] and [reason] as kept with it; [declaredArm]: the
@@ -75,6 +77,7 @@ object StoreListing {
         result == null -> if (declaredArm) State.DECLARED else if (failed) State.UNREAD else State.CHECKING
         wrapper.isNotEmpty() -> if (result == ARM64 && WrapperCheck.translatesForArm(wrapper, reason)) State.EON else State.WRAPPER
         result == ARM64 -> State.ARM
+        result == INTEL_ONLY && reason.startsWith(REASON_X86_64) -> State.ARM
         result == INTEL_ONLY -> if (declaredArm) State.CONFLICT else State.INTEL
         result == NO_MAC -> State.NO_FILES
         "not owned" in reason -> State.NOT_OWNED

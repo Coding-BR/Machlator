@@ -1,4 +1,5 @@
 #include "libcxx_bridge.hpp"
+#include "../x86/x86_sig.hpp"
 #include "darwin_abi.hpp"
 #include "libcxx_layout.hpp"
 
@@ -2102,7 +2103,14 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
 
     auto reg = [&](const char* name, auto ptr) {
         static_assert(TakenAsApplePasses<std::remove_pointer_t<decltype(ptr)>>::value, "a 16-byte argument: take its two halves");
-        resolver.register_host_library_symbol("libc++.1.dylib", name, reinterpret_cast<void*>(ptr));
+        using F = std::remove_pointer_t<decltype(ptr)>;
+        const char* notation = ::machlator::x86::notation_of<F>();
+        int variadic = 0;
+        if constexpr (::machlator::x86::is_variadic_v<F>) {
+            notation = ::machlator::x86::variadic_named_notation_of<F>();
+            variadic = ::machlator::x86::variadic_mode_of(name);
+        }
+        resolver.register_host_library_symbol("libc++.1.dylib", name, reinterpret_cast<void*>(ptr), notation, variadic);
     };
 
     // C++ ABI / Exceptions / Unwind

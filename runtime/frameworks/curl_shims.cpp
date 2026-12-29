@@ -1,4 +1,5 @@
 #include "curl_shims.hpp"
+#include "../x86/x86_sig.hpp"
 
 #include <poll.h>
 #include <pthread.h>
@@ -1249,7 +1250,14 @@ extern "C" int mlr_curl_formadd_args(void** first, void** last, const uint64_t* 
 
 void register_curl_shims(loader::SymbolResolver& resolver) {
     const auto reg = [&](const char* name, auto fn) {
-        resolver.register_host_library_symbol("libcurl.4.dylib", name, reinterpret_cast<void*>(fn));
+        using F = std::remove_pointer_t<decltype(fn)>;
+        const char* notation = ::machlator::x86::notation_of<F>();
+        int variadic = 0;
+        if constexpr (::machlator::x86::is_variadic_v<F>) {
+            notation = ::machlator::x86::variadic_named_notation_of<F>();
+            variadic = ::machlator::x86::variadic_mode_of(name);
+        }
+        resolver.register_host_library_symbol("libcurl.4.dylib", name, reinterpret_cast<void*>(fn), notation, variadic);
     };
     reg("_curl_easy_init", &easy_init);
     reg("_curl_easy_cleanup", &easy_cleanup);

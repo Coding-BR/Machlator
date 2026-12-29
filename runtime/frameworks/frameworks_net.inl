@@ -1258,7 +1258,14 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
     g_cls_keychain = objc::register_class("MlrSecKeychain", nsobj);
     g_cls_kc_search = objc::register_class("MlrSecKeychainSearch", nsobj);
     auto reg = [&](const char* name, auto fn) {
-        resolver.register_host_library_symbol("Security", name, reinterpret_cast<void*>(fn));
+        using F = std::remove_pointer_t<decltype(fn)>;
+        const char* notation = ::machlator::x86::notation_of<F>();
+        int variadic = 0;
+        if constexpr (::machlator::x86::is_variadic_v<F>) {
+            notation = ::machlator::x86::variadic_named_notation_of<F>();
+            variadic = ::machlator::x86::variadic_mode_of(name);
+        }
+        resolver.register_host_library_symbol("Security", name, reinterpret_cast<void*>(fn), notation, variadic);
     };
     reg("_SecCertificateCreateWithData", &sec_certificate_create_with_data);
     reg("_SecCertificateCopyData", &sec_certificate_copy_data);

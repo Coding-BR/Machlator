@@ -280,7 +280,9 @@ class DmgInstaller(
             }
             cpus += MachO.probe(head, head.size).cpuTypes
         }
-        return if (cpus.isEmpty() || MachO.CPU_ARM64 in cpus) null else cpus.joinToString(" + ") { MachO.cpuName(it) }
+        return if (cpus.isEmpty() || MachO.CPU_ARM64 in cpus ||
+            cpus.all { it == MachO.CPU_X86_64 }) null
+        else cpus.joinToString(" + ") { MachO.cpuName(it) }
     }
 
     /** The files of a bundle as an installation needs them: where each file's data is, the folders, the links. */

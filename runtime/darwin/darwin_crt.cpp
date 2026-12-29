@@ -1,4 +1,5 @@
 #include "darwin_crt.hpp"
+#include "../x86/x86_sig.hpp"
 #include "cold_memory.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_libsystem_ext.hpp"
@@ -1722,7 +1723,22 @@ void register_darwin_symbols(
     fegetenv(&g_fe_dfl_env);
 
     auto reg = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("libSystem.B.dylib", name, reinterpret_cast<void*>(ptr));
+        /* The ABI notation of the function comes from its own C++ type (runtime/x86/x86_sig.hpp):
+           the x86 translator's bridge needs it to move arguments between the x86-64 and arm64 calling
+           conventions, and a hand-written table would be wrong somewhere silently.  A pointer whose
+           type cannot be described (a struct, or a variadic function) gives nullptr: the bridge then
+           falls back to its generic signature. */
+        using F = std::remove_pointer_t<decltype(ptr)>;
+        const char* notation = ::machlator::x86::notation_of<F>();
+        int variadic = 0;
+        if constexpr (::machlator::x86::is_variadic_v<F>) {
+            /* a variadic function: the notation has no place for the ellipsis, so the
+               named part is described and the mode says how the rest is read */
+            notation = ::machlator::x86::variadic_named_notation_of<F>();
+            variadic = ::machlator::x86::variadic_mode_of(name);
+        }
+        resolver.register_host_library_symbol("libSystem.B.dylib", name, reinterpret_cast<void*>(ptr), notation,
+                                             variadic);
     };
 
     // Runtime / TLS / ABI / Blocks
@@ -2913,3 +2929,13 @@ void register_darwin_symbols(
 }
 
 }  // namespace machlator::darwin
+
+// The ABI notation of DarwinMachTimespec (a by-value structure the clock_sleep shim
+// takes), for the x86 translator's signature table: {ui} -- two 4-byte scalars,
+// 8 bytes, passed in one integer register.
+namespace machlator::x86::detail {
+template <> struct struct_of<::machlator::darwin::DarwinMachTimespec> {
+    static constexpr bool known = true;
+    static const char* str() { return "{ui}"; }
+};
+}  // namespace machlator::x86::detail

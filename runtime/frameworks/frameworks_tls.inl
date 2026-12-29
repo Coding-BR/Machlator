@@ -221,7 +221,14 @@ int32_t ssl_set_trusted_roots(void* ctx, const void* roots, uint8_t replace) {
 void register_secure_transport(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
     g_cls_sec_ssl = objc::register_class("MlrSecSSLContext", nsobj);
     auto reg = [&](const char* name, auto fn) {
-        resolver.register_host_library_symbol("Security", name, reinterpret_cast<void*>(fn));
+        using F = std::remove_pointer_t<decltype(fn)>;
+        const char* notation = ::machlator::x86::notation_of<F>();
+        int variadic = 0;
+        if constexpr (::machlator::x86::is_variadic_v<F>) {
+            notation = ::machlator::x86::variadic_named_notation_of<F>();
+            variadic = ::machlator::x86::variadic_mode_of(name);
+        }
+        resolver.register_host_library_symbol("Security", name, reinterpret_cast<void*>(fn), notation, variadic);
     };
     reg("_SSLCreateContext", &ssl_create);
     reg("_SSLNewContext", &ssl_new);

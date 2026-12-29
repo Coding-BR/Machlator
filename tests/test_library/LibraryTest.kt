@@ -253,7 +253,9 @@ private fun testStubLauncher(tmp: File) {
     // The program it starts has no arm64 code: the reason names that program.
     launcher("%s/../Game/valheim.app/Contents/MacOS/Valheim", "_execl")
     game.writeBytes(byteArrayOf(0xCF.toByte(), 0xFA.toByte(), 0xED.toByte(), 0xFE.toByte(), 0x07, 0, 0, 1) + ByteArray(64))
-    check("x86_64 only: the problem says so", MacBundles.inspect(app)?.problem?.contains("x86_64 only") == true)
+    // A pure x86_64 program is not refused any more (it runs through libocerz.so): no problem, and `runsHere`.
+    check("x86_64 only: no problem", MacBundles.inspect(app)?.problem == null)
+    check("x86_64 only: runs here", MacBundles.inspect(app)?.arch?.runsHere == true)
     tmp.deleteRecursively()
 }
 

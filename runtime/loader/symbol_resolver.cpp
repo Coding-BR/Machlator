@@ -1,5 +1,7 @@
 #include "symbol_resolver.hpp"
 
+#include <algorithm>
+
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -80,7 +82,9 @@ void SymbolResolver::register_host_symbol(const std::string& name, void* addr) {
 void SymbolResolver::register_host_library_symbol(
     const std::string& lib_basename,
     const std::string& name,
-    void* addr) {
+    void* addr,
+    const char* notation,
+    int variadic) {
     WriteLock lock(tables_lock_);
     void*& slot = lib_symbols_[lib_basename][name];
     void* const replaced = slot;
@@ -93,6 +97,51 @@ void SymbolResolver::register_host_library_symbol(
     // of darwin_compat_shims instead of the Mach thread suspension of darwin_libsystem_ext that replaces them.
     auto [it, inserted] = host_symbols_.try_emplace(name, addr);
     if (!inserted && replaced != nullptr && it->second == replaced) it->second = addr;
+    if (notation && *notation)
+        host_notations_[name] = notation;
+    else
+        host_notations_.erase(name);
+    if (variadic)
+        host_variadic_[name] = variadic;
+    else
+        host_variadic_.erase(name);
+}
+
+void SymbolResolver::register_host_library_symbol(
+    const std::string& lib_basename,
+    const std::string& name,
+    void* addr) {
+    register_host_library_symbol(lib_basename, name, addr, nullptr, 0);
+}
+
+const char* SymbolResolver::host_symbol_notation(const std::string& name) const {
+    ReadLock lock(tables_lock_);
+    auto it = host_notations_.find(name);
+    return it == host_notations_.end() ? nullptr : it->second.c_str();
+}
+
+std::vector<SymbolResolver::HostSymbol> SymbolResolver::host_symbol_notated_snapshot() const {
+    ReadLock lock(tables_lock_);
+    std::vector<HostSymbol> out;
+    out.reserve(host_symbols_.size());
+    for (const auto& [name, addr] : host_symbols_) {
+        auto it = host_notations_.find(name);
+        auto vt = host_variadic_.find(name);
+        out.push_back({name, addr, it == host_notations_.end() ? nullptr : it->second.c_str(),
+                       vt == host_variadic_.end() ? 0 : vt->second});
+    }
+    std::sort(out.begin(), out.end(), [](const HostSymbol& a, const HostSymbol& b) { return a.name < b.name; });
+    return out;
+}
+
+std::vector<std::pair<std::string, void*>> SymbolResolver::host_symbol_snapshot() const {
+    ReadLock lock(tables_lock_);
+    std::vector<std::pair<std::string, void*>> out;
+    out.reserve(host_symbols_.size());
+    for (const auto& [name, addr] : host_symbols_)
+        out.emplace_back(name, addr);
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    return out;
 }
 
 bool SymbolResolver::has_library(const std::string& lib_basename) const {
