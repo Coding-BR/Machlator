@@ -35,6 +35,7 @@ TESTS = {
     "lost_pipelines": ["tests/test_metal_logic/lost_pipelines_test.cpp"],
     "empty_fragment": ["tests/test_metal_logic/empty_fragment_test.cpp"],
     "fault_point": ["tests/test_metal_logic/fault_point_test.cpp"],
+    "fetch_order": ["tests/test_metal_logic/fetch_order_test.cpp"],
     "gpu_pauses": ["tests/test_metal_logic/gpu_pauses_test.cpp"],
     "placed_move": ["tests/test_metal_logic/placed_move_test.cpp"],
     "kgsl_range": ["tests/test_metal_logic/kgsl_range_test.cpp"],

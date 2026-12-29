@@ -208,6 +208,7 @@ void tool_used(MlrMTLCommandBuffer* rec) {
     rec->pc_known = 0;
     rec->cur_prim_topology = -1;
     rec->cur_prim_restart = -1;
+    rec->fetch_order.draw(false, false);  // it stands between two draws and writes no colour
 }
 
 // The MTLBuffer holding GPU address `addr`: its Vulkan buffer, start and size. False when no live buffer holds it. Of
@@ -268,7 +269,7 @@ BatchTable table_at(uint64_t addr) {
 // encoding draw, a vertex a batch.
 void check_batches(MlrMTLRenderCommandEncoder* enc, uint64_t heads, uint64_t args, const MlrMTLBuffer* count, uint64_t count_at) {
     if (!heads || !args || !count || count->vk_buf.buffer == VK_NULL_HANDLE) return;
-    const VkPipeline pipe = tool_pipeline(g_check, enc->active_sig);
+    const VkPipeline pipe = tool_pipeline(g_check, enc->plain_sig);
     if (pipe == VK_NULL_HANDLE) return;
     const CheckPush push{heads, args, kMostBatchDraws, 0};
     RecGuard rg(enc->rec);
@@ -524,7 +525,7 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
     }
     // The encoder's pipeline must be there now: these draws are never put off (point list class: order 0).
     if (!draw_pipeline(enc, {.kind = DrawCall::kDirect, .prim = 0})) return;
-    const VkPipeline unpack = tool_pipeline(g_unpack, enc->active_sig);
+    const VkPipeline unpack = tool_pipeline(g_unpack, enc->plain_sig);
     if (unpack == VK_NULL_HANDLE) return;
     const bool ready = ensure_bindless_infra();
     PushConstantsData pc{};

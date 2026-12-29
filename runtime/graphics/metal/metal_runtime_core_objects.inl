@@ -505,6 +505,7 @@ struct MlrMTLRenderPipelineState : objc::ObjcObject {
     VkRenderPass render_pass = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;  // g_fetch_pipeline_layout when `fetch`
     bool fetch = false;  // the fragment function reads color attachments (framebuffer fetch): set kFetchSet per draw
+    bool writes_colour = false;  // its draws can change a colour attachment
     // The pipeline for the descriptor's formats. A background thread may still be building it after
     // newRenderPipelineState returned (metal_runtime_pso_compile_pool.inl): read through render_pso_main_pipeline().
     CompileSlot<VkPipeline> main;
@@ -693,6 +694,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     uint32_t pc_known = 0;
     int32_t cur_prim_topology = -1;
     int32_t cur_prim_restart = -1;
+    FetchOrder fetch_order{};  // of the fetch pass being recorded (fetch_order_locked)
     // A draw without rasterization was recorded (its vertex function writes memory) and no barrier since that a vertex
     // function's reads wait for (icb::render_memory_barrier).
     bool vertex_writes = false;

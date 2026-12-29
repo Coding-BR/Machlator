@@ -167,6 +167,7 @@
     <string name="switch_shaders_steady">由 nxnative 打包的游戏：提前编译的着色器一次编译一两个，并且避开最快的核心，因此手机发热更少。“0” = 最多同时编译四个，可使用任意核心。</string>
     <string name="switch_limit_at_present">由 nxnative 打包的游戏：帧率上限在画面呈现时执行，让帧间隔更均匀。“0” = 沿用以前的做法，在游戏请求下一帧时执行。</string>
     <string name="switch_factory_objects">由 nxnative 打包的游戏：运行时为游戏读取的文件、文本和着色器描述在使用后即被释放。“0” = 它们会一直留在内存中，直到游戏结束。</string>
+    <string name="switch_fetch_readers">默认开启，仅适用于 Turnip：有些游戏的着色器会读取正在绘制的画面（Sniper Elite 4、Paralives、Saleblazers），此时只有读取画面的绘制才会等待之前的绘制完成。不勾选时，该渲染通道中的所有绘制都会等待，与 0.6.51 及更早版本一样，速度较慢。如果光照、天空或物体看起来不对，可取消勾选并进行对比。对其他游戏无影响。</string>
     <string name="switch_mesh_shaders">默认开启：游戏用网格着色器绘制的内容（某些游戏中的草、树叶、地面）会交给图形驱动自带的网格着色器处理，前提是驱动支持 VK_EXT_mesh_shader。“0” = 改用计算着色器实现，与不支持网格着色器的驱动上的做法相同（参见 MACHLATOR_MESH_FALLBACK）。</string>
     <string name="switch_mesh_fallback">默认开启：如果图形驱动没有网格着色器（VK_EXT_mesh_shader），或 MACHLATOR_MESH_SHADERS 为“0”，游戏用网格着色器绘制的内容会在渲染通道之前由计算着色器实现。“0” = 这些绘制会被略去，与 0.6.10 及更早版本相同。</string>
     <string name="switch_metal4_scaler">由 nxnative 打包、且设置中要求使用 MetalFX 的游戏：画面由 MetalFX 放大。“0” = 游戏找不到 MetalFX，会用自己的方式放大画面。</string>

@@ -664,6 +664,19 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
         s_ps = ps;
         s_pk = pk;
     }
+    // Draws that read the colours of their own pass, and what stands between them and the others (fetch_order_locked).
+    {
+        static uint64_t s_fd = 0, s_fw = 0, s_fr = 0;
+        const uint64_t fd = hot_sum(kHotFetchDraws), fw = hot_sum(kHotFetchWaitWrites), fr = hot_sum(kHotFetchWaitReads);
+        if (fd != s_fd) {
+            MLR_LOGI(kTag, "Own frame read %.1fs per frame: %.1f draws read the colours of their pass, %.1f barriers before them, "
+                     "%.1f before draws that write after them", secs, static_cast<double>(fd - s_fd) / f,
+                     static_cast<double>(fw - s_fw) / f, static_cast<double>(fr - s_fr) / f);
+        }
+        s_fd = fd;
+        s_fw = fw;
+        s_fr = fr;
+    }
     s_skip = skip;
     // "image layout" by source, and how many uploads continued on the image of the previous upload of their command
     // buffer (their transition pairs could be shared).

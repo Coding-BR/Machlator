@@ -845,7 +845,7 @@ VkPipeline pipeline_for(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineSta
     if (pso->fetch && (!enc->active_sig.fetch || enc->fetch_set == VK_NULL_HANDLE)) return VK_NULL_HANDLE;  // resolve_pso_pipeline
     const bool clamp = g_static_depth_clamp && enc->raster.depth_clip_mode == 1 && pso->rasterization_enabled &&
                        g_depth_clamp_allowed.load(std::memory_order_relaxed);
-    const RtSignature& sig = enc->active_render_pass != VK_NULL_HANDLE ? enc->active_sig : pso->sig;
+    const RtSignature& sig = enc->active_render_pass != VK_NULL_HANDLE ? enc->sig_for(pso) : pso->sig;
     const DrawWait why = draw_waits_because(enc, pso);
     Variant* v = find_variant(pso->mesh, sig, clamp, shape);
     if (!v) v = add_variant(pso, sig, clamp, shape, why == DrawWait::kNo);

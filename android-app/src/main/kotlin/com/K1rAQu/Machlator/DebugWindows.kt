@@ -77,6 +77,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
         str(R.string.picture_checks) to listOf(
             RuntimeSwitch("MACHLATOR_EVENT_ORDER", "0", str(R.string.switch_event_order), onByDefault = true),
             RuntimeSwitch("MACHLATOR_JOIN_SUBMITS", "0", str(R.string.switch_join_submits), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_FETCH_READERS", "0", str(R.string.switch_fetch_readers), onByDefault = true),
             RuntimeSwitch("MACHLATOR_A8_FORMAT", "0", str(R.string.switch_a8_format), onByDefault = true),
             RuntimeSwitch("MACHLATOR_CHECKED_ACCESS", "0", str(R.string.switch_checked_access), onByDefault = true),
             RuntimeSwitch("MACHLATOR_MSAA", "0", str(R.string.switch_msaa), onByDefault = true),

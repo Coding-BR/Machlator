@@ -130,6 +130,8 @@ struct MlrMTLRenderCommandEncoder {
     VkDescriptorSet fetch_set = VK_NULL_HANDLE;
     VkRenderPass active_render_pass = VK_NULL_HANDLE;
     RtSignature active_sig{};  // attachment formats of the open render pass
+    RtSignature plain_sig{};   // what a pipeline that reads none of them is made for: the same without `fetch` (g_fetch_readers)
+    const RtSignature& sig_for(const MlrMTLRenderPipelineState* pso) const { return pso->fetch ? active_sig : plain_sig; }
     EncoderRasterState raster{};  // objects are calloc'ed: cb_render_encoder assigns the defaults explicitly
     uint64_t att_hash = 0;  // attachment views + extent of the pass (render pass statistics)
     bool in_render_pass = false;

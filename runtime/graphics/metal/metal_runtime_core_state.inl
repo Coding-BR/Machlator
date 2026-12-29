@@ -1216,6 +1216,18 @@ std::atomic<bool> g_fb_fetch_on{false};
 // earlier fragments of the same pixel wrote, in primitive order, like Metal. Without it a by-region barrier separates
 // draws of fetch pipelines (fetch_barrier_locked).
 bool g_fetch_raster_order = false;
+// Only the pipelines that read the attachments are made for that order, the others as in a pass without fetch (Turnip,
+// MACHLATOR_FETCH_READERS=0: all of them, as up to 0.6.51); FetchOrder says where barriers stand between the two kinds.
+// Turnip draws every pipeline of a subpass with input attachments in the mode that flushes the colour cache wherever two
+// triangles overlap, whether its shader reads or not: Sniper Elite 4 drew 300 draws of its scene pass that way for the 25
+// that read (13.6-14.5 ns a vertex against 1.2-3.5 in its other passes, log 0.6.51 202905).
+// Vulkan does not call such a pipeline compatible with the pass (the input attachments differ). Turnip takes only the
+// formats, the samples and this mode from the pass a pipeline is made with (tu_pipeline.cc), hence for Turnip alone.
+bool g_fetch_readers = false;
+bool fetch_readers_wanted() {
+    const char* const v = std::getenv("MACHLATOR_FETCH_READERS");
+    return !(v && v[0] == '0');
+}
 std::mutex g_fetch_pool_mtx;
 std::vector<VkDescriptorPool> g_fetch_pools MLR_GUARDED_BY(g_fetch_pool_mtx);
 // Framebuffer -> its input attachment set (allocated with the framebuffer, freed when it is destroyed).

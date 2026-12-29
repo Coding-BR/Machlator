@@ -23,6 +23,7 @@
 #include "metal_runtime_cpu_copy.hpp"
 #include "metal_runtime_empty_fragment.hpp"
 #include "metal_runtime_fault_point.hpp"
+#include "metal_runtime_fetch_order.hpp"
 #include "metal_runtime_gpu_pauses.hpp"
 #include "metal_runtime_event_order.hpp"
 #include "metal_runtime_queue_ahead.hpp"
