@@ -2467,8 +2467,36 @@ static int mmx_exec(struct OcerzVM *vm, OcerzCPU *cpu, const X86Insn *insn)
     return OCERZ_STEP_OK;
 }
 
+/* maskmovdqu and maskmovq: only the bytes whose mask has its top bit set are written, four at once where all four are */
+static int maskmov(OcerzCPU *cpu, const X86Insn *insn)
+{
+    const X86Operand *v = &insn->ops[1], *m = &insn->ops[2];
+    const int mmx = v->kind == OCERZ_OPK_MMX;
+    const uint64_t at = ocerz_ea(cpu, insn, &insn->ops[0]);
+    const uint64_t val[2] = { mmx ? cpu->mmx[v->reg] : cpu->xmm[v->reg].lo, mmx ? 0 : cpu->xmm[v->reg].hi };
+    const uint64_t top[2] = { mmx ? cpu->mmx[m->reg] : cpu->xmm[m->reg].lo, mmx ? 0 : cpu->xmm[m->reg].hi };
+    for (int i = 0; i < (mmx ? 8 : 16); i += 4) {
+        const uint32_t w = (uint32_t)(val[i >> 3] >> (8 * (i & 7)));
+        const uint32_t t = (uint32_t)(top[i >> 3] >> (8 * (i & 7))) & 0x80808080u;
+        if (t == 0x80808080u) {
+            ocerz_st(at + (uint64_t)i, 4, w);
+            continue;
+        }
+        for (int k = 0; k < 4; k++)
+            if (t >> (8 * k + 7) & 1)
+                ocerz_st(at + (uint64_t)(i + k), 1, (w >> (8 * k)) & 0xff);
+    }
+    if (mmx) {
+        cpu->ftop = 0;
+        cpu->ftw = 0xff;
+    }
+    return OCERZ_STEP_OK;
+}
+
 int ocerz_interp_sse(struct OcerzVM *vm, OcerzCPU *cpu, const X86Insn *insn)
 {
+    if (insn->op == OCERZ_OP_MASKMOV)
+        return maskmov(cpu, insn);
     if (!insn->vex) {
         if (ocerz_insn_has_mmx(insn) || insn->op == OCERZ_OP_CVTPI2PS || insn->op == OCERZ_OP_CVTPI2PD)
             return mmx_exec(vm, cpu, insn);

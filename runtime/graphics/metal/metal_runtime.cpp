@@ -134,6 +134,7 @@
 #include "../../game/memory_holders.hpp"
 #include "../../darwin/cold_memory.hpp"
 #include "../../darwin/darwin_abi.hpp"
+#include "../../darwin/darwin_sync.hpp"
 #include "../../darwin/freed_memory.hpp"
 #include "../../darwin/thread_placement.hpp"
 #include "../../darwin/thread_policy.hpp"

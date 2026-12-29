@@ -54,7 +54,16 @@ private:
     static inline std::atomic<int> n_{0};
 };
 
+// $FAKE_REMOTE_DIR: the client's own folder of the game's Remote Storage, apart from the cloud.
 bool rs_write(void*, const char* name, const void* d, int32_t n) {
+    if (mode() == "write_fail") return false;
+    if (const char* own = std::getenv("FAKE_REMOTE_DIR")) {
+        const fs::path to = fs::path(own) / name;
+        std::error_code ec;
+        fs::create_directories(to.parent_path(), ec);
+        std::ofstream(to, std::ios::binary | std::ios::trunc).write(static_cast<const char*>(d), n);
+        return true;
+    }
     std::ofstream(path(name), std::ios::binary | std::ios::trunc).write(static_cast<const char*>(d), n);
     return true;
 }
@@ -66,7 +75,24 @@ int32_t rs_read(void*, const char* name, void* out, int32_t n) {
     std::memcpy(out, d.data(), c);
     return c;
 }
-bool rs_exists(void*, const char* name) { return exists(name); }
+bool rs_exists(void*, const char* name) {
+    if (const char* own = std::getenv("FAKE_REMOTE_DIR")) {
+        std::error_code ec;
+        return mode() == "elsewhere" || fs::is_regular_file(fs::path(own) / name, ec);
+    }
+    return exists(name);
+}
+int32_t rs_count(void*) {
+    int32_t n = 0;
+    std::error_code ec;
+    if (const char* own = std::getenv("FAKE_REMOTE_DIR")) {
+        for (auto it = fs::recursive_directory_iterator(own, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            std::error_code e2;
+            n += it->is_regular_file(e2);
+        }
+    }
+    return n;
+}
 int32_t rs_size(void*, const char* name) { return static_cast<int32_t>(load(name).size()); }
 bool rs_quota(void*, uint64_t* total, uint64_t* avail) {
     const char* f = std::getenv("FAKE_FREE");
@@ -409,6 +435,7 @@ struct { void** vt; } client{c_vt};
 
 extern "C" void* CreateInterface(const char*, int* rc) {
     rs_vt[0] = (void*)rs_write; rs_vt[1] = (void*)rs_read; rs_vt[13] = (void*)rs_exists; rs_vt[15] = (void*)rs_size;
+    rs_vt[18] = (void*)rs_count;
     rs_vt[20] = (void*)rs_quota; rs_vt[21] = (void*)rs_on; rs_vt[22] = (void*)rs_on;
     um_vt[0] = (void*)um_send; um_vt[1] = (void*)um_info; um_vt[2] = (void*)um_data; um_vt[3] = (void*)um_release;
     http_vt[0] = (void*)http_create; http_vt[2] = (void*)http_stall; http_vt[3] = (void*)http_header;

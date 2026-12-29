@@ -192,6 +192,9 @@ void set_fault_handler(bool (*has)(int sig), bool (*handle)(int sig, std::uint64
 void call_in_signal(void* ucontext, void* handler, std::uint64_t a, std::uint64_t b, std::uint64_t c, bool on_own_stack);
 // its stack for them: {address, size}, zeros for none; now and old may be null. True when the thread runs on it.
 bool signal_stack(const std::uint64_t* now, std::uint64_t old[2]);
+// The next call into the program begins on that stack: a fault's handler with SA_ONSTACK. False: none was given, or the
+// thread is on it already.
+bool to_signal_stack();
 // the thread left the program's code by a longjmp of the runtime's
 void left_by_jump();
 // what the program was doing in this context; false when the thread runs none of it
@@ -201,6 +204,11 @@ bool program_state(void* ucontext, std::uint64_t* rip, std::uint64_t gpr[16]);
 bool not_now(int sig, const void* siginfo);
 // the program's stack of a thread
 bool program_stack(unsigned long pthread, std::uintptr_t* lo, std::uintptr_t* hi);
+
+// For a fork whose child's part runs first in this thread (darwin/fork_in_place.hpp puts the runtime's stack back when it
+// has ended): the program's registers and the part of its stack in use are kept, and put back before the parent's part.
+void keep_for_parent();
+void back_to_parent();
 
 // Runs the program: main(argc, argv, envp, apple), or the start routine of an old one, which reads them off the stack.
 int run_main(std::uintptr_t entry, bool start_routine, int argc, char** argv, char** envp, char** apple);

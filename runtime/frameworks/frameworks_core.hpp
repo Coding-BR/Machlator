@@ -110,6 +110,9 @@ void set_click_waits(bool (*waits)(int64_t waited_ms));
 void add_frame_timer_selector(const char* selector);
 // NSUserDefaults keys that start with this are not kept between runs (a window size the launcher sets at every start).
 void add_unkept_defaults_prefix(const char* prefix);
+// The value of a key of NSUserDefaults for this run, over what the program has registered or stored (text, as an argument
+// "-Key value" would give it).
+void set_run_default(const char* key, const char* value);
 // A pad whose value-changed handlers wait for a player index the game never sets (a plugin that has the setter and never
 // calls it) becomes this player; -1 (the default): the input is held until the game assigns one.
 void set_unassigned_pad_player(int player);
@@ -243,6 +246,8 @@ bool guest_image_loaded(const char* needle);
 // properties are the device's (hid_service_properties: a new dictionary, +1; nullptr until the pad is attached).
 inline constexpr uint32_t kHidPadService = 0x5004;
 void* hid_service_properties();
+// Whether that service is one a matching dictionary asks for (false until the pad is attached).
+bool hid_pad_service_matches(const void* matching);
 // CFGetTypeID of the instances of a host class registered here (IOHID objects, CFSet); 0 = none registered.
 void register_cf_type_id(const void* cls, uint64_t type_id);
 uint64_t registered_cf_type_id(const void* obj);

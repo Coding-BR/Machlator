@@ -52,6 +52,7 @@
 #include "../core/thread_annotations.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
+#include "../darwin/darwin_sync.hpp"
 #include "../darwin/freed_memory.hpp"
 #include "../darwin/shell_open.hpp"
 #include "../darwin/thread_policy.hpp"
@@ -290,6 +291,7 @@ std::atomic<int64_t> g_frame_hold_ns{0};
 std::atomic<int> g_unassigned_pad_player{-1};  // set_unassigned_pad_player
 std::mutex g_unkept_defaults_mtx;
 std::vector<std::string> g_unkept_defaults;  // g_unkept_defaults_mtx: add_unkept_defaults_prefix (frameworks_core_extra.inl)
+std::vector<std::pair<std::string, std::string>> g_run_defaults;  // under it too: set_run_default
 std::mutex g_frame_timer_sel_mtx;
 std::vector<std::string> g_frame_timer_sels;  // g_frame_timer_sel_mtx
 bool is_frame_timer(objc::SEL sel, bool repeats) {
@@ -429,6 +431,8 @@ void wait_main_run_loop_ns(int64_t wait_ns) {
             if (t && t->valid) wait_ns = std::min(wait_ns, t->next_fire_ns - now);
         }
     }
+    if (wait_ns > 0) darwin::before_sleep();
+    darwin::WaitNote note(darwin::WaitFor::kRunLoop);
     std::unique_lock lock(g_wake_mtx);
     if (wait_ns > 0 && !g_wake_flag) {
         g_run_loop_waits.fetch_add(1, std::memory_order_relaxed);
@@ -4700,6 +4704,12 @@ void add_frame_timer_selector(const char* selector) {
     }
     g_frame_timer_sels.emplace_back(selector);
     MLR_LOGI(kTag, "NSTimer: a repeating timer of -%s starts the game's frames", selector);
+}
+
+void set_run_default(const char* key, const char* value) {
+    if (!key || !value) return;
+    std::lock_guard lk(g_unkept_defaults_mtx);
+    g_run_defaults.emplace_back(key, value);
 }
 
 void add_unkept_defaults_prefix(const char* prefix) {

@@ -335,7 +335,11 @@ uint64_t ocerz_vm_call_sentinel(void) { return RETURNED; }
 static void fatal(OcerzCPU *cpu)
 {
     char line[256];
-    ocerz_mlr_logf("the translator cannot go on at 0x%llx", (unsigned long long)cpu->rip);
+    int at = 0;
+    for (int i = 0; i < 15 && ocerz_addr_readable(cpu->rip + (uint64_t)i); i++)
+        at += snprintf(line + at, sizeof line - (size_t)at, " %02x", (unsigned)ocerz_ld(cpu->rip + (uint64_t)i, 1));
+    ocerz_mlr_logf("the translator cannot go on at 0x%llx: the instruction there is%s", (unsigned long long)cpu->rip,
+                   at ? line : " not readable");
     for (int i = 0; i < 16; i += 4) {
         snprintf(line, sizeof line, "  r%-2d %016llx %016llx %016llx %016llx", i, (unsigned long long)cpu->gpr[i],
                  (unsigned long long)cpu->gpr[i + 1], (unsigned long long)cpu->gpr[i + 2],
@@ -577,6 +581,8 @@ void ocerz_guest_land(void *level, const uint64_t regs[8], uint64_t rax, uint64_
 
 /* ---- setjmp and longjmp ------------------------------------------------------------------------------------------------------ */
 
+static int on_alt_stack(const Thread *t, uint64_t sp) { return t->alt_len && sp > t->alt && sp <= t->alt + t->alt_len; }
+
 /* The guest's registers are in cpu and its frames are on its own stack, so a jump inside guest code is a matter of
  * setting them. One that goes over host functions (out of qsort's comparison) leaves those by the jump of the level the
  * target frame belongs to. */
@@ -586,7 +592,9 @@ void ocerz_guest_resume(OcerzCPU *cpu, uint64_t rip, uint64_t rsp)
     cpu->gpr[OCERZ_RSP] = rsp;
     Level *lv = t_level;
     const Thread *t = t_thread;
-    while (lv && lv->prev && rsp > lv->rsp && rsp <= t->hi && lv->rsp >= t->lo && lv->rsp <= t->hi)
+    /* a signal handler on its own stack is left by every jump off that stack */
+    while (lv && lv->prev && ((on_alt_stack(t, lv->rsp) && !on_alt_stack(t, rsp)) ||
+                              (rsp > lv->rsp && rsp <= t->hi && lv->rsp >= t->lo && lv->rsp <= t->hi)))
         lv = lv->prev;
     if (lv != t_level) {
         t_level = lv;
@@ -808,12 +816,22 @@ int ocerz_guest_alt_stack(const uint64_t *now, uint64_t old[2])
         old[0] = t->alt;
         old[1] = t->alt_len;
     }
-    const int on = t->alt_len && sp > t->alt && sp <= t->alt + t->alt_len;
+    const int on = on_alt_stack(t, sp);
     if (now && !on) {
         t->alt = now[0];
         t->alt_len = now[1];
     }
     return on;
+}
+
+int ocerz_guest_to_alt_stack(void)
+{
+    OcerzCPU *cpu = ocerz_this_cpu();
+    const Thread *t = t_thread;
+    if (!cpu || !t->alt_len || on_alt_stack(t, cpu->gpr[OCERZ_RSP]))
+        return 0;
+    cpu->gpr[OCERZ_RSP] = (t->alt + t->alt_len) & ~15ull;
+    return 1;
 }
 
 void ocerz_guest_in_signal(void *ctx, uint64_t fn, uint64_t a, uint64_t b, uint64_t c, int on_alt)
@@ -836,7 +854,7 @@ void ocerz_guest_in_signal(void *ctx, uint64_t fn, uint64_t a, uint64_t b, uint6
     if (ctx && t_level && ocerz_guest_state(ctx, &rip, gpr))
         sp = gpr[OCERZ_RSP];
     const Thread *t = t_thread;
-    if (on_alt && t->alt_len && !(sp > t->alt && sp <= t->alt + t->alt_len))
+    if (on_alt && t->alt_len && !on_alt_stack(t, sp))
         sp = t->alt + t->alt_len + 256;
     /* 128 bytes below the stack pointer belong to the function that was interrupted */
     const uint64_t args[3] = { a, b, c };

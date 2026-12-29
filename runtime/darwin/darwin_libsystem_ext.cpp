@@ -68,6 +68,10 @@
 #include "../vfs/net_vfs.hpp"
 #include "no_stop.hpp"
 
+#include <dlfcn.h>
+
+extern "C" int darwin_dladdr(const void* address, void* info);  // darwin_sysctl_env.cpp
+
 extern "C" {  // compiler-rt
 _Complex double __muldc3(double, double, double, double);
 _Complex double __divdc3(double, double, double, double);
@@ -245,6 +249,58 @@ std::string caller_text(const void* caller) {
 }
 
 // A segment (`sect` null) or a section of an image in memory, found through its header.
+// The program's image an address is in (darwin_dladdr knows the host's libraries too, which have no Mach-O header).
+bool image_of_address(const void* address, Dl_info* image) {
+    if (!darwin_dladdr(address, image) || !image->dli_fbase) return false;
+    uint32_t magic = 0;
+    std::memcpy(&magic, image->dli_fbase, 4);
+    return magic == 0xfeedfacfu;
+}
+// keymgr's pointers: a number names each, and a thread holds one from the get to the set. The same thread may get it again.
+struct Keyed {
+    std::recursive_mutex mtx;
+    void* ptr = nullptr;
+    void* lock() {
+        mtx.lock();
+        return ptr;
+    }
+};
+Keyed& keyed(uint32_t key) {
+    static std::mutex s_mtx;
+    static auto& s_all = *new std::unordered_map<uint32_t, Keyed*>;
+    std::lock_guard lock(s_mtx);
+    Keyed*& k = s_all[key];
+    if (!k) k = new Keyed;
+    return *k;
+}
+hostent* ip_node_by_name(const char* name, int family, int, int* error) {
+    constexpr int kDarwinInet6 = 30;
+    const int af = family == kDarwinInet6 ? AF_INET6 : AF_INET;
+    hostent* const h = name ? ::gethostbyname2(name, af) : nullptr;
+    if (!h) {
+        if (error) *error = h_errno ? h_errno : HOST_NOT_FOUND;  // the numbers are the same on both systems
+        return nullptr;
+    }
+    size_t count = 0;
+    while (h->h_addr_list[count]) ++count;
+    const size_t length = static_cast<size_t>(h->h_length), text = std::strlen(h->h_name) + 1;
+    // one block: the structure, the ends of both lists, the addresses, the name
+    char* const block = static_cast<char*>(std::calloc(1, sizeof(hostent) + (count + 2) * sizeof(char*) + count * length + text));
+    if (!block) return nullptr;
+    auto* const out = reinterpret_cast<hostent*>(block);
+    auto** const list = reinterpret_cast<char**>(block + sizeof(hostent));
+    char* const addresses = reinterpret_cast<char*>(list + count + 2);
+    for (size_t i = 0; i < count; ++i) {
+        list[i] = addresses + i * length;
+        std::memcpy(list[i], h->h_addr_list[i], length);
+    }
+    out->h_name = static_cast<char*>(std::memcpy(addresses + count * length, h->h_name, text));
+    out->h_aliases = list + count + 1;
+    out->h_addrtype = family;
+    out->h_length = h->h_length;
+    out->h_addr_list = list;
+    return out;
+}
 uint8_t* mapped_part(const uint8_t* mh, const char* seg, const char* sect, unsigned long* size) {
     if (size) *size = 0;
     if (!mh || !seg) return nullptr;
@@ -3059,6 +3115,7 @@ bool in_fork_child() { return fork_in_place::in_child(); }
 void end_fork_child_on_exit(const char* what, int code) {
     if (!fork_in_place::in_child()) return;
     MLR_LOGI(kTag, "%s(%d) in the child's part of fork: the child ends without having started a program", what, code);
+    machlator::flush_log();  // a program that asks another one to show its error may end itself next
     fork_in_place::end_child(false);
 }
 
@@ -3067,7 +3124,9 @@ int fork_impl() {
     const int pid = g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
     MLR_LOGI(kTag, "fork() from %s: no second process here - the child's part of the caller runs first, in this thread, "
              "up to its exec or _exit; then fork returns %d in the parent", caller_text(__builtin_return_address(0)).c_str(), pid);
+    if (fork_in_place::state().tid.load(std::memory_order_relaxed) == 0) x86::keep_for_parent();
     const int r = fork_in_place::begin(pid);
+    if (r != 0 && r != fork_in_place::kNotPossible) x86::back_to_parent();
     if (r < 0) {
         if (r == fork_in_place::kNothingStarted) {
             MLR_LOGI(kTag, "fork(): no program was started, so there is no child: -1 (EAGAIN) in the parent");
@@ -3550,6 +3609,48 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         if (size) *size = 0;
         return sect ? mapped_part(mh, seg, sect, size) : nullptr;
     });
+    // _dyld_find_unwind_sections(address, &sections): the unwind tables of the image an address is in, and the keyed
+    // pointers of the process (keymgr): what an unwinder linked into the program itself finds its frames with. Without them
+    // the first C++ exception of such a program ended it (ScourgeBringer, 2026-12-29).
+    struct UnwindSections {
+        const void* header;
+        const void* dwarf;
+        uint64_t dwarf_size;
+        const void* compact;
+        uint64_t compact_size;
+    };
+    reg(sys, "__dyld_find_unwind_sections", +[](const void* address, UnwindSections* out) -> bool {
+        Dl_info image{};
+        if (!out || !image_of_address(address, &image)) return false;
+        const auto* header = static_cast<const uint8_t*>(image.dli_fbase);
+        unsigned long dwarf = 0, compact = 0;
+        UnwindSections found{};
+        found.header = header;
+        found.dwarf = mapped_part(header, "__TEXT", "__eh_frame", &dwarf);
+        found.compact = mapped_part(header, "__TEXT", "__unwind_info", &compact);
+        found.dwarf_size = dwarf;
+        found.compact_size = compact;
+        *out = found;
+        return true;
+    });
+    reg(sys, "__keymgr_get_and_lock_processwide_ptr", +[](uint32_t key) -> void* { return keyed(key).lock(); });
+    reg(sys, "__keymgr_get_and_lock_processwide_ptr_2", +[](uint32_t key, void** out) -> int {
+        void* const p = keyed(key).lock();
+        if (out) *out = p;
+        return 0;
+    });
+    reg(sys, "__keymgr_set_and_unlock_processwide_ptr", +[](uint32_t key, void* p) -> int {
+        keyed(key).ptr = p;
+        keyed(key).mtx.unlock();
+        return 0;
+    });
+    reg(sys, "__keymgr_unlock_processwide_ptr", +[](uint32_t key) -> int {
+        keyed(key).mtx.unlock();
+        return 0;
+    });
+    // getipnodebyname(name, family, flags, &error), an answer of its own that freehostent gives back
+    reg(sys, "_getipnodebyname", &ip_node_by_name);
+    reg(sys, "_freehostent", +[](hostent* h) { std::free(h); });
     // What a crash reporter in the game asks of the process (Assassin's Creed Shadows, 2026-12-18). Unresolved, each
     // returned 0 = KERN_SUCCESS with its outputs left unset. Refused instead: the reporter has nothing to inspect.
     reg(sys, "_pid_for_task", +[](uint32_t, int* pid) -> int {
@@ -3634,12 +3735,12 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     });
     reg(sys, "_pthread_attr_set_qos_class_np", &darwin_pthread_attr_set_qos_class_np);
     reg(sys, "_pthread_get_qos_class_np", &darwin_pthread_get_qos_class_np);
-    // The thread's scheduling: SCHED_OTHER (1) at the priority of its QoS class, as macOS reports it.
-    reg(sys, "_pthread_getschedparam", +[](pthread_t t, int* policy, int* param) -> int {
-        int qos = 0x15;
-        darwin_pthread_get_qos_class_np(t, &qos, nullptr);
+    // The thread's scheduling: SCHED_OTHER (1) at 31, the priority of every thread that was given none. A class of service
+    // does not change this answer on a Mac. Up to 0.6.60 the main thread had 47 here, the highest there is, and PopcornFX
+    // stopped at its own check of it (Legion TD 2, log of 2026-12-29).
+    reg(sys, "_pthread_getschedparam", +[](pthread_t, int* policy, int* param) -> int {
         if (policy) *policy = 1;
-        if (param) *param = qos == 0x21 ? 47 : qos == 0x19 ? 37 : qos == 0x11 ? 20 : qos == 0x09 ? 4 : 31;
+        if (param) *param = 31;
         return 0;
     });
 

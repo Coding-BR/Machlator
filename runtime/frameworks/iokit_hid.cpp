@@ -39,6 +39,7 @@
 #include <type_traits>
 #include <unordered_set>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../core/logger.hpp"
@@ -130,6 +131,10 @@ const void* dict_get(const void* dict, const char* key) {
     const void* v = get(dict, k);
     objc::release_object(static_cast<objc::ObjcObject*>(k));
     return v;
+}
+long dict_count(const void* dict) {
+    static auto count = cf_fn<long (*)(const void*)>("_CFDictionaryGetCount");
+    return (dict && count && cf_kind_of(dict) == CfKind::kDictionary) ? count(dict) : 0;
 }
 long array_count(const void* a) {
     static auto count = cf_fn<long (*)(const void*)>("_CFArrayGetCount");
@@ -419,6 +424,15 @@ const char* order_note_locked() {
     return g_device->order == hid_pad::Order::kXInput ? ", buttons and axes in the order of a Windows XInput pad" : "";
 }
 
+// A number in a matching dictionary: IOKit compares 32 bits of it. Unity 5.3 makes its usage page of four bytes as a number of
+// eight (Hue, 2026-12-29), so what is above them is whatever was on its stack.
+bool match_number(const void* v, int64_t* out) {
+    int64_t n = 0;
+    if (!number_of(v, &n)) return false;
+    *out = static_cast<uint32_t>(n);
+    return true;
+}
+
 // Whether a matching dictionary takes the device (unknown keys are logged and do not count against it).
 bool dict_matches(const void* dict) {
     if (!dict) return true;
@@ -427,7 +441,7 @@ bool dict_matches(const void* dict) {
         if (!v) return true;
         *known = true;
         int64_t n = 0;
-        return number_of(v, &n) && n == want;
+        return match_number(v, &n) && n == want;
     };
     bool known = false;
     bool ok = true;
@@ -436,8 +450,8 @@ bool dict_matches(const void* dict) {
     if (page || usage) {
         known = true;
         int64_t p = kUsagePageDesktop, u = kUsageGamePad;
-        if (page && !number_of(page, &p)) ok = false;
-        if (usage && !number_of(usage, &u)) ok = false;
+        if (page && !match_number(page, &p)) ok = false;
+        if (usage && !match_number(usage, &u)) ok = false;
         ok = ok && p == kUsagePageDesktop && (!usage || u == kUsageGamePad);
     }
     ok = ok && num_is("PrimaryUsagePage", kUsagePageDesktop, &known);
@@ -459,22 +473,136 @@ bool manager_matches(const ManagerObj* m) {
     return false;
 }
 // Whether the manager looks for game controllers at all (and not only for keyboards / mice): the pad is shown only then.
+// A dictionary without a key, and one that names the Generic Desktop page alone, take every device, a pad among them: that
+// is how Unity 5.3 looks (Hue, log of 2026-12-29: "game pads not among them", and no press ever read).
 bool manager_wants_pads(const ManagerObj* m) {
     if (m->match_all) return true;
     for (void* d : m->criteria) {
+        if (dict_count(d) == 0) return true;
         const void* page = dict_get(d, "DeviceUsagePage");
         const void* usage = dict_get(d, "DeviceUsage");
         if (!page) page = dict_get(d, "PrimaryUsagePage");
         if (!usage) usage = dict_get(d, "PrimaryUsage");
         int64_t p = -1, u = -1;
-        if (page) number_of(page, &p);
-        if (usage) number_of(usage, &u);
-        if (p == kUsagePageDesktop && (u == kUsageGamePad || u == kUsageJoystick || u == kUsageMultiAxis)) return true;
+        if (page) match_number(page, &p);
+        if (usage) match_number(usage, &u);
+        if (p == kUsagePageDesktop && (!usage || u == kUsageGamePad || u == kUsageJoystick || u == kUsageMultiAxis)) return true;
         if (dict_matches(d) && (dict_get(d, "VendorID") || dict_get(d, "ProductID"))) return true;
     }
     return false;
 }
 
+// --- "A device has come": IONotificationPort and IOServiceAddMatchingNotification ----------------------------------
+// The other way to hear of a controller: a program that lists devices itself (IOHIDManagerCopyDevices) asks IOKit to tell it
+// when there is something new to list. Unity 5.3 does (Hue: its thread LookForNewDevices watches IOHIDDevice services from a run
+// loop and makes its list of joysticks anew at every call). Up to 0.6.59 such a watch was accepted and never called.
+using ServiceCallback = void (*)(void* refcon, uint32_t iterator);
+struct Watch {
+    void* matching = nullptr;  // the program's dictionary, handed over with the call (IOKit consumes a reference)
+    ServiceCallback cb = nullptr;
+    void* refcon = nullptr;
+    uint32_t iterator = 0;
+    bool due = false;
+};
+struct NotificationPort {
+    void* source = nullptr;
+    std::vector<Watch> watches;  // for devices that come; what goes away is not watched, the pad stays
+};
+
+// The device's service among those the dictionary asks for.
+bool service_matches(const void* dict) {
+    const void* cls = dict_get(dict, "IOProviderClass");
+    return cls && cf_string_utf8(cls) == "IOHIDDevice" && dict_matches(dict);
+}
+void port_perform(void* info) {
+    auto* port = static_cast<NotificationPort*>(info);
+    std::vector<Watch> due;
+    {
+        std::lock_guard lock(g_mtx);
+        for (Watch& w : port->watches) {
+            if (std::exchange(w.due, false)) due.push_back(w);
+        }
+    }
+    for (const Watch& w : due) {
+        MLR_LOGI(kTag, "IOServiceAddMatchingNotification: the program hears of the virtual pad's service");
+        objc::AutoreleasePoolScope pool;
+        w.cb(w.refcon, w.iterator);
+    }
+}
+// Under g_mtx, once the pad is attached.
+std::vector<NotificationPort*> g_ports;
+void tell_ports_locked() {
+    for (NotificationPort* port : g_ports) {
+        bool any = false;
+        for (Watch& w : port->watches) {
+            if (!w.cb || !service_matches(w.matching)) continue;
+            io_iterator_put(w.iterator, kHidPadService);
+            w.due = any = true;
+        }
+        if (any && port->source) rl_source_signal_host(port->source);
+    }
+}
+NotificationPort* as_port_locked(void* p) {  // under g_mtx
+    const auto it = std::find(g_ports.begin(), g_ports.end(), p);
+    return it == g_ports.end() ? nullptr : *it;
+}
+void* port_create(uint32_t) {
+    auto* port = new NotificationPort;
+    port->source = rl_source_create_host(port, &port_perform);
+    std::lock_guard lock(g_mtx);
+    g_ports.push_back(port);
+    return port;
+}
+// The port itself stays: its source may still be on a run loop of the program's.
+void port_destroy(void* p) {
+    std::lock_guard lock(g_mtx);
+    NotificationPort* const port = as_port_locked(p);
+    if (!port) return;
+    for (Watch& w : port->watches) release(w.matching);
+    port->watches.clear();
+    g_ports.erase(std::find(g_ports.begin(), g_ports.end(), port));
+}
+void* port_source(void* p) {
+    std::lock_guard lock(g_mtx);
+    NotificationPort* const port = as_port_locked(p);
+    return port ? port->source : nullptr;
+}
+int32_t add_matching_notification(void* p, const char* type, void* matching, ServiceCallback cb, void* refcon, uint32_t* it) {
+    const std::string kind = type ? type : "";
+    const bool comes = kind != "IOServiceTerminate";  // FirstMatch, Matched, Publish: all once it is there
+    std::lock_guard lock(g_mtx);
+    const bool ours = service_matches(matching);
+    std::vector<uint32_t> there;
+    if (comes && ours && g_attached) there.push_back(kHidPadService);
+    const uint32_t iterator = io_make_iterator(std::move(there));
+    if (it) *it = iterator;
+    NotificationPort* const port = as_port_locked(p);
+    if (ours) {
+        MLR_LOGI(kTag, "IOServiceAddMatchingNotification(%s) for HID devices a game pad is among: %s", kind.c_str(),
+                 !comes ? "nothing goes away here" : port ? "the program is told when the pad comes" : "on no port, never told");
+    } else {
+        const void* cls = dict_get(matching, "IOProviderClass");
+        MLR_LOGI(kTag, "IOServiceAddMatchingNotification(%s) for '%s' (%ld keys): no such device here", kind.c_str(),
+                 cls ? cf_string_utf8(cls).c_str() : "", dict_count(matching));
+    }
+    if (port && comes && ours) {
+        port->watches.push_back({matching, cb, refcon, iterator, false});
+    } else {
+        release(matching);
+    }
+    return kIOReturnSuccess;
+}
+
+}  // namespace
+
+// IOServiceGetMatchingServices: Rewired looks its device up among the services once it has heard of it, and did not take
+// the pad while there was none (Graveyard Keeper, log of 2026-12-29).
+bool hid_pad_service_matches(const void* matching) {
+    std::lock_guard lock(g_mtx);
+    return g_attached && service_matches(matching);
+}
+
+namespace {
 // --- Delivery on the scheduled run loops -------------------------------------------------------------------------
 void manager_perform(void* info) {
     auto* m = static_cast<ManagerObj*>(info);
@@ -613,6 +741,7 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
             for (ManagerObj* m : g_managers) {
                 if (manager_matches(m)) to_signal.push_back(&m->sched);
             }
+            tell_ports_locked();
         }
         DeviceObj* d = device_locked();
         const uint64_t ts = darwin_mach_absolute_time();
@@ -801,6 +930,7 @@ int32_t manager_open(void* mp, uint32_t) {
         for (ManagerObj* other : g_managers) {
             if (other != m) kick_manager_locked(other);
         }
+        tell_ports_locked();
     }
     kick_manager_locked(m);
     return kIOReturnSuccess;
@@ -1509,6 +1639,14 @@ void register_iokit_hid(loader::SymbolResolver& resolver) {
     reg(io, "_IOHIDQueueGetDepth", &queue_depth);
     reg(io, "_IOHIDQueueSetDepth", &queue_set_depth);
     reg(io, "_IOHIDQueueGetDevice", &queue_device);
+
+    reg(io, "_IONotificationPortCreate", &port_create);
+    reg(io, "_IONotificationPortDestroy", &port_destroy);
+    reg(io, "_IONotificationPortGetRunLoopSource", &port_source);
+    reg(io, "_IONotificationPortSetDispatchQueue", +[](void*, void*) {
+        HID_ONCE("IONotificationPortSetDispatchQueue: nothing is told on a queue here, only on a run loop");
+    });
+    reg(io, "_IOServiceAddMatchingNotification", &add_matching_notification);
 
     // ForceFeedback.framework: no driver of this pad offers it (the rumble goes another way, above), which is what a Mac
     // says for a controller without such a driver. Rewired asks of every controller; without the functions each one cost

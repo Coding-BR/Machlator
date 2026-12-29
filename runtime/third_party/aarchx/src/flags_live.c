@@ -33,7 +33,7 @@ static int insn_touches_memory(const X86Insn *insn)
     case OCERZ_OP_NOP:
         return 0;
     case OCERZ_OP_PUSH: case OCERZ_OP_POP: case OCERZ_OP_PUSHF: case OCERZ_OP_POPF:
-    case OCERZ_OP_CALL: case OCERZ_OP_RET: case OCERZ_OP_LEAVE:
+    case OCERZ_OP_CALL: case OCERZ_OP_RET: case OCERZ_OP_LEAVE: case OCERZ_OP_ENTER:
     case OCERZ_OP_MOVS: case OCERZ_OP_STOS: case OCERZ_OP_LODS:
     case OCERZ_OP_SCAS: case OCERZ_OP_CMPS:
         return 1;
@@ -255,6 +255,11 @@ static void flags_defuse(const X86Insn *insn, uint64_t *def, uint64_t *use,
         break;
 
     case OCERZ_OP_BSF: case OCERZ_OP_BSR:
+        d = OCERZ_ZF; u = 0;
+        break;
+    /* Without its own line the readers after it looked for the writer of the flags past it, found a compare further
+       up and read this one's record as that compare's: a failed exchange passed for a done one. */
+    case OCERZ_OP_CMPXCHGXB:
         d = OCERZ_ZF; u = 0;
         break;
     case OCERZ_OP_TZCNT: case OCERZ_OP_LZCNT:

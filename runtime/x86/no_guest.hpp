@@ -28,10 +28,13 @@ inline bool fault(int, void*, void*) { return false; }
 inline void set_fault_handler(bool (*)(int), bool (*)(int, std::uint64_t, int, std::uint32_t, Registers&)) {}
 inline void call_in_signal(void*, void*, std::uint64_t, std::uint64_t, std::uint64_t, bool) {}
 inline bool signal_stack(const std::uint64_t*, std::uint64_t[2]) { return false; }
+inline bool to_signal_stack() { return false; }
 inline void left_by_jump() {}
 inline bool not_now(int, const void*) { return false; }
 inline bool program_state(void*, std::uint64_t*, std::uint64_t[16]) { return false; }
 inline bool program_stack(unsigned long, std::uintptr_t*, std::uintptr_t*) { return false; }
+inline void keep_for_parent() {}
+inline void back_to_parent() {}
 inline int run_main(std::uintptr_t, bool, int, char**, char**, char**) { std::abort(); }
 inline void add_unwind_image(UnwindImage) {}
 

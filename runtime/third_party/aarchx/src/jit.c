@@ -5829,7 +5829,7 @@ static int insn_stack_implicit(const X86Insn *in)
 {
     switch (in->op) {
     case OCERZ_OP_PUSH: case OCERZ_OP_POP: case OCERZ_OP_CALL: case OCERZ_OP_RET:
-    case OCERZ_OP_LEAVE: case OCERZ_OP_PUSHF: case OCERZ_OP_POPF:
+    case OCERZ_OP_LEAVE: case OCERZ_OP_PUSHF: case OCERZ_OP_POPF: case OCERZ_OP_ENTER:
         return 1;
     default:
         return 0;
@@ -5852,7 +5852,7 @@ static int insn_stack_only(const X86Insn *in)
     int implicit = 0;
     switch (in->op) {
     case OCERZ_OP_PUSH: case OCERZ_OP_POP: case OCERZ_OP_CALL: case OCERZ_OP_RET:
-    case OCERZ_OP_LEAVE: case OCERZ_OP_PUSHF: case OCERZ_OP_POPF:
+    case OCERZ_OP_LEAVE: case OCERZ_OP_PUSHF: case OCERZ_OP_POPF: case OCERZ_OP_ENTER:
         implicit = 1;
         break;
     case OCERZ_OP_MOVS: case OCERZ_OP_STOS: case OCERZ_OP_LODS: case OCERZ_OP_SCAS: case OCERZ_OP_CMPS:
@@ -6266,6 +6266,12 @@ static int align_test_all(void)
 }
 static void emit_granule_cross_test(A64Buf *b, int size, int ra, int scratch)
 {
+    if (g_align_guard) {
+        /* The access has faulted before. Inside 16 bytes it may do so again (arm_to_pieces), so every unaligned one
+           goes the other way. */
+        a64_try_ands_imm(b, 1, A64_ZR, ra, (uint64_t)(size - 1));
+        return;
+    }
     a64_add_imm(b, 1, scratch, ra, (uint32_t)(size - 1));
     a64_eor_reg(b, 1, scratch, scratch, ra, 0);
     a64_try_ands_imm(b, 1, A64_ZR, scratch, 16);
@@ -8227,6 +8233,7 @@ static unsigned producer_record_kind(const X86Insn *p, int *size)
     case OCERZ_OP_CMP: case OCERZ_OP_SUB: *size = p->ops[0].size; return OCERZ_CC_SUB;
     case OCERZ_OP_TEST: case OCERZ_OP_AND: case OCERZ_OP_OR: case OCERZ_OP_XOR:
         *size = p->ops[0].size; return OCERZ_CC_LOGIC;
+    case OCERZ_OP_CMPXCHGXB: *size = 8; return OCERZ_CC_LOGIC;   /* emit_cmpxchg16b's record; none after cmpxchg8b */
     case OCERZ_OP_ADD: *size = p->ops[0].size; return OCERZ_CC_ADD;
     case OCERZ_OP_INC: case OCERZ_OP_DEC:
         *size = p->ops[0].size;
@@ -16107,7 +16114,7 @@ static int emit_cmpxchg8b(A64Buf *b, const X86Insn *insn, uint32_t **exit_sites,
  * 15 ns against Rosetta's 3, and allocators' lock-free lists take one per operation.  ZF is all it writes, so
  * with no flag read after it nothing is written, and with ZF the only one (a retry loop's jne) it is deferred as
  * a logic result that is zero on a match; otherwise the flags are materialized and ZF stored into them.  What is
- * read after comes from g_cur_live_after: flags_defuse has no entry for cmpxchg8b/16b, so their need is always 0.
+ * read after comes from g_cur_live_after.
  */
 static int emit_cmpxchg16b(A64Buf *b, const X86Insn *insn, uint32_t **exit_sites, int *n_exits)
 {
@@ -23016,7 +23023,7 @@ static int insn_may_write_gpr(const X86Insn *in, unsigned reg)
     case OCERZ_OP_PTEST:
         return 0;
     case OCERZ_OP_PUSH: case OCERZ_OP_POP: case OCERZ_OP_CALL: case OCERZ_OP_RET:
-    case OCERZ_OP_PUSHF: case OCERZ_OP_POPF: case OCERZ_OP_LEAVE:
+    case OCERZ_OP_PUSHF: case OCERZ_OP_POPF: case OCERZ_OP_LEAVE: case OCERZ_OP_ENTER:
         if (reg == OCERZ_RSP || reg == OCERZ_RBP) return 1;
         break;
     case OCERZ_OP_DIV: case OCERZ_OP_IDIV: case OCERZ_OP_MUL:
@@ -23608,7 +23615,7 @@ static int ff_faultable(const X86Insn *insn)
     case OCERZ_OP_LEA: case OCERZ_OP_PREFETCH: case OCERZ_OP_CLFLUSH: case OCERZ_OP_NOP:
         return 0;
     case OCERZ_OP_PUSH: case OCERZ_OP_POP: case OCERZ_OP_PUSHF: case OCERZ_OP_POPF:
-    case OCERZ_OP_CALL: case OCERZ_OP_RET: case OCERZ_OP_LEAVE:
+    case OCERZ_OP_CALL: case OCERZ_OP_RET: case OCERZ_OP_LEAVE: case OCERZ_OP_ENTER:
     case OCERZ_OP_MOVS: case OCERZ_OP_STOS: case OCERZ_OP_LODS: case OCERZ_OP_SCAS: case OCERZ_OP_CMPS:
         return 1;
     default:
@@ -25048,7 +25055,7 @@ static int ret_flag_producer(unsigned op)
     switch (op) {
     case OCERZ_OP_CMP: case OCERZ_OP_TEST:
     case OCERZ_OP_BT: case OCERZ_OP_BTS: case OCERZ_OP_BTR: case OCERZ_OP_BTC:
-    case OCERZ_OP_CMPXCHG:
+    case OCERZ_OP_CMPXCHG: case OCERZ_OP_CMPXCHGXB:
         return 1;
     default:
         return 0;
@@ -25082,7 +25089,7 @@ static uint64_t ret_seam_live(const X86Insn *insns, int n)
         switch (insns[i].op) {
         case OCERZ_OP_CMP: case OCERZ_OP_TEST:
         case OCERZ_OP_BT: case OCERZ_OP_BTS: case OCERZ_OP_BTR: case OCERZ_OP_BTC:
-        case OCERZ_OP_CMPXCHG:
+        case OCERZ_OP_CMPXCHG: case OCERZ_OP_CMPXCHGXB:
             return OCERZ_FL_ALL;
         default:
             return 0;
@@ -30366,8 +30373,33 @@ int ocerz_jit_note_align_fault(struct OcerzVM *vm, const void *host_pc, uint64_t
  * changes two scratch registers and nothing of the guest's.
  */
 #define AL_ARMS_MAX 16384
-static struct { const uint32_t *lo, *hi, *site; } g_al_arms[AL_ARMS_MAX];
+static struct { const uint32_t *lo, *hi, *site; uint32_t *once, *pieces; } g_al_arms[AL_ARMS_MAX];
 static unsigned g_al_arms_n;
+
+/*
+ * An arm makes an access that lies inside 16 bytes as one ordered access. That is good for ordinary memory only
+ * (FEAT_LSE2): in memory that is not write-back cached, such as a buffer of the GPU mapped for writing, the processor
+ * wants it aligned all the same. The fault then comes out of the arm, and an arm made for that one held the same
+ * access again, and so on, each with its two registers on the host's stack, until the stack was full. The arm's own
+ * other half, which has no unaligned ordered access in it, does for both kinds of memory: the arm goes there from now
+ * on.
+ */
+static int arm_to_pieces(uint32_t *once, uint32_t *pieces)
+{
+    int rc = 0;
+    jl_acquire(__LINE__);
+    pthread_jit_write_protect_np(0);
+    if ((*once & 0xfc000000u) == 0x14000000u) {
+        rc = 2;
+    } else {
+        *once = 0x14000000u | ((uint32_t)(pieces - once) & 0x3ffffffu);
+        sys_icache_invalidate(once, 4);
+        rc = 1;
+    }
+    pthread_jit_write_protect_np(1);
+    jl_release();
+    return rc;
+}
 
 const void *ocerz_jit_arm_site(const struct OcerzVM *vm, const void *host_pc)
 {
@@ -30389,6 +30421,11 @@ int ocerz_jit_hotpatch_align(struct OcerzVM *vm, const void *host_pc)
     if (!jit || !ocerz_jit_pc_in_arena(vm, host_pc)) return 0;
     uint32_t w = *site;
     if ((w & 0xfc000000u) == 0x14000000u) return 2;
+    unsigned arms = __atomic_load_n(&g_al_arms_n, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < arms; i++)
+        if (site >= g_al_arms[i].lo && site < g_al_arms[i].hi)
+            return site == g_al_arms[i].once ? arm_to_pieces(g_al_arms[i].once, g_al_arms[i].pieces) : 0;
+    if (arms >= AL_ARMS_MAX) return 0;
     uint32_t opc = (w >> 22) & 3;
     int is_acc = (w & 0x3f200c00u) == 0x19000000u;
     int is_lds = is_acc && opc >= 2;
@@ -30451,11 +30488,13 @@ int ocerz_jit_hotpatch_align(struct OcerzVM *vm, const void *host_pc)
             a64_eor_reg(&b, 1, s1, s1, ta, 0);
             bne = a64_label(&b); a64_tbnz(&b, s1, 4, 0);
         }
+        uint32_t *once = a64_label(&b);
         if (is_lds) a64_ldapurs(&b, size, lds_sf, rt, ta, 0);
         else if (is_ld) a64_ldapur(&b, size, rt, ta, 0);
         else { a64_stlur(&b, size, rt, ta, 0); if (pair) a64_stlur(&b, 8, JTU, ta, 8); }
         a64_ldp_post(&b, ta, s1, 31, 16);
         uint32_t *back1 = a64_label(&b); a64_b(&b, 0);
+        uint32_t *pieces = a64_label(&b);
         if (pair) a64_patch_cbz(bne, a64_label(&b));
         else      a64_patch_tbz(bne, a64_label(&b));
         if (is_ld) {
@@ -30485,6 +30524,8 @@ int ocerz_jit_hotpatch_align(struct OcerzVM *vm, const void *host_pc)
         uint32_t *back2 = a64_label(&b); a64_b(&b, 0);
         uint32_t *back = site + (pair ? 2 : 1);
         int ok = !b.overflow && a64_try_patch_b(back1, back) && a64_try_patch_b(back2, back);
+        /* for the tests: as if all memory were a buffer of the GPU */
+        if (ok && ENV_ON("OCERZ_ARM_PIECES")) *once = 0x14000000u | ((uint32_t)(pieces - once) & 0x3ffffffu);
         if (ok) {
             uint32_t saved = *site;
             *site = 0x14000000u;
@@ -30502,6 +30543,8 @@ int ocerz_jit_hotpatch_align(struct OcerzVM *vm, const void *host_pc)
                     g_al_arms[at].lo = arm;
                     g_al_arms[at].hi = b.p;
                     g_al_arms[at].site = site;
+                    g_al_arms[at].once = once;
+                    g_al_arms[at].pieces = pieces;
                     __atomic_store_n(&g_al_arms_n, at + 1, __ATOMIC_RELEASE);
                 }
             } else {

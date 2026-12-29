@@ -2,6 +2,7 @@
 #include "cold_memory.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_libsystem_ext.hpp"
+#include "darwin_sync.hpp"
 #include "darwin_tsd.hpp"
 #include "darwin_va.hpp"
 #include "freed_memory.hpp"
@@ -987,6 +988,15 @@ void darwin_assert_rtn(const char* func, const char* file, int line, const char*
 // (darwin_errno_fs.cpp). Until phase 1 a failing socket(), strtol(), fseek(), ... left the game reading a stale
 // value. ErrnoSync<fn, mode>::call clears bionic's errno, calls fn and, when the call failed by `mode` and set
 // errno, stores the translated value as the Darwin errno. Success leaves the Darwin errno alone, as Apple's libc does.
+int counted_usleep(useconds_t us) {
+    machlator::darwin::WaitNote note(machlator::darwin::WaitFor::kTime);
+    return usleep(us);
+}
+int counted_nanosleep(const timespec* want, timespec* left) {
+    machlator::darwin::WaitNote note(machlator::darwin::WaitFor::kTime);
+    return nanosleep(want, left);
+}
+
 enum class Fails {
     kMinusOne,  // -1 / EOF (int, long, ssize_t, off_t, time_t)
     kNull,      // nullptr
@@ -2002,6 +2012,7 @@ void register_darwin_symbols(
     reg("_perror", &darwin_perror);
     reg("_remove", errno_synced<static_cast<int (*)(const char*)>(&std::remove), Fails::kMinusOne>);
     reg("_setbuf", &std::setbuf);
+    reg("_setlinebuf", +[](FILE* f) -> int { return std::setvbuf(f, nullptr, _IOLBF, 0); });
     reg("_setvbuf", errno_synced<&std::setvbuf, Fails::kNonZero>);
     reg("___sprintf_chk", &mlr_darwin_sprintf_chk);
     reg("___vsprintf_chk", &mlr_vsprintf_chk_stk);
@@ -2023,6 +2034,7 @@ void register_darwin_symbols(
     reg("_perror", &darwin_perror);
     reg("_remove", errno_synced<static_cast<int (*)(const char*)>(&std::remove), Fails::kMinusOne>);
     reg("_setbuf", &std::setbuf);
+    reg("_setlinebuf", +[](FILE* f) -> int { return std::setvbuf(f, nullptr, _IOLBF, 0); });
     reg("_setvbuf", errno_synced<&std::setvbuf, Fails::kNonZero>);
     reg("___sprintf_chk", &darwin_sprintf_chk);
 #endif
@@ -2228,8 +2240,8 @@ void register_darwin_symbols(
     reg("_getpwuid_r", &darwin_getpwuid_r);
     reg("_getlogin", &darwin_getlogin);
     reg("_sleep", &sleep);
-    reg("_usleep", errno_synced<&usleep, Fails::kMinusOne>);
-    reg("_nanosleep", errno_synced<&nanosleep, Fails::kMinusOne>);
+    reg("_usleep", errno_synced<&counted_usleep, Fails::kMinusOne>);
+    reg("_nanosleep", errno_synced<&counted_nanosleep, Fails::kMinusOne>);
     reg("_time", errno_synced<&std::time, Fails::kMinusOne>);
     reg("_gettimeofday", errno_synced<&gettimeofday, Fails::kMinusOne>);
     reg("_gmtime", errno_synced<&std::gmtime, Fails::kNull>);
@@ -2419,6 +2431,21 @@ void register_darwin_symbols(
     reg("_wcscmp", &std::wcscmp);
     reg("_wcsncmp", &std::wcsncmp);
     reg("_wcscpy", &std::wcscpy);
+    reg("_wcsdup", +[](const wchar_t* s) -> wchar_t* {
+        const size_t n = (std::wcslen(s) + 1) * sizeof(wchar_t);
+        void* const copy = std::malloc(n);
+        return copy ? static_cast<wchar_t*>(std::memcpy(copy, s, n)) : nullptr;
+    });
+    reg("_swab", +[](const void* from, void* to, ssize_t n) {
+        const auto* a = static_cast<const uint8_t*>(from);
+        auto* b = static_cast<uint8_t*>(to);
+        for (ssize_t i = 0; i + 1 < n; i += 2) {
+            const uint8_t first = a[i];
+            b[i] = a[i + 1];
+            b[i + 1] = first;
+        }
+    });
+    reg("_cabs", +[](double re, double im) -> double { return std::hypot(re, im); });
     reg("_wcsncpy", &std::wcsncpy);
     // Civilization VI 1.4.6 (Aspyr): unresolved up to 0.2.72. wchar_t is 32-bit on both sides, the structs and the
     // results are the same as Bionic's.

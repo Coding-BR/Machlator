@@ -65,6 +65,9 @@ public:
 
     LoadedImage* find_loaded(const std::string& path_or_name) const;
     void* lookup_symbol(LoadedImage* image, const std::string& name) const;
+    // The same, and then in the bundled libraries the image needs, theirs after them: what dlsym with a handle looks through.
+    // `where`: the image that has it.
+    void* lookup_symbol_with_needed(LoadedImage* image, const std::string& name, LoadedImage** where) const;
 
     uint32_t image_count() const;
     const void* image_header(uint32_t idx) const;

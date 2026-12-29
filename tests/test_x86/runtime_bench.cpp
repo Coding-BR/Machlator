@@ -1,5 +1,6 @@
 // The bench of run_runtime_test.py: a static arm64 Android program for qemu-aarch64 that holds the runtime without its
 // graphics and the x86-64 translator, and runs one Mac program built for Intel processors as the launcher would.
+#include <dirent.h>
 #include <malloc.h>
 #include <pthread.h>
 #include <signal.h>
@@ -21,6 +22,7 @@
 #include "frameworks/frameworks_core.hpp"
 #include "frameworks/frameworks_ext.hpp"
 #include "frameworks/host_net.hpp"
+#include "graphics/gl/gl_api.hpp"
 #include "loader/dyld_compat.hpp"
 #include "objc/objc_runtime.hpp"
 #include "x86/guest.hpp"
@@ -124,6 +126,66 @@ void on_crash(int sig, siginfo_t* si, void* raw) {
     _exit(3);
 }
 
+// BENCH_STACKS=<seconds>: from then on, every five seconds, where each of the program's threads is.
+void on_stack_signal(int, siginfo_t*, void* raw) {
+    uint64_t rip = 0, gpr[16] = {};
+    if (!x86::program_state(raw, &rip, gpr)) return;
+    std::string text = "THREAD " + std::to_string(gettid()) + " at " + name_of(rip) + "\n";
+    uint64_t bp = gpr[5];
+    for (int i = 0; i < 24 && bp > 0x10000 && !(bp & 7) && msync(reinterpret_cast<void*>(bp & ~4095ull), 8192, MS_ASYNC) == 0; ++i) {
+        const auto* f = reinterpret_cast<const uint64_t*>(bp);
+        if (f[1] < 0x1000) break;
+        text += "  by " + name_of(f[1]) + "\n";
+        if (f[0] <= bp) break;
+        bp = f[0];
+    }
+    std::fputs(text.c_str(), stderr);
+}
+// BENCH_PAD=<seconds>: from then on a player with a gamepad: A, the directions, the left stick.
+void* use_pad(void*) {
+    sleep(static_cast<unsigned>(std::atoi(std::getenv("BENCH_PAD"))));
+    for (int n = 0;; ++n) {
+        for (const bool down : {true, false}) {
+            frameworks::VirtualGamepadState st;
+            if (down && n % 3 != 2) st.buttons = 1u << (n % 3 ? 0 : 9 + n / 3 % 4);
+            if (down && n % 3 == 2) st.lx = n % 2 ? 1.0f : -1.0f;
+            frameworks::set_virtual_gamepad_state(st);
+            frameworks::hid_gamepad_feed(st);
+            usleep(300000);
+        }
+        std::fprintf(stderr, "---- pad %d\n", n);
+    }
+}
+// BENCH_KEYS=<seconds>: from then on a player who presses Escape, the space bar, Return and the mouse button in turn.
+void* press_keys(void*) {
+    sleep(static_cast<unsigned>(std::atoi(std::getenv("BENCH_KEYS"))));
+    for (int n = 0;; ++n) {
+        static constexpr uint16_t kKeys[] = {53, 49, 36};
+        if (n % 4 == 3) frameworks::push_mouse_move_absolute(0.5f, 0.4f + 0.05f * static_cast<float>(n / 4 % 8));
+        for (const bool down : {true, false}) {
+            if (n % 4 == 3) frameworks::push_mouse_button(0, down);
+            else frameworks::push_key(kKeys[n % 4], down);
+            usleep(300000);
+        }
+        std::fprintf(stderr, "---- key %d\n", n);
+        sleep(2);
+    }
+    return nullptr;
+}
+void* tell_stacks(void*) {
+    sleep(static_cast<unsigned>(std::atoi(std::getenv("BENCH_STACKS"))));
+    for (int n = 0; n < 3; ++n, sleep(5)) {
+        std::fprintf(stderr, "---- stacks %d\n", n);
+        DIR* const all = opendir("/proc/self/task");
+        while (const dirent* e = all ? readdir(all) : nullptr) {
+            const int tid = std::atoi(e->d_name);
+            if (tid > 0 && tid != gettid()) tgkill(getpid(), tid, SIGXCPU), usleep(100000);
+        }
+        if (all) closedir(all);
+    }
+    return nullptr;
+}
+
 // An import nobody provides: a stub that says its name when it is called and answers 0, as on a phone.
 void* unresolved(const std::string& lib, const std::string& sym, loader::ImportUse use) {
     static std::unordered_map<std::string, void*> s_made;
@@ -200,9 +262,8 @@ bool is_intel(const char* path)
     if (head[0] == 0xBEBAFECA) return head[2] == 0x07000001 || head[7] == 0x07000001;
     return head[1] == 0x01000007;
 }
-}  // namespace
 
-int main(int argc, char** argv) {
+int bench(int argc, char** argv) {
     mallopt(-204, 0);                     // M_BIONIC_SET_HEAP_TAGGING_LEVEL: none, as game_runner.cpp has it
     setvbuf(stdout, nullptr, _IONBF, 0);  // what was checked before a crash is told
     if (argc < 2) {
@@ -218,6 +279,21 @@ int main(int argc, char** argv) {
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGABRT}) sigaction(s, &sa, nullptr);
 
+    if (std::getenv("BENCH_STACKS")) {
+        sa.sa_sigaction = &on_stack_signal;
+        sa.sa_flags |= SA_RESTART;
+        sigaction(SIGXCPU, &sa, nullptr);
+        pthread_t teller;
+        pthread_create(&teller, nullptr, &tell_stacks, nullptr);
+    }
+    if (std::getenv("BENCH_PAD")) {
+        pthread_t player;
+        pthread_create(&player, nullptr, &use_pad, nullptr);
+    }
+    if (std::getenv("BENCH_KEYS")) {
+        pthread_t player;
+        pthread_create(&player, nullptr, &press_keys, nullptr);
+    }
     if (std::getenv("BENCH_LOG")) {  // everything the runtime says
         machlator::set_log_sink([](machlator::LogLevel, const char* tag, const char* text) { std::fprintf(stderr, "[%s] %s\n", tag, text); });
     }
@@ -256,6 +332,7 @@ int main(int argc, char** argv) {
     frameworks::register_foundation_extras(resolver);
     frameworks::register_darwin_compat_shims(resolver, dyld);
     frameworks::register_host_net_shims(resolver);
+    gfx::gl::register_opengl_framework(resolver, nullptr);  // over bench_gl.cpp
     x86::register_intel_symbols(resolver);
     resolver.register_host_symbol("_bench_big", x86::host_fn(&bench_big));
     resolver.register_host_symbol("_bench_mixed", x86::host_fn(&bench_mixed));
@@ -271,11 +348,26 @@ int main(int argc, char** argv) {
     if (x86::active()) x86::add_libraries(dyld);
 
     Run run{program, argc - 1, argv + 1, 0};
+    run_program(&run);
+    return run.ret;
+}
+}  // namespace
+
+// The program's main thread is the one the functions are registered on, with a stack as run_game_on_stack gives it.
+int main(int argc, char** argv) {
+    static struct {
+        int argc;
+        char** argv;
+        int ret;
+    } all{argc, argv, 0};
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 64u << 20);  // as run_game_on_stack
+    pthread_attr_setstacksize(&attr, 64u << 20);
     pthread_t thread;
-    if (pthread_create(&thread, &attr, &run_program, &run) != 0) return 7;
+    if (pthread_create(&thread, &attr, +[](void*) -> void* {
+            all.ret = bench(all.argc, all.argv);
+            return nullptr;
+        }, nullptr) != 0) return 7;
     pthread_join(thread, nullptr);
-    return run.ret;
+    return all.ret;
 }

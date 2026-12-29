@@ -10,11 +10,14 @@ and its lld links them, once with the bind opcodes of old macOS versions and onc
 rewritten into the format from before macOS 10.6 (old_format.py). Each prints
 "ok" or "FAIL" lines and ends with "all passed".
 
-What this cannot tell: speed on a phone, and anything of Metal, OpenGL, sound and the screen."""
+OpenGL is one that draws nothing (bench_gl.cpp).
+
+What this cannot tell: speed on a phone, and anything of Metal, sound and the screen."""
 import argparse
 import concurrent.futures as cf
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -29,7 +32,7 @@ sys.path.insert(0, str(HERE))
 from old_format import as_before_10_6  # noqa: E402
 from run_core_test import ARM, LEFT_OUT, NDK, wsl  # noqa: E402
 
-FOLDERS = ("loader", "objc", "core", "darwin", "frameworks", "audio", "x86")
+FOLDERS = ("loader", "objc", "core", "darwin", "frameworks", "audio", "x86", "graphics/gl")
 FLAGS = ["--target=aarch64-linux-android34", "-march=armv8.2-a+lse+rcpc", "-std=c++20", "-O1", "-g1", "-w", "-DNDEBUG",
          "-DMLR_X86_LINKED", "-fno-omit-frame-pointer", "-fno-emulated-tls", "-I", str(RUNTIME), "-I", str(RUNTIME / "third_party")]
 MAC = ["-w", "-O1", "-fblocks", "-fno-stack-protector", "-fexceptions", "-fobjc-exceptions", "-nostdinc", "-ffreestanding", "-fno-builtin"]
@@ -49,11 +52,18 @@ def build_bench(out: pathlib.Path) -> pathlib.Path:
     folders = [RUNTIME / d for d in FOLDERS]
     core_heads = newest((CORE / "include" / "ocerz").glob("*.h"))
     heads = max(core_heads, newest(p for d in [*folders, SWIFT] for e in ("*.hpp", "*.h", "*.inc", "*.inl") for p in d.glob(e)))
+    # how each OpenGL function is called, for bench_host_gl.inl
+    notations = "".join(f'{{"{m[2]}", "{m[1]}"}},\n' for m in re.finditer(
+        r'\{"([^"]+)", \w+\},\s*// (\w+)', (RUNTIME / "graphics" / "gl" / "gl_signatures.inc").read_text(encoding="utf-8")))
+    table = out / "bench" / "gl_notations.inc"
+    if not table.exists() or table.read_text(encoding="utf-8") != notations:
+        table.write_text(notations, encoding="utf-8", newline="\n")
+    heads = max(heads, newest(p for e in ("*.hpp", "*.inl") for p in HERE.glob(e)))
     jobs = []
     for d in folders:
         jobs += [(p, out / "bench" / f"{d.name}_{p.stem}.o", [cxx, *FLAGS], heads) for p in sorted(d.glob("*.cpp"))]
-    for p in (HERE / "runtime_bench.cpp", SWIFT / "pc_parts.cpp"):
-        jobs.append((p, out / "bench" / f"test_{p.stem}.o", [cxx, *FLAGS], heads))
+    for p in (HERE / "runtime_bench.cpp", HERE / "bench_gl.cpp", RUNTIME / "graphics" / "vulkan" / "vk_dispatch.cpp", SWIFT / "pc_parts.cpp"):
+        jobs.append((p, out / "bench" / f"test_{p.stem}.o", [cxx, *FLAGS, "-I", str(out / "bench")], heads))
     for p in sorted((CORE / "src").glob("*.c")):
         if p.name not in LEFT_OUT:
             jobs.append((p, out / "bench" / f"core_{p.stem}.o", [cc, *ARM, "-std=gnu11"], core_heads))
@@ -81,7 +91,7 @@ def build_bench(out: pathlib.Path) -> pathlib.Path:
         rsp = out / "bench" / "objects.rsp"
         rsp.write_text("\n".join(f'"{o.as_posix()}"' for o in objs), encoding="utf-8")
         r = run([cxx, "--target=aarch64-linux-android34", "-static", "-o", exe, f"@{rsp}", "-lz", "-lm", "-Wl,--warn-unresolved-symbols",
-                 "-Wl,--error-limit=0"])
+                 "-Wl,--error-limit=0", "-Wl,--wrap=dlopen", "-Wl,--wrap=dlsym"])
         missing = sorted({x.split("undefined symbol: ")[1] for x in r.stderr.splitlines() if "undefined symbol: " in x})
         (out / "not_in_the_bench.txt").write_text("\n".join(missing), encoding="utf-8")
         if r.returncode:

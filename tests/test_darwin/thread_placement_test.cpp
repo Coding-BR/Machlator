@@ -79,6 +79,26 @@ static void masks() {
     CHECK(pick_masks({}, all, 2) == Masks{});
 }
 
+// The busiest frame thread's own core, while the phone holds the other fast cores down.
+static void lead() {
+    const std::vector<CoreClass> oppo = {{2016000, cores({0, 1}), 569}, {2803200, cores({5, 6}), 792},
+                                         {3014400, cores({2, 3, 4}), 852}, {3206400, cores({7}), 1024}};
+    const CoreMask frame = cores({2, 3, 4, 7});
+    CHECK(lead_cores(oppo, {1080000, 2210000, 2210000, 3206400}, frame, 2) == cores({7}));
+    CHECK(lead_cores(oppo, {1080000, 2210000, 2210000, 3206400}, frame, 4) == cores({7}));
+    CHECK(lead_cores(oppo, {1080000, 2210000, 2210000, 3206400}, frame, 5) == 0);      // four others on three cores
+    CHECK(lead_cores(oppo, {2016000, 2803200, 3014400, 3206400}, frame, 2) == 0);      // nothing is held down
+    CHECK(lead_cores(oppo, {1080000, 2210000, 2210000, 2000000}, frame, 2) == 0);      // the fastest core is held down too
+    CHECK(lead_cores(oppo, {0, 0, 0, 0}, frame, 2) == 0);                              // the files are closed
+    CHECK(lead_cores(oppo, {}, frame, 2) == 0);
+    CHECK(lead_cores(oppo, {1080000, 2210000, 2210000, 3206400}, cores({2, 3, 4}), 2) == 0);  // core 7 is not the game's
+    CHECK(lead_cores(oppo, {1080000, 2210000, 2210000, 3206400}, 0, 2) == 0);
+    CHECK(lead_cores(k8Elite, {2000000, 4320000}, cores({6, 7}), 2) == 0);             // both frame cores are alike
+    // Without cpu_capacity the clocks alone decide.
+    CHECK(lead_cores(k8sGen4, {2016000, 2803200, 2210000, 3206400}, frame, 2) == cores({7}));
+    CHECK(lead_cores(k8sGen4, {2016000, 2803200, 2500000, 3206400}, frame, 2) == 0);
+}
+
 static void compile_threads() {
     const CoreMask all = 0xFF;
     const std::vector<CoreClass> k4x4 = {{2000000, cores({0, 1, 2, 3})}, {2600000, cores({4, 5, 6, 7})}};
@@ -297,6 +317,32 @@ static void boost() {
         for (int i = 0; i < 100; ++i) CHECK(b.tick(in(16.6, 5, 9)) == Event::kNone);
         CHECK(!b.active());
     }
+    {  // Divinity: 34 ms a frame, 5 ms on the busiest thread, 53 ms on all of them: each waits for the one before.
+        auto chain = [](double period, double gpu, double cpu, double all) {
+            BoostInput v = in(period, gpu, cpu);
+            v.all_cpu_ms = all;
+            return v;
+        };
+        BoostController b;
+        for (int i = 0; i < 2; ++i) CHECK(b.tick(chain(45, 1.5, 5, 53)) == Event::kNone);
+        CHECK(b.tick(chain(45, 1.5, 5, 53)) == Event::kTrial);
+        for (int i = 0; i < 4; ++i) CHECK(b.tick(chain(28, 1.3, 5, 45)) == Event::kNone);
+        CHECK(b.tick(chain(28, 1.3, 5, 45)) == Event::kKept);
+        for (int i = 0; i < 100; ++i) CHECK(b.tick(chain(34, 1.5, 5, 50)) == Event::kNone);
+        CHECK(b.active());
+        // Little work on all threads together, or a GPU with half a frame to do: as before.
+        for (int i = 0; i < 3; ++i) CHECK(b.tick(chain(34, 1.5, 5, 12)) == Event::kNone);
+        CHECK(b.tick(chain(34, 1.5, 5, 12)) == Event::kOff);
+        for (int i = 0; i < 100; ++i) CHECK(b.tick(chain(34, 20, 5, 50)) == Event::kNone);
+        // A game with a limit of 30 of its own: tried now and then, never kept.
+        BoostController c;
+        int boosted = 0;
+        for (int i = 0; i < 600; ++i) {
+            c.tick(chain(33.1, 2, 5, 40));
+            boosted += c.active();
+        }
+        CHECK(boosted < 40);
+    }
     {  // Heat ends it at once and for a while; a pause (loading) ends it too.
         BoostController b;
         for (int i = 0; i < 3; ++i) b.tick(in(25, 6, 11));
@@ -424,6 +470,7 @@ static void boost() {
 int main() {
     darwin_priorities();
     masks();
+    lead();
     compile_threads();
     game_compilers();
     roles();

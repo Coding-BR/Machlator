@@ -564,8 +564,8 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
     }
     if (p == MAP_FAILED) {
         sync_darwin_errno_from_host();
-        MLR_LOGW(kTag, "mmap FAILED(addr=%p, len=%zu [0x%zx], prot=0x%x, flags=0x%x, fd=%d) errno=%d",
-                 addr, len, len, prot, flags, fd, errno);
+        MLR_LOGW(kTag, "mmap FAILED(addr=%p, len=%zu [0x%zx], prot=0x%x, flags=0x%x, fd=%d, offset=%lld) errno=%d",
+                 addr, len, len, prot, flags, fd, static_cast<long long>(offset), errno);
         if (const int err = errno; err == ENOMEM) {
             static std::atomic<uint32_t> s_no_memory{0};
             log_mapping_count(s_no_memory.fetch_add(1, std::memory_order_relaxed) + 1);

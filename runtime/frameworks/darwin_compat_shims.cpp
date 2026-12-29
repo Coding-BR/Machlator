@@ -211,9 +211,14 @@ int darwin_sig_to_host(int sig) {
 // SIGKILL on quit): what runs at its exit() runs now - the end of the player's log, the GPU's power settings, the app it
 // asked to start next.
 void before_own_sigkill(int host_signal) {
-    if (host_signal != SIGKILL) return;
-    darwin::run_process_end_hook();
-    machlator::flush_log();
+    if (host_signal == SIGKILL) darwin::run_process_end_hook();
+    if (host_signal != 0) machlator::flush_log();
+}
+// A program stops itself for a debugger to look at it, which nobody here will do, nor let it go on.
+bool stops_itself(int host_signal) {
+    if (host_signal != SIGSTOP && host_signal != SIGTSTP) return false;
+    MLR_LOGW(kTag, "The program stops itself (a debugger or a shell would let it go on): not done, it goes on");
+    return true;
 }
 
 int compat_kill(pid_t pid, int sig) {
@@ -226,7 +231,10 @@ int compat_kill(pid_t pid, int sig) {
         MLR_LOGW(kTag, "kill(pid %d, Darwin signal %d -> %d) from %s", pid, sig, hs,
                  caller_text(__builtin_return_address(0)).c_str());
     }
-    if (pid == ::getpid() || pid == 0) before_own_sigkill(hs);
+    if (pid == ::getpid() || pid == 0) {
+        before_own_sigkill(hs);
+        if (stops_itself(hs)) return 0;
+    }
     return ::kill(pid, hs) == 0 ? 0 : fail_with_host_errno();
 }
 int compat_raise(int sig) {
@@ -237,6 +245,7 @@ int compat_raise(int sig) {
         return -1;
     }
     before_own_sigkill(hs);
+    if (stops_itself(hs)) return 0;
     return ::raise(hs) == 0 ? 0 : fail_with_host_errno();
 }
 int compat_pthread_kill(pthread_t t, int sig) {
@@ -2102,7 +2111,11 @@ struct CfTimerObj : objc::ObjcObject {
     void (*info_release)(const void*);
     void* ns_timer;  // not owned: the run loop keeps it while it is valid
     bool valid;
+    bool added;    // to a run loop
+    bool by_date;  // fires at fire_at rather than every `interval`: see cf_timer_schedule
 };
+void cf_timer_schedule(CfTimerObj* t);
+double cf_absolute_now();
 objc::ObjcClass* cf_timer_class() {
     static objc::ObjcClass* const s_cls = [] {
         objc::ObjcClass* c = objc::register_class("__NSCFTimer", objc::lookup_class("NSObject"), sizeof(CfTimerObj));
@@ -2111,6 +2124,10 @@ objc::ObjcClass* cf_timer_class() {
             if (t->interval <= 0.0) {
                 t->valid = false;
                 t->ns_timer = nullptr;
+            } else if (t->by_date) {
+                t->ns_timer = nullptr;
+                t->fire_at = cf_absolute_now() + t->interval;
+                cf_timer_schedule(t);
             }
             if (t->callout) t->callout(t, t->info);
         }));
@@ -2118,7 +2135,6 @@ objc::ObjcClass* cf_timer_class() {
     }();
     return s_cls;
 }
-double cf_absolute_now();
 void* compat_cf_runloop_timer_create(void*, double fire_at, double interval, uint64_t, long, void (*callout)(void*, void*),
                                      const CfTimerContext* ctx) {
     auto* t = static_cast<CfTimerObj*>(objc::alloc_object(cf_timer_class(), sizeof(CfTimerObj)));
@@ -2129,6 +2145,10 @@ void* compat_cf_runloop_timer_create(void*, double fire_at, double interval, uin
     t->info_release = ctx ? ctx->release : nullptr;
     t->ns_timer = nullptr;
     t->valid = true;
+    t->added = false;
+    // WebKit's timer (Coherent UI, Legion TD 2): made with a first time and an interval centuries away, and set to its next
+    // time again and again.
+    t->by_date = interval > 1.0e9;
     objc::set_object_dtor(t, +[](objc::ObjcObject* o) {
         auto* self = static_cast<CfTimerObj*>(o);
         if (self->info_release && self->info) self->info_release(self->info);
@@ -2149,8 +2169,6 @@ void* compat_cf_runloop_timer_create_with_handler(void*, double fire_at, double 
 void compat_cf_runloop_add_timer(void* rl_raw, void* timer, void*) {
     auto* t = static_cast<CfTimerObj*>(timer);
     if (!t || objc::object_class(t) != cf_timer_class() || !t->valid || t->ns_timer) return;
-    const double left = t->fire_at - cf_absolute_now();
-    if (left > 1.0e9) return;  // 30 years and more: never
     const RunLoopObj* rl = as_run_loop(rl_raw);
     if (!rl || !rl->is_main) {
         static std::atomic<int> s_logged{0};
@@ -2159,7 +2177,13 @@ void compat_cf_runloop_add_timer(void* rl_raw, void* timer, void*) {
         }
         return;
     }
-    const bool repeats = t->interval > 0.0;
+    t->added = true;
+    cf_timer_schedule(t);
+}
+void cf_timer_schedule(CfTimerObj* t) {
+    const double left = t->fire_at - cf_absolute_now();
+    if (left > 1.0e9) return;  // 30 years and more: never
+    const bool repeats = t->interval > 0.0 && !t->by_date;
     t->ns_timer = msg(objc::lookup_class("NSTimer"), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
                       repeats ? t->interval : std::max(0.0, left), static_cast<void*>(t),
                       objc::register_selector("mlrTimerFired:"), static_cast<void*>(nullptr), repeats);
@@ -2169,6 +2193,33 @@ void compat_cf_runloop_timer_invalidate(void* timer) {
     if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return;
     t->valid = false;
     if (void* ns = std::exchange(t->ns_timer, nullptr)) msg<void>(ns, "invalidate");
+}
+void compat_cf_runloop_remove_timer(void*, void* timer, void*) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    if (!t || objc::object_class(t) != cf_timer_class()) return;
+    t->added = false;
+    if (void* ns = std::exchange(t->ns_timer, nullptr)) msg<void>(ns, "invalidate");
+}
+void compat_cf_runloop_timer_set_next(void* timer, double fire_at) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return;
+    t->fire_at = fire_at;
+    t->by_date = true;
+    if (!t->added) return;
+    if (void* ns = std::exchange(t->ns_timer, nullptr)) msg<void>(ns, "invalidate");
+    cf_timer_schedule(t);
+}
+double compat_cf_runloop_timer_get_next(void* timer) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    return t && objc::object_class(t) == cf_timer_class() ? t->fire_at : 0.0;
+}
+uint8_t compat_cf_runloop_timer_is_valid(void* timer) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    return t && objc::object_class(t) == cf_timer_class() && t->valid;
+}
+uint8_t compat_cf_runloop_contains_timer(void*, void* timer, void*) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    return t && objc::object_class(t) == cf_timer_class() && t->valid && t->added;
 }
 
 // NSRunLoop: the CFRunLoop objects are of class NSRunLoop (-getCFRunLoop answers self).
@@ -3184,6 +3235,7 @@ struct IoIterator {
 };
 std::unordered_map<uint32_t, IoIterator> g_io_iterators;  // guarded by g_io_mtx
 uint32_t g_io_next_iterator = 0x6001;
+}  // namespace
 
 uint32_t io_make_iterator(std::vector<uint32_t> items) {
     std::lock_guard<std::mutex> lock(g_io_mtx);
@@ -3191,6 +3243,12 @@ uint32_t io_make_iterator(std::vector<uint32_t> items) {
     g_io_iterators[h] = IoIterator{std::move(items), 0};
     return h;
 }
+void io_iterator_put(uint32_t iterator, uint32_t service) {
+    std::lock_guard<std::mutex> lock(g_io_mtx);
+    if (auto found = g_io_iterators.find(iterator); found != g_io_iterators.end()) found->second.items.push_back(service);
+}
+
+namespace {
 void* io_make_dict(const std::vector<std::pair<const char*, void*>>& entries) {
     if (!g_cf_dict_create) return nullptr;
     std::vector<void*> keys;
@@ -3270,6 +3328,7 @@ int32_t compat_io_service_get_matching_services(uint32_t, void* matching, uint32
     const std::string bsd = value_of("IOBSDName");
     std::vector<uint32_t> items;
     if (name == "AppleARMIODevice") items.push_back(kIoGpuEntry);
+    if (hid_pad_service_matches(matching)) items.push_back(kHidPadService);
     bool mac_set = false;
     {
         std::lock_guard<std::mutex> lock(g_mac_mtx);
@@ -4547,6 +4606,27 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
         return url;
     });
+    // CFURLCreateAbsoluteURLWithBytes(allocator, bytes, length, encoding, baseURL, useCompatibilityMode).
+    reg("CoreFoundation", "_CFURLCreateAbsoluteURLWithBytes", +[](void*, const uint8_t* bytes, long length, uint32_t, void* base,
+                                                                  uint8_t) -> void* {
+        objc::ObjcClass* const url_cls = objc::lookup_class("NSURL");
+        if (!bytes || length < 0 || !url_cls) return nullptr;
+        void* const text = cf_make_string(std::string(reinterpret_cast<const char*>(bytes), static_cast<size_t>(length)));
+        void* url = base ? msg(url_cls, "URLWithString:relativeToURL:", text, base) : msg(url_cls, "URLWithString:", text);
+        if (url && base) url = msg(url, "absoluteURL");
+        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
+        return url;
+    });
+    // CFURLGetBytes(url, buffer, room): the length of the URL's text, which is copied when there is a buffer; -1: no room.
+    reg("CoreFoundation", "_CFURLGetBytes", +[](void* url, uint8_t* buffer, long room) -> long {
+        void* const text = url ? msg(url, "absoluteString") : nullptr;
+        const std::string s = text ? cf_string_utf8(text) : std::string();
+        const long n = static_cast<long>(s.size());
+        if (!buffer) return n;
+        if (n > room) return -1;
+        std::memcpy(buffer, s.data(), s.size());
+        return n;
+    });
     // CFURLCreateWithString(allocator, text, baseURL).
     reg("CoreFoundation", "_CFURLCreateWithString", +[](void*, void* text, void* base) -> void* {
         objc::ObjcClass* const url_cls = objc::lookup_class("NSURL");
@@ -5282,6 +5362,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "__Exit", &compat_exit_now);
     reg(sys, "_flock", &compat_flock);
     reg(sys, "_mkstemp", &compat_mkstemp);
+    static int s_mb_cur_max = 4;  // UTF-8; the variable behind MB_CUR_MAX in programs built with an old SDK
+    reg(sys, "___mb_cur_max", &s_mb_cur_max);
     reg(sys, "_getrusage", &compat_getrusage);
     reg(sys, "_getprogname", &compat_getprogname);
     reg(sys, "_kill", &compat_kill);
@@ -5646,6 +5728,20 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFRunLoopTimerCreate", &compat_cf_runloop_timer_create);
     reg(cf, "_CFRunLoopAddTimer", &compat_cf_runloop_add_timer);
     reg(cf, "_CFRunLoopTimerInvalidate", &compat_cf_runloop_timer_invalidate);
+    reg(cf, "_CFRunLoopRemoveTimer", &compat_cf_runloop_remove_timer);
+    reg(cf, "_CFRunLoopTimerSetNextFireDate", &compat_cf_runloop_timer_set_next);
+    reg(cf, "_CFRunLoopTimerGetNextFireDate", &compat_cf_runloop_timer_get_next);
+    reg(cf, "_CFRunLoopTimerIsValid", &compat_cf_runloop_timer_is_valid);
+    reg(cf, "_CFRunLoopContainsTimer", &compat_cf_runloop_contains_timer);
+    static const double s_since_1970 = kCfAbsoluteEpochOffset, s_since_1904 = 3061152000.0;
+    reg(cf, "_kCFAbsoluteTimeIntervalSince1970", &s_since_1970);
+    reg(cf, "_kCFAbsoluteTimeIntervalSince1904", &s_since_1904);
+    // Every language name is taken as it comes; one locale, the phone's, answers for all.
+    reg(cf, "_CFLocaleCreateCanonicalLanguageIdentifierFromString", +[](void*, void* name) -> void* {
+        if (name) objc::retain_object(static_cast<objc::ObjcObject*>(name));
+        return name;
+    });
+    reg(cf, "_CFLocaleCreate", +[](void*, void*) -> void* { return compat_cf_locale_copy_current(); });
     reg(cf, "_CFBundleGetMainBundle", &compat_cf_bundle_get_main);
     reg(cf, "_CFBundleGetValueForInfoDictionaryKey", &compat_cf_bundle_get_info_value);
     reg(cf, "_CFBundleCopyResourceURL", &compat_cf_bundle_copy_resource_url);
@@ -6075,13 +6171,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (notifier) *notifier = 0;
         return 0;
     });
-    reg(io, "_IONotificationPortGetRunLoopSource", &compat_io_null1);
-    // Devices neither come nor go here: the notification is accepted, its iterator holds nothing. The iterator was left
-    // unwritten before, and the callers (SDL's HID device watch, libusb) walk it.
-    reg(io, "_IOServiceAddMatchingNotification", +[](void*, const char*, void*, void*, void*, uint32_t* it) -> int32_t {
-        if (it) *it = io_make_iterator({});
-        return 0;
-    });
+    // IONotificationPort* and IOServiceAddMatchingNotification: iokit_hid.cpp, whose pad is the one device that comes.
     reg(io, "_IONotificationPortGetMachPort", +[](void*) -> uint32_t { return 0; });  // MACH_PORT_NULL
     reg(io, "_IODispatchCalloutFromMessage", +[](void*, void*, void*) {});
     reg(io, "_IOIteratorIsValid", +[](uint32_t) -> int32_t { return 1; });
@@ -6101,6 +6191,17 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(io, "_IOBSDNameMatching", &compat_io_bsd_name_matching);
     reg(io, "_IORegistryEntryCreateCFProperty", &compat_io_registry_create_property);
     reg(io, "_IOServiceGetMatchingServices", &compat_io_service_get_matching_services);
+    reg(io, "_IOServiceGetMatchingService", +[](uint32_t port, void* matching) -> uint32_t {
+        uint32_t it = 0;
+        return compat_io_service_get_matching_services(port, matching, &it) == 0 && it ? compat_io_iterator_next(it) : 0;
+    });
+    // The old way to a HID device, through a plug-in's table of functions: none here, so that the caller takes another.
+    reg(io, "_IOCreatePlugInInterfaceForService", +[](uint32_t, void*, void*, void** plugin, int32_t* score) -> int32_t {
+        if (plugin) *plugin = nullptr;
+        if (score) *score = 0;
+        UE4_ONCE("IOCreatePlugInInterfaceForService", "refused (kIOReturnUnsupported)");
+        return static_cast<int32_t>(0xE00002C7);
+    });
     reg(io, "_IOIteratorNext", &compat_io_iterator_next);
     reg(io, "_IOIteratorReset", &compat_io_iterator_reset);
     reg(io, "_IOObjectRelease", &compat_io_object_release);

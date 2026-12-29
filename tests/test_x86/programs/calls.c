@@ -433,6 +433,99 @@ static void system_(void)
 static int g_ends;
 static void at_end(void) { printf(g_ends == 1 ? "ok   atexit\n%s\n" : "FAIL atexit\n%s\n", g_failed ? "failed" : "all passed"); }
 
+// Memory at every address, by several threads at once (the accesses are ordered then, which ARM allows at some addresses only,
+// and in memory shared with a video chip at even fewer).
+typedef struct { short s; } __attribute__((packed)) Short;
+typedef struct { int i; } __attribute__((packed)) Int;
+typedef struct { long l; } __attribute__((packed)) Long;
+__attribute__((noinline)) static void put2(char* p, int v) { ((volatile Short*)p)->s = (short)v; }
+__attribute__((noinline)) static void put4(char* p, int v) { ((volatile Int*)p)->i = v; }
+__attribute__((noinline)) static void put8(char* p, long v) { ((volatile Long*)p)->l = v; }
+__attribute__((noinline)) static void put_two(char* p, long a, long b) { ((volatile Long*)p)[0].l = a, ((volatile Long*)p)[1].l = b; }
+__attribute__((noinline)) static long get2(const char* p) { return ((volatile const Short*)p)->s; }
+__attribute__((noinline)) static unsigned get2u(const char* p) { return (unsigned short)((volatile const Short*)p)->s; }
+__attribute__((noinline)) static long get4(const char* p) { return ((volatile const Int*)p)->i; }
+__attribute__((noinline)) static long get8(const char* p) { return ((volatile const Long*)p)->l; }
+__attribute__((noinline)) static long get_two(const char* p) { return ((volatile const Long*)p)[0].l ^ ((volatile const Long*)p)[1].l; }
+__attribute__((noinline)) static void add4(char* p, int v) { ((volatile Int*)p)->i += v; }
+__attribute__((noinline)) static void add8(char* p, long v) { ((volatile Long*)p)->l += v; }
+static long bytes_of(const char* p, int n)  // as a processor reads them, one by one
+{
+    unsigned long v = 0;
+    for (int i = n - 1; i >= 0; i--) v = v << 8 | (unsigned char)((volatile const char*)p)[i];
+    return n == 8 ? (long)v : (long)(v << (64 - 8 * n)) >> (64 - 8 * n);
+}
+static void* at_every_address(void* arg)
+{
+    char room[96] __attribute__((aligned(64)));
+    long wrong = 0;
+    const long tag = (long)arg;
+    for (int round = 0; round < 300; round++) {
+        for (int at = 0; at < 40; at++) {
+            char* const p = room + at;
+            const long v = (tag + 3) * 0x9E3779B97F4A7C15l * (round * 40 + at + 1);
+            memset(room, round, sizeof room);
+            put2(p, (int)v);
+            wrong += bytes_of(p, 2) != (short)v || get2(p) != (short)v || get2u(p) != (unsigned short)v || room[at + 2] != (char)round;
+            put4(p, (int)v);
+            add4(p, 77);
+            wrong += bytes_of(p, 4) != (int)((unsigned)v + 77) || get4(p) != (int)((unsigned)v + 77) || room[at + 4] != (char)round;
+            put8(p, v);
+            add8(p, 77);
+            wrong += bytes_of(p, 8) != v + 77 || get8(p) != v + 77 || room[at + 8] != (char)round;
+            put_two(p, v, ~v);
+            wrong += bytes_of(p, 8) != v || bytes_of(p + 8, 8) != ~v || get_two(p) != -1 || room[at + 16] != (char)round;
+            wrong += at && room[at - 1] != (char)round;
+        }
+    }
+    return (void*)wrong;
+}
+static void every_address(void)
+{
+    void* t[4];
+    long wrong = 0;
+    for (long i = 0; i < 4; i++) pthread_create(&t[i], NULL, at_every_address, (void*)i);
+    for (int i = 0; i < 4; i++) {
+        void* r = NULL;
+        pthread_join(t[i], &r);
+        wrong += (long)r;
+    }
+    check(wrong == 0, "loads and stores at every address, on four threads");
+}
+
+// A program that has another one show a message, the way Unix programs start others. Here none is started: fork has failed,
+// for the parent, and everything it had is as before.
+int fork(void);
+int execlp(const char*, const char*, ...);
+__attribute__((noinline)) static void child_part(char* text, volatile long* sum)
+{
+    for (int i = 0; i < 16; i++) text[i] = 'c';
+    *sum = -1;
+#if defined(__x86_64__)
+    __asm__ volatile("xorl %%ebx, %%ebx\n\txorl %%r12d, %%r12d\n\txorl %%r13d, %%r13d\n\txorl %%r14d, %%r14d\n\txorl %%r15d, %%r15d"
+                     : : : "rbx", "r12", "r13", "r14", "r15", "cc");
+#endif
+    execlp("osascript", "osascript", "-e", "display dialog \"nothing\"", NULL);
+    exit(1);
+}
+__attribute__((noinline)) static int asks_another_program(long a, long b, long c, long d, long e)
+{
+    char text[32];
+    volatile long sum = a + b + c + d + e;
+    snprintf(text, sizeof text, "parent %ld", a);
+    const int pid = fork();
+    if (pid == 0) child_part(text, &sum);
+    char now[32];
+    snprintf(now, sizeof now, "parent %ld", a);
+    return pid == -1 && !strcmp(text, now) && sum == a + b + c + d + e && a * 2 == b && b + a == c && d == a * 4 && e == a * 5;
+}
+static void child(void)
+{
+    int good = 0;
+    for (long i = 1; i <= 5; i++) good += asks_another_program(i * 1001, i * 2002, i * 3003, i * 4004, i * 5005);
+    check(good == 5, "a fork whose child starts nothing");
+}
+
 int main(int argc, char** argv, char** envp, char** apple)
 {
     check(argc >= 1 && argv[0] && !argv[argc] && envp && apple && apple[0], "main's arguments");
@@ -443,6 +536,8 @@ int main(int argc, char** argv, char** envp, char** apple)
     blocks();
     jumps();
     memory();
+    every_address();
+    child();
     stops(argc > 1 ? atoi(argv[1]) : 400);
     system_();
     signals();

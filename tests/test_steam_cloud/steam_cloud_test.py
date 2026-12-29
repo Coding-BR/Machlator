@@ -362,7 +362,7 @@ class Remote(Phone):
             self.valve.mkdir(parents=True)
 
     def run(self, *a, **k):
-        return super().run(*a, MACHLATOR_STEAM_HOME=str(self.steam), **k)
+        return super().run(*a, MACHLATOR_STEAM_HOME=str(self.steam), FAKE_REMOTE_DIR=str(self.valve), **k)
 
 
 def remote_storage():
@@ -370,11 +370,10 @@ def remote_storage():
     p.put(p.up, "s/a.sav", "pc 1")
     p.run(game={"s/a.sav": "new game", "Player.log": "log"})
     check("Remote Storage, a new phone: nothing goes up over the cloud's", p.tree(p.up) == {"s/a.sav": "pc 1"} and p.calls() == "", p.out)
-    check("... and Valve's copy is left alone", p.tree(p.valve) == {} and "HOST ANEW" not in p.out, p.out)
+    check("... and the Steam client gets them for the game to read", p.tree(p.valve) == {"s/a.sav": "pc 1"} and "HOST ANEW" not in p.out, p.out)
     p.run(choice=0)
     check("... the next start asks, the cloud's comes down", "ASKED 1\t1" in p.start and p.tree(p.saves).get("s/a.sav") == "pc 1", p.out)
-    check("... into Valve's copy too, and the host is started anew once",
-          p.tree(p.valve) == {"s/a.sav": "pc 1"} and p.out.count("HOST ANEW") == 1, p.out)
+    check("... Valve's copy had it already", p.tree(p.valve) == {"s/a.sav": "pc 1"} and "HOST ANEW" not in p.out, p.out)
     p.run()
     check("... after that nothing is asked or started anew", "ASKED" not in p.out and "HOST ANEW" not in p.out and p.calls() == "", p.out)
 
@@ -391,7 +390,8 @@ def remote_storage():
     p.put(p.up, "s/a.sav", "pc 3")
     p.put(p.valve, "s/a.sav", "never synced")
     p.run()
-    check("a newer one from a PC comes down to both", p.tree(p.saves)["s/a.sav"] == "pc 3" and p.tree(p.valve)["s/a.sav"] == "pc 3", p.out)
+    check("a newer one from a PC comes down to both, and the host is started anew once", p.tree(p.saves)["s/a.sav"] == "pc 3" and
+          p.tree(p.valve)["s/a.sav"] == "pc 3" and p.out.count("HOST ANEW") == 1, p.out)
     kept = {k: v for k, v in p.backups().items() if k.split("/")[0].endswith("-steam")}
     check("... what Valve's copy had and no sync had seen is put aside", list(kept.values()) == ["never synced"], str(p.backups()))
 
@@ -428,11 +428,50 @@ def remote_storage():
           {"a.sav": "phone", "old/a.sav": "phone, older", f"{ID}/a.sav": "pc"}, p.out)
 
 
+def client_storage():
+    """A game whose cloud names are no paths of its saves: it reads them through ISteamRemoteStorage alone."""
+    p = Remote("rs_only")
+    p.put(p.steam / "Steam/userdata/1/config", "localconfig.vdf", "")
+    p.put(p.up, "_SAVE_me/q1/q1.lsv", "pc 1")
+    p.put(p.up, "_PROFILE_me/profile.lsb", "pc profile")
+    p.run()
+    check("saves by Remote Storage alone come down into the Steam client",
+          p.tree(p.valve) == {"_SAVE_me/q1/q1.lsv": "pc 1", "_PROFILE_me/profile.lsb": "pc profile"} and "ASKED" not in p.out and
+          "lists 2 file(s)" in p.start, p.out)
+    check("... before the game, without a new start of the client, and nothing goes up", "HOST ANEW" not in p.out and p.calls() == "", p.out)
+    p.run()
+    check("... the next start has nothing to do", "2 already the same" in p.start and p.calls() == "", p.out)
+    p.run(game=f"printf 'phone 2' > '{p.valve}/_SAVE_me/q1/q1.lsv' && mkdir -p '{p.valve}/_SAVE_me/q2' && "
+               f"printf new > '{p.valve}/_SAVE_me/q2/q2.lsv' && printf x > '{p.valve}/_SAVE_me/q2/q2.tmp'")
+    check("what the game writes there goes up", p.tree(p.up) ==
+          {"_SAVE_me/q1/q1.lsv": "phone 2", "_SAVE_me/q2/q2.lsv": "new", "_PROFILE_me/profile.lsb": "pc profile"}, str(p.tree(p.up)) + p.out)
+    check("... the cloud's older copy is on the phone first", "pc 1" in p.backups().values(), str(p.backups()))
+    p.put(p.up, "_SAVE_me/q1/q1.lsv", "pc 3", age=-9999)
+    p.run()
+    check("a newer one from a PC comes down unasked", p.tree(p.valve)["_SAVE_me/q1/q1.lsv"] == "pc 3" and "ASKED" not in p.out, p.out)
+    check("... the phone's older copy is kept", "phone 2" in p.backups().values(), str(p.backups()))
+    p.put(p.up, "_SAVE_me/q1/q1.lsv", "pc 4", age=-9999)
+    p.run(before="write_fail")
+    check("the client does not take it: it is put in its folder and the host is started anew",
+          p.tree(p.valve)["_SAVE_me/q1/q1.lsv"] == "pc 4" and p.out.count("HOST ANEW") == 1, p.out)
+
+    p = Remote("rs_elsewhere")
+    p.put(p.up, "_SAVE_me/q1.lsv", "pc 1")
+    p.run(before="elsewhere", game=f"mkdir -p '{p.valve}' && printf new > '{p.valve}/n.lsv'")
+    check("a client that keeps the files elsewhere: neither side is touched",
+          p.tree(p.valve) == {"n.lsv": "new"} and p.tree(p.up) == {"_SAVE_me/q1.lsv": "pc 1"}, p.out)
+
+    p = Remote("rs_none", valve=False)
+    p.put(p.up, "_SAVE_me/q1.lsv", "pc 1")
+    p.run()
+    check("no folder of the account: saves not synced", "no folder is known" in p.out and p.tree(p.steam) == {}, p.out)
+
+
 try:
     if not build():
         print("FAIL build")
         sys.exit(1)
-    for part in (ordinary, between_devices, names, careful, broken, at_once, switches, old_state, remote_storage):
+    for part in (ordinary, between_devices, names, careful, broken, at_once, switches, old_state, remote_storage, client_storage):
         part()
 finally:
     shutil.rmtree(W, ignore_errors=True)

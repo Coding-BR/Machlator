@@ -580,6 +580,12 @@ extern "C" int darwin_sysctl(
         }
         if (name[1] == kHwPagesize) return write_sysctl_val<int32_t>(oldp, oldlenp, getpagesize());
         if (name[1] == kHwMemsize) return write_sysctl_val<uint64_t>(oldp, oldlenp, get_safe_memsize_bytes());
+        // HW_PHYSMEM (5), HW_USERMEM (6): the memory as programs of 32 bits asked for it, 2 GiB at most, in 4 or 8 bytes.
+        if (name[1] == 5 || name[1] == 6) {
+            const uint64_t bytes = std::min<uint64_t>(get_safe_memsize_bytes(), 0x80000000ull) - (name[1] == 6 ? 0x10000000ull : 0);
+            if (oldlenp && *oldlenp >= 8) return write_sysctl_val<uint64_t>(oldp, oldlenp, bytes);
+            return write_sysctl_val<uint32_t>(oldp, oldlenp, static_cast<uint32_t>(bytes));
+        }
         // HW_CACHELINE (16), HW_L1ICACHESIZE (17), HW_L1DCACHESIZE (18), HW_L2CACHESIZE (20): the same figures as the
         // names hw.cachelinesize / hw.l1?cachesize / hw.l2cachesize. Assassin's Creed Shadows asks HW_L1DCACHESIZE at its
         // start (2026-12-18).
@@ -1240,7 +1246,7 @@ extern "C" void* darwin_dlsym(void* handle, const char* symbol) {
                 return res;
             }
         }
-        res = g_dyld->lookup_symbol(img, symbol);
+        res = g_dyld->lookup_symbol_with_needed(img, symbol, &img);
         if (img && !g_dlsym_hooks.empty()) {
             const std::string& p = img->parsed.path;
             const size_t slash = p.rfind('/');

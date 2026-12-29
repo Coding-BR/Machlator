@@ -842,6 +842,24 @@ static int op_stack(OcerzVM *vm, OcerzCPU *cpu, const X86Insn *insn)
         ocerz_write_gpr(cpu, OCERZ_RBP, size, 0, v);
         return OCERZ_STEP_OK;
     }
+    case OCERZ_OP_ENTER: { /* the registers change only after everything is written: a fault leaves them as they were */
+        const int size = insn->opsize ? insn->opsize : 8, m32 = insn->mode32, level = (int)(insn->ops[1].imm & 31);
+        uint64_t sp = ocerz_stack_wrap(cpu->gpr[OCERZ_RSP] - (uint64_t)size, m32), bp = cpu->gpr[OCERZ_RBP];
+        const uint64_t frame = sp;
+        ocerz_st(sp, size, bp);
+        for (int k = 1; k < level; k++) {
+            bp = ocerz_stack_wrap(bp - (uint64_t)size, m32);
+            sp = ocerz_stack_wrap(sp - (uint64_t)size, m32);
+            ocerz_st(sp, size, ocerz_ld(bp, size));
+        }
+        if (level) {
+            sp = ocerz_stack_wrap(sp - (uint64_t)size, m32);
+            ocerz_st(sp, size, frame);
+        }
+        ocerz_write_gpr(cpu, OCERZ_RBP, size, 0, frame);
+        cpu->gpr[OCERZ_RSP] = ocerz_stack_wrap(sp - (insn->ops[0].imm & 0xffff), m32);
+        return OCERZ_STEP_OK;
+    }
     default:
         return ocerz_unimpl(vm, cpu, insn, "stack");
     }
@@ -1784,7 +1802,14 @@ int ocerz_interp_exec(struct OcerzVM *vm, OcerzCPU *cpu, const X86Insn * restric
     case OCERZ_OP_LAHF:
     case OCERZ_OP_SAHF:
     case OCERZ_OP_LEAVE:
+    case OCERZ_OP_ENTER:
         return op_stack(vm, cpu, insnp);
+
+    case OCERZ_OP_XLAT: {
+        uint64_t at = ocerz_ea(cpu, insnp, &insnp->ops[1]) + (cpu->gpr[OCERZ_RAX] & 0xff);
+        ocerz_write_gpr(cpu, OCERZ_RAX, 1, 0, ocerz_ld(insnp->addrsize == 4 ? (uint32_t)at : at, 1));
+        return OCERZ_STEP_OK;
+    }
 
     case OCERZ_OP_CBW:
     case OCERZ_OP_CWD:

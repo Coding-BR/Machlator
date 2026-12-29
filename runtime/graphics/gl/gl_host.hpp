@@ -22,6 +22,7 @@ using GLsizei = int32_t;
 using GLbitfield = uint32_t;
 using GLboolean = uint8_t;
 
+constexpr EGLint EGL_BAD_ACCESS = 0x3002;
 constexpr EGLint EGL_NONE = 0x3038;
 constexpr EGLint EGL_ALPHA_SIZE = 0x3021;
 constexpr EGLint EGL_BLUE_SIZE = 0x3022;
@@ -63,6 +64,7 @@ constexpr EGLint kDrmFormatAbgr8888 = 0x34324241;  // 'AB24': R8G8B8A8 in memory
 
 constexpr GLenum GL_DONT_CARE = 0x1100;
 constexpr GLenum GL_DEBUG_OUTPUT = 0x92E0;
+constexpr GLenum GL_DEBUG_OUTPUT_SYNCHRONOUS = 0x8242;
 constexpr GLenum GL_DEBUG_TYPE_ERROR = 0x824C;
 constexpr GLenum GL_DEBUG_SOURCE_SHADER_COMPILER = 0x8248;
 constexpr GLenum GL_TEXTURE_2D = 0x0DE1;

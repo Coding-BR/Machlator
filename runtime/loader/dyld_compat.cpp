@@ -449,6 +449,27 @@ void* DyldRuntime::lookup_symbol(LoadedImage* image, const std::string& name) co
     return nullptr;
 }
 
+// ENDLESS Legend's plug-in freetype6.bundle has no FreeType of its own: it is linked with the freetype6.dylib beside it, and
+// Mono asks the bundle for FT_Init_FreeType (log of 2026-12-29: not found, the game's texts without their font).
+void* DyldRuntime::lookup_symbol_with_needed(LoadedImage* image, const std::string& name, LoadedImage** where) const {
+    std::lock_guard lock(mtx_);
+    std::vector<LoadedImage*> images;
+    if (image) images.push_back(image);
+    for (size_t i = 0; i < images.size(); ++i) {
+        if (void* const found = lookup_symbol(images[i], name)) {
+            if (where) *where = images[i];
+            return found;
+        }
+        for (const auto& dep : images[i]->parsed.dylibs) {
+            LoadedImage* const needed = known_locked(dep.name);
+            if (needed && needed != executable_ && std::find(images.begin(), images.end(), needed) == images.end()) {
+                images.push_back(needed);
+            }
+        }
+    }
+    return nullptr;
+}
+
 uint32_t DyldRuntime::image_count() const {
     std::lock_guard lock(mtx_);
     return static_cast<uint32_t>(images_.size());

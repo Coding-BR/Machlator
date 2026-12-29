@@ -701,6 +701,28 @@ void ui_window_shown(const void* w) {
     }
     ui_dirty();
 }
+// A window that comes to the screen has its views drawn, which begins with -lockFocus. Programs that draw with OpenGL
+// into a view of their own attach their context there (Apple's sample did, and Divinity: Original Sin does); nothing else
+// is drawn by AppKit here, so only views whose class has a -lockFocus of its own are called.
+void ui_draw_locking_views(void* w) {
+    std::vector<void*> views;
+    {
+        std::lock_guard lock(g_ui_mtx);
+        if (const auto it = g_ui_windows.find(w); it != g_ui_windows.end() && it->second.content) views.push_back(it->second.content);
+    }
+    for (size_t i = 0; i < views.size() && i < 256; ++i) {
+        void* const v = views[i];
+        UiState s;
+        if (ui_snapshot(v, &s)) {
+            if (s.hidden) continue;
+            views.insert(views.end(), s.children.begin(), s.children.end());
+        }
+        if (!overrides(v, g_cls_nsview, "lockFocus")) continue;
+        fw_msg<void>(v, "lockFocus");
+        if (overrides(v, g_cls_nsview, "drawRect:")) fw_msg<void>(v, "drawRect:", fw_msg<NSRect>(v, "bounds"));
+        fw_msg<void>(v, "unlockFocus");
+    }
+}
 void ui_window_hidden(const void* w) {
     {
         std::lock_guard lock(g_ui_mtx);
@@ -2212,7 +2234,7 @@ void register_controls(loader::SymbolResolver& resolver) {
     for (const char* sel : {"layout", "layoutSubtreeIfNeeded", "viewDidChangeBackingProperties", "viewDidMoveToWindow",
                             "viewDidMoveToSuperview", "updateConstraints", "updateLayer", "setNeedsDisplay", "display",
                             "displayIfNeeded", "removeAllToolTips", "invalidateIntrinsicContentSize", "viewWillDraw",
-                            "updateTrackingAreas", "removeConstraints"}) {
+                            "updateTrackingAreas", "removeConstraints", "lockFocus", "unlockFocus"}) {
         AM(view, sel, +[](ObjcObject*, SEL) {});
     }
     M(view, "addTrackingArea:", +[](ObjcObject* self, SEL, TrackingAreaObj* a) {
@@ -2420,7 +2442,10 @@ void register_controls(loader::SymbolResolver& resolver) {
         ui_dirty();
         return nv;
     });
-    static void (*const s_shown)(void*) = +[](void* w) { ui_window_shown(w); };
+    static void (*const s_shown)(void*) = +[](void* w) {
+        ui_window_shown(w);
+        ui_draw_locking_views(w);
+    };
     M(win, "makeKeyAndOrderFront:", +[](ObjcObject* w, SEL, void* sender) {
         if (g_old_win_make_key_front) call_imp(g_old_win_make_key_front, w, "makeKeyAndOrderFront:", sender);
         s_shown(w);

@@ -2464,6 +2464,25 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
         return 0;
     });
     reg_at("_AudioComponentInstanceDispose", &dispose_au_graph);
+    // The same by the Component Manager, which was the way before 10.6 (Torchlight II). A ComponentDescription begins with
+    // the type; the units' types are 'au..'.
+    const auto reg_old = [&](const char* name, auto ptr) {
+        resolver.register_host_library_symbol("CoreServices", name, ::machlator::x86::host_fn(ptr));
+    };
+    reg_old("_FindNextComponent", +[](void* prev, const uint32_t* wanted) -> void* {
+        const bool unit = wanted && (*wanted == 0 || *wanted >> 16 == 0x6175);
+        return prev || !unit ? nullptr : reinterpret_cast<void*>(1);
+    });
+    reg_old("_CountComponents", +[](const uint32_t* wanted) -> long {
+        return wanted && (*wanted == 0 || *wanted >> 16 == 0x6175) ? 1 : 0;
+    });
+    reg_old("_OpenAComponent", +[](void* component, void** out_unit) -> int32_t {
+        if (!component || !out_unit) return -50;
+        *out_unit = new_au_instance();
+        return 0;
+    });
+    reg_old("_OpenComponent", +[](void* component) -> void* { return component ? new_au_instance() : nullptr; });
+    reg_old("_CloseComponent", &dispose_au_graph);
     // The one component AudioComponentFindNext gives. Its version, 0xMMMMmmbb, is a plain 1.7.0.
     reg_at("_AudioComponentInstanceGetComponent", +[](void* unit) -> void* {
         return unit ? reinterpret_cast<void*>(1) : nullptr;

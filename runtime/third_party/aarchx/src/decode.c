@@ -1753,6 +1753,22 @@ static int decode_one_byte(DecState *s, uint8_t op)
         place_rm(s, &m, &s->out->ops[0], size, 1);
         return read_imm_sized(s, &s->out->ops[1], size);
     }
+    case 0xc8: {
+        set_op(s, OCERZ_OP_ENTER);
+        s->out->opsize = (uint8_t)opsize_stack_implicit(s);
+        s->out->nops = 2;
+        int e8 = read_imm16(s, &s->out->ops[0]);
+        return e8 ? e8 : read_imm8s(s, &s->out->ops[1], 1);
+    }
+    case 0xd7: /* xlatb: al = [rbx + al]; the handler adds al to the operand's address */
+        set_op(s, OCERZ_OP_XLAT);
+        s->out->opsize = 1;
+        s->out->nops = 2;
+        set_reg(&s->out->ops[0], OCERZ_RAX, 1);
+        set_reg(&s->out->ops[1], 0, 1);
+        s->out->ops[1].kind = OCERZ_OPK_MEM;
+        s->out->ops[1].base = OCERZ_RBX;
+        return OCERZ_OK;
     case 0xc9:
         set_op(s, OCERZ_OP_LEAVE);
         s->out->opsize = (uint8_t)opsize_stack_implicit(s);
@@ -3013,6 +3029,31 @@ static int decode_0f(DecState *s, uint8_t op2)
         return decode_pint(s, OCERZ_OP_PMADDWD, 1);
     case 0xf6:
         return decode_pint(s, OCERZ_OP_PSADBW, 1);
+    case 0xf7: { /* maskmovdqu, maskmovq: the bytes of ops[1] whose sign bit ops[2] has set, to [rdi] */
+        if (mand != MAND_66 && (mand != MAND_NONE || s->vex))
+            return OCERZ_EUNDEF;
+        ModRM m;
+        e = decode_modrm(s, &m, 16);
+        if (e)
+            return e;
+        if (!rm_is_reg(&m) || s->vex_l)
+            return OCERZ_EUNDEF;
+        const int size = mand == MAND_66 ? 16 : 8;
+        set_op(s, OCERZ_OP_MASKMOV);
+        s->out->opsize = (uint8_t)size;
+        s->out->nops = 3;
+        set_reg(&s->out->ops[0], 0, size);
+        s->out->ops[0].kind = OCERZ_OPK_MEM;
+        s->out->ops[0].base = OCERZ_RDI;
+        if (size == 8) {
+            set_mmx(&s->out->ops[1], m.reg);
+            set_mmx(&s->out->ops[2], m.rm);
+        } else {
+            set_xmm(&s->out->ops[1], m.reg, 16);
+            set_xmm(&s->out->ops[2], m.rm, 16);
+        }
+        return OCERZ_OK;
+    }
     case 0xf8:
         return decode_pint(s, OCERZ_OP_PSUBB, 1);
     case 0xf9:
@@ -3854,6 +3895,9 @@ static void init_op_names(void)
     op_names[OCERZ_OP_STD] = "std";
     op_names[OCERZ_OP_SYSCALL] = "syscall";
     op_names[OCERZ_OP_SYSENTER] = "sysenter";
+    op_names[OCERZ_OP_ENTER] = "enter";
+    op_names[OCERZ_OP_XLAT] = "xlatb";
+    op_names[OCERZ_OP_MASKMOV] = "maskmov";
     op_names[OCERZ_OP_CPUID] = "cpuid";
     op_names[OCERZ_OP_RDTSC] = "rdtsc";
     op_names[OCERZ_OP_RDTSCP] = "rdtscp";

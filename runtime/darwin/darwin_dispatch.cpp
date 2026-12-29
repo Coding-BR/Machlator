@@ -438,6 +438,8 @@ DispatchQueue& get_global_queue_singleton() {
 
 }  // namespace
 
+bool on_dispatch_worker() noexcept { return t_worker_of_queue != nullptr; }
+
 // Global ABI symbols for Blocks and GCD main queue
 extern "C" void* darwin_NSConcreteGlobalBlock[32] = {};
 extern "C" void* darwin_NSConcreteStackBlock[32] = {};

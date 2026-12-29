@@ -1024,14 +1024,15 @@ extern void* ndk_cout[] __asm__("_ZNSt6__ndk14coutE");
 extern void* ndk_cerr[] __asm__("_ZNSt6__ndk14cerrE");
 extern void* ndk_nothrow[] __asm__("_ZSt7nothrow");
 
-struct DarwinLocalePod {
+struct DarwinLocale {  // a std::locale: made at an address the caller gives
     void* p;
+    ~DarwinLocale();
 };
 
 void _ZNSt6__ndk18ios_base4initEPv(void*, void*);
 void _ZNSt6__ndk18ios_base5clearEj(void*, unsigned int);
 void _ZNSt6__ndk18ios_base33__set_badbit_and_consider_rethrowEv(void*);
-DarwinLocalePod _ZNKSt6__ndk18ios_base6getlocEv(const void*);
+DarwinLocale _ZNKSt6__ndk18ios_base6getlocEv(const void*);
 void* _ZNSt6__ndk19basic_iosIcNS_11char_traitsIcEEED2Ev(void*);
 void* _ZNSt6__ndk18ios_baseD2Ev(void*);
 void* _ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEE3putEc(void*, char);
@@ -1635,6 +1636,9 @@ void d_runtime_error_ctor_dstr(std::runtime_error* self, const DarwinString* s) 
 // std::string members beyond the ones the game itself calls.
 size_t dstr_find_cstr_n(const DarwinString* self, const char* s, size_t pos, size_t n) {
     return std::string_view(self->data(), self->size()).find(std::string_view(s, n), pos);
+}
+size_t dstr_rfind_cstr_n(const DarwinString* self, const char* s, size_t pos, size_t n) {
+    return std::string_view(self->data(), self->size()).rfind(std::string_view(s, n), pos);
 }
 int dstr_compare_pos_cstr_n(const DarwinString* self, size_t pos, size_t n1, const char* s, size_t n2) {
     const std::string_view a(self->data(), self->size());
@@ -2640,6 +2644,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTIy", ndk_zti_ullong);
 
     reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEPKcmm", &dstr_find_cstr_n);
+    reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5rfindEPKcmm", &dstr_rfind_cstr_n);
     reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm", &dstr_compare_pos_cstr_n);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm", &dstr_at);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcm", &dstr_init_n);

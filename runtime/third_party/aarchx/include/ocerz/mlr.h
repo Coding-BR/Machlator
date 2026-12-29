@@ -229,6 +229,9 @@ void ocerz_registers_write(struct OcerzCPU *cpu, const OcerzRegisters *r);
 void ocerz_guest_in_signal(void *ctx, uint64_t fn, uint64_t a, uint64_t b, uint64_t c, int on_alt);
 /* sigaltstack of the program: address and size, 0 and 0 for none; now, old: may be NULL. 1: the thread runs on it. */
 int ocerz_guest_alt_stack(const uint64_t *now, uint64_t old[2]);
+/* What is called next on this thread begins on that stack: the handler of a fault with SA_ONSTACK. 0: there is none, or
+ * the thread runs on it already. */
+int ocerz_guest_to_alt_stack(void);
 /* The thread left the program's code by a jump of the host's: nothing of it runs any more. */
 void ocerz_guest_reset(void);
 

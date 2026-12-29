@@ -4,6 +4,7 @@
 #include "cpu_profiler.hpp"
 #include "engine_module.hpp"
 #include "game_profile.hpp"
+#include "packages_beside.hpp"
 #include "program_image.hpp"
 #include "swift_program.hpp"
 #include "runner_markers.hpp"
@@ -1959,6 +1960,19 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
         std::error_code ec;
         std::filesystem::create_directories(home_dir + dir, ec);
         if (ec) MLR_LOGW(kTag, "%s%s could not be made: %s", home_dir.c_str(), dir, ec.message().c_str());
+    }
+    if (!paths.bundle_dir.empty()) {
+        // What the installer packages beside the game would have put on a Mac, as far as games look for it.
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(std::filesystem::path(paths.bundle_dir).parent_path(), ec), end;
+             !ec && it != end; it.increment(ec)) {
+            const std::string made = installed_by_package(it->path().filename().string());
+            if (made.empty()) continue;
+            std::error_code failed;
+            std::filesystem::create_directories(home_dir + made, failed);
+            MLR_LOGI(kTag, "%s lies beside the game: %s %s", it->path().filename().c_str(), made.c_str(),
+                     failed ? failed.message().c_str() : "is there for it, empty: its installer cannot run here");
+        }
     }
     setenv("TMPDIR", tmp_dir.c_str(), 1);
     if (::chdir(cfg.game_root.c_str()) != 0) {

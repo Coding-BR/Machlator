@@ -424,7 +424,10 @@ bool intel_has_handler(int lsig) {
     return lsig > 0 && lsig < 65 && reinterpret_cast<uintptr_t>(g_guest_fatal_actions[lsig].handler) > 1;
 }
 // A fault of the program's own code (a null reference of Mono's or .NET's, a probe of the processor): its handler runs as
-// an ordinary call on its own stack and may send the thread anywhere.
+// an ordinary call and may send the thread anywhere. With SA_ONSTACK it runs on the stack the program gave sigaltstack:
+// Mono's handler writes the frame the thread goes on with right below the interrupted stack pointer, where its own frames
+// were while it ran on the same stack (Moonlighter, 2026-12-29: a jump to a number of the game's at the first null
+// reference).
 bool intel_handles_fault(int lsig, uint64_t addr, int code, uint32_t err, x86::Registers& r) {
     if (!intel_has_handler(lsig)) return false;
     const DarwinSigaction act = g_guest_fatal_actions[lsig];
@@ -432,6 +435,17 @@ bool intel_handles_fault(int lsig, uint64_t addr, int code, uint32_t err, x86::R
     const int dsig = linux_sig_to_darwin(lsig);
     const uint64_t n = g_guest_faults_handled.fetch_add(1, std::memory_order_relaxed);
     const uint64_t at = r.rip;
+    const bool own_stack = (act.sa_flags & 0x0001 /* SA_ONSTACK */) && x86::to_signal_stack();
+    if (n < 4) {  // before it runs: a crash handler of the game's own does not come back
+        MLR_LOGI(kTag, "Fault of the program's code at %#llx, signal %d, address %#llx: its handler %p is called%s (first 4 logged)",
+                 static_cast<unsigned long long>(at), lsig, static_cast<unsigned long long>(addr), act.handler,
+                 own_stack ? " on its signal stack" : "");
+        MLR_LOGI(kTag, "  rax %#llx rcx %#llx rdx %#llx rbx %#llx rsp %#llx rbp %#llx rsi %#llx rdi %#llx",
+                 static_cast<unsigned long long>(r.gpr[0]), static_cast<unsigned long long>(r.gpr[1]),
+                 static_cast<unsigned long long>(r.gpr[2]), static_cast<unsigned long long>(r.gpr[3]),
+                 static_cast<unsigned long long>(r.gpr[4]), static_cast<unsigned long long>(r.gpr[5]),
+                 static_cast<unsigned long long>(r.gpr[6]), static_cast<unsigned long long>(r.gpr[7]));
+    }
     if (!(act.sa_flags & 0x0040 /* SA_SIGINFO */)) {
         x86::callable(reinterpret_cast<void (*)(int)>(act.handler))(dsig);
     } else {
@@ -451,8 +465,7 @@ bool intel_handles_fault(int lsig, uint64_t addr, int code, uint32_t err, x86::R
         registers_from_darwin(mc, &r);
     }
     if (n < 4) {
-        MLR_LOGI(kTag, "Fault of the program's code at %#llx (signal %d, address %#llx): its handler %p goes on at %#llx (first 4 "
-                 "logged)", static_cast<unsigned long long>(at), lsig, static_cast<unsigned long long>(addr), act.handler,
+        MLR_LOGI(kTag, "Fault of the program's code at %#llx: its handler goes on at %#llx", static_cast<unsigned long long>(at),
                  static_cast<unsigned long long>(r.rip));
     }
     return true;

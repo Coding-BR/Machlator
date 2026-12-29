@@ -1022,9 +1022,6 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_io("_IORegistryEntryIDMatching", +[](uint64_t) -> void* { return nullptr; });
     reg_io("_IORegistryEntryCreateCFProperty", +[](uint32_t, void*, void*, uint32_t) -> void* { return nullptr; });
     reg_io("_IORegistryEntrySearchCFProperty", +[](uint32_t, const char*, void*, void*, uint32_t) -> void* { return nullptr; });
-    reg_io("_IONotificationPortCreate", +[](uint32_t) -> void* { return reinterpret_cast<void*>(1); });
-    reg_io("_IONotificationPortDestroy", +[](void*) {});
-    reg_io("_IONotificationPortSetDispatchQueue", +[](void*, void*) {});
     reg_io("_IOServiceAddInterestNotification", +[](void*, uint32_t, const char*, void*, void*, uint32_t*) -> int { return 0; });
     reg_io("_IODisplayCreateInfoDictionary", +[](uint32_t, uint32_t) -> void* { return nullptr; });
     reg_io("_IODisplayGetFloatParameter", +[](uint32_t, uint32_t, void*, float*) -> int { return -1; });

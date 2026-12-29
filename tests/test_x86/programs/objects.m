@@ -101,6 +101,19 @@ typedef struct { long location, length; } CFRange;
 extern void CFArraySortValues(void*, CFRange, long (*)(const void*, const void*, void*), void*);
 extern void CFArrayApplyFunction(void*, CFRange, void (*)(const void*, void*), void*);
 extern void CFRelease(void*);
+extern void* CFRunLoopGetCurrent(void);
+extern int CFRunLoopRunInMode(const void*, double, unsigned char);
+extern void* const kCFRunLoopDefaultMode;
+extern double CFAbsoluteTimeGetCurrent(void);
+extern const double kCFAbsoluteTimeIntervalSince1970;
+extern void* CFRunLoopTimerCreate(void*, double, double, unsigned long, long, void (*)(void*, void*), void*);
+extern void CFRunLoopAddTimer(void*, void*, const void*);
+extern void CFRunLoopRemoveTimer(void*, void*, const void*);
+extern void CFRunLoopTimerSetNextFireDate(void*, double);
+extern double CFRunLoopTimerGetNextFireDate(void*);
+extern void CFRunLoopTimerInvalidate(void*);
+extern void* CFURLCreateAbsoluteURLWithBytes(void*, const unsigned char*, long, unsigned, void*, unsigned char);
+extern long CFURLGetBytes(void*, unsigned char*, long);
 extern void* dispatch_get_global_queue(long, unsigned long);
 extern void* dispatch_queue_create(const char*, void*);
 extern void dispatch_async(void*, void (^)(void));
@@ -113,6 +126,10 @@ extern long dispatch_semaphore_signal(void*);
 extern void dispatch_once(long*, void (^)(void));
 
 static int g_loaded, g_initialized;
+static int g_fired;
+static void timer_fired(void* timer, void* info) {
+    if (timer && !info) g_fired++;
+}
 static volatile int g_threads;
 
 @interface Animal : NSObject {
@@ -315,6 +332,33 @@ int main(int argc, char** argv)
     CFArrayApplyFunction(cf, (CFRange){0, 6}, add_long, &digits);
     check(digits == 123456, "CFArray sorts and walks with functions of the program");
     CFRelease(cf);
+
+    // WebKit's shared timer: first time and interval far away, set to its next time whenever something is due.
+    const double never = 63113904000.0;
+    void* loop = CFRunLoopGetCurrent();
+    void* timer = CFRunLoopTimerCreate(NULL, never, never, 0, 0, timer_fired, NULL);
+    CFRunLoopAddTimer(loop, timer, kCFRunLoopDefaultMode);
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0);
+    const int not_yet = g_fired;
+    CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent() + 0.02);
+    for (int i = 0; i < 40 && g_fired == not_yet; i++) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0);
+    const int once_set = g_fired;
+    CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent());
+    for (int i = 0; i < 40 && g_fired == once_set; i++) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0);
+    const int twice_set = g_fired;
+    CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent() + 0.05);
+    CFRunLoopRemoveTimer(loop, timer, kCFRunLoopDefaultMode);
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.15, 0);
+    check(not_yet == 0 && once_set == 1 && twice_set == 2 && g_fired == 2, "a run loop's timer set to its next time");
+    check(CFRunLoopTimerGetNextFireDate(timer) < never && kCFAbsoluteTimeIntervalSince1970 == 978307200.0, "the time it is set to");
+    CFRunLoopTimerInvalidate(timer);
+    CFRelease(timer);
+
+    unsigned char text[64];
+    void* url = CFURLCreateAbsoluteURLWithBytes(NULL, (const unsigned char*)"coui://ui/a.html", 16, 0x08000100, NULL, 1);
+    check(url && CFURLGetBytes(url, NULL, 0) == 16 && CFURLGetBytes(url, text, 4) == -1 && CFURLGetBytes(url, text, 64) == 16 &&
+              text[0] == 'c' && text[15] == 'l', "the bytes of a URL");
+    if (url) CFRelease(url);
 
     static long once;
     __block int ran = 0;

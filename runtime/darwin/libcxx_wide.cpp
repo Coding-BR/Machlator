@@ -806,12 +806,22 @@ void register_libcxx_wide_symbols(loader::SymbolResolver& resolver) {
 
     // The NDK's own functions and objects. Each declaration names one symbol through its assembler label; the C++ name
     // only has to be its own.
+    // The mangled name of a member function does not say what it returns. These return a std::locale, which is made where the
+    // caller says: a program for Intel gives that address as its first argument, arm64 in a register of its own (Legion TD
+    // 2, log of 2026-12-29: ios_base::getloc wrote through whatever that register had).
+    const auto returning_locale = [](std::string_view host) -> const char* {
+        if (host.ends_with("6getlocEv")) return "m(p)";
+        if (host.ends_with("8pubimbueERKNS_6localeE") || host.ends_with("8ios_base5imbueERKNS_6localeE")) return "m(pp)";
+        return nullptr;
+    };
 #define MLR_CXX_CAT2(a, b) a##b
 #define MLR_CXX_CAT(a, b) MLR_CXX_CAT2(a, b)
-#define MLR_CXX_FN_(id, host, guest) \
-    {                                \
-        void id() __asm__(host);     \
-        data(guest, x86::host_fn_any(reinterpret_cast<const void*>(&id))); \
+#define MLR_CXX_FN_(id, host, guest)                                                                  \
+    {                                                                                                 \
+        void id() __asm__(host);                                                                      \
+        const void* const fn = reinterpret_cast<const void*>(&id);                                    \
+        const char* const notation = returning_locale(host);                                          \
+        data(guest, notation ? x86::host_fn_noted(fn, notation) : x86::host_fn_any(fn));              \
     }
 #define MLR_CXX_THIS_(id, host, guest)                       \
     {                                                        \

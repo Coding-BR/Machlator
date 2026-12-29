@@ -2104,6 +2104,7 @@ extern "C" uint64_t darwin_game_mach_absolute_time() {
 // mach_wait_until(deadline): the deadline is in mach_absolute_time's unit, nanoseconds here.
 extern "C" int darwin_mach_wait_until(uint64_t deadline) {
     timespec ts{static_cast<time_t>(deadline / 1000000000ULL), static_cast<long>(deadline % 1000000000ULL)};
+    machlator::darwin::WaitNote note(machlator::darwin::WaitFor::kTime);
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
     }
     return 0;

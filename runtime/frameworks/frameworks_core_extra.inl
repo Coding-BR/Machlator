@@ -1147,8 +1147,20 @@ void* argument_default(const std::string& key) {
     auto it = domain.find(key);
     return it == domain.end() ? nullptr : objc::autorelease_object(make_nsstring(it->second));
 }
+// What an engine module gave for this run (set_run_default).
+void* run_default(const std::string& key) {
+    std::string text;
+    {
+        std::lock_guard lk(g_unkept_defaults_mtx);
+        const auto it = std::find_if(g_run_defaults.begin(), g_run_defaults.end(), [&](const auto& kv) { return kv.first == key; });
+        if (it == g_run_defaults.end()) return nullptr;
+        text = it->second;
+    }
+    return objc::autorelease_object(make_nsstring(text));
+}
 void* defaults_get(const std::string& key) {
     if (void* a = argument_default(key)) return a;
+    if (void* a = run_default(key)) return a;
     void* v = nullptr;
     {
         std::lock_guard lock(g_defaults_mtx);

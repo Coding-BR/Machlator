@@ -43,7 +43,7 @@ constexpr const char* kTag = "MLR_X86";
     X(ocerz_guest_callable) X(ocerz_callable_guest) X(ocerz_guest_call) X(ocerz_guest_start) X(ocerz_guest_stack)     \
     X(ocerz_method_cache_flush) X(ocerz_vm_fault) X(ocerz_guest_state) X(ocerz_guest_not_now) X(ocerz_guest_page) X(ocerz_guest_resume)      \
     X(ocerz_this_cpu) X(ocerz_notation_of_types) X(ocerz_jit_arena) X(ocerz_guest_frame) X(ocerz_guest_leave)         \
-    X(ocerz_guest_in_signal) X(ocerz_guest_alt_stack) X(ocerz_guest_reset) X(ocerz_registers_read) X(ocerz_registers_write)                    \
+    X(ocerz_guest_in_signal) X(ocerz_guest_alt_stack) X(ocerz_guest_to_alt_stack) X(ocerz_guest_reset) X(ocerz_registers_read) X(ocerz_registers_write)                    \
     X(ocerz_guest_land) X(ocerz_vm_call_sentinel) X(ocerz_host_setjmp) X(ocerz_host_longjmp) X(ocerz_host_nothing)    \
     X(ocerz_host_fenv)                                                                                                \
     X(ocerz_host_msgsend) X(ocerz_host_msgsend_stret) X(ocerz_host_msgsend_fpret) X(ocerz_host_msgsend_super2)        \
@@ -629,6 +629,7 @@ void call_in_signal(void* ucontext, void* handler, uint64_t a, uint64_t b, uint6
     g_lib.ocerz_guest_in_signal(ucontext, reinterpret_cast<uint64_t>(program_fn(handler)), a, b, c, on_own_stack);
 }
 bool signal_stack(const uint64_t* now, uint64_t old[2]) { return g_lib.ocerz_guest_alt_stack(now, old) != 0; }
+bool to_signal_stack() { return g_lib.ocerz_guest_to_alt_stack() != 0; }
 void left_by_jump()
 {
     if (active()) g_lib.ocerz_guest_reset();
@@ -640,6 +641,41 @@ bool program_stack(unsigned long pthread, uintptr_t* lo, uintptr_t* hi)
     *lo = l;
     *hi = h;
     return true;
+}
+
+// One fork at a time (fork_in_place).
+struct ForParent {
+    OcerzRegisters registers{};
+    std::vector<unsigned char> stack;
+    bool kept = false;
+};
+ForParent& for_parent()
+{
+    static ForParent k;
+    return k;
+}
+void keep_for_parent()
+{
+    ForParent& k = for_parent();
+    k.kept = false;
+    OcerzCPU* const cpu = active() ? g_lib.ocerz_this_cpu() : nullptr;
+    uintptr_t lo = 0, hi = 0;
+    if (!cpu || !program_stack(static_cast<unsigned long>(pthread_self()), &lo, &hi)) return;
+    g_lib.ocerz_registers_read(cpu, &k.registers);
+    const uint64_t sp = k.registers.gpr[4];
+    if (sp < lo || sp >= hi) return;  // on a stack of the program's own: only the registers could be put back
+    const auto* const from = reinterpret_cast<const unsigned char*>(sp);
+    k.stack.assign(from, from + std::min<uint64_t>(hi - sp, 65536));
+    k.kept = true;
+}
+void back_to_parent()
+{
+    ForParent& k = for_parent();
+    OcerzCPU* const cpu = k.kept ? g_lib.ocerz_this_cpu() : nullptr;
+    k.kept = false;
+    if (!cpu) return;
+    std::memcpy(reinterpret_cast<void*>(k.registers.gpr[4]), k.stack.data(), k.stack.size());
+    g_lib.ocerz_registers_write(cpu, &k.registers);
 }
 
 int run_main(uintptr_t entry, bool start_routine, int argc, char** argv, char** envp, char** apple)

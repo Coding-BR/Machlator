@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "../loader/dyld_compat.hpp"
 #include "../loader/symbol_resolver.hpp"
@@ -44,6 +45,11 @@ void set_free_display_link(bool on);
 void* rl_source_create_host(void* info, void (*perform)(void*));
 void rl_source_schedule_host(void* run_loop, void* source, void* mode, bool add);
 void rl_source_signal_host(void* source);
+
+// An io_iterator_t with these services in it, and one more service into an iterator the program holds already (what IOKit
+// does with the iterator of IOServiceAddMatchingNotification when a device comes).
+uint32_t io_make_iterator(std::vector<uint32_t> items);
+void io_iterator_put(uint32_t iterator, uint32_t service);
 
 // The text of an os_log message (_os_log_impl's format string and its packed argument buffer, libtrace's layout), as
 // the shims write it to the run's log. For tests.

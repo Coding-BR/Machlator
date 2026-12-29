@@ -237,6 +237,21 @@ void register_all(loader::SymbolResolver& resolver) {
     for (const char* name : {"_AbsoluteToNanoseconds", "_NanosecondsToAbsolute"}) reg(cs, name, [](uint64_t t) -> uint64_t { return t; });
 
     reg(cs, "_CSCopyMachineName", []() -> void* { return cf_make_string("Mac"); });
+    // an AbsoluteTime is a number of nanoseconds here (mach_timebase_info 1/1)
+    reg(cs, "_UpTime", []() -> uint64_t { return darwin_mach_absolute_time(); });
+    reg(cs, "_FSGetVolumeInfo", [](int16_t, uint64_t, int16_t*, uint32_t, void*, void*, void*) -> int32_t { return -35; });  // nsvErr
+    // Carbon's processes: this one is the only one
+    reg("ApplicationServices", "_GetCurrentProcess", [](uint32_t* number) -> int32_t {
+        if (!number) return kParamErr;
+        number[0] = 0;
+        number[1] = 2;  // kCurrentProcess
+        return 0;
+    });
+    reg("ApplicationServices", "_SetFrontProcess", [](const uint32_t*) -> int32_t { return 0; });
+    reg("ApplicationServices", "_TransformProcessType", [](const uint32_t*, uint32_t) -> int32_t { return 0; });
+    reg("ApplicationServices", "_CGSetLocalEventsSuppressionInterval", [](double) -> int32_t { return 0; });
+    reg(carbon, "_RunCurrentEventLoop", [](double) -> int32_t { return -9875; });  // eventLoopTimedOutErr
+    reg("libobjc.A.dylib", "_objc_collectingEnabled", []() -> int8_t { return 0; });
     reg(cs, "_UTTypeConformsTo", [](const void* type, const void* to) -> uint8_t {
         if (!type || !to) return 0;
         const std::string a = cf_string_utf8(type), b = cf_string_utf8(to);
@@ -362,14 +377,23 @@ void register_all(loader::SymbolResolver& resolver) {
         if (!data || !make) return nullptr;
         return make(alloc, msg<const uint8_t*>(data, "bytes"), msg<long>(data, "length"), encoding, true);
     });
+    reg(cf, "_CFStringCreateWithSubstring", [](void*, const void* s, long at, long length) -> void* {
+        if (!s || at < 0 || length < 0 || at + length > msg<long>(s, "length")) return nullptr;
+        return msg(msg(s, "substringWithRange:", at, length), "retain");
+    });
+    reg(cf, "_CFURLGetFSRef", [](const void* url, uint8_t* ref) -> uint8_t {
+        const void* const path = url ? msg(url, "path") : nullptr;
+        return path && path_make_ref(cf_string_utf8(path).c_str(), ref, nullptr) == 0;
+    });
     reg(cf, "_CFRunLoopGetTypeID", []() -> uint64_t {
         auto type_of = reinterpret_cast<uint64_t (*)(const void*)>(s_resolver->find("CoreFoundation", "_CFGetTypeID"));
         return type_of ? type_of(current_run_loop()) : 0;
     });
 
-    // The first calls to ask for a symbol by name (deprecated since 10.5): an NSSymbol is the address itself.
-    reg(sys, "_NSIsSymbolNameDefined", [](const char* name) -> uint32_t { return name && s_resolver->find("", name) ? 1 : 0; });
-    reg(sys, "_NSLookupAndBindSymbol", [](const char* name) -> void* { return name ? s_resolver->find("", name) : nullptr; });
+    // The first calls to ask for a symbol by name (deprecated since 10.5): an NSSymbol is the address itself. resolve(), not
+    // find(): the OpenGL functions, which old games ask for this way, are in no table before their first use.
+    reg(sys, "_NSIsSymbolNameDefined", [](const char* name) -> uint32_t { return name && s_resolver->resolve("", name, true) ? 1 : 0; });
+    reg(sys, "_NSLookupAndBindSymbol", [](const char* name) -> void* { return name ? s_resolver->resolve("", name, true) : nullptr; });
     reg(sys, "_NSAddressOfSymbol", [](void* symbol) -> void* { return symbol; });
 
     reg(sys, "_get_etext", []() -> uint64_t { return segment_end(*s_resolver, "__TEXT"); });
