@@ -1,281 +1,193 @@
-// The ABI notation of a host function, derived from its C++ function type.
+// The signature of a host function as the x86-64 translator wants it: one character for each argument and the result
+// (third_party/aarchx/include/ocerz/abi.h), made from the function's C++ type while compiling.
 //
-// Machlator registers its Darwin shims with register_host_symbol(name, address):
-// a name and a void*.  The x86 translator's bridge (runtime/x86/x86_bridge.cpp)
-// needs one more thing for each of them: the ABI signature, because x86-64 and
-// Apple arm64 disagree about where arguments go (registers, XMM vs V0,
-// structures).  Writing the signature by hand for ~700 shims would be wrong
-// somewhere without anyone noticing.  The function's own C++ type already says
-// it: this trait turns `R(*)(A1, A2, ...)` into the notation string that
-// src/abi.c parses.
+//   v void   b B h H i u l L  integers of 1, 2, 4 and 8 bytes   f d D  float, double, long double
+//   p pointer   c{...} a function handed over, with its own signature   {...} a structure by value, member by member
+//   m (a result) an object the function makes at the address its caller gives
 //
-// Classes of the notation (include/ocerz/abi.h):
-//   v void   b i8  B u8  h i16  H u16  i i32  u u32  l i64  L u64
-//   f float  d double  p pointer  c callback (signature in braces)  {..} struct
-//
-// What is covered, in order of how common it is in the shim table:
-//   scalars (all integer widths, float, double), pointers    -- one character
-//   C++ references                                           -- a pointer ('p')
-//   function pointers                                        -- c{callee signature}
-//   by-value structures                                      -- {members}, from a
-//                                                               struct_of<> specialisation
-//   variadic functions                                       -- not expressible in the
-//                                                               notation (the notation has
-//                                                               no "where the fixed
-//                                                               arguments stop"): reported
-//                                                               as variadic and left to the
-//                                                               generic signature
-//
-// A union is laid out like the largest of its members; struct_of<> may name it
-// (machlator lists the ABI-relevant unions there) and otherwise it is '?'.  A
-// long double is 'D' (x86_64 keeps it in memory, 16 bytes / 80 bits of value;
-// the ABI engine in abi.c reads it from the stack and hands the host a double).
+// '?' in a signature is a type nobody described: struct_text<> below is the place.
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
-#include <string>
 #include <type_traits>
+#include <utility>
 
 namespace machlator::x86 {
 
+// The members of a structure that cannot be taken apart here (one with an array or a union in it, or no aggregate):
+//   template <> struct struct_text<Matrix> { static constexpr const char* value = "{ffff}"; };
+// or, in a structure of the runtime's own, a member  static constexpr const char* kNotation = "{ffff}";
+template <typename T> struct struct_text { static constexpr const char* value = nullptr; };
+
 namespace detail {
 
-// One scalar class character for a C++ type, or '?' when it has none.
-template <typename T> struct class_of { static constexpr char value = '?'; };
-template <> struct class_of<void>   { static constexpr char value = 'v'; };
-template <> struct class_of<bool>   { static constexpr char value = 'b'; };
-template <> struct class_of<char>   { static constexpr char value = 'b'; };
-template <> struct class_of<signed char> { static constexpr char value = 'b'; };
-template <> struct class_of<unsigned char> { static constexpr char value = 'B'; };
-template <> struct class_of<short>  { static constexpr char value = 'h'; };
-template <> struct class_of<unsigned short> { static constexpr char value = 'H'; };
-template <> struct class_of<int>    { static constexpr char value = 'i'; };
-template <> struct class_of<unsigned int> { static constexpr char value = 'u'; };
-template <> struct class_of<long>   { static constexpr char value = 'l'; };
-template <> struct class_of<unsigned long> { static constexpr char value = 'L'; };
-template <> struct class_of<long long> { static constexpr char value = 'l'; };
-template <> struct class_of<unsigned long long> { static constexpr char value = 'L'; };
-template <> struct class_of<float>  { static constexpr char value = 'f'; };
-template <> struct class_of<double> { static constexpr char value = 'd'; };
-template <> struct class_of<long double> { static constexpr char value = 'D'; };
-// A pointer is 'p', for every pointed-to type (the notation treats pointers as opaque).
-template <typename T> struct class_of<T*> { static constexpr char value = 'p'; };
-
-// A by-value structure: each one is named by a specialisation giving its members'
-// classes in braces (nested).  An unlisted struct falls back to the size-based
-// integer description in emit (below); if that cannot describe it the whole
-// signature falls back to the generic one.
-template <typename T> struct struct_of { static constexpr bool known = false; };
-// A by-value union: laid out like its largest member; a specialisation may name
-// it like struct_of, otherwise the same size-based description is used.
-template <typename T> struct union_of { static constexpr bool known = false; };
-
-// ---- emitting one argument's class into a notation tail --------------------
-
-template <typename T> struct emit {
-    static bool go(std::string& s)
+struct Text {
+    char s[200]{};
+    unsigned n = 0;
+    constexpr void put(char c)
     {
-        using U = std::remove_cv_t<std::remove_reference_t<T>>;
-        constexpr char c = class_of<U>::value;
-        if constexpr (c != '?') { s.push_back(c); return true; }
-        else if constexpr (struct_of<U>::known) { s += struct_of<U>::str(); return true; }
-        else if constexpr (union_of<U>::known) { s += union_of<U>::str(); return true; }
-        else if constexpr (std::is_class_v<U> || std::is_union_v<U>) {
-            // An unlisted structure or union: describe it by size as integer
-            // members (l/q 8, i 4, h 2, b 1), the largest first.  Exact for
-            // the common records of integers and pointers; a record with
-            // floating members needs a struct_of/union_of specialisation to be
-            // exact (its eightbytes are SSE).  More than 16 eightbytes -> '?'.
-            constexpr std::size_t n = sizeof(U);
-            if constexpr (n == 0 || n > 16 * 8) return false;
-            else {
-                s.push_back('{');
-                std::size_t left = n;
-                while (left >= 8) { s.push_back('l'); left -= 8; }
-                if (left >= 4) { s.push_back('i'); left -= 4; }
-                if (left >= 2) { s.push_back('h'); left -= 2; }
-                if (left >= 1) { s.push_back('b'); }
-                s.push_back('}');
-                return true;
-            }
+        if (n < sizeof s - 1) s[n++] = c;
+        else s[0] = '?';
+    }
+    constexpr void put(const char* t)
+    {
+        while (*t) put(*t++);
+    }
+};
+
+struct Any {
+    template <typename T> constexpr operator T() const noexcept;
+};
+template <std::size_t> using AnyAt = Any;
+template <typename T, std::size_t... I>
+constexpr auto takes(std::index_sequence<I...>) -> decltype(T{AnyAt<I>{}...}, true) { return true; }
+template <typename T, std::size_t N, typename = void> struct Takes : std::false_type {};
+template <typename T, std::size_t N>
+struct Takes<T, N, std::void_t<decltype(takes<T>(std::make_index_sequence<N>{}))>> : std::true_type {};
+template <typename T, std::size_t N = 16>
+constexpr std::size_t members()
+{
+    if constexpr (N == 0) return 0;
+    else if constexpr (Takes<T, N>::value) return N;
+    else return members<T, N - 1>();
+}
+
+template <typename T> constexpr void one(Text& t, bool result, int depth);
+
+template <typename... M> constexpr void all_members(Text& t) { (one<std::remove_cv_t<std::remove_reference_t<M>>>(t, false, 1), ...); }
+template <typename... M> struct List {};
+template <typename... M> constexpr void of_list(Text& t, List<M...>) { all_members<M...>(t); }
+
+template <typename... M> auto apart_list(M&...) -> List<M...> { return {}; }
+// the members' types, never run
+template <typename T, std::size_t N>
+auto taken_apart(T& v)
+{
+#define MLR_X86_APART(n, ...)                                  \
+    else if constexpr (N == n)                                 \
+    {                                                          \
+        auto& [__VA_ARGS__] = v;                               \
+        return apart_list(__VA_ARGS__);                        \
+    }
+    if constexpr (N == 0) return List<>{};
+    MLR_X86_APART(1, a)
+    MLR_X86_APART(2, a, b)
+    MLR_X86_APART(3, a, b, c)
+    MLR_X86_APART(4, a, b, c, d)
+    MLR_X86_APART(5, a, b, c, d, e)
+    MLR_X86_APART(6, a, b, c, d, e, f)
+    MLR_X86_APART(7, a, b, c, d, e, f, g)
+    MLR_X86_APART(8, a, b, c, d, e, f, g, h)
+    MLR_X86_APART(9, a, b, c, d, e, f, g, h, i)
+    MLR_X86_APART(10, a, b, c, d, e, f, g, h, i, j)
+    MLR_X86_APART(11, a, b, c, d, e, f, g, h, i, j, k)
+    MLR_X86_APART(12, a, b, c, d, e, f, g, h, i, j, k, l)
+    MLR_X86_APART(13, a, b, c, d, e, f, g, h, i, j, k, l, m)
+    MLR_X86_APART(14, a, b, c, d, e, f, g, h, i, j, k, l, m, n)
+    MLR_X86_APART(15, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o)
+    MLR_X86_APART(16, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p)
+#undef MLR_X86_APART
+}
+
+// Whether a structure goes over in registers or as a copy (C++: by address when it has copying of its own).
+template <typename T>
+constexpr bool plain = std::is_trivially_copy_constructible_v<T> && std::is_trivially_destructible_v<T>;
+
+template <typename R, typename... A> constexpr void whole(Text& t, int depth);
+
+template <typename T> struct Callee { static constexpr bool known = false; };
+template <typename R, typename... A> struct Callee<R (*)(A...)> {
+    static constexpr bool known = true;
+    static constexpr void put(Text& t) { whole<R, A...>(t, 1); }
+};
+template <typename R, typename... A> struct Callee<R (*)(A...) noexcept> : Callee<R (*)(A...)> {};
+
+template <typename T>
+constexpr void one(Text& t, bool result, int depth)
+{
+    using U = std::remove_cv_t<T>;
+    if constexpr (std::is_void_v<U>) t.put('v');
+    else if constexpr (std::is_reference_v<T> || std::is_null_pointer_v<U> || std::is_member_pointer_v<U>) t.put('p');
+    else if constexpr (std::is_enum_v<U>) one<std::underlying_type_t<U>>(t, result, depth);
+    else if constexpr (Callee<U>::known) {
+        if (depth == 0 && !result) {
+            t.put("c{");
+            Callee<U>::put(t);
+            t.put('}');
+        } else {
+            t.put('p');
         }
-        else return false;
+    } else if constexpr (std::is_pointer_v<U>) t.put('p');
+    else if constexpr (std::is_same_v<U, bool>) t.put('B');
+    else if constexpr (std::is_same_v<U, __int128> || std::is_same_v<U, unsigned __int128>) t.put("{LL}");
+    else if constexpr (std::is_integral_v<U>)
+        t.put(sizeof(U) == 1   ? (std::is_signed_v<U> || std::is_same_v<U, char> ? 'b' : 'B')
+              : sizeof(U) == 2 ? (std::is_signed_v<U> ? 'h' : 'H')
+              : sizeof(U) == 4 ? (std::is_signed_v<U> ? 'i' : 'u')
+                               : (std::is_signed_v<U> ? 'l' : 'L'));
+    else if constexpr (std::is_same_v<U, float>) t.put('f');
+    else if constexpr (std::is_same_v<U, double>) t.put('d');
+    else if constexpr (std::is_same_v<U, long double>) t.put('D');
+    else if constexpr (std::is_same_v<U, _Complex float>) t.put("{ff}");
+    else if constexpr (std::is_same_v<U, _Complex double>) t.put("{dd}");
+    else if constexpr (std::is_class_v<U> || std::is_union_v<U>) {
+        if constexpr (struct_text<U>::value != nullptr) t.put(struct_text<U>::value);
+        else if constexpr (requires { U::kNotation; }) t.put(U::kNotation);
+        else if constexpr (!plain<U>) t.put(result ? 'm' : 'p');
+        else if constexpr (std::is_aggregate_v<U> && !std::is_union_v<U> && members<U>() != 0) {
+            t.put('{');
+            of_list(t, decltype(taken_apart<U, members<U>()>(std::declval<U&>())){});
+            t.put('}');
+        } else {
+            t.put('?');
+        }
+    } else {
+        t.put('?');
     }
-};
-
-// A C++ reference is a pointer at the ABI level.
-template <typename T> struct emit<T&> {
-    static bool go(std::string& s) { s.push_back('p'); return true; }
-};
-template <typename T> struct emit<T&&> {
-    static bool go(std::string& s) { s.push_back('p'); return true; }
-};
-
-template <typename... Args> inline bool append_dyn(std::string& s);
-
-// A callback (function pointer) argument: class c carrying the callee's signature.
-template <typename R, typename... Args> struct emit<R (*)(Args...)> {
-    static bool go(std::string& s)
-    {
-        std::string inner;
-        if (!emit<std::remove_cv_t<R>>::go(inner))
-            return false;
-        inner.push_back('(');
-        if (!append_dyn<Args...>(inner))
-            return false;
-        inner.push_back(')');
-        if (inner.find('c') != std::string::npos)
-            return false;   // a callback inside a callback: abi.c refuses it too
-        s.push_back('c');
-        s.push_back('{');
-        s += inner;
-        s.push_back('}');
-        return true;
-    }
-};
-
-template <typename... Args>
-inline bool append_dyn(std::string& s)
-{
-    bool ok = true;
-    (void)std::initializer_list<int>{((ok = ok && emit<Args>::go(s)), 0)...};
-    return ok;
 }
 
-// ---- the function types ----------------------------------------------------
+template <typename R, typename... A>
+constexpr void whole(Text& t, int depth)
+{
+    one<R>(t, true, depth);
+    t.put('(');
+    (one<A>(t, false, depth), ...);
+    t.put(')');
+}
 
-template <typename F> struct signature_of { static constexpr bool known = false; };
+template <typename R, typename... A>
+constexpr Text text_of()
+{
+    Text t;
+    whole<R, A...>(t, 0);
+    return t;
+}
 
-// A plain C function pointer R(*)(Args...).
-template <typename R, typename... Args>
-struct signature_of<R (*)(Args...)> {
-    static constexpr bool known = true;
-    static bool str(std::string& s)
-    {
-        if (!emit<std::remove_cv_t<R>>::go(s))
-            return false;
-        s.push_back('(');
-        if (!append_dyn<Args...>(s))
-            return false;
-        s.push_back(')');
-        return true;
-    }
+constexpr bool described(const Text& t)
+{
+    for (unsigned i = 0; i < t.n; i++)
+        if (t.s[i] == '?') return false;
+    return true;
+}
+
+template <typename R, typename... A>
+struct Kept {
+    static constexpr Text text = text_of<R, A...>();
+#ifdef MLR_X86_STRICT  // finds the types nobody described
+    static_assert(described(text), "a function with a type without a description");
+#endif
+    static constexpr auto value = [] {
+        std::array<char, text.n + 1> a{};
+        for (unsigned i = 0; i < text.n; i++) a[i] = text.s[i];
+        return a;
+    }();
 };
-
-// A function type (what `&fn` has in C++).
-template <typename R, typename... Args>
-struct signature_of<R(Args...)> {
-    static constexpr bool known = true;
-    static bool str(std::string& s)
-    {
-        if (!emit<std::remove_cv_t<R>>::go(s))
-            return false;
-        s.push_back('(');
-        if (!append_dyn<Args...>(s))
-            return false;
-        s.push_back(')');
-        return true;
-    }
-};
-
-// A variadic function pointer: the notation has no way to say where the fixed
-// arguments stop, so it is not describable (is_variadic says so).
-template <typename R, typename... Args>
-struct signature_of<R (*)(Args..., ...)> {
-    static constexpr bool known = false;
-};
-template <typename R, typename... Args>
-struct signature_of<R(Args..., ...)> {
-    static constexpr bool known = false;
-};
-
-template <typename F> struct is_variadic : std::false_type {};
-template <typename R, typename... Args>
-struct is_variadic<R (*)(Args..., ...)> : std::true_type {};
-template <typename R, typename... Args>
-struct is_variadic<R(Args..., ...)> : std::true_type {};
 
 }  // namespace detail
 
-// The notation of `F` (a function pointer type), or nullptr when the type cannot
-// be described (a variadic function, an unlisted struct, a long double, ...).
-template <typename F>
-const char* notation_of()
-{
-    if constexpr (!detail::signature_of<F>::known)
-        return nullptr;
-    else {
-        static const std::string s = [] {
-            std::string t;
-            if (!detail::signature_of<F>::str(t))
-                t = "?";
-            return t;
-        }();
-        if (s.find('?') != std::string::npos)
-            return nullptr;
-        return s.c_str();
-    }
-}
-
-// True when `F` is a variadic function pointer type.
-template <typename F>
-constexpr bool is_variadic_v = detail::is_variadic<F>::value;
-
-// How a variadic shim's ellipsis is bridged (runtime/x86/x86_bridge.cpp passes
-// this to the translator's variadic entry):
-//   1  one trailing int          open, openat, fcntl, open_dprotected_np
-//   2  printf-style              the last named pointer is a format string
-//   3  scanf-style               the same, every variadic argument is a pointer
-// A name decides it, because that is what the two call shapes differ by.
-inline int variadic_mode_of(const char* name)
-{
-    if (!name) return 1;
-    std::string n(name);
-    if (n.find("scanf") != std::string::npos) return 3;
-    if (n.find("printf") != std::string::npos || n.find("syslog") != std::string::npos ||
-        n.find("asprintf") != std::string::npos || n.find("verbose_abort") != std::string::npos)
-        return 2;
-    return 1;
-}
-
-// The notation of the NAMED part of a variadic function (the part before `...`),
-// for the bridge's variadic entry: printf(const char*, ...) -> "i(p)".  nullptr
-// for anything that is not a variadic function pointer or cannot be described.
-namespace detail {
-template <typename R, typename... Args>
-struct variadic_named {
-    static const char* str()
-    {
-        static const std::string s = [] {
-            std::string t;
-            if (!emit<std::remove_cv_t<R>>::go(t))
-                return std::string("?");
-            t.push_back('(');
-            if (!append_dyn<Args...>(t))
-                return std::string("?");
-            t.push_back(')');
-            return t;
-        }();
-        if (s.find('?') != std::string::npos)
-            return nullptr;
-        return s.c_str();
-    }
-};
-template <typename F> struct variadic_named_of { static const char* str() { return nullptr; } };
-template <typename R, typename... Args>
-struct variadic_named_of<R (*)(Args..., ...)> {
-    static const char* str() { return variadic_named<R, Args...>::str(); }
-};
-template <typename R, typename... Args>
-struct variadic_named_of<R(Args..., ...)> {
-    static const char* str() { return variadic_named<R, Args...>::str(); }
-};
-}  // namespace detail
-
-template <typename F>
-const char* variadic_named_notation_of()
-{
-    return detail::variadic_named_of<F>::str();
-}
+// "i(pL)" for int(const char*, size_t)
+template <typename R, typename... A> constexpr const char* notation() { return detail::Kept<R, A...>::value.data(); }
 
 }  // namespace machlator::x86

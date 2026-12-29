@@ -1,0 +1,360 @@
+// Calls between an Intel program and the runtime: every kind of argument, both ways, libSystem's plain functions.
+#include "bench.h"
+
+typedef struct { long a, b, c; } Big;
+typedef struct { float x; int n; double y; } Mixed;
+typedef struct { float a, b, c, d; } Four;
+Big bench_big(long, Big);
+Mixed bench_mixed(Mixed, double);
+Four bench_four(Four, float);
+double bench_many(int, double, long, float, short, double, long, long, double, char, unsigned short, double, double, double, double,
+                  double, float, long);
+long bench_call_back(long (*)(long, void*), long, void*);
+
+typedef __builtin_va_list va_list;
+int vsnprintf(char*, size_t, const char*, va_list);
+void qsort(void*, size_t, size_t, int (*)(const void*, const void*));
+void* bsearch(const void*, const void*, size_t, size_t, int (*)(const void*, const void*));
+double sin(double);
+double pow(double, double);
+float sqrtf(float);
+double floor(double);
+long double sinl(long double);
+long double strtold(const char*, char**);
+double strtod(const char*, char**);
+long strtol(const char*, char**, int);
+typedef struct { int quot, rem; } div_t;
+div_t div(int, int);
+int* __error(void);
+int open(const char*, int, ...);
+ssize_t read(int, void*, size_t);
+ssize_t write(int, const void*, size_t);
+int close(int);
+int unlink(const char*);
+int getpid(void);
+int pthread_create(void**, const void*, void* (*)(void*), void*);
+int pthread_join(void*, void**);
+typedef struct { long sig; char opaque[56]; } pthread_mutex_t;
+typedef struct { long sig; char opaque[40]; } pthread_cond_t;
+int pthread_mutex_lock(pthread_mutex_t*);
+int pthread_mutex_unlock(pthread_mutex_t*);
+int pthread_cond_wait(pthread_cond_t*, pthread_mutex_t*);
+int pthread_cond_broadcast(pthread_cond_t*);
+int pthread_key_create(unsigned long*, void (*)(void*));
+int pthread_setspecific(unsigned long, const void*);
+void* pthread_getspecific(unsigned long);
+int pthread_once(void*, void (*)(void));
+void* pthread_self(void);
+void* pthread_get_stackaddr_np(void*);
+size_t pthread_get_stacksize_np(void*);
+int setjmp(int*);
+void longjmp(int*, int);
+void* mmap(void*, size_t, int, int, int, long long);
+int mprotect(void*, size_t, int);
+int munmap(void*, size_t);
+void* dlsym(void*, const char*);
+void* dlopen(const char*, int);
+char* getenv(const char*);
+int setenv(const char*, const char*, int);
+typedef void (*Handler)(int);
+struct sigaction { union { void* any; } h; uint32_t mask; int flags; };
+int sigaction(int, const struct sigaction*, struct sigaction*);
+int raise(int);
+int sysctlbyname(const char*, void*, size_t*, void*, size_t);
+struct utsname { char sys[256], node[256], release[256], version[256], machine[256]; };
+int uname(struct utsname*);
+uint64_t mach_absolute_time(void);
+typedef struct { uint32_t numer, denom; } mach_timebase_info_data_t;
+int mach_timebase_info(mach_timebase_info_data_t*);
+int usleep(unsigned);
+int atexit(void (*)(void));
+typedef void* dispatch_queue_t;
+dispatch_queue_t dispatch_queue_create(const char*, void*);
+void dispatch_async(dispatch_queue_t, void (^)(void));
+void dispatch_sync(dispatch_queue_t, void (^)(void));
+void dispatch_apply(size_t, dispatch_queue_t, void (^)(size_t));
+dispatch_queue_t dispatch_get_global_queue(long, unsigned long);
+void* dispatch_semaphore_create(long);
+long dispatch_semaphore_wait(void*, uint64_t);
+long dispatch_semaphore_signal(void*);
+void* _Block_copy(const void*);
+void _Block_release(const void*);
+int backtrace(void**, int);
+
+static int by_value(const void* a, const void* b) { return *(const int*)a - *(const int*)b; }
+static long add_to(long i, void* arg) { return i * *(long*)arg; }
+static long call_again(long i, void* arg) { return i ? bench_call_back(add_to, i, arg) : 0; }
+
+static int format_own(char* to, size_t n, const char* fmt, ...)
+{
+    va_list ap;
+    __builtin_va_start(ap, fmt);
+    int r = vsnprintf(to, n, fmt, ap);
+    __builtin_va_end(ap);
+    return r;
+}
+
+static void values(void)
+{
+    Big in = {1, 2, 3};
+    Big big = bench_big(10, in);
+    check(big.a == 11 && big.b == 4 && big.c == -7, "a structure of 24 bytes, there and back");
+    Mixed m = {1.5f, 6, 2.5};
+    m = bench_mixed(m, 4);
+    check(m.x == 3 && m.n == 7 && m.y == 10, "a structure in both kinds of register");
+    Four f = {1, 2, 3, 4};
+    f = bench_four(f, 0.5f);
+    check(f.a == 0.5f && f.b == 1 && f.c == 1.5f && f.d == 2, "four floats");
+    check(bench_many(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18) == 171, "eighteen arguments");
+    div_t d = div(17, 5);
+    check(d.quot == 3 && d.rem == 2, "div");
+    check(sqrtf(16) == 4 && floor(-1.5) == -2 && pow(2, 10) == 1024 && sin(0) == 0, "floating point functions");
+    long double third = 1.0L / 3;
+    check((double)sinl(third) > 0.3271 && (double)sinl(third) < 0.3272, "a long double function");
+    check((double)strtold("2.75x", 0) == 2.75, "strtold");
+    char* end;
+    check(strtol("0x1fz", &end, 16) == 31 && *end == 'z', "strtol");
+}
+
+static void formats(void)
+{
+    char t[200];
+    snprintf(t, sizeof t, "%d %s %.2f %ld %c %x %5.1f|%-4d|%lld %g", -7, "text", 3.14159, 1L << 40, 'q', 0xbeef, 2.25, 42, -5LL, 0.5);
+    check(!strcmp(t, "-7 text 3.14 1099511627776 q beef   2.2|42  |-5 0.5"), "snprintf");
+    snprintf(t, sizeof t, "%*d %.*s %Lg %zu %%", 5, 12, 3, "abcdef", 2.5L, (size_t)9);
+    check(!strcmp(t, "   12 abc 2.5 9 %"), "snprintf with widths and a long double");
+    snprintf(t, sizeof t, "%f %f %f %f %f %f %f %f %f %f %d", 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11);
+    check(!strcmp(t, "1.000000 2.000000 3.000000 4.000000 5.000000 6.000000 7.000000 8.000000 9.000000 10.000000 11"), "ten doubles");
+    check(format_own(t, sizeof t, "%s=%d %.1f", "a", 5, 1.5) == 7 && !strcmp(t, "a=5 1.5"), "vsnprintf");
+    int a = 0;
+    float b = 0;
+    double c = 0;
+    char word[20];
+    check(sscanf("12 1.5 2.5 hey", "%d %f %lf %19s", &a, &b, &c, word) == 4 && a == 12 && b == 1.5f && c == 2.5 && !strcmp(word, "hey"),
+          "sscanf");
+}
+
+static void back(void)
+{
+    int v[100];
+    for (int i = 0; i < 100; i++) v[i] = i * 37 % 101;
+    qsort(v, 100, sizeof(int), by_value);
+    int sorted = 1;
+    for (int i = 1; i < 100; i++) sorted &= v[i - 1] < v[i];
+    check(sorted, "qsort with the program's function");
+    int key = 50;
+    int* found = bsearch(&key, v, 100, sizeof(int), by_value);
+    check(found && *found == 50, "bsearch");
+    long k = 3;
+    check(bench_call_back(add_to, 10, &k) == 135, "a function of the program called back");
+    check(bench_call_back(call_again, 5, &k) == 30, "called back from inside of a call back");
+}
+
+static __thread int t_number = 5;
+static __thread char t_text[40];
+static pthread_mutex_t g_lock = {0x32AAABA7};
+static pthread_cond_t g_cond = {0x3CB0B1BB};
+static int g_turn;
+static unsigned long g_key;
+static int g_destroyed;
+static void destroyed(void* p) { __sync_fetch_and_add(&g_destroyed, *(int*)p); }
+static struct { long sig; char opaque[8]; } g_once = {0x30B1BCBA};
+static int g_onces;
+static void once(void) { __sync_fetch_and_add(&g_onces, 1); }
+
+static void* worker(void* arg)
+{
+    long n = (long)arg;
+    static int one = 1;
+    pthread_once(&g_once, once);
+    pthread_setspecific(g_key, &one);
+    t_number += n;
+    snprintf(t_text, sizeof t_text, "thread %ld", n);
+    pthread_mutex_lock(&g_lock);
+    while (g_turn != n) pthread_cond_wait(&g_cond, &g_lock);
+    g_turn++;
+    pthread_cond_broadcast(&g_cond);
+    pthread_mutex_unlock(&g_lock);
+    char want[40];
+    snprintf(want, sizeof want, "thread %ld", n);
+    char* lo = (char*)pthread_get_stackaddr_np(pthread_self()) - pthread_get_stacksize_np(pthread_self());
+    int inside = want >= lo && want < (char*)pthread_get_stackaddr_np(pthread_self());
+    return (void*)(long)(t_number == 5 + n && !strcmp(want, t_text) && inside && pthread_getspecific(g_key) == &one);
+}
+
+static void threads(void)
+{
+    void* t[8];
+    pthread_key_create(&g_key, destroyed);
+    for (long i = 0; i < 8; i++) pthread_create(&t[i], 0, worker, (void*)(7 - i));
+    int good = 0;
+    for (int i = 0; i < 8; i++) {
+        void* r = 0;
+        pthread_join(t[i], &r);
+        good += (int)(long)r;
+    }
+    check(good == 8, "eight threads: their variables, their stacks, a lock and a condition");
+    check(g_destroyed == 8 && g_onces == 1 && t_number == 5, "destructors of thread keys, pthread_once");
+}
+
+static void blocks(void)
+{
+    __block int sum = 0;
+    dispatch_queue_t q = dispatch_queue_create("bench", 0);
+    for (int i = 1; i <= 10; i++) dispatch_async(q, ^{ sum += i; });
+    dispatch_sync(q, ^{ sum *= 2; });
+    check(sum == 110, "blocks on a queue");
+    __block int hits = 0;
+    dispatch_apply(50, dispatch_get_global_queue(0, 0), ^(size_t i) { __sync_fetch_and_add(&hits, (int)i); });
+    check(hits == 1225, "dispatch_apply");
+    void* done = dispatch_semaphore_create(0);
+    int seed = 4;
+    int (^kept)(int) = _Block_copy(^(int x) { return x * seed; });
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{ dispatch_semaphore_signal(done); });
+    check(dispatch_semaphore_wait(done, ~0ull) == 0 && kept(5) == 20, "a copied block, a semaphore");
+    _Block_release(kept);
+}
+
+static int g_buf[48];
+static __attribute__((noinline)) void jump(int depth)
+{
+    if (depth) jump(depth - 1);
+    longjmp(g_buf, 7);
+}
+static long jump_out(long i, void* arg)
+{
+    if (i == 2) longjmp(g_buf, 9);
+    return 0;
+}
+static void jumps(void)
+{
+    volatile int before = 3;
+    int r = setjmp(g_buf);
+    if (!r) {
+        before = 4;
+        jump(20);
+    }
+    check(r == 7 && before == 4, "setjmp and longjmp");
+    r = setjmp(g_buf);
+    if (!r) bench_call_back(jump_out, 5, 0);
+    check(r == 9, "longjmp out of a call back");
+    check(bench_call_back(add_to, 3, &(long){1}) == 3, "a call back after it");
+}
+
+struct siginfo { int num, err, code, pid, uid, status; void* addr; };
+struct mcontext { uint32_t es[4]; uint64_t rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp, r8, r9, r10, r11, r12, r13, r14, r15, rip, rflags; };
+struct ucontext { int onstack; uint32_t mask; void* sp; size_t size; int flags; void* link; size_t mcsize; struct mcontext* mc; };
+static volatile int g_signals;
+static void* volatile g_fault_at;
+static void on_user(int sig) { g_signals += sig; }
+static void on_fault(int sig, struct siginfo* si, struct ucontext* uc)
+{
+    g_fault_at = si->addr;
+    g_signals++;
+    uc->mc->rip += 3;  // over the store of three bytes below
+    uc->mc->rax = 77;
+}
+static void on_divide(int sig, struct siginfo* si, struct ucontext* uc)
+{
+    g_signals = sig;
+    longjmp(g_buf, 5);
+}
+static void signals(void)
+{
+    struct sigaction sa = {{(void*)on_user}, 0, 0};
+    sigaction(30, &sa, 0);
+    raise(30);
+    raise(30);
+    check(g_signals == 60, "a handler of the program");
+    g_signals = 0;
+    sa.h.any = (void*)on_fault;
+    sa.flags = 0x40;  // SA_SIGINFO
+    sigaction(11, &sa, 0);
+    sigaction(10, &sa, 0);
+    long out = 1;
+    __asm__ volatile("movq $0x1230, %%rcx\n xorl %%eax, %%eax\n movq %%rax, (%%rcx)\n movq %%rax, %0\n" : "=r"(out) : : "rax", "rcx", "memory");
+    check(g_signals == 1 && g_fault_at == (void*)0x1230 && out == 77, "a fault mended by the program's handler");
+    sa.h.any = (void*)on_divide;
+    sigaction(8, &sa, 0);
+    int r = setjmp(g_buf);
+    if (!r) {
+        volatile int zero = 0;
+        g_signals = 100 / zero;
+    }
+    check(r == 5 && g_signals == 8, "a division by zero left with longjmp");
+}
+
+static void memory(void)
+{
+    // mov eax, edi; add eax, 5; ret
+    static const uint8_t code[] = {0x89, 0xf8, 0x83, 0xc0, 0x05, 0xc3};
+    uint8_t* p = mmap(0, 65536, 3, 0x1002, -1, 0);
+    memcpy(p, code, sizeof code);
+    check(mprotect(p, 65536, 5) == 0 && ((int (*)(int))p)(10) == 15, "code made by the program");
+    mprotect(p, 65536, 3);
+    p[4] = 9;
+    mprotect(p, 65536, 5);
+    check(((int (*)(int))p)(10) == 19, "changed code");
+    munmap(p, 65536);
+    p = mmap(0, 4096, 7, 0x1002, -1, 0);  // writable and executable at once, as Mono has it
+    memcpy(p, code, sizeof code);
+    int a = ((int (*)(int))p)(1);
+    p[4] = 6;
+    check(a == 6 && ((int (*)(int))p)(1) == 7, "code changed in place");
+    int (*print)(char*, size_t, const char*, ...) = dlsym((void*)-2, "snprintf");
+    char t[20];
+    check(print && print(t, 20, "%d", 5) == 1, "dlsym");
+}
+
+static void system_(void)
+{
+    char t[64] = "";
+    setenv("BENCH_NAME", "value", 1);
+    check(getenv("BENCH_NAME") && !strcmp(getenv("BENCH_NAME"), "value"), "the environment");
+    *__error() = 0;
+    int fd = open("/nonexistent/file", 0);
+    check(fd == -1 && *__error() == 2, "errno");
+    char path[64];
+    snprintf(path, sizeof path, "/tmp/x86_bench_%d", getpid());
+    fd = open(path, 0x601, 0644);  // O_WRONLY | O_CREAT | O_TRUNC
+    check(fd >= 0 && write(fd, "hello", 5) == 5 && close(fd) == 0, "a file written");
+    fd = open(path, 0);
+    check(fd >= 0 && read(fd, t, 64) == 5 && !strcmp(t, "hello"), "and read");
+    close(fd);
+    unlink(path);
+    struct utsname u;
+    check(uname(&u) == 0 && !strcmp(u.machine, "x86_64"), "uname");
+    int is = 0;
+    size_t n = sizeof is;
+    check(sysctlbyname("hw.cputype", &is, &n, 0, 0) == 0 && is == 7, "hw.cputype");
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    uint64_t c0 = __builtin_ia32_rdtsc(), t0 = mach_absolute_time();
+    usleep(20000);
+    uint64_t t1 = mach_absolute_time(), c1 = __builtin_ia32_rdtsc();
+    check(tb.numer == tb.denom && t1 - t0 >= 20000000 && t1 - t0 < 400000000, "mach_absolute_time counts nanoseconds");
+    check(c1 - c0 >= (t1 - t0) - 1000 && c1 - c0 < (t1 - t0) * 3, "rdtsc");
+    uint32_t a, b, c, d;
+    __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    check((d >> 26 & 1) && (c >> 19 & 1), "cpuid: SSE2 and SSE4.1");
+}
+
+static int g_ends;
+static void at_end(void) { printf(g_ends == 1 ? "ok   atexit\n%s\n" : "FAIL atexit\n%s\n", g_failed ? "failed" : "all passed"); }
+
+int main(int argc, char** argv, char** envp, char** apple)
+{
+    check(argc >= 1 && argv[0] && !argv[argc] && envp && apple && apple[0], "main's arguments");
+    values();
+    formats();
+    back();
+    threads();
+    blocks();
+    jumps();
+    memory();
+    system_();
+    signals();
+    g_ends = 1;
+    atexit(at_end);
+    return g_failed != 0;
+}

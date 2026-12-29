@@ -6,10 +6,13 @@
  * a page is write-protected, the write faults, and the fault handler gives the page back and drops the translations of
  * it. The host's page size is asked for once: with 16 KB pages the protection covers four guest pages at a time.
  */
+#include "ocerz/jit.h"
+#include "ocerz/vm.h"
 #include "ocerz/types.h"
 #include "ocerz/mem.h"
 #include "ocerz/mlr.h"
 
+#include <fcntl.h>
 #include <stdatomic.h>
 #include <errno.h>
 #include <pthread.h>
@@ -67,6 +70,7 @@ void ocerz_mem_set_guest(uint64_t lo, uint64_t hi, int prot)
     lo &= ~0xfffull;
     hi = (hi + 0xfff) & ~0xfffull;
     uint8_t now = prot & PROT_EXEC ? OCERZ_PG_EXEC | (prot & PROT_WRITE ? OCERZ_PG_WRITE : 0) : 0;
+    int was_code = 0;
     pthread_mutex_lock(&g_map_lock);
     for (uint64_t p = lo; p < hi;) {
         uint8_t *leaf = leaf_of(p, now != 0);
@@ -77,10 +81,15 @@ void ocerz_mem_set_guest(uint64_t lo, uint64_t hi, int prot)
         uint8_t *f = &leaf[(p >> 12) & 0x3ffff];
         if (*f & OCERZ_PG_ARMED)
             atomic_fetch_sub_explicit(&g_armed, 1, memory_order_relaxed);
+        was_code |= *f & OCERZ_PG_EXEC;
         __atomic_store_n(f, now, __ATOMIC_RELEASE);
         p += 0x1000;
     }
     pthread_mutex_unlock(&g_map_lock);
+    /* A program that makes code at run time opens the pages for writing and closes them again: what was translated from
+     * them before may be old. */
+    if (was_code && ocerz_vm_process())
+        ocerz_jit_invalidate_range(ocerz_vm_process(), lo, hi - lo);
 }
 
 /* ---- writes to code that has been translated ---------------------------------------------------------------------- */
@@ -151,10 +160,33 @@ int ocerz_mem_armed_any(void) { return atomic_load_explicit(&g_armed, memory_ord
 
 /* ---- what is at an address ----------------------------------------------------------------------------------------- */
 
+/* where process_vm_readv is missing (qemu's user emulation): write() says EFAULT for memory it cannot read */
+static size_t read_by_pipe(void *to, uint64_t from, size_t n)
+{
+    int fd[2];
+    if (syscall(SYS_pipe2, fd, O_CLOEXEC | O_NONBLOCK) != 0)
+        return 0;
+    size_t done = 0;
+    while (done < n) {
+        size_t part = 4096 - ((from + done) & 4095);
+        if (part > n - done)
+            part = n - done;
+        ssize_t w = write(fd[1], (const void *)(uintptr_t)(from + done), part);
+        if (w <= 0 || read(fd[0], (char *)to + done, (size_t)w) != w)
+            break;
+        done += (size_t)w;
+    }
+    close(fd[0]);
+    close(fd[1]);
+    return done;
+}
+
 size_t ocerz_safe_read(void *to, uint64_t from, size_t n)
 {
     struct iovec here = { to, n }, there = { (void *)(uintptr_t)from, n };
     ssize_t got = syscall(SYS_process_vm_readv, getpid(), &here, 1ul, &there, 1ul, 0ul);
+    if (got < 0 && errno == ENOSYS)
+        return read_by_pipe(to, from, n);
     return got < 0 ? 0 : (size_t)got;
 }
 
@@ -213,10 +245,15 @@ int ocerz_host_code(uint64_t a)
         if (f) {
             char line[512];
             g_text_n = 0;
-            while (g_text_n < (int)(sizeof g_text / sizeof g_text[0]) && fgets(line, sizeof line, f)) {
+            while (fgets(line, sizeof line, f)) {
                 char *end;
                 uint64_t lo = strtoull(line, &end, 16), hi = *end == '-' ? strtoull(end + 1, &end, 16) : 0;
-                if (hi > lo && end[0] == ' ' && end[3] == 'x') {
+                if (hi <= lo || end[0] != ' ' || end[3] != 'x')
+                    continue;
+                /* neighbours are one: the area of the translations can be in thousands of pieces */
+                if (g_text_n && g_text[g_text_n - 1].hi == lo) {
+                    g_text[g_text_n - 1].hi = hi;
+                } else if (g_text_n < (int)(sizeof g_text / sizeof g_text[0])) {
                     g_text[g_text_n].lo = lo;
                     g_text[g_text_n].hi = hi;
                     g_text_n++;

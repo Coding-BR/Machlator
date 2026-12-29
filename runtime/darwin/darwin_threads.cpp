@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../x86/guest.hpp"
 
 extern "C" uint64_t darwin_mach_absolute_time();
 
@@ -1428,7 +1429,8 @@ int pthread_create_host(
     // asks. Death Stranding's 'AsyncPsoQueue' threads have about 48 KiB: with the Qualcomm driver they overflowed it at
     // their first pipeline (log 2026-12-16 201459: SIGSEGV with the fault address equal to SP, two threads at once).
     // Only address space is taken: the pages are committed when touched. The game's attributes stay as it set them.
-    constexpr size_t kMinGuestStack = size_t{1} << 20;
+    // An Intel program has its own stacks (x86/), and the translator needs some 200 KB of this one.
+    const size_t kMinGuestStack = size_t{x86::active() ? 2u : 1u} << 20;
     pthread_attr_t raised_attr;
     size_t asked_stack = 0;
     if (nattr && pthread_attr_getstacksize(nattr, &asked_stack) == 0 && asked_stack < kMinGuestStack) {

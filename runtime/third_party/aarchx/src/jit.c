@@ -17470,11 +17470,16 @@ static int emit_rdtsc(A64Buf *b, const X86Insn *insn)
     static int kind = -1;
     static uint32_t numer, denom;
     if (kind < 0) {
+#ifdef __ANDROID__
+        ocerz_counter_ratio(&numer, &denom);
+        kind = getenv("OCERZ_NO_INLINE_RDTSC") ? 0 : 1;
+#else
         mach_timebase_info_data_t tb;
         mach_timebase_info(&tb);
         numer = tb.numer;
         denom = tb.denom;
         kind = getenv("OCERZ_NO_INLINE_RDTSC") ? 0 : *(volatile uint8_t *)(uintptr_t)RDTSC_COMMPAGE_KIND;
+#endif
     }
     uint32_t mrs;
     switch (kind) {
@@ -17484,6 +17489,10 @@ static int emit_rdtsc(A64Buf *b, const X86Insn *insn)
     default: return 0;
     }
     if (!numer || !denom) return 0;
+#ifdef __ANDROID__   /* no page of the kernel's with an offset to add */
+    a64_emit32(b, 0xd5033fdfu);
+    a64_emit32(b, mrs | JT1);
+#else
     a64_mov_imm64(b, JTA, RDTSC_COMMPAGE_OFFSET);
     uint32_t *again = a64_label(b);
     a64_ldr(b, 8, JT0, JTA, 0);
@@ -17493,6 +17502,7 @@ static int emit_rdtsc(A64Buf *b, const X86Insn *insn)
     a64_subs_reg(b, 1, A64_ZR, JT0, JT2, 0);
     a64_bcond(b, A64_NE, (int32_t)(again - a64_label(b)));
     a64_add_reg(b, 1, JT1, JT1, JT0, 0);
+#endif
     if (numer != denom) {
         a64_mov_imm64(b, JT2, numer);
         a64_mul(b, 1, JT1, JT1, JT2);
@@ -18399,7 +18409,8 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
         } else if (s->kind == OCERZ_OPK_REG && !s->high8) {
             int ss = val_slot(s->reg);
             int rm = ss >= 0 ? pin_hreg(ss) : JT1;
-            if (producer->op == OCERZ_OP_TEST && cc_is_zero_test && d->reg == s->reg &&
+            /* a memory operand's register number is 0, the same as rax's: test [m], rax is no zero test */
+            if (producer->op == OCERZ_OP_TEST && cc_is_zero_test && !d_mem && d->reg == s->reg &&
                 (d->size == 4 || d->size == 8)) {
                 /* test r,r before je/jne: the whole register is tested, so a
                  * cbz/cbnz does it in one instruction and the ands is gone.
@@ -21439,7 +21450,10 @@ static int host_plan(const OcerzAbiSig *sig, HostPlan *p)
         } else if (!fp) {
             p->ret_two = st->size > 8;
         }
-    } else if (sig->ret == 'D' || sig->ret == 'T') {
+    } else if (sig->ret == 'm') {
+        p->ret_ptr = 1;
+        gi = 1;
+    } else if (sig->ret == 'D' || sig->ret == 'T' || sig->ret == 'c' || sig->ret == 'k') {
         return 0;
     }
     for (int i = 0; i < sig->nargs; i++) {
@@ -21561,6 +21575,12 @@ static void emit_host_call_in_place(A64Buf *b, const OcerzHostFn *hf, const Ocer
     } else {
         switch (sig->ret) {
         case 'v': break;
+        case 'a':
+            a64_mov_reg(b, 1, rax, 0);
+            a64_mov_reg(b, 1, rdx, 1);
+            a64_fmov_d_d(b, xmm_vreg(0), 0);
+            a64_fmov_d_d(b, xmm_vreg(1), 1);
+            break;
         case 'f': a64_fmov_s_s(b, xmm_vreg(0), 0); break;
         case 'd': a64_fmov_d_d(b, xmm_vreg(0), 0); break;
         case 'b': a64_sxtb(b, 0, rax, 0); break;
@@ -21625,6 +21645,17 @@ static void emit_host_call(A64Buf *b, uint32_t **epi_sites, int *n_epi)
     const int pinned = g_pin_class == 3 && g_n_pinned == 16 && xmm_global_enabled() && g_xmm_pinned == 0xffff;
 
     uint32_t *miss[3] = { NULL, NULL, NULL }, *nil = NULL;
+    if ((hf->flags & OCERZ_HF_KEEPS_ALL) && pinned) {
+        /* pointer f(pointer), written so that it changes no other register but x16 and x17 */
+        a64_mov_reg(b, 1, 0, 28);
+        a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)hf->fn);
+        a64_blr(b, 16);
+        g_callout_seq++;
+        a64_mov_reg(b, 1, 21, 0);
+        emit_reload_jgb(b);
+        emit_reload_mem_base(b);
+        return;
+    }
     if ((hf->flags & OCERZ_HF_MSGSEND) && pinned)
         emit_host_msgsend(b, epi_sites, n_epi, miss, &nil);
     if (miss[0]) {
@@ -27783,6 +27814,8 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
 
     if (g_pin_class == 2)
         a64_add_imm(&b, 1, 29, 31, 0);
+    if (g_pin_class == 3 && !wlim_on())   /* Machlator: the unwinder finds the frame by it (ocerz_jit_arena) */
+        a64_add_imm(&b, 1, 29, 31, 0);
     if (g_pin_class == 3 && host_ras_enabled()) {
         a64_add_imm(&b, 1, JT0, 31, 0);
         a64_str(&b, 8, JT0, 20, JIT_FP_OFF);
@@ -29680,6 +29713,15 @@ promo_push_fallthrough:
                     g_xlat_sc_n, g_xlat_sc_ns / 1000000ull);
     }
     return blk;
+}
+
+void ocerz_jit_arena(uint64_t *lo, uint64_t *hi, uint32_t *frame)
+{
+    const OcerzVM *vm = ocerz_vm_process();
+    const OcerzJit *jit = vm ? vm->jit : NULL;
+    *lo = jit ? (uint64_t)(uintptr_t)jit->code_base : 0;
+    *hi = jit ? (uint64_t)(uintptr_t)jit->code_end : 0;
+    *frame = 32 + 4 * 16 + 4 * 16;
 }
 
 int ocerz_jit_pc_in_arena(const struct OcerzVM *vm, const void *host_pc)

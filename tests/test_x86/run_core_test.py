@@ -20,7 +20,7 @@ CLANG = NDK / "clang.exe"
 QEMU = os.environ.get("QEMU_AARCH64", "~/x86/qemu/usr/bin/qemu-aarch64")
 # the original's own way of running a program, which Machlator does without
 LEFT_OUT = {"vm.c", "mem.c", "loader.c", "stack.c", "blocks.c", "android_bridge.c", "android_dylib.c", "android_imports.c",
-            "android_objc.c", "android_objc_enc.c", "android_run.c", "android_syscall.c"}
+            "android_objc.c",  "android_run.c", "android_syscall.c"}
 ARM = ["--target=aarch64-linux-android31", "-march=armv8.2-a+lse+rcpc", "-O2", "-w", "-Werror=implicit-function-declaration",
        "-fno-omit-frame-pointer", "-gline-tables-only", "-DNDEBUG", f"-I{CORE / 'include'}", "-fPIC"]
 

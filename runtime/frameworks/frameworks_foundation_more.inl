@@ -38,7 +38,7 @@ unsigned long g_no_mutations = 1;
 template <typename R, typename... A>
 R call_block(void* blk, A... args) {
     void* fn = *reinterpret_cast<void**>(static_cast<uint8_t*>(blk) + 0x10);
-    return reinterpret_cast<R (*)(void*, A...)>(fn)(blk, args...);
+    return ::machlator::x86::callable(reinterpret_cast<R (*)(void*, A...)>(fn))(blk, args...);
 }
 bool chain_has(const objc::ObjcClass* cls, const char* sel) { return objc::method_of_class(cls, sel) != nullptr; }
 // Only where nothing answers yet.
@@ -922,12 +922,12 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
     };
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define ACM(cls, sel, ...) add_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define AM(cls, sel, ...) add_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define ACM(cls, sel, ...) add_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
 
-    resolver.register_host_symbol("_NSStringFromClass", reinterpret_cast<void*>(+[](ObjcClass* c) -> void* {
+    resolver.register_host_symbol("_NSStringFromClass", ::machlator::x86::host_fn(+[](ObjcClass* c) -> void* {
         return c ? new_text(c->name ? c->name : "") : nullptr;
     }));
 
@@ -1628,6 +1628,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             return set_with(c, objs ? std::vector<void*>(objs, objs + n) : std::vector<void*>());
         });
         CM(s, "setWithObjects:", &mlr_fw_set_with_objects);
+    nil_ended(&mlr_fw_set_with_objects);
         M(s, "init", +[](SetObj* self, SEL) -> void* {
             if (self) set_items(self);
             return self;
@@ -1962,10 +1963,10 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
 #undef CM
 #undef AM
 #undef ACM
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define ACM(cls, sel, ...) add_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define AM(cls, sel, ...) add_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define ACM(cls, sel, ...) add_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
     // --- NSFileManager -------------------------------------------------------------------------------------------
     {
         ObjcClass* fm = g_cls_nsfilemanager;
@@ -2348,7 +2349,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             return objc::autorelease_object(r);
         });
         // In place of NSObject's own, which AM would leave there.
-        const auto instead = [](const char* sel, auto fn) { objc::register_method(g_cls_nsurl, sel, reinterpret_cast<IMP>(fn)); };
+        const auto instead = [](const char* sel, auto fn) { objc::register_method(g_cls_nsurl, sel, ::machlator::x86::host_fn(fn)); };
         instead("isEqual:", +[](void* self, SEL, void* other) -> bool {
             return self == other || (other && (objc::object_class(other) == g_cls_nsurl || cf_is_string(other)) &&
                                      cf_string_utf8(self) == cf_string_utf8(other));

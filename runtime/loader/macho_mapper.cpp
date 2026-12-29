@@ -22,6 +22,7 @@
 #include "../core/controller_use.hpp"
 #include "../core/boot_phase.hpp"
 #include "../core/logger.hpp"
+#include "../x86/guest.hpp"
 #include "lazy_code.hpp"
 
 namespace machlator::loader {
@@ -41,7 +42,8 @@ int to_posix_prot(uint32_t mach_prot) {
     int p = 0;
     if (mach_prot & macho::kVmProtRead) p |= PROT_READ;
     if (mach_prot & macho::kVmProtWrite) p |= PROT_WRITE;
-    if (mach_prot & macho::kVmProtExecute) p |= PROT_EXEC;
+    // Intel code is read by the translator and never run by the processor.
+    if ((mach_prot & macho::kVmProtExecute) && !x86::active()) p |= PROT_EXEC;
     return p;
 }
 
@@ -759,7 +761,7 @@ bool map_linkedit_from_file(const ParsedImage& parsed, const ParsedSegment& s, u
 bool text_at_first_use(LoadedImage& img, const ParsedSegment& s, uint8_t* dst, size_t ps, size_t& skip_lo,
                        size_t& skip_hi, std::string& out_error) {
     skip_lo = skip_hi = 0;
-    if (!lazy_code::wanted()) return true;
+    if (!lazy_code::wanted() || x86::active()) return true;
     const ParsedImage& p = img.parsed;
     const ParsedSection* sec = p.find_section("__TEXT", "__text");
     const int fd = p.file.fd();
@@ -808,12 +810,13 @@ LoadedImage::~LoadedImage() {
                      "its export names)", parsed.path.c_str(), span_size / 1024);
             return;
         }
+        if (x86::active()) x86::code_gone(span_start, span_start + span_size);
         munmap(reinterpret_cast<void*>(span_start), span_size);
     }
 }
 
 void* LoadedImage::entry_point() const {
-    if (!parsed.has_main) return nullptr;
+    if (!parsed.has_main) return parsed.start_vmaddr ? vm_to_host(parsed.start_vmaddr) : nullptr;
     return reinterpret_cast<void*>(base + parsed.main_entryoff);
 }
 
@@ -854,7 +857,7 @@ void LoadedImage::run_initializers() {
                     boot::initializer(i, fns[i]);
                     const char* empty_args[] = {parsed.path.c_str(), nullptr};
                     const char* empty_env[] = {nullptr};
-                    reinterpret_cast<InitFn>(fns[i])(1, empty_args, empty_env, empty_env);
+                    x86::callable(reinterpret_cast<InitFn>(fns[i]))(1, empty_args, empty_env, empty_env);
                 }
             }
         }
@@ -869,7 +872,7 @@ void LoadedImage::run_initializers() {
                 boot::initializer(i, static_cast<uintptr_t>(base + offs[i]));
                 const char* empty_args[] = {parsed.path.c_str(), nullptr};
                 const char* empty_env[] = {nullptr};
-                reinterpret_cast<InitFn>(base + offs[i])(1, empty_args, empty_env, empty_env);
+                x86::callable(reinterpret_cast<InitFn>(base + offs[i]))(1, empty_args, empty_env, empty_env);
             }
         }
     }
@@ -908,6 +911,13 @@ std::unique_ptr<LoadedImage> map_macho_image(
     }
     if (reserved == MAP_FAILED) {
         out_error = "mmap reserve failed";
+        return nullptr;
+    }
+    if (x86::active() && parsed.header.filetype == macho::kMhExecute && !(parsed.header.flags & macho::kMhPie) &&
+        reserved != hint) {
+        // Code of an Intel program without MH_PIE holds its own addresses.
+        munmap(reserved, span);
+        out_error = "This Intel program can only be at " + hex_str(min_vm) + ", where the phone has something else";
         return nullptr;
     }
     // A name for the log's "Other anonymous memory by name": the copy of a program is one of its two large parts (255 MiB
@@ -1020,6 +1030,8 @@ std::unique_ptr<LoadedImage> map_macho_image(
             }
             if (prot & PROT_EXEC) {
                 __builtin___clear_cache(reinterpret_cast<char*>(part[0]), reinterpret_cast<char*>(part[1]));
+            } else if ((ms.initprot & macho::kVmProtExecute) && x86::active()) {
+                x86::set_code(part[0], part[1], prot | PROT_EXEC);
             }
         }
     }

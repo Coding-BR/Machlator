@@ -85,7 +85,7 @@ typedef struct OcerzHostFn {
 OcerzHostFn *ocerz_host_add(const void *fn, const char *notation, const char *name, OcerzHostSpecial special,
                             uint32_t flags);
 OcerzHostFn *ocerz_host_find(uint64_t fn);
-/* the entry of an address, made for a function nobody described: six integers in, one out */
+/* the entry of an address, made for a function nobody described (OCERZ_ABI_ANY of abi.h) */
 OcerzHostFn *ocerz_host_get(uint64_t fn);
 
 /* How the arguments a variadic function takes past its named ones are told apart. */
@@ -106,6 +106,17 @@ extern const char *(*ocerz_format_of_object)(uint64_t object, char *buf, size_t 
 int ocerz_host_setjmp(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);
 int ocerz_host_longjmp(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);
 int ocerz_host_msgsend(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);
+int ocerz_host_msgsend_stret(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);
+int ocerz_host_msgsend_fpret(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);
+int ocerz_host_msgsend_super2(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);
+int ocerz_host_msgsend_super2_stret(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);
+int ocerz_host_msgsend_super(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);
+int ocerz_host_msgsend_super_stret(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);
+int ocerz_host_msgsend_fixup(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);
+int ocerz_host_msgsend_stret_fixup(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);
+int ocerz_host_msgsend_super2_fixup(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);
+int ocerz_host_nothing(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);
+int ocerz_host_fenv(struct OcerzCPU *cpu, const struct OcerzHostFn *fn);   /* told apart by the name it is added with */
 
 /* the call as the guest's registers in cpu describe it (OCERZ_HOST_*); the return address stays on the stack */
 int ocerz_host_call(struct OcerzVM *vm, struct OcerzCPU *cpu, OcerzHostFn *fn);
@@ -132,6 +143,28 @@ uint64_t ocerz_guest_any(uint64_t guest_fn, uint64_t from);
 
 /* Calls guest code with integer arguments on this thread; returns rax. */
 uint64_t ocerz_guest_call(uint64_t fn, const uint64_t *args, int n);
+/* Runs a start routine, which finds `words` at its stack pointer; most never return. */
+uint64_t ocerz_guest_start(uint64_t entry, const uint64_t *words, size_t n);
+
+/* ---- exceptions (src/mlr_vm.c) ------------------------------------------------------------------------------------- */
+
+/* The personality routine of the frames that stand for guest code: the translated code, which the runtime describes to
+ * its unwinder itself, and the interpreter's calls into the host. */
+extern int (*ocerz_personality)(int version, int actions, uint64_t cls, void *exception, void *context);
+/* translated code is in [lo, hi); every block's frame: x29 + frame is the stack pointer its caller had, x29 and x30 lie
+ * below that, x19 and x20 below them, then d8 to d15 and x21 to x28, in pairs */
+void ocerz_jit_arena(uint64_t *lo, uint64_t *hi, uint32_t *frame);
+int ocerz_guest_frame(uint64_t host_sp, void **level, uint64_t regs[8]);
+void ocerz_guest_leave(void *level);
+_Noreturn void ocerz_guest_land(void *level, const uint64_t regs[8], uint64_t rax, uint64_t rdx);
+uint64_t ocerz_vm_call_sentinel(void);   /* the return address of the outermost frame of a level */
+
+/* ---- for the runtime, which has the library by its functions ------------------------------------------------------- */
+
+unsigned ocerz_guest_page(uint64_t at);                      /* ocerz_guest_code */
+int ocerz_guest_stack(uint64_t pthread, uint64_t *lo, uint64_t *hi);   /* 0: the thread has run no guest code */
+/* an Objective-C type encoding as a notation; 0 when it has something no notation says */
+int ocerz_notation_of_types(const char *types, char *to, size_t n);
 
 struct OcerzCPU *ocerz_this_cpu(void);        /* this thread's guest registers, made on the first call */
 struct OcerzCPU *ocerz_this_cpu_or_null(void);
@@ -159,6 +192,12 @@ static inline unsigned ocerz_method_slot(uint64_t cls, uint64_t sel)
 /* the class of an object and the method of a class, asked of the runtime on a miss */
 extern uint64_t (*ocerz_method_lookup)(uint64_t self, uint64_t sel, uint64_t *cls);
 void ocerz_method_cache_flush(void);
+/* the method for a send to a struct objc_super; from_superclass: its class is the one whose superclass the search starts at */
+extern uint64_t (*ocerz_method_lookup_super)(uint64_t super, uint64_t sel, int from_superclass);
+/* the selector of a name */
+extern uint64_t (*ocerz_selector)(uint64_t name);
+/* the method through ocerz_method_lookup, remembered for the next send */
+uint64_t ocerz_method_of(uint64_t self, uint64_t sel);
 
 /* ---- starting ----------------------------------------------------------------------------------------------------- */
 
@@ -172,6 +211,23 @@ void ocerz_vm_adopt(struct OcerzVM *vm);
 extern int (*ocerz_guest_handles)(int sig);
 extern int (*ocerz_guest_fault)(struct OcerzCPU *cpu, int sig, uint64_t addr, int code, uint32_t err);
 int ocerz_signal_deliver(struct OcerzCPU *cpu, int sig, uint64_t fault_addr, int si_code, uint32_t err);
+
+/* The registers as a signal handler of the program reads them. */
+typedef struct OcerzRegisters {
+    uint64_t gpr[16], rip, rflags;
+    uint32_t mxcsr;
+    uint16_t fcw, fsw;
+    unsigned char xmm[16][16];
+} OcerzRegisters;
+void ocerz_registers_read(struct OcerzCPU *cpu, OcerzRegisters *r);
+void ocerz_registers_write(struct OcerzCPU *cpu, const OcerzRegisters *r);
+/* Calls fn(a, b, c) of the program in a signal handler of this thread (ctx: its ucontext_t), below everything the
+ * interrupted code uses, or on the stack the thread gave sigaltstack. */
+void ocerz_guest_in_signal(void *ctx, uint64_t fn, uint64_t a, uint64_t b, uint64_t c, int on_alt);
+/* sigaltstack of the program: address and size, 0 and 0 for none; now, old: may be NULL. 1: the thread runs on it. */
+int ocerz_guest_alt_stack(const uint64_t *now, uint64_t old[2]);
+/* The thread left the program's code by a jump of the host's: nothing of it runs any more. */
+void ocerz_guest_reset(void);
 
 /* A SIGSEGV, SIGBUS, SIGILL or SIGTRAP: 1 when the thread may go on, 0 when it is not the translator's affair. */
 int ocerz_vm_fault(int sig, siginfo_t *si, void *ctx);

@@ -32,7 +32,7 @@ R msg(const void* obj, const char* sel, A... args) {
 }
 template <typename F>
 void method(ObjcClass* c, const char* sel, F f) {
-    objc::register_method(c, sel, reinterpret_cast<objc::IMP>(f));
+    objc::register_method(c, sel, ::machlator::x86::host_fn(f));
 }
 
 ObjcClass* g_loader_cls = nullptr;

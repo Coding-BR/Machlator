@@ -717,7 +717,7 @@ struct ListenerCall {  // a listener block on its way to its queue
 };
 void call_event_listener(void* ev, const EventListener& l) {
     auto* b = static_cast<GuestBlockLiteral*>(l.block);
-    if (b && b->invoke) reinterpret_cast<void (*)(void*, void*, uint64_t)>(b->invoke)(b, ev, l.value);
+    if (b && b->invoke) ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*, uint64_t)>(b->invoke))(b, ev, l.value);
     release_guest_block(l.block);
     g_stat_listeners.fetch_add(1, std::memory_order_relaxed);
 }
@@ -936,7 +936,7 @@ std::string take_stats() {
 void invoke_cb_handlers(std::vector<void*>& handlers, MlrMTLCommandBuffer* cb) {
     for (void* h : handlers) {
         auto* b = static_cast<GuestBlockLiteral*>(h);
-        if (b && b->invoke) reinterpret_cast<void (*)(void*, void*)>(b->invoke)(b, cb);
+        if (b && b->invoke) ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*)>(b->invoke))(b, cb);
         release_guest_block(h);
     }
     handlers.clear();
@@ -1059,7 +1059,7 @@ void drawable_was_presented(MlrCAMetalDrawable* d, int64_t at_ns) {
     g_stat_presented_handlers.fetch_add(hs.size(), std::memory_order_relaxed);
     for (void* h : hs) {
         auto* b = static_cast<GuestBlockLiteral*>(h);
-        if (b && b->invoke) reinterpret_cast<void (*)(void*, void*)>(b->invoke)(b, d);
+        if (b && b->invoke) ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*)>(b->invoke))(b, d);
         release_guest_block(h);
     }
     objc::release_object(d);
@@ -1365,7 +1365,7 @@ void drawable_add_presented_handler(MlrCAMetalDrawable* d, objc::SEL, void* bloc
     void* copy = darwin_Block_copy(block);
     if (d->presented_time > 0.0) {  // already presented
         auto* b = static_cast<GuestBlockLiteral*>(copy);
-        if (b && b->invoke) reinterpret_cast<void (*)(void*, void*)>(b->invoke)(b, d);
+        if (b && b->invoke) ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*)>(b->invoke))(b, d);
         release_guest_block(copy);
         return;
     }

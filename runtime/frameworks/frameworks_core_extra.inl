@@ -8,6 +8,11 @@
 
 // Variadic methods: Darwin arm64 passes the anonymous arguments on the stack, so each stub hands the impl a pointer
 // to them (the stack as the caller left it: objc_msgSend tail-calls).
+// A list of objects that ends with nil, as an Intel program has to be asked for it.
+static void nil_ended(void* (*fn)(void*, const char*, void*, ...)) {
+    namespace x86 = ::machlator::x86;
+    x86::host_varargs<void* (*)(void*, const char*, void*)>(reinterpret_cast<const void*>(fn), x86::Varargs::kNilEnded, 0);
+}
 extern "C" void* compat_fw_str_with_format(void*, const char*, void*, ...);
 extern "C" void* compat_fw_str_init_with_format(void*, const char*, void*, ...);
 extern "C" void* compat_fw_str_append_format(void*, const char*, void*, ...);
@@ -1475,8 +1480,8 @@ void register_text_input(loader::SymbolResolver& resolver) {
     using objc::IMP;
     using objc::ObjcClass;
     using objc::SEL;
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
     ObjcClass* nsobj = objc::lookup_class("NSObject");
     ObjcClass* c = objc::lookup_class("NSTextInputContext");
     if (!c) c = objc::register_class("NSTextInputContext", nsobj, sizeof(TextInputContextObj));
@@ -1545,8 +1550,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
     };
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
 
     // --- NSObject ------------------------------------------------------------------------------------------------
     M(nsobj, "isEqual:", +[](ObjcObject* self, SEL, void* other) -> bool { return self == other; });
@@ -2045,6 +2050,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return at_plus_0(r);
     });
     CM(a, "arrayWithObjects:", &compat_fw_arr_with_objects);
+    nil_ended(&compat_fw_arr_with_objects);
     CM(a, "arrayWithObjects:count:", +[](ObjcClass* c, SEL, void* const* objs, uint64_t cnt) -> void* {
         auto* r = new_array(c);
         for (uint64_t i = 0; objs && i < cnt; ++i) if (objs[i]) r->items.push_back(objs[i]);
@@ -2132,13 +2138,13 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
           // lower bound (first element not less than o) or upper bound (first element greater) for LastEqual.
           while (lo < hi) {
               const uint64_t mid = lo + (hi - lo) / 2;
-              const int64_t c = b->invoke(b, self->items[mid], o);  // NSOrderedAscending -1: items[mid] < o
+              const int64_t c = ::machlator::x86::callable(b->invoke)(b, self->items[mid], o);  // NSOrderedAscending -1: items[mid] < o
               if (c < 0 || (last && c == 0)) lo = mid + 1;
               else hi = mid;
           }
           if (insertion) return lo;
-          if (last) return lo > begin && b->invoke(b, self->items[lo - 1], o) == 0 ? lo - 1 : kNotFound;
-          return lo < end && b->invoke(b, self->items[lo], o) == 0 ? lo : kNotFound;
+          if (last) return lo > begin && ::machlator::x86::callable(b->invoke)(b, self->items[lo - 1], o) == 0 ? lo - 1 : kNotFound;
+          return lo < end && ::machlator::x86::callable(b->invoke)(b, self->items[lo], o) == 0 ? lo : kNotFound;
       });
     // Sorting with the caller's NSComparator (a stable sort, as NSSortStable; the result is a new immutable array).
     // Unity 2020.3 orders MTLCopyAllDevices() with it before it picks a GPU (UnityPlayer.dylib +0xd3f9e0, comparator
@@ -2147,7 +2153,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     static void (*const sort_items)(std::vector<void*>&, void*) = +[](std::vector<void*>& v, void* cmp) {
         auto* blk = static_cast<CmpBlk*>(cmp);
         if (!blk || !blk->invoke || v.size() < 2) return;
-        std::stable_sort(v.begin(), v.end(), [blk](void* x, void* y) { return blk->invoke(blk, x, y) < 0; });
+        std::stable_sort(v.begin(), v.end(), [blk](void* x, void* y) { return ::machlator::x86::callable(blk->invoke)(blk, x, y) < 0; });
     };
     // The sorted array retains its values (Foundation), like -copy above: until 2026-12-21 it kept them by plain
     // pointer, so a value the game then took out of the array it had sorted was gone in the sorted one.
@@ -2212,12 +2218,14 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return at_plus_0(r);
     });
     CM(d, "dictionaryWithObjectsAndKeys:", &compat_fw_dict_with_objects_and_keys);
+    nil_ended(&compat_fw_dict_with_objects_and_keys);
     CM(d, "dictionaryWithDictionary:", +[](ObjcClass* c, SEL, CFDictObj* o) -> void* {
         auto* r = new_dict(c);
         if (o && cf_kind_of(o) == CfKind::kDictionary) r->kv = o->kv;
         return at_plus_0(r);
     });
     M(d, "initWithObjectsAndKeys:", &compat_fw_dict_init_with_objects_and_keys);
+    nil_ended(&compat_fw_dict_init_with_objects_and_keys);
     M(d, "initWithObjects:forKeys:", +[](CFDictObj* self, SEL, CFArrayObj* vals, CFArrayObj* keys) -> void* {
         nsdict_init(self, nullptr);
         for (size_t i = 0; self && vals && keys && i < vals->items.size() && i < keys->items.size(); ++i) {
@@ -2268,8 +2276,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
 
 #undef M
 #undef CM
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
     // --- NSFileManager (through the game's own stat / mkdir: path remapping and letter case) -------------------
     ObjcClass* fm = g_cls_nsfilemanager;
     M(fm, "fileExistsAtPath:", +[](void*, SEL, void* p) -> bool {
@@ -2434,8 +2442,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     });
     M(pi, "isLowPowerModeEnabled", +[](void*, SEL) -> bool { return false; });
     M(pi, "thermalState", +[](void*, SEL) -> int64_t { return 0; });
-    M(pi, "isOperatingSystemAtLeastVersion:", +[](void*, SEL, const int64_t* v) -> bool {
-        return !v || v[0] < 15 || (v[0] == 15 && v[1] <= 5);
+    struct OsVersion { int64_t major, minor, patch; };
+    M(pi, "isOperatingSystemAtLeastVersion:", +[](void*, SEL, OsVersion v) -> bool {
+        return v.major < 15 || (v.major == 15 && v.minor <= 5);
     });
     M(pi, "systemUptime", +[](void*, SEL) -> double {
         timespec ts{};
@@ -3939,7 +3948,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             darwin_Block_copy(copy);  // the call's own reference
             darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
                 using Fn = void (*)(void*, void*, void*);
-                reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke)(b, nullptr, gk_error());
+                ::machlator::x86::callable(reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke))(b, nullptr, gk_error());
                 darwin_Block_release(b);
             });
         });
@@ -3948,7 +3957,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             void* copy = darwin_Block_copy(blk);
             darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
                 using Fn = void (*)(void*, void*, void*, void*, uint64_t, void*);
-                reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke)(b, nullptr, nullptr, nullptr, 0, gk_error());
+                ::machlator::x86::callable(reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke))(b, nullptr, nullptr, nullptr, 0, gk_error());
                 darwin_Block_release(b);
             });
         });
@@ -3957,7 +3966,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             void* copy = darwin_Block_copy(blk);
             darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
                 using Fn = void (*)(void*, void*, void*, void*, uint64_t, void*);
-                reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke)(b, nullptr, nullptr, nullptr, 0, gk_error());
+                ::machlator::x86::callable(reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke))(b, nullptr, nullptr, nullptr, 0, gk_error());
                 darwin_Block_release(b);
             });
         });
@@ -4026,8 +4035,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             darwin_dispatch_async_f(darwin_dispatch_main_q, c, +[](void* p) {
                 auto* call = static_cast<Call*>(p);
                 void* invoke = static_cast<GuestBlock*>(call->blk)->invoke;
-                if (call->two) reinterpret_cast<void (*)(void*, void*, void*)>(invoke)(call->blk, call->arg, nullptr);
-                else reinterpret_cast<void (*)(void*, void*)>(invoke)(call->blk, nullptr);
+                if (call->two) ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*, void*)>(invoke))(call->blk, call->arg, nullptr);
+                else ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*)>(invoke))(call->blk, nullptr);
                 darwin_Block_release(call->blk);
                 if (call->arg) objc::release_object(static_cast<ObjcObject*>(call->arg));
                 delete call;
@@ -4102,7 +4111,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 if (!blk) return;
                 void* copy = darwin_Block_copy(blk);
                 darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
-                    reinterpret_cast<void (*)(void*, void*, void*)>(static_cast<GuestBlock*>(b)->invoke)(b, nullptr, gk_error());
+                    ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*, void*)>(static_cast<GuestBlock*>(b)->invoke))(b, nullptr, gk_error());
                     darwin_Block_release(b);
                 });
                 return;
@@ -4200,9 +4209,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 auto* call = static_cast<Call*>(p);
                 void* invoke = *reinterpret_cast<void**>(static_cast<uint8_t*>(call->blk) + 0x10);
                 if (call->with_arg) {
-                    reinterpret_cast<void (*)(void*, void*, void*)>(invoke)(call->blk, call->arg, nullptr);
+                    ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*, void*)>(invoke))(call->blk, call->arg, nullptr);
                 } else {
-                    reinterpret_cast<void (*)(void*, void*)>(invoke)(call->blk, nullptr);
+                    ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*)>(invoke))(call->blk, nullptr);
                 }
                 darwin_Block_release(call->blk);
                 delete call;
@@ -4559,7 +4568,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 cf_data_obj_dtor(o);
                 if (!n.block) return;
                 struct Lit { void* isa; int32_t flags; int32_t reserved; void (*invoke)(void*, void*, uint64_t); void* desc; };
-                static_cast<Lit*>(n.block)->invoke(n.block, n.bytes, n.len);
+                ::machlator::x86::callable(static_cast<Lit*>(n.block)->invoke)(n.block, n.bytes, n.len);
                 darwin_Block_release(n.block);
             });
             return self;
@@ -4605,8 +4614,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     }
 #undef M
 #undef CM
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
     // -[NSUserDefaults initWithSuiteName:] (0x1081e1f38): the suite's defaults are the standard ones (one domain here,
     // not kept between runs either way). The +alloc'ed receiver is dropped; the shared object is returned retained,
     // since the caller owns what -init returns and releases it.
@@ -5400,7 +5409,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             }
             bool stop = false;
             for (size_t i = 0; i < snap.size() && !stop; ++i) {
-                blk->invoke(blk, snap[i], static_cast<uint64_t>(i), &stop);
+                ::machlator::x86::callable(blk->invoke)(blk, snap[i], static_cast<uint64_t>(i), &stop);
             }
             for (void* it : snap) if (it) objc::release_object(static_cast<ObjcObject*>(it));
         });
@@ -5451,12 +5460,12 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         M(fc, "coordinateReadingItemAtURL:options:error:byAccessor:", +[](ObjcObject*, SEL, void* url, uint64_t, void** err, void* blk) {
             if (err) *err = nullptr;
             struct Blk { void* isa; int32_t flags; int32_t reserved; void (*invoke)(void*, void*); };
-            if (auto* b = static_cast<Blk*>(blk); b && b->invoke) b->invoke(b, url);
+            if (auto* b = static_cast<Blk*>(blk); b && b->invoke) ::machlator::x86::callable(b->invoke)(b, url);
         });
         M(fc, "coordinateWritingItemAtURL:options:error:byAccessor:", +[](ObjcObject*, SEL, void* url, uint64_t, void** err, void* blk) {
             if (err) *err = nullptr;
             struct Blk { void* isa; int32_t flags; int32_t reserved; void (*invoke)(void*, void*); };
-            if (auto* b = static_cast<Blk*>(blk); b && b->invoke) b->invoke(b, url);
+            if (auto* b = static_cast<Blk*>(blk); b && b->invoke) ::machlator::x86::callable(b->invoke)(b, url);
         });
     }
 
@@ -5529,7 +5538,7 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     register_controls(resolver);
     if (objc::raw_class_identity()) register_swift_containers(resolver);
     auto reg_cf = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("CoreFoundation", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("CoreFoundation", name, ::machlator::x86::host_fn(ptr));
     };
     // The text is copied; bytes the caller hands over with a deallocator are not freed.
     // NSLocale's keys (NSString* variables; Apple: NSLocaleLanguageCode == kCFLocaleLanguageCode, the same text). Astro
@@ -5552,7 +5561,7 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     // MultitouchSupport (private; dlopen'ed by Baldur's Gate 3 for trackpad gestures, its functions called unchecked):
     // a machine without a trackpad, the list of devices is empty.
     const auto reg_mt = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("MultitouchSupport", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("MultitouchSupport", name, ::machlator::x86::host_fn(ptr));
     };
     reg_mt("_MTDeviceCreateList", +[]() -> void* { return new_array(); });
     for (const char* n : {"_MTDeviceStart", "_MTDeviceStop", "_MTDeviceIsBuiltIn", "_MTDeviceIsRunning", "_MTDeviceCreateDefault",
@@ -5560,7 +5569,7 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
                           "_MTUnregisterContactFrameCallback"}) {
         reg_mt(n, +[]() -> uint64_t { return 0; });
     }
-    resolver.register_host_library_symbol("Security", "_SecRandomCopyBytes", reinterpret_cast<void*>(+[](void*, size_t n, void* out) -> int {
+    resolver.register_host_library_symbol("Security", "_SecRandomCopyBytes", ::machlator::x86::host_fn(+[](void*, size_t n, void* out) -> int {
         arc4random_buf(out, n);
         return 0;
     }));
@@ -5589,6 +5598,6 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     reg_cf("_CFStringCreateWithFormat", &compat_fw_cf_str_with_format);
     // NSLog that formats its arguments (the core's prints the format string only): UE4 writes its whole log through
     // NSLog(@"[UE4] %s", ...), and the engine module's observer reads the fatal-error text from those lines.
-    resolver.register_host_library_symbol("Foundation", "_NSLog", reinterpret_cast<void*>(&compat_fw_nslog));
+    resolver.register_host_library_symbol("Foundation", "_NSLog", ::machlator::x86::host_fn(&compat_fw_nslog));
 }
 

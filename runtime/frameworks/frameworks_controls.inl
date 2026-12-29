@@ -2054,10 +2054,10 @@ void register_controls(loader::SymbolResolver& resolver) {
         c->superclass = super;
         if (c->isa && super->isa) c->isa->superclass = super->isa;
     };
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define ACM(cls, sel, ...) add_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define AM(cls, sel, ...) add_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define ACM(cls, sel, ...) add_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
 
     ObjcClass* view = g_cls_nsview;
     ObjcClass* win = g_cls_nswindow;
@@ -3736,12 +3736,12 @@ void register_controls(loader::SymbolResolver& resolver) {
         cls_or_new("AVCaptureSession", nsobj);
         cls_or_new("AVCaptureVideoDataOutput", nsobj);
     }
-    resolver.register_host_library_symbol("CoreGraphics", "_CGBitmapContextCreateImage", reinterpret_cast<void*>(+[](void*) -> void* { return nullptr; }));
-    resolver.register_host_library_symbol("CoreGraphics", "_CGImageRelease", reinterpret_cast<void*>(+[](void*) {}));
-    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationCreateWithURL", reinterpret_cast<void*>(+[](void*, void*, size_t, void*) -> void* { return nullptr; }));
-    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationAddImage", reinterpret_cast<void*>(+[](void*, void*, void*) {}));
-    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationFinalize", reinterpret_cast<void*>(+[](void*) -> bool { return false; }));
-    resolver.register_host_library_symbol("CoreVideo", "_CVPixelBufferPoolCreatePixelBuffer", reinterpret_cast<void*>(+[](void*, void*, void** out) -> int32_t {
+    resolver.register_host_library_symbol("CoreGraphics", "_CGBitmapContextCreateImage", ::machlator::x86::host_fn(+[](void*) -> void* { return nullptr; }));
+    resolver.register_host_library_symbol("CoreGraphics", "_CGImageRelease", ::machlator::x86::host_fn(+[](void*) {}));
+    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationCreateWithURL", ::machlator::x86::host_fn(+[](void*, void*, size_t, void*) -> void* { return nullptr; }));
+    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationAddImage", ::machlator::x86::host_fn(+[](void*, void*, void*) {}));
+    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationFinalize", ::machlator::x86::host_fn(+[](void*) -> bool { return false; }));
+    resolver.register_host_library_symbol("CoreVideo", "_CVPixelBufferPoolCreatePixelBuffer", ::machlator::x86::host_fn(+[](void*, void*, void** out) -> int32_t {
         if (out) *out = nullptr;
         return -6660;  // kCVReturnError
     }));
@@ -3773,10 +3773,10 @@ void register_controls(loader::SymbolResolver& resolver) {
             return objc::autorelease_object(t);
         });
     }
-    resolver.register_host_library_symbol("libSystem.B.dylib", "_strcasestr", reinterpret_cast<void*>(+[](const char* hay, const char* needle) -> char* {
+    resolver.register_host_library_symbol("libSystem.B.dylib", "_strcasestr", ::machlator::x86::host_fn(+[](const char* hay, const char* needle) -> char* {
         return const_cast<char*>(::strcasestr(hay, needle));
     }));
-    resolver.register_host_library_symbol("libSystem.B.dylib", "_backtrace_symbols_fd", reinterpret_cast<void*>(&mlr_backtrace_symbols_fd));
+    resolver.register_host_library_symbol("libSystem.B.dylib", "_backtrace_symbols_fd", ::machlator::x86::host_fn(&mlr_backtrace_symbols_fd));
 
 #undef M
 #undef CM

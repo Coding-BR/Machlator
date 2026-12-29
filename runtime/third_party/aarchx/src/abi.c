@@ -312,7 +312,8 @@ static int abi_is_arg_class(char c)
 
 static int abi_is_ret_class(char c)
 {
-    return c == 'v' || c == 'k' || c == 'c' || c == '{' || c == 'D' || abi_is_scalar_class(c);
+    /* Machlator: 'm' is a result the function makes where its caller says (a C++ object that is not just copied) */
+    return c == 'v' || c == 'm' || c == 'a' || c == 'k' || c == 'c' || c == '{' || c == 'D' || abi_is_scalar_class(c);
 }
 
 static int abi_is_fp(char c)
@@ -967,6 +968,9 @@ static int abi_read_guest(const OcerzAbiSig *sig, const OcerzCPU *cpu, OcerzAbiC
             call->guest_ret = cpu->gpr[abi_guest_int_reg[guest_int++]];
         if (abi_host_indirect(&sig->ret_struct))
             call->x8 = call->ret;
+    } else if (sig->ret == 'm') {
+        call->guest_ret = cpu->gpr[abi_guest_int_reg[guest_int++]];
+        call->x8 = (void *)(uintptr_t)call->guest_ret;
     }
 
     for (int i = 0; i < sig->nargs; i++) {
@@ -1221,6 +1225,19 @@ void ocerz_abi_write_result(const OcerzAbiSig *sig, OcerzCPU *cpu, const OcerzAb
         return;
     }
 
+    if (sig->ret == 'm') {
+        cpu->gpr[OCERZ_RAX] = call->guest_ret;
+        return;
+    }
+    if (sig->ret == 'a') {
+        cpu->gpr[OCERZ_RAX] = call->rx[0];
+        cpu->gpr[OCERZ_RDX] = call->rx[1];
+        cpu->xmm[0].lo = call->rv[0];
+        cpu->xmm[1].lo = call->rv[1];
+        cpu->xmm[0].hi = cpu->xmm[1].hi = 0;
+        return;
+    }
+
     if (sig->ret == 'c') {
         cpu->gpr[OCERZ_RAX] = abi_function_to_guest(call->rx[0], sig->ret_cb);
         return;
@@ -1274,7 +1291,7 @@ void ocerz_abi_xmm_contract(const OcerzAbiSig *sig, uint16_t *in, uint16_t *out)
     }
     if (sig && (sig->ret == 'f' || sig->ret == 'd'))
         written = 1;
-    else if (sig && sig->ret == '{')
+    else if (sig && (sig->ret == '{' || sig->ret == 'a'))
         written = 3;
     *in = read;
     *out = written;
@@ -1705,6 +1722,8 @@ static void abi_callback_dispatch(unsigned slot, const uint64_t *x, const uint64
         stack_top = (stack_top - sig->ret_struct.size) & ~0xfull;
         guest_ret = stack_top;
         call.gpr[gi++] = guest_ret;
+    } else if (sig->ret == 'm') {
+        call.gpr[gi++] = (uint64_t)(uintptr_t)x8;
     }
 
     for (int i = 0; i < sig->nargs; i++) {
@@ -1798,6 +1817,13 @@ static void abi_callback_dispatch(unsigned slot, const uint64_t *x, const uint64
 
     switch (sig->ret) {
     case 'v':
+    case 'm':
+        break;
+    case 'a':
+        out_x[0] = call.rax;
+        out_x[1] = call.rdx;
+        out_v[0] = call.xmm0;
+        out_v[1] = call.xmm1;
         break;
     case 'c': {
         uint64_t native = call.rax;

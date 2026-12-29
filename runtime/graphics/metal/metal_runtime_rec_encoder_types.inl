@@ -544,7 +544,7 @@ template <class R, class... A, R (*Fn)(objc::ObjcObject*, objc::SEL, A...)>
 struct EncMethod<Fn> {
     static constexpr auto imp = Fn;
 };
-#define MLR_ENC_IMP(...) reinterpret_cast<objc::IMP>(EncMethod<(__VA_ARGS__)>::imp)
+#define MLR_ENC_IMP(...) ::machlator::x86::host_fn(EncMethod<(__VA_ARGS__)>::imp)
 
 void render_encoder_gone(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_rec_render_encoder.inl
 

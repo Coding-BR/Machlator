@@ -1375,23 +1375,23 @@ void register_iokit_hid(loader::SymbolResolver& resolver) {
         register_cf_type_id(g_cls_queue, kTypeIdQueue);
         register_cf_type_id(g_cls_set, kTypeIdSet);
         // -count / -allObjects / -anyObject / -containsObject: for code that treats the set as an NSSet.
-        objc::register_method(g_cls_set, "count", reinterpret_cast<objc::IMP>(+[](SetObj* s, objc::SEL) -> uint64_t {
+        objc::register_method(g_cls_set, "count", ::machlator::x86::host_fn(+[](SetObj* s, objc::SEL) -> uint64_t {
             return s ? s->items.size() : 0;
         }));
-        objc::register_method(g_cls_set, "allObjects", reinterpret_cast<objc::IMP>(+[](SetObj* s, objc::SEL) -> void* {
+        objc::register_method(g_cls_set, "allObjects", ::machlator::x86::host_fn(+[](SetObj* s, objc::SEL) -> void* {
             void* a = cf_array(s ? s->items : std::vector<void*>{});
             return a ? objc::autorelease_object(static_cast<objc::ObjcObject*>(a)) : nullptr;
         }));
-        objc::register_method(g_cls_set, "anyObject", reinterpret_cast<objc::IMP>(+[](SetObj* s, objc::SEL) -> void* {
+        objc::register_method(g_cls_set, "anyObject", ::machlator::x86::host_fn(+[](SetObj* s, objc::SEL) -> void* {
             return (s && !s->items.empty()) ? s->items[0] : nullptr;
         }));
-        objc::register_method(g_cls_set, "containsObject:", reinterpret_cast<objc::IMP>(+[](SetObj* s, objc::SEL, void* o) -> bool {
+        objc::register_method(g_cls_set, "containsObject:", ::machlator::x86::host_fn(+[](SetObj* s, objc::SEL, void* o) -> bool {
             return s && std::find(s->items.begin(), s->items.end(), o) != s->items.end();
         }));
     }
 
     auto reg = [&](const char* lib, const char* name, auto fn) {
-        resolver.register_host_library_symbol(lib, name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol(lib, name, ::machlator::x86::host_fn(fn));
     };
     const char* cf = "CoreFoundation";
     reg(cf, "_CFSetGetCount", &set_count);

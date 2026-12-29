@@ -11,6 +11,7 @@
  * signal stack back itself.
  */
 #define _GNU_SOURCE
+#include <stddef.h>
 #include "ocerz/types.h"
 #include "ocerz/abi.h"
 #include "ocerz/cpu.h"
@@ -93,6 +94,8 @@ typedef struct Level {
     struct Level *prev;
     OcerzCPU *cpu;
     uint64_t rsp;      /* where the guest's stack pointer is once the function has returned */
+    uint64_t save[7];  /* what the outer level's code still needs: kept[] below, and the rest */
+    uint64_t rip, jit_fp, cur_rip;
     uint64_t jit_mark;
     Jump jump;
 } Level;
@@ -104,7 +107,31 @@ typedef struct Thread {
     uint64_t lo, hi;   /* the guest stack */
     void *map;
     size_t map_len;
+    uint64_t alt, alt_len;   /* what the program gave sigaltstack */
+    void *sig_map;           /* the host's stack for signal handlers, and what was there before */
+    stack_t sig_before;
 } Thread;
+
+/* A handler of the program is translated and run on the stack the kernel calls the host's handler on. The translator
+ * wants some 200 KB, bionic gives 32: every thread that runs guest code has this much. */
+enum { SIG_STACK = 768 << 10 };
+
+static void signal_stack(Thread *t)
+{
+    if (sigaltstack(NULL, &t->sig_before) != 0 || (t->sig_before.ss_flags & SS_ONSTACK) ||
+        (!(t->sig_before.ss_flags & SS_DISABLE) && t->sig_before.ss_size >= SIG_STACK))
+        return;
+    char *map = mmap(NULL, SIG_STACK + 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (map == MAP_FAILED)
+        return;
+    mprotect(map, 0x4000, PROT_NONE);
+    stack_t own = { .ss_sp = map + 0x4000, .ss_size = SIG_STACK };
+    if (sigaltstack(&own, NULL) != 0) {
+        munmap(map, SIG_STACK + 0x4000);
+        return;
+    }
+    t->sig_map = map;
+}
 
 static OcerzVM *g_vm;
 static __thread OcerzCPU *t_cpu;
@@ -165,6 +192,8 @@ static void thread_end(void *p)
     pthread_mutex_unlock(&g_threads_lock);
     t_cpu = NULL;
     t_thread = NULL;
+    if (t->sig_map && sigaltstack(&t->sig_before, NULL) == 0)
+        munmap(t->sig_map, SIG_STACK + 0x4000);
     munmap(t->map, t->map_len);
     free(t);
 }
@@ -231,17 +260,17 @@ OcerzCPU *ocerz_thread_attach(OcerzVM *vm)
     pthread_setspecific(g_key, t);
     t_thread = t;
     t_cpu = cpu;
+    signal_stack(t);
     ocerz_jit_thread_appears(vm);
     return cpu;
 }
 
-int ocerz_vm_guest_stack(OcerzVM *vm, void *host_pthread, uint64_t *lo, uint64_t *hi)
+int ocerz_guest_stack(uint64_t pthread, uint64_t *lo, uint64_t *hi)
 {
-    (void)vm;
     int found = 0;
     pthread_mutex_lock(&g_threads_lock);
     for (Thread *t = g_threads; t && !found; t = t->next) {
-        if (pthread_equal(t->thread, (pthread_t)host_pthread)) {
+        if (pthread_equal(t->thread, (pthread_t)pthread)) {
             *lo = t->lo;
             *hi = t->hi;
             found = 1;
@@ -360,22 +389,43 @@ static void run(OcerzVM *vm, OcerzCPU *cpu, Level *lv)
     }
 }
 
+static const uint8_t kept[7] = { OCERZ_RSP, OCERZ_RBP, OCERZ_RBX, OCERZ_R12, OCERZ_R13, OCERZ_R14, OCERZ_R15 };
+
+static void level_enter(Level *lv, OcerzCPU *cpu)
+{
+    lv->prev = t_level;
+    lv->cpu = cpu;
+    for (unsigned i = 0; i < sizeof kept; i++)
+        lv->save[i] = cpu->gpr[kept[i]];
+    lv->rip = cpu->rip;
+    lv->jit_fp = cpu->jit_fp;
+    lv->cur_rip = cpu->cur_rip;
+}
+
+static void level_leave(Level *lv)
+{
+    OcerzCPU *cpu = lv->cpu;
+    t_level = lv->prev;
+    for (unsigned i = 0; i < sizeof kept; i++)
+        cpu->gpr[kept[i]] = lv->save[i];
+    cpu->rip = lv->rip;
+    cpu->jit_fp = lv->jit_fp;
+    cpu->cur_rip = lv->cur_rip;
+}
+
 /* Calls the guest function at func. stack_top: where its stack may begin, below everything the outer frames use. */
 int ocerz_vm_call_abi(OcerzVM *vm, uint64_t func, OcerzGuestCall *call, uint64_t stack_top)
 {
     OcerzCPU *cpu = t_cpu;
-    static const uint8_t kept[] = { OCERZ_RBX, OCERZ_RSP, OCERZ_RBP, OCERZ_R12, OCERZ_R13, OCERZ_R14, OCERZ_R15 };
     static const uint8_t args[] = { OCERZ_RDI, OCERZ_RSI, OCERZ_RDX, OCERZ_RCX, OCERZ_R8, OCERZ_R9 };
-    uint64_t save[sizeof kept];
-    for (unsigned i = 0; i < sizeof kept; i++)
-        save[i] = cpu->gpr[kept[i]];
-    const uint64_t rip = cpu->rip, fp = cpu->jit_fp, cur_rip = cpu->cur_rip;
+    Level lv;
+    level_enter(&lv, cpu);
 
     const int nstack = call->nstack < 0 ? 0 : call->nstack;
     uint64_t sp = ((stack_top & ~15ull) - 8 * (uint64_t)nstack) & ~15ull;
     for (int i = 0; i < nstack; i++)
         ocerz_st(sp + 8 * (uint64_t)i, 8, call->stack[i]);
-    Level lv = { .prev = t_level, .cpu = cpu, .rsp = sp };
+    lv.rsp = sp;
     sp -= 8;
     ocerz_st(sp, 8, RETURNED);
     for (int i = 0; i < 6; i++)
@@ -389,16 +439,11 @@ int ocerz_vm_call_abi(OcerzVM *vm, uint64_t func, OcerzGuestCall *call, uint64_t
     cpu->rip = func;
     t_level = &lv;
     run(vm, cpu, &lv);
-    t_level = lv.prev;
     call->rax = cpu->gpr[OCERZ_RAX];
     call->rdx = cpu->gpr[OCERZ_RDX];
     call->xmm0 = cpu->xmm[0].lo;
     call->xmm1 = cpu->xmm[1].lo;
-    for (unsigned i = 0; i < sizeof kept; i++)
-        cpu->gpr[kept[i]] = save[i];
-    cpu->rip = rip;
-    cpu->jit_fp = fp;
-    cpu->cur_rip = cur_rip;
+    level_leave(&lv);
     return OCERZ_OK;
 }
 
@@ -410,6 +455,104 @@ uint64_t ocerz_vm_call(OcerzVM *vm, uint64_t func, const uint64_t *args, int nar
         call.gpr[i] = args[i];
     ocerz_vm_call_abi(vm, func, &call, stack_top);
     return call.rax;
+}
+
+uint64_t ocerz_guest_start(uint64_t entry, const uint64_t *words, size_t n)
+{
+    OcerzCPU *cpu = ocerz_this_cpu();
+    if (!cpu)
+        return 0;
+    const uint64_t rsp = cpu->gpr[OCERZ_RSP];
+    const uint64_t sp = (rsp - 256 - 8 * (uint64_t)n) & ~15ull;
+    for (size_t i = 0; i < n; i++)
+        ocerz_st(sp + 8 * i, 8, words[i]);
+    Level lv;
+    level_enter(&lv, cpu);
+    lv.rsp = sp;
+    memset(cpu->gpr, 0, sizeof cpu->gpr);
+    cpu->gpr[OCERZ_RSP] = sp;
+    cpu->rip = entry;
+    t_level = &lv;
+    run(cpu->vm, cpu, &lv);
+    const uint64_t rax = cpu->gpr[OCERZ_RAX];
+    level_leave(&lv);
+    return rax;
+}
+
+/* ---- exceptions ------------------------------------------------------------------------------------------------------------- */
+
+/*
+ * The runtime's unwinder goes over the host's stack. All the guest frames of a level are one frame to it: the block that
+ * made the call into the host (its code is described by the runtime, see ocerz_jit_arena), or framed_call below when the
+ * interpreter made it. Both have the same personality routine, the runtime's, which reads the guest's frames from here.
+ */
+int (*ocerz_personality)(int version, int actions, uint64_t cls, void *exception, void *context);
+
+__attribute__((used)) static int framed_personality(int version, int actions, uint64_t cls, void *exception, void *context)
+{
+    return ocerz_personality ? ocerz_personality(version, actions, cls, exception, context) : 8;   /* go on */
+}
+__attribute__((used)) static int (*const framed_personality_at)(int, int, uint64_t, void *, void *) = framed_personality;
+
+__attribute__((naked, noinline)) int ocerz_host_call_framed(struct OcerzVM *vm, OcerzCPU *cpu, OcerzHostFn *hf)
+{
+    __asm__(".cfi_personality 0x9b, framed_personality_at\n"
+            "stp x29, x30, [sp, #-16]!\n"
+            ".cfi_def_cfa_offset 16\n"
+            ".cfi_offset w29, -16\n"
+            ".cfi_offset w30, -8\n"
+            "mov x29, sp\n"
+            "bl ocerz_host_call\n"
+            "ldp x29, x30, [sp], #16\n"
+            ".cfi_def_cfa_offset 0\n"
+            "ret\n");
+}
+
+/* The guest frame that made the call into the host whose frame has its stack pointer at host_sp: rip (where the call
+ * returns to), rsp (after the return), rbp, rbx, r12 to r15. The level is for the two functions below. */
+int ocerz_guest_frame(uint64_t host_sp, void **level, uint64_t regs[8])
+{
+    Level *lv = t_level, *in = NULL;
+    while (lv && (uint64_t)(uintptr_t)lv <= host_sp) {
+        in = lv;
+        lv = lv->prev;
+    }
+    if (!lv)
+        return 0;
+    for (unsigned i = 0; i < sizeof kept; i++)
+        regs[1 + i] = in ? in->save[i] : lv->cpu->gpr[kept[i]];
+    if (!ocerz_addr_readable(regs[1]))
+        return 0;
+    regs[0] = ocerz_ld(regs[1], 8);
+    regs[1] += 8;
+    *level = lv;
+    return 1;
+}
+
+/* the exception goes on into the host code that called this level */
+void ocerz_guest_leave(void *level)
+{
+    Level *lv = level;
+    while (t_level && t_level != lv)
+        level_leave(t_level);
+    if (t_level) {
+        ocerz_jit_thread_restore(lv->jit_mark);
+        level_leave(lv);
+    }
+}
+
+/* on in guest code at regs[0], on the host's stack at or below the level's frame */
+void ocerz_guest_land(void *level, const uint64_t regs[8], uint64_t rax, uint64_t rdx)
+{
+    Level *lv = level;
+    OcerzCPU *cpu = lv->cpu;
+    t_level = lv;
+    cpu->rip = regs[0];
+    for (unsigned i = 0; i < sizeof kept; i++)
+        cpu->gpr[kept[i]] = regs[1 + i];
+    cpu->gpr[OCERZ_RAX] = rax;
+    cpu->gpr[OCERZ_RDX] = rdx;
+    jump_go(&lv->jump, BACK_JUMPED);
 }
 
 /* ---- setjmp and longjmp ------------------------------------------------------------------------------------------------------ */
@@ -593,14 +736,93 @@ int ocerz_vm_fault(int sig, siginfo_t *si, void *ctx)
     return 0;
 }
 
+void ocerz_registers_read(OcerzCPU *cpu, OcerzRegisters *r)
+{
+    ocerz_flags_materialize(cpu);
+    memcpy(r->gpr, cpu->gpr, sizeof r->gpr);
+    r->rip = cpu->rip;
+    r->rflags = cpu->rflags;
+    r->mxcsr = cpu->mxcsr;
+    r->fcw = cpu->fcw;
+    r->fsw = cpu->fsw;
+    memcpy(r->xmm, cpu->xmm, sizeof r->xmm);
+}
+
+void ocerz_registers_write(OcerzCPU *cpu, const OcerzRegisters *r)
+{
+    memcpy(cpu->gpr, r->gpr, sizeof r->gpr);
+    cpu->rip = r->rip;
+    cpu->rflags = r->rflags;
+    cpu->cc_op = OCERZ_CC_NONE;
+    cpu->mxcsr = r->mxcsr;
+    memcpy(cpu->xmm, r->xmm, sizeof r->xmm);
+}
+
+int ocerz_guest_alt_stack(const uint64_t *now, uint64_t old[2])
+{
+    if (!ocerz_this_cpu())
+        return 0;
+    Thread *t = t_thread;
+    const uint64_t sp = t->cpu.gpr[OCERZ_RSP];
+    if (old) {
+        old[0] = t->alt;
+        old[1] = t->alt_len;
+    }
+    const int on = t->alt_len && sp > t->alt && sp <= t->alt + t->alt_len;
+    if (now && !on) {
+        t->alt = now[0];
+        t->alt_len = now[1];
+    }
+    return on;
+}
+
+void ocerz_guest_in_signal(void *ctx, uint64_t fn, uint64_t a, uint64_t b, uint64_t c, int on_alt)
+{
+    OcerzCPU *cpu = ocerz_this_cpu();
+    if (!cpu)
+        return;
+    /* What a block in the middle of its work keeps in the CPU's structure is put back afterwards; the predicted return
+     * addresses are not part of it, they are only looked up. */
+    enum { AFTER_RAS = offsetof(OcerzCPU, fp_ckpt), FP_END = offsetof(OcerzCPU, vm) };
+    const size_t before = offsetof(OcerzCPU, ras_top);
+    unsigned char head[offsetof(OcerzCPU, ras_top)], tail[FP_END - AFTER_RAS];
+    Ocerz128 high[16];
+    memcpy(head, cpu, before);
+    memcpy(tail, (char *)cpu + AFTER_RAS, sizeof tail);
+    memcpy(high, cpu->ymmh, sizeof high);
+    uint64_t mmx[8];
+    memcpy(mmx, cpu->mmx, sizeof mmx);
+    uint64_t gpr[16], rip, sp = cpu->gpr[OCERZ_RSP];
+    if (ctx && t_level && ocerz_guest_state(ctx, &rip, gpr))
+        sp = gpr[OCERZ_RSP];
+    const Thread *t = t_thread;
+    if (on_alt && t->alt_len && !(sp > t->alt && sp <= t->alt + t->alt_len))
+        sp = t->alt + t->alt_len + 256;
+    /* 128 bytes below the stack pointer belong to the function that was interrupted */
+    const uint64_t args[3] = { a, b, c };
+    ocerz_vm_call(cpu->vm, fn, args, 3, (sp - 256) & ~15ull);
+    memcpy(cpu, head, before);
+    memcpy((char *)cpu + AFTER_RAS, tail, sizeof tail);
+    memcpy(cpu->ymmh, high, sizeof high);
+    memcpy(cpu->mmx, mmx, sizeof mmx);
+}
+
+void ocerz_guest_reset(void)
+{
+    if (!t_level)
+        return;
+    t_level = NULL;
+    t_cpu->gpr[OCERZ_RSP] = (t_thread->hi - 256) & ~15ull;
+}
+
 int ocerz_guest_state(void *ctx, uint64_t *rip, uint64_t gpr[16])
 {
     OcerzVM *vm = g_vm;
     OcerzCPU *cpu = t_cpu;
-    if (!vm || !vm->jit || !cpu || !t_level || !ctx)
+    if (!vm || !vm->jit || !cpu || !t_level)
         return 0;
-    const mcontext_t *mc = OCERZ_MC((ucontext_t *)ctx);
-    const void *hpc = (const void *)(uintptr_t)ocerz_leaf_site(ocerz_uc_pc(mc), ocerz_uc_lr(mc));
+    const mcontext_t *mc = ctx ? OCERZ_MC((ucontext_t *)ctx) : NULL;   /* NULL: this thread, in a host function */
+    const void *hpc = mc ? (const void *)(uintptr_t)ocerz_leaf_site(ocerz_uc_pc(mc), ocerz_uc_lr(mc)) : NULL;
     if (hpc)
         hpc = ocerz_jit_arm_site(vm, hpc);
     if (hpc && ocerz_jit_pc_in_arena(vm, hpc) && ocerz_jit_fault_rip(vm, hpc, rip) &&

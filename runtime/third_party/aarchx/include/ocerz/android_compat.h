@@ -60,6 +60,19 @@ typedef struct {
     uint32_t numer;
     uint32_t denom;
 } mach_timebase_info_data_t;
+/* nanoseconds of one tick of cntvct_el0, as a fraction */
+static inline void ocerz_counter_ratio(uint32_t *numer, uint32_t *denom)
+{
+    uint64_t f, a = 1000000000, b;
+    __asm__("mrs %0, cntfrq_el0" : "=r"(f));
+    for (b = f ? f : 1; b;) {
+        const uint64_t r = a % b;
+        a = b;
+        b = r;
+    }
+    *numer = (uint32_t)(1000000000 / a);
+    *denom = (uint32_t)((f ? f : 1) / a);
+}
 static inline int mach_timebase_info(mach_timebase_info_data_t *info)
 {
     info->numer = 1;

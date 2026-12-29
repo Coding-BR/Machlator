@@ -545,6 +545,13 @@ static int ext_cpuid(OcerzCPU *cpu)
 
 static uint64_t ext_rdtsc_ns(void)
 {
+#ifdef __ANDROID__   /* as emit_rdtsc in jit.c */
+    uint32_t numer, denom;
+    uint64_t c;
+    ocerz_counter_ratio(&numer, &denom);
+    __asm__ volatile("isb\n mrs %0, cntvct_el0" : "=r"(c));
+    return c * numer / denom;
+#endif
     static mach_timebase_info_data_t tb;
     static int have_tb;
     if (!have_tb) {

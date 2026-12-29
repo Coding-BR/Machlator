@@ -149,14 +149,23 @@ static const char *host_name(uint64_t fn, char *buf, size_t n)
     return buf;
 }
 
+/* the arm64 address of one of the program's own functions, called by the program */
+static int host_back_home(OcerzCPU *cpu, const OcerzHostFn *hf)
+{
+    cpu->rip = ocerz_callable_guest(hf->fn);
+    return OCERZ_HOST_GO;
+}
+
 OcerzHostFn *ocerz_host_get(uint64_t fn)
 {
     OcerzHostFn *e = ocerz_host_find(fn);
     if (e || !ocerz_host_code(fn))
         return e;
+    if (ocerz_callable_guest((const void *)(uintptr_t)fn))
+        return ocerz_host_add((const void *)(uintptr_t)fn, NULL, NULL, host_back_home, 0);
     char buf[192];
-    ocerz_mlr_logf("no signature for the function %s: called with six integers", host_name(fn, buf, sizeof buf));
-    return ocerz_host_add((const void *)(uintptr_t)fn, "L(LLLLLL)", NULL, NULL, 0);
+    ocerz_mlr_logf("no signature for the function %s", host_name(fn, buf, sizeof buf));
+    return ocerz_host_add((const void *)(uintptr_t)fn, OCERZ_ABI_ANY, NULL, NULL, 0);
 }
 
 /* ---- parsed signatures, one for each notation ----------------------------------------------------------------------- */
@@ -208,10 +217,10 @@ static const OcerzAbiSig *host_sig(OcerzHostFn *hf)
     s = hf->notation ? ocerz_sig_of(hf->notation) : NULL;
     if (!s) {
         char buf[192];
-        ocerz_mlr_logf("the function %s has %s signature%s%s: called with six integers",
+        ocerz_mlr_logf("the function %s has %s signature%s%s",
                        host_name((uint64_t)(uintptr_t)hf->fn, buf, sizeof buf), hf->notation ? "an unusable" : "no",
                        hf->notation ? " " : "", hf->notation ? hf->notation : "");
-        s = ocerz_sig_of("L(LLLLLL)");
+        s = ocerz_sig_of(OCERZ_ABI_ANY);
     }
     __atomic_store_n(&hf->sig, s, __ATOMIC_RELEASE);
     return s;
@@ -237,6 +246,8 @@ int ocerz_host_call(struct OcerzVM *vm, OcerzCPU *cpu, OcerzHostFn *hf)
 }
 
 /* The same for the interpreter: rip is at the function, and the return is made here. */
+int ocerz_host_call_framed(struct OcerzVM *vm, OcerzCPU *cpu, OcerzHostFn *hf);   /* src/mlr_vm.c */
+
 int ocerz_host_step(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     OcerzHostFn *hf = ocerz_host_get(cpu->rip);
@@ -250,7 +261,7 @@ int ocerz_host_step(struct OcerzVM *vm, OcerzCPU *cpu)
                                                                                     : 0));
         return OCERZ_STEP_FATAL;
     }
-    if (ocerz_host_call(vm, cpu, hf) == OCERZ_HOST_RETURN) {
+    if (ocerz_host_call_framed(vm, cpu, hf) == OCERZ_HOST_RETURN) {
         cpu->rip = ocerz_ld(cpu->gpr[OCERZ_RSP], 8);
         cpu->gpr[OCERZ_RSP] += 8;
     }
@@ -436,7 +447,7 @@ static int fill_slots(VaSource *src, const OcerzHostFn *hf, uint64_t format, uin
         }
         return n;
     default:   /* a fixed number of integers that may or may not be there */
-        for (n = 0; n < 6 && n < max; n++)
+        for (n = 0; n < 16 && n < max; n++)
             slots[n] = va_word(src, 'L');
         return n;
     }
@@ -500,11 +511,30 @@ OcerzHostFn *ocerz_host_add_va(const void *fn, const char *notation, const char 
 const OcerzMethodHit *ocerz_method_cache[OCERZ_METHOD_CACHE];
 uint64_t (*ocerz_method_lookup)(uint64_t self, uint64_t sel, uint64_t *cls);
 
+static _Atomic unsigned g_methods_epoch;
+
 void ocerz_method_cache_flush(void)
 {
+    atomic_fetch_add(&g_methods_epoch, 1);
     /* the entries themselves stay: another thread may be reading one */
     for (unsigned i = 0; i < OCERZ_METHOD_CACHE; i++)
         __atomic_store_n(&ocerz_method_cache[i], NULL, __ATOMIC_RELEASE);
+}
+
+uint64_t ocerz_method_of(uint64_t self, uint64_t sel)
+{
+    const unsigned epoch = atomic_load(&g_methods_epoch);
+    uint64_t cls = 0;
+    const uint64_t imp = ocerz_method_lookup(self, sel, &cls);
+    OcerzMethodHit *hit = cls ? malloc(sizeof *hit) : NULL;
+    if (hit) {
+        *hit = (OcerzMethodHit){ cls, sel, imp, 0 };
+        const OcerzMethodHit **at = &ocerz_method_cache[ocerz_method_slot(cls, sel)];
+        __atomic_store_n(at, hit, __ATOMIC_SEQ_CST);
+        if (atomic_load(&g_methods_epoch) != epoch)   /* the tables changed meanwhile */
+            __atomic_store_n(at, NULL, __ATOMIC_SEQ_CST);
+    }
+    return imp;
 }
 
 /* objc_msgSend with the method not in the cache (or, from the interpreter, at all): goes on at the method */
@@ -517,20 +547,139 @@ int ocerz_host_msgsend(OcerzCPU *cpu, const OcerzHostFn *hf)
         memset(&cpu->xmm[0], 0, 2 * sizeof cpu->xmm[0]);
         return OCERZ_HOST_RETURN;
     }
-    uint64_t cls = 0;
-    const uint64_t imp = ocerz_method_lookup(self, sel, &cls);
-    if (cls) {
-        OcerzMethodHit *hit = malloc(sizeof *hit);
-        if (hit) {
-            hit->cls = cls;
-            hit->sel = sel;
-            hit->imp = imp;
-            hit->pad = 0;
-            __atomic_store_n(&ocerz_method_cache[ocerz_method_slot(cls, sel)], hit, __ATOMIC_RELEASE);
-        }
-    }
-    cpu->rip = imp;
+    cpu->rip = ocerz_method_of(self, sel);
     return OCERZ_HOST_GO;
+}
+
+/* The other sends, all as the first: only where the receiver and the selector are, and what a null receiver answers. */
+int ocerz_host_msgsend_stret(OcerzCPU *cpu, const OcerzHostFn *hf)
+{
+    (void)hf;
+    const uint64_t self = cpu->gpr[OCERZ_RSI];
+    if (!self) {
+        cpu->gpr[OCERZ_RAX] = cpu->gpr[OCERZ_RDI];
+        return OCERZ_HOST_RETURN;
+    }
+    cpu->rip = ocerz_method_of(self, cpu->gpr[OCERZ_RDX]);
+    return OCERZ_HOST_GO;
+}
+
+int ocerz_host_msgsend_fpret(OcerzCPU *cpu, const OcerzHostFn *hf)
+{
+    if (!cpu->gpr[OCERZ_RDI])
+        ocerz_x87_push(cpu, 0.0);
+    return ocerz_host_msgsend(cpu, hf);
+}
+
+uint64_t (*ocerz_method_lookup_super)(uint64_t super, uint64_t sel, int from_superclass);
+
+static int send_super(OcerzCPU *cpu, int at, int from_superclass)
+{
+    static const uint8_t arg[3] = { OCERZ_RDI, OCERZ_RSI, OCERZ_RDX };
+    const uint64_t super = cpu->gpr[arg[at]];
+    cpu->rip = ocerz_method_lookup_super(super, cpu->gpr[arg[at + 1]], from_superclass);
+    cpu->gpr[arg[at]] = ocerz_ld(super, 8);
+    return OCERZ_HOST_GO;
+}
+int ocerz_host_msgsend_super2(OcerzCPU *cpu, const OcerzHostFn *hf) { (void)hf; return send_super(cpu, 0, 1); }
+int ocerz_host_msgsend_super2_stret(OcerzCPU *cpu, const OcerzHostFn *hf) { (void)hf; return send_super(cpu, 1, 1); }
+int ocerz_host_msgsend_super(OcerzCPU *cpu, const OcerzHostFn *hf) { (void)hf; return send_super(cpu, 0, 0); }
+int ocerz_host_msgsend_super_stret(OcerzCPU *cpu, const OcerzHostFn *hf) { (void)hf; return send_super(cpu, 1, 0); }
+
+/* objc_msgSend_fixup and its kin (compilers up to 2012): where the selector is expected comes a message reference, the
+ * function to call and the selector's name. */
+uint64_t (*ocerz_selector)(uint64_t name);
+static void fixup(OcerzCPU *cpu, int sel) { cpu->gpr[sel] = ocerz_selector(ocerz_ld(cpu->gpr[sel] + 8, 8)); }
+int ocerz_host_msgsend_fixup(OcerzCPU *cpu, const OcerzHostFn *hf)
+{
+    fixup(cpu, OCERZ_RSI);
+    return ocerz_host_msgsend(cpu, hf);
+}
+int ocerz_host_msgsend_stret_fixup(OcerzCPU *cpu, const OcerzHostFn *hf)
+{
+    fixup(cpu, OCERZ_RDX);
+    return ocerz_host_msgsend_stret(cpu, hf);
+}
+int ocerz_host_msgsend_super2_fixup(OcerzCPU *cpu, const OcerzHostFn *hf)
+{
+    fixup(cpu, OCERZ_RSI);
+    return ocerz_host_msgsend_super2(cpu, hf);
+}
+
+/* ___chkstk_darwin and its kin: the guest's stack is all there; rax is the size asked for and stays */
+int ocerz_host_nothing(OcerzCPU *cpu, const OcerzHostFn *hf) { (void)cpu; (void)hf; return OCERZ_HOST_RETURN; }
+
+/* <fenv.h> of an Intel program: its fenv_t is {control word, status word, MXCSR, 8 bytes}, its rounding modes are the bits
+ * of the control word (0, 0x400, 0x800, 0xc00), and what it sets has to hold for the code around the call. The exceptions
+ * its arithmetic raised are where the host's processor collects them. */
+static uint32_t fe_raised(const OcerzCPU *cpu)
+{
+    const uint64_t s = __arm_rsr64("fpsr");
+    return ((cpu->mxcsr | cpu->fsw) & 0x3f) | (uint32_t)((s & 1) | (s >> 7 & 1) << 1 | (s >> 1 & 1) << 2 | (s >> 2 & 1) << 3 |
+                                                         (s >> 3 & 1) << 4 | (s >> 4 & 1) << 5);
+}
+static void fe_clear(OcerzCPU *cpu, uint32_t which)
+{
+    static const uint8_t bit[6] = {0, 7, 1, 2, 3, 4};
+    uint64_t s = __arm_rsr64("fpsr");
+    for (int i = 0; i < 6; i++)
+        if (which >> i & 1)
+            s &= ~(1ull << bit[i]);
+    __arm_wsr64("fpsr", s);
+    cpu->mxcsr &= ~(which & 0x3f);
+    cpu->fsw &= (uint16_t)~(which & 0x3f);
+}
+static void fe_control(OcerzCPU *cpu, uint32_t fcw, uint32_t mxcsr)
+{
+    cpu->fcw = (uint16_t)fcw;
+    cpu->mxcsr = mxcsr;
+    ocerz_apply_mxcsr_round(mxcsr);
+}
+static void fe_read(const OcerzCPU *cpu, uint64_t to)
+{
+    const uint32_t raised = fe_raised(cpu);
+    ocerz_st(to, 2, cpu->fcw);
+    ocerz_st(to + 2, 2, raised);
+    ocerz_st(to + 4, 4, (cpu->mxcsr & ~0x3fu) | raised);
+    ocerz_st(to + 8, 8, 0);
+}
+int ocerz_host_fenv(OcerzCPU *cpu, const OcerzHostFn *hf)
+{
+    const char *n = hf->name;   /* "_fegetround" and so on */
+    const uint64_t a = cpu->gpr[OCERZ_RDI], b = cpu->gpr[OCERZ_RSI];
+    uint64_t r = 0;
+    if (strcmp(n, "_fegetround") == 0) {
+        r = cpu->fcw & 0xc00;
+    } else if (strcmp(n, "_fesetround") == 0) {
+        if (a & ~0xc00ull & 0xffffffffull)
+            r = 1;
+        else
+            fe_control(cpu, (cpu->fcw & ~0xc00u) | (uint32_t)a, (cpu->mxcsr & ~0x6000u) | (uint32_t)a << 3);
+    } else if (strcmp(n, "_fetestexcept") == 0) {
+        r = fe_raised(cpu) & a;
+    } else if (strcmp(n, "_feclearexcept") == 0) {
+        fe_clear(cpu, (uint32_t)a);
+    } else if (strcmp(n, "_feraiseexcept") == 0) {
+        cpu->mxcsr |= (uint32_t)a & 0x3f;
+    } else if (strcmp(n, "_fegetexceptflag") == 0) {
+        ocerz_st(a, 2, fe_raised(cpu) & b);
+    } else if (strcmp(n, "_fesetexceptflag") == 0) {
+        fe_clear(cpu, (uint32_t)b);
+        cpu->mxcsr |= (uint32_t)(ocerz_ld(a, 2) & b & 0x3f);
+    } else if (strcmp(n, "_fegetenv") == 0) {
+        fe_read(cpu, a);
+    } else if (strcmp(n, "_feholdexcept") == 0) {
+        fe_read(cpu, a);
+        fe_clear(cpu, 0x3f);
+        fe_control(cpu, cpu->fcw | 0x3f, cpu->mxcsr | 0x1f80);
+    } else if (strcmp(n, "_fesetenv") == 0 || strcmp(n, "_feupdateenv") == 0) {
+        const uint32_t before = n[3] == 'u' ? fe_raised(cpu) : 0;
+        fe_clear(cpu, 0x3f);
+        fe_control(cpu, (uint32_t)ocerz_ld(a, 2), (uint32_t)ocerz_ld(a + 4, 4) | before);
+        cpu->fsw = (uint16_t)((cpu->fsw & ~0x3fu) | (ocerz_ld(a + 2, 2) & 0x3f));
+    }
+    cpu->gpr[OCERZ_RAX] = r;
+    return OCERZ_HOST_RETURN;
 }
 
 /* ---- guest functions for the host ------------------------------------------------------------------------------------ */
@@ -551,6 +700,7 @@ const void *ocerz_guest_callable(uint64_t guest_fn, const char *notation)
 static struct { uint64_t fn; uint32_t slot; } g_any[1u << ANY_BITS];   /* by function */
 static uint64_t g_any_fn[OCERZ_ABI_CALLBACK_SLOTS];                    /* by slot */
 static void *g_any_at[1u << ANY_BITS];
+static _Atomic unsigned g_any_calls[OCERZ_ABI_CALLBACK_SLOTS];         /* by slot */
 static unsigned g_any_n;
 static pthread_mutex_t g_any_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -565,6 +715,11 @@ static void any_call(unsigned slot, const uint64_t *x, const uint64_t *v, const 
     memset(&call, 0, sizeof call);
     memcpy(call.gpr, x, sizeof call.gpr);
     memcpy(call.xmm, v, sizeof call.xmm);
+    /* each of these calls came through a fault: one made often wants a signature where the host calls it */
+    const unsigned n = atomic_fetch_add_explicit(&g_any_calls[slot], 1, memory_order_relaxed) + 1;
+    if (n == 1000 || n == 100000)
+        ocerz_mlr_logf("the program's function 0x%llx was called without a signature %u times",
+                       (unsigned long long)g_any_fn[slot], n);
     /* a seventh and an eighth integer would be on the guest's stack */
     call.stack[0] = x[6];
     call.stack[1] = x[7];
@@ -690,4 +845,28 @@ struct OcerzVM *ocerz_mlr_start(int memory_order)
     }
     made = 1;
     return &vm;
+}
+
+/* ---- for the runtime ------------------------------------------------------------------------------------------------------ */
+
+unsigned ocerz_guest_page(uint64_t at) { return ocerz_page_flags(at) & OCERZ_PG_EXEC; }
+
+int ocerz_android_objc_notation(const char *encoding, char *out, size_t outlen, int *nargs);
+
+int ocerz_notation_of_types(const char *types, char *to, size_t n)
+{
+    if (ocerz_android_objc_notation(types, to, n, NULL) != 0)
+        return 0;
+    /* a block is a pointer here */
+    char *q = to;
+    for (const char *p = to; *p; p++) {
+        if (p[0] == 'k' && p[1] == '{' && p[2] == '}') {
+            *q++ = 'p';
+            p += 2;
+        } else {
+            *q++ = *p;
+        }
+    }
+    *q = '\0';
+    return 1;
 }

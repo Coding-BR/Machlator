@@ -15,17 +15,23 @@
 
 #include "../loader/macho_mapper.hpp"
 #include "../loader/symbol_resolver.hpp"
+#include "../x86/guest.hpp"
 
 namespace machlator::objc {
 
 using SEL = const char*;
 using IMP = void*;
 struct ObjcClass;
+struct ObjcObject;
 
 struct ObjcObject {
     ObjcClass* isa = nullptr;
     // Host-managed objects carry refcount/magic; guest subclasses follow isa layout.
 };
+
+// Whether the method cache has the answer for this receiver's class: a method looked up while its class is still in
+// +initialize is not kept, and neither is one that follows from more than the isa.
+bool lookup_is_cached(const ObjcObject* self, SEL sel);
 
 // Selector-name hash for the method tables: heterogeneous lookup (find(const char*) / find(string_view)) without
 // building a std::string per lookup, which allocated for every selector longer than 22 characters.
@@ -260,9 +266,9 @@ template <typename T>
 void set_object_type(ObjcClass* cls) {
     if (!cls) return;
     widen_class(cls, sizeof(T));
-    register_class_method(cls, "alloc", reinterpret_cast<IMP>(+[](ObjcClass* c, SEL) -> void* { return make_object<T>(c); }));
+    register_class_method(cls, "alloc", ::machlator::x86::host_fn(+[](ObjcClass* c, SEL) -> void* { return make_object<T>(c); }));
     register_class_method(cls, "allocWithZone:",
-                          reinterpret_cast<IMP>(+[](ObjcClass* c, SEL, void*) -> void* { return make_object<T>(c); }));
+                          ::machlator::x86::host_fn(+[](ObjcClass* c, SEL, void*) -> void* { return make_object<T>(c); }));
 }
 
 // --- Autorelease pools --------------------------------------------------------------------------------------------

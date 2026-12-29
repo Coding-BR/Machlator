@@ -1151,7 +1151,7 @@ void no_copy_gone(const void* buf) {
         g_no_copy.erase(it);
     }
     struct Block { void* isa; int flags, reserved; void* invoke; };
-    reinterpret_cast<void (*)(void*, void*, uint64_t)>(static_cast<Block*>(s.block)->invoke)(s.block, s.bytes, s.len);
+    ::machlator::x86::callable(reinterpret_cast<void (*)(void*, void*, uint64_t)>(static_cast<Block*>(s.block)->invoke))(s.block, s.bytes, s.len);
     darwin_Block_release(s.block);
 }
 // --- GPU copies the CPU reads back: wait for them before reading (0.2.15) -------------------------------------------
@@ -1360,7 +1360,7 @@ T* alloc_with_defaults(objc::ObjcClass* cls) {
 // `init` for host-implemented descriptor classes: Metal defaults == our struct defaults.
 template <typename T>
 objc::IMP default_init_imp() {
-    return reinterpret_cast<objc::IMP>(+[](T* self, objc::SEL) -> void* { return construct_defaults(self); });
+    return ::machlator::x86::host_fn(+[](T* self, objc::SEL) -> void* { return construct_defaults(self); });
 }
 
 // MTLColorWriteMask (R=8, G=4, B=2, A=1) -> VkColorComponentFlags (R=1, G=2, B=4, A=8).

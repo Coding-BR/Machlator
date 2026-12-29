@@ -1,0 +1,246 @@
+// The bench of run_runtime_test.py: a static arm64 Android program for qemu-aarch64 that holds the runtime without its
+// graphics and the x86-64 translator, and runs one Mac program built for Intel processors as the launcher would.
+#include <malloc.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+
+#include "audio/audio_shim.hpp"
+#include "darwin/darwin_crt.hpp"
+#include "darwin/libcxx_bridge.hpp"
+#include "frameworks/darwin_compat_shims.hpp"
+#include "frameworks/frameworks_core.hpp"
+#include "frameworks/frameworks_ext.hpp"
+#include "frameworks/host_net.hpp"
+#include "loader/dyld_compat.hpp"
+#include "objc/objc_runtime.hpp"
+#include "x86/guest.hpp"
+
+using namespace machlator;
+
+namespace machlator::darwin {
+void init_darwin_sys_context(loader::DyldRuntime* dyld, const std::string& exe_path);
+}
+extern "C" void darwin_set_program_args(int argc, char** argv);  // darwin_sysctl_env.cpp
+
+// functions with a structure by value, a result through memory and the like, for the programs in programs/ to call
+extern "C" {
+struct BenchBig { long a, b, c; };
+struct BenchMixed { float x; int n; double y; };
+struct BenchFour { float a, b, c, d; };
+BenchBig bench_big(long a, BenchBig in) { return {in.a + a, in.b * 2, in.c - a}; }
+BenchMixed bench_mixed(BenchMixed in, double k) { return {in.x * 2, in.n + 1, in.y * k}; }
+BenchFour bench_four(BenchFour in, float k) { return {in.a * k, in.b * k, in.c * k, in.d * k}; }
+double bench_many(int a, double b, long c, float d, short e, double f, long g, long h, double i, char j, unsigned short k,
+                  double l, double m, double n, double o, double p, float q, long r)
+{
+    return a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p + q + r;
+}
+long bench_call_back(long (*fn)(long, void*), long n, void* arg)
+{
+    long sum = 0;
+    for (long i = 0; i < n; i++) sum += fn(i, arg);
+    return sum;
+}
+}
+
+namespace {
+loader::SymbolResolver* g_resolver = nullptr;
+loader::DyldRuntime* g_dyld = nullptr;
+
+// The nearest symbol below an address of a loaded image, for a readable stack.
+std::string name_of(uintptr_t pc) {
+    uintptr_t base = 0;
+    const char* image = nullptr;
+    char text[400];
+    if (!g_dyld || !g_dyld->find_image_for_address(pc, base, image)) {
+        std::snprintf(text, sizeof(text), "%#lx", static_cast<unsigned long>(pc));
+        return text;
+    }
+    loader::LoadedImage* img = g_dyld->find_loaded(image);
+    std::string best = "?";
+    uint64_t at = 0;
+    if (!img || !img->parsed.has_symtab) return best;
+    const uint8_t* slice = img->parsed.slice_data();
+    const auto* syms = reinterpret_cast<const macho::Nlist64*>(slice + img->parsed.symtab.symoff);
+    const char* strs = reinterpret_cast<const char*>(slice + img->parsed.symtab.stroff);
+    const uint64_t vm = static_cast<uint64_t>(static_cast<intptr_t>(pc) - img->slide);
+    for (uint32_t i = 0; i < img->parsed.symtab.nsyms; ++i) {
+        if ((syms[i].n_type & 0xe) == 0xe && !(syms[i].n_type & 0xe0) && syms[i].n_value <= vm && syms[i].n_value > at) {
+            at = syms[i].n_value;
+            best = strs + syms[i].n_strx;
+        }
+    }
+    std::snprintf(text, sizeof(text), "%s + %llu  (%s vm 0x%llx)", best.substr(0, 250).c_str(),
+                  static_cast<unsigned long long>(vm - at), loader::dylib_basename(image).c_str(),
+                  static_cast<unsigned long long>(vm));
+    return text;
+}
+
+void on_crash(int sig, siginfo_t* si, void* raw) {
+    if (x86::fault(sig, si, raw)) return;
+    const auto* uc = static_cast<const ucontext_t*>(raw);
+    std::fprintf(stderr, "CRASH: signal %d at address %p, pc %#llx lr %#llx\n", sig, si->si_addr,
+                 static_cast<unsigned long long>(uc->uc_mcontext.pc), static_cast<unsigned long long>(uc->uc_mcontext.regs[30]));
+    for (int i = 0; i < 31; ++i) {
+        std::fprintf(stderr, "%sx%-2d %016llx", i % 4 ? "  " : i ? "\n  " : "  ", i, static_cast<unsigned long long>(uc->uc_mcontext.regs[i]));
+    }
+    std::fputc('\n', stderr);
+    uint64_t fp = uc->uc_mcontext.regs[29];
+    for (int i = 0; i < 12 && fp > 0x10000 && !(fp & 7); ++i) {
+        const auto* f = reinterpret_cast<const uint64_t*>(fp);
+        std::fprintf(stderr, "  host %#llx\n", static_cast<unsigned long long>(f[1]));
+        if (f[0] <= fp) break;
+        fp = f[0];
+    }
+    uint64_t rip = 0, gpr[16] = {};
+    if (x86::program_state(raw, &rip, gpr)) {
+        static const char* const names[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                              "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+        std::fprintf(stderr, "  program at %s\n", name_of(rip).c_str());
+        for (int i = 0; i < 16; ++i) {
+            std::fprintf(stderr, "%s%-3s %016llx", i % 4 ? "  " : i ? "\n  " : "  ", names[i], static_cast<unsigned long long>(gpr[i]));
+        }
+        std::fputc('\n', stderr);
+        uint64_t bp = gpr[5];
+        for (int i = 0; i < 24 && bp > 0x10000 && !(bp & 7); ++i) {
+            const auto* f = reinterpret_cast<const uint64_t*>(bp);
+            if (f[1] < 0x1000) break;
+            std::fprintf(stderr, "  by %s\n", name_of(f[1]).c_str());
+            if (f[0] <= bp) break;
+            bp = f[0];
+        }
+    }
+    _exit(3);
+}
+
+// An import nobody provides: a stub that says its name when it is called and answers 0, as on a phone.
+void* unresolved(const std::string& lib, const std::string& sym, loader::ImportUse use) {
+    static std::unordered_map<std::string, void*> s_made;
+    if (auto it = s_made.find(sym); it != s_made.end()) return it->second;
+    std::fprintf(stderr, "UNRESOLVED %s (%s, %s)\n", sym.c_str(), loader::dylib_basename(lib).c_str(),
+                 use == loader::ImportUse::kCall ? "called" : use == loader::ImportUse::kAddress ? "address" : "by name");
+    static uint8_t* page = nullptr;
+    static size_t used = 4096;
+    if (used + 64 > 4096) {
+        page = static_cast<uint8_t*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        used = 0;
+    }
+    uint8_t* code = page + used;
+    used += 64;
+    const uint32_t words[4] = {0x58000080, 0x580000B0, 0xD61F0200, 0xD503201F};  // ldr x0, name; ldr x16, handler; br x16
+    const char* name = strdup(sym.c_str());
+    void* (*handler)(const char*) = +[](const char* n) -> void* {
+        std::fprintf(stderr, "CALLED WITHOUT AN IMPLEMENTATION: %s\n", n);
+        return nullptr;
+    };
+    std::memcpy(code, words, 16);
+    std::memcpy(code + 16, &name, 8);
+    std::memcpy(code + 24, &handler, 8);
+    __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code) + 32);
+    s_made.emplace(sym, code);
+    return code;
+}
+
+struct Run {
+    std::string path;
+    int argc;
+    char** argv;
+    int ret;
+};
+
+void* run_program(void* p) {
+    auto* const run = static_cast<Run*>(p);
+    std::string err;
+    loader::LoadedImage* const img = g_dyld->load_image(run->path, err, false);
+    if (!img) {
+        std::fprintf(stderr, "%s: %s\n", run->path.c_str(), err.c_str());
+        run->ret = 5;
+        return nullptr;
+    }
+    objc::register_macho_objc_metadata(*img);
+    darwin_set_program_args(run->argc, run->argv);
+    g_dyld->run_all_initializers();
+    static char* apple_list[2] = {run->argv[0], nullptr};
+    if (x86::active()) {
+        run->ret = x86::run_main(reinterpret_cast<uintptr_t>(img->entry_point()), img->parsed.start_vmaddr != 0, run->argc, run->argv, environ,
+                                 apple_list);
+    } else {
+        run->ret = reinterpret_cast<int (*)(int, char**, char**, char**)>(img->entry_point())(run->argc, run->argv, environ, apple_list);
+    }
+    reinterpret_cast<void (*)(int)>(g_resolver->find("", "_exit"))(run->ret);
+    return nullptr;
+}
+bool is_intel(const char* path)
+{
+    unsigned head[2] = {};
+    if (std::FILE* f = std::fopen(path, "rb")) {
+        if (std::fread(head, sizeof head, 1, f) != 1) head[1] = 0;
+        std::fclose(f);
+    }
+    return head[1] == 0x01000007;  // CPU_TYPE_X86_64
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    mallopt(-204, 0);                     // M_BIONIC_SET_HEAP_TAGGING_LEVEL: none, as game_runner.cpp has it
+    setvbuf(stdout, nullptr, _IONBF, 0);  // what was checked before a crash is told
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: runtime_bench <x86-64 Mach-O program> [arguments]\n");
+        return 2;
+    }
+    struct sigaction sa {};
+    sa.sa_sigaction = &on_crash;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGABRT}) sigaction(s, &sa, nullptr);
+
+    if (is_intel(argv[1]) && !x86::begin(x86::Guest::kIntel)) return 6;
+    static loader::SymbolResolver resolver;
+    static loader::DyldRuntime dyld(resolver);
+    g_resolver = &resolver;
+    g_dyld = &dyld;
+    const std::string program = argv[1];
+    if (std::getenv("BENCH_SWIFT")) {  // what prepare_for_swift does, and as early
+        objc::set_arc_program(true);
+        objc::set_raw_class_identity(true);
+    }
+    // the order of game_runner.cpp
+    darwin::register_darwin_symbols(resolver, &dyld, program);
+    darwin::register_libcxx_symbols(resolver);
+    objc::register_objc_runtime(resolver);
+    frameworks::register_framework_shims(resolver);
+    frameworks::register_extended_framework_shims(resolver);
+    audio::register_audio_shims(resolver);
+    objc::register_block_classes();
+    frameworks::register_foundation_extras(resolver);
+    frameworks::register_darwin_compat_shims(resolver, dyld);
+    frameworks::register_host_net_shims(resolver);
+    x86::register_intel_symbols(resolver);
+    resolver.register_host_symbol("_bench_big", x86::host_fn(&bench_big));
+    resolver.register_host_symbol("_bench_mixed", x86::host_fn(&bench_mixed));
+    resolver.register_host_symbol("_bench_four", x86::host_fn(&bench_four));
+    resolver.register_host_symbol("_bench_many", x86::host_fn(&bench_many));
+    resolver.register_host_symbol("_bench_call_back", x86::host_fn(&bench_call_back));
+    resolver.set_unresolved_handler(&unresolved);
+    darwin::init_darwin_sys_context(&dyld, program);
+    dyld.set_image_mapped_hook([](loader::LoadedImage& img) { objc::register_macho_objc_metadata(img); });
+    dyld.set_before_initializers_hook([] { objc::run_pending_loads(); });
+    if (const char* swift = std::getenv("BENCH_SWIFT")) dyld.set_system_library_dir("/usr/lib/swift/", swift);
+
+    Run run{program, argc - 1, argv + 1, 0};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64u << 20);  // as run_game_on_stack
+    pthread_t thread;
+    if (pthread_create(&thread, &attr, &run_program, &run) != 0) return 7;
+    pthread_join(thread, nullptr);
+    return run.ret;
+}

@@ -373,14 +373,19 @@
 
 #include <arm_acle.h>
 
-#define OCERZ_ABI_MAX_ARGS 16
+#define OCERZ_ABI_MAX_ARGS 24
 #define OCERZ_ABI_MAX_STACK 64
 #define OCERZ_ABI_CB_MAX 48
 #define OCERZ_ABI_CALLBACK_SLOTS 65536
 #define OCERZ_ABI_CALLBACK_NOTATION_MAX 256
 #define OCERZ_ABI_CALLBACK_STRIDE 8
-#define OCERZ_ABI_STRUCT_MEMBERS 16
+#define OCERZ_ABI_STRUCT_MEMBERS 32
 #define OCERZ_ABI_STRUCT_BYTES 256
+
+/* Machlator: a function nobody described. Integers and floating point numbers are counted apart on both sides, so what is
+ * in registers arrives whichever way the two are mixed, and so do the first integers on the stack; the result 'a' is taken
+ * from both kinds of register. What this cannot do is a structure by value and a result through memory. */
+#define OCERZ_ABI_ANY "a(LLLLLLLLLLLLLLdddddddd)"
 
 typedef struct OcerzAbiStruct {
     uint16_t size;

@@ -1028,83 +1028,83 @@ void register_classes() {
     using objc::SEL;
     objc::ObjcClass* nsobject = objc::lookup_class("NSObject");
     objc::ObjcClass* fmt = objc::register_class("NSOpenGLPixelFormat", nsobject);
-    objc::register_method(fmt, "initWithAttributes:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, const int32_t* a) {
+    objc::register_method(fmt, "initWithAttributes:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, const int32_t* a) {
         return ns_format_init(self, new_pixel_format(a));
     }));
-    objc::register_method(fmt, "initWithCGLPixelFormatObj:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, PixelFormat* pf) {
+    objc::register_method(fmt, "initWithCGLPixelFormatObj:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, PixelFormat* pf) {
         return ns_format_init(self, cgl_retain_pixel_format(pf));
     }));
-    objc::register_method(fmt, "CGLPixelFormatObj", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> void* {
+    objc::register_method(fmt, "CGLPixelFormatObj", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> void* {
         return ns_format(self);
     }));
-    objc::register_method(fmt, "numberOfVirtualScreens", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) -> int32_t {
+    objc::register_method(fmt, "numberOfVirtualScreens", ::machlator::x86::host_fn(+[](ObjcObject*, SEL) -> int32_t {
         return 1;
     }));
     objc::register_method(fmt, "getValues:forAttribute:forVirtualScreen:",
-                          reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, int32_t* v, uint32_t attr, int32_t) {
+                          ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, int32_t* v, uint32_t attr, int32_t) {
                               const PixelFormat* pf = ns_format(self);
                               if (v) *v = pf ? describe(pf, static_cast<int32_t>(attr)) : 0;
                           }));
 
     objc::ObjcClass* ctx = objc::register_class("NSOpenGLContext", nsobject);
     objc::register_method(ctx, "initWithFormat:shareContext:",
-                          reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, void* format, void* share) -> void* {
+                          ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, void* format, void* share) -> void* {
                               PixelFormat* pf = ns_format(format);
                               CGLError err = kCGLBadPixelFormat;
                               Context* c = pf ? new_context(pf, ns_context(share), err) : nullptr;
                               return ns_context_init(self, c);
                           }));
-    objc::register_method(ctx, "initWithCGLContextObj:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, Context* c) {
+    objc::register_method(ctx, "initWithCGLContextObj:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, Context* c) {
         return ns_context_init(self, cgl_retain_context(c));
     }));
-    objc::register_method(ctx, "CGLContextObj", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> void* {
+    objc::register_method(ctx, "CGLContextObj", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> void* {
         return ns_context(self);
     }));
-    objc::register_method(ctx, "pixelFormat", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> void* {
+    objc::register_method(ctx, "pixelFormat", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> void* {
         Context* c = ns_context(self);
         if (!c) return nullptr;
         void* f = msg(objc::lookup_class("NSOpenGLPixelFormat"), "alloc");
         f = msg(f, "initWithCGLPixelFormatObj:", static_cast<void*>(c->pf));
         return f ? objc::autorelease_object(static_cast<ObjcObject*>(f)) : nullptr;
     }));
-    objc::register_method(ctx, "makeCurrentContext", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) {
+    objc::register_method(ctx, "makeCurrentContext", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) {
         make_current(ns_context(self));
     }));
-    objc::register_class_method(ctx, "currentContext", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) -> void* {
+    objc::register_class_method(ctx, "currentContext", ::machlator::x86::host_fn(+[](ObjcObject*, SEL) -> void* {
         return t_current ? t_current->ns : nullptr;
     }));
-    objc::register_class_method(ctx, "clearCurrentContext", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) {
+    objc::register_class_method(ctx, "clearCurrentContext", ::machlator::x86::host_fn(+[](ObjcObject*, SEL) {
         make_current(nullptr);
     }));
-    objc::register_method(ctx, "flushBuffer", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) {
+    objc::register_method(ctx, "flushBuffer", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) {
         flush(ns_context(self));
     }));
-    objc::register_method(ctx, "setView:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, void* view) {
+    objc::register_method(ctx, "setView:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, void* view) {
         if (Context* c = ns_context(self)) set_view(c, view);
     }));
-    objc::register_method(ctx, "view", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> void* {
+    objc::register_method(ctx, "view", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> void* {
         Context* c = ns_context(self);
         if (!c) return nullptr;
         std::lock_guard lock(c->mtx);
         return c->view;
     }));
-    objc::register_method(ctx, "clearDrawable", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) {
+    objc::register_method(ctx, "clearDrawable", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) {
         if (Context* c = ns_context(self)) set_view(c, nullptr);
     }));
     // The view's size is followed at each flush.
-    objc::register_method(ctx, "update", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) {}));
+    objc::register_method(ctx, "update", ::machlator::x86::host_fn(+[](ObjcObject*, SEL) {}));
     objc::register_method(ctx, "setValues:forParameter:",
-                          reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, const int32_t* v, int64_t param) {
+                          ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, const int32_t* v, int64_t param) {
                               cgl_set_parameter(ns_context(self), static_cast<int32_t>(param), v);
                           }));
     objc::register_method(ctx, "getValues:forParameter:",
-                          reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, int32_t* v, int64_t param) {
+                          ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, int32_t* v, int64_t param) {
                               cgl_get_parameter(ns_context(self), static_cast<int32_t>(param), v);
                           }));
-    objc::register_method(ctx, "currentVirtualScreen", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) -> int32_t {
+    objc::register_method(ctx, "currentVirtualScreen", ::machlator::x86::host_fn(+[](ObjcObject*, SEL) -> int32_t {
         return 0;
     }));
-    objc::register_method(ctx, "setCurrentVirtualScreen:", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL, int32_t) {}));
+    objc::register_method(ctx, "setCurrentVirtualScreen:", ::machlator::x86::host_fn(+[](ObjcObject*, SEL, int32_t) {}));
 
     // NSOpenGLView: an NSView with a pixel format and a context of its own, made at the first -openGLContext. A game's
     // GL view class names it as its superclass (Godot's content view) and gets the rest of NSView from it.
@@ -1152,24 +1152,24 @@ void register_classes() {
         }
         if (old) objc::release_object(static_cast<ObjcObject*>(old));
     };
-    objc::register_class_method(view, "defaultPixelFormat", reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) -> void* {
+    objc::register_class_method(view, "defaultPixelFormat", ::machlator::x86::host_fn(+[](ObjcObject*, SEL) -> void* {
         static const int32_t kNone[] = {0};
         void* f = msg(msg(objc::lookup_class("NSOpenGLPixelFormat"), "alloc"), "initWithAttributes:", kNone);
         return f ? objc::autorelease_object(static_cast<ObjcObject*>(f)) : nullptr;
     }));
     objc::register_method(view, "initWithFrame:pixelFormat:",
-                          reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, NSRect frame, void* format) -> void* {
+                          ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, NSRect frame, void* format) -> void* {
                               self = static_cast<ObjcObject*>(msg_super(nsview, self, "initWithFrame:", frame));
                               if (self) set(self, &GlView::format, format);
                               return self;
                           }));
-    objc::register_method(view, "pixelFormat", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> void* {
+    objc::register_method(view, "pixelFormat", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> void* {
         return get(self, &GlView::format);
     }));
-    objc::register_method(view, "setPixelFormat:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, void* format) {
+    objc::register_method(view, "setPixelFormat:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, void* format) {
         set(self, &GlView::format, format);
     }));
-    objc::register_method(view, "openGLContext", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> void* {
+    objc::register_method(view, "openGLContext", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> void* {
         if (void* c = get(self, &GlView::context)) return c;
         void* format = get(self, &GlView::format);
         if (!format) format = msg(const_cast<objc::ObjcClass*>(objc::object_class(self)), "defaultPixelFormat");
@@ -1183,27 +1183,27 @@ void register_classes() {
         msg<void>(self, "prepareOpenGL");
         return c;
     }));
-    objc::register_method(view, "setOpenGLContext:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, void* c) {
+    objc::register_method(view, "setOpenGLContext:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, void* c) {
         void* old = get(self, &GlView::context);
         if (old == c) return;
         if (old) msg<void>(old, "clearDrawable");
         if (c) msg<void>(c, "setView:", static_cast<void*>(self));
         set(self, &GlView::context, c);
     }));
-    objc::register_method(view, "clearGLContext", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) {
+    objc::register_method(view, "clearGLContext", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) {
         if (void* c = get(self, &GlView::context)) msg<void>(c, "clearDrawable");
         set(self, &GlView::context, nullptr);
     }));
-    for (const char* s : {"prepareOpenGL", "reshape"}) objc::register_method(view, s, reinterpret_cast<objc::IMP>(+[](ObjcObject*, SEL) {}));
-    objc::register_method(view, "update", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) {
+    for (const char* s : {"prepareOpenGL", "reshape"}) objc::register_method(view, s, ::machlator::x86::host_fn(+[](ObjcObject*, SEL) {}));
+    objc::register_method(view, "update", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) {
         if (void* c = get(self, &GlView::context)) msg<void>(c, "update");
     }));
-    objc::register_method(view, "wantsBestResolutionOpenGLSurface", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL) -> bool {
+    objc::register_method(view, "wantsBestResolutionOpenGLSurface", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) -> bool {
         std::lock_guard lock(g_tables_mtx);
         const auto it = g_gl_views.find(self);
         return it != g_gl_views.end() && it->second.best_resolution;
     }));
-    objc::register_method(view, "setWantsBestResolutionOpenGLSurface:", reinterpret_cast<objc::IMP>(+[](ObjcObject* self, SEL, bool on) {
+    objc::register_method(view, "setWantsBestResolutionOpenGLSurface:", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL, bool on) {
         std::lock_guard lock(g_tables_mtx);
         state_locked(self).best_resolution = on;
     }));
@@ -1220,7 +1220,7 @@ void register_opengl_framework(loader::SymbolResolver& resolver, vk::VkContext* 
     g_vk = vk_ctx;
     pthread_key_create(&g_thread_key, thread_exit);
     auto reg = [&](const char* name, auto fn) {
-        resolver.register_host_library_symbol("OpenGL", name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol("OpenGL", name, ::machlator::x86::host_fn(fn));
     };
     reg("_CGLChoosePixelFormat", &cgl_choose_pixel_format);
     reg("_CGLDestroyPixelFormat", &cgl_destroy_pixel_format);

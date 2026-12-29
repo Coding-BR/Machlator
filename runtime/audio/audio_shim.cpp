@@ -1595,7 +1595,7 @@ aaudio_data_callback_result_t av_aaudio_callback(
                     abl.mBuffers[c].mData = plane;
                 }
             }
-            const int32_t rc = src.block->invoke(src.block, &is_silence, &ts, chunk, &abl);
+            const int32_t rc = ::machlator::x86::callable(src.block->invoke)(src.block, &is_silence, &ts, chunk, &abl);
             ++pulls;
             if (rc != 0 || is_silence) continue;
             for (uint32_t c = 0; c < sch; ++c) {
@@ -2389,7 +2389,7 @@ void audio_shutdown_for_exit() {
 
 void register_audio_shims(loader::SymbolResolver& resolver) {
     auto reg_at = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("AudioToolbox", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("AudioToolbox", name, ::machlator::x86::host_fn(ptr));
     };
     reg_at("_NewAUGraph", &new_au_graph);
     reg_at("_DisposeAUGraph", &dispose_au_graph);
@@ -2485,7 +2485,7 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     });
 
     auto reg_ca = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("CoreAudio", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("CoreAudio", name, ::machlator::x86::host_fn(ptr));
     };
     reg_ca("_AudioObjectGetPropertyDataSize", &audio_object_get_size);
     reg_ca("_AudioObjectGetPropertyData", &audio_object_get_data);

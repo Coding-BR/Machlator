@@ -1722,7 +1722,7 @@ void register_darwin_symbols(
     fegetenv(&g_fe_dfl_env);
 
     auto reg = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("libSystem.B.dylib", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("libSystem.B.dylib", name, ::machlator::x86::host_fn(ptr));
     };
 
     // Runtime / TLS / ABI / Blocks

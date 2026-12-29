@@ -73,7 +73,13 @@ int __gxx_personality_v0(int, int, uint64_t, void*, void*);
 void _Unwind_Resume(void*);
 }
 
-namespace machlator::darwin {
+namespace machlator::x86 {
+template <> struct struct_text<std::string_view> { static constexpr const char* value = "{pL}"; };
+template <> struct struct_text<std::error_code> { static constexpr const char* value = "{ip}"; };
+template <> struct struct_text<std::filesystem::file_time_type> { static constexpr const char* value = "{LL}"; };
+}  // namespace machlator::x86
+
+namespace machlator::MLR_LIBCXX_NS {
 namespace {
 
 constexpr const char* kTag = "MLR_CXX";
@@ -605,7 +611,9 @@ void d_call_once(volatile unsigned long* flag, void* arg, void (*func)(void*)) {
     s_cv.notify_all();
 }
 
-#if defined(__aarch64__)
+#if defined(MLR_LIBCXX_X86_64)
+extern "C" void d_verbose_abort(const char* fmt, ...);
+#elif defined(__aarch64__)
 extern "C" void mlr_verbose_abort_stk(const char* fmt, void* stk) {
     struct Aarch64VaList { void* stack; void* gr_top; void* vr_top; int gr_offs; int vr_offs; };
     Aarch64VaList v{stk, nullptr, nullptr, 0, 0};
@@ -693,7 +701,7 @@ bool leave_nested(uint64_t* g) {
     return false;
 }
 
-int acquire(uint64_t* g, const void* caller) {
+[[maybe_unused]] int acquire(uint64_t* g, const void* caller) {
     if (complete_byte(g)->load(std::memory_order_acquire) & 1) return 0;
     const uint32_t self = static_cast<uint32_t>(::gettid());
     std::unique_lock lock(g_mutex);
@@ -736,7 +744,7 @@ int acquire(uint64_t* g, const void* caller) {
     return 1;
 }
 
-void release(uint64_t* g) {
+[[maybe_unused]] void release(uint64_t* g) {
     if (leave_nested(g)) return;
     std::lock_guard lock(g_mutex);
     const bool waiting = (state_byte(g) & kGuardWaiting) != 0;
@@ -746,7 +754,7 @@ void release(uint64_t* g) {
     if (waiting) g_cond.notify_all();
 }
 
-void abort(uint64_t* g) {
+[[maybe_unused]] void abort(uint64_t* g) {
     if (leave_nested(g)) return;
     std::lock_guard lock(g_mutex);
     const bool waiting = (state_byte(g) & kGuardWaiting) != 0;
@@ -759,11 +767,17 @@ void abort(uint64_t* g) {
 
 }  // namespace
 
+#ifndef MLR_LIBCXX_X86_64
 extern "C" int mlr_cxa_guard_acquire(uint64_t* g) {
     return machlator::darwin::guard::acquire(g, __builtin_return_address(0));
 }
 extern "C" void mlr_cxa_guard_release(uint64_t* g) { machlator::darwin::guard::release(g); }
 extern "C" void mlr_cxa_guard_abort(uint64_t* g) { machlator::darwin::guard::abort(g); }
+#else
+extern "C" int mlr_cxa_guard_acquire(uint64_t* g);
+extern "C" void mlr_cxa_guard_release(uint64_t* g);
+extern "C" void mlr_cxa_guard_abort(uint64_t* g);
+#endif
 
 // Darwin-ABI pthread primitives from darwin_threads.cpp (translate 0x32AAABA7 / 0x3CB0B1BB)
 extern "C" {
@@ -945,7 +959,7 @@ time_t ndk_system_to_time_t(const void*) __asm__("_ZNSt6__ndk16chrono12system_cl
 int64_t ndk_system_from_time_t(time_t) __asm__("_ZNSt6__ndk16chrono12system_clock11from_time_tEl");
 
 
-void ndk_next_prime(size_t) __asm__("_ZNSt6__ndk112__next_primeEm");
+size_t ndk_next_prime(size_t) __asm__("_ZNSt6__ndk112__next_primeEm");
 void* ndk_align(size_t, size_t, void*&, size_t&) __asm__("_ZNSt6__ndk15alignEmmRPvRm");
 
 void ndk_throw_runtime_err(const char*) __asm__("_ZNSt6__ndk121__throw_runtime_errorEPKc");
@@ -1215,7 +1229,7 @@ void d_assoc_sub_state_deleting_dtor(AppleAssocSubState* s) {
 }
 // __on_zero_shared: the last owner went away (virtual; derived states of the game override it).
 void d_assoc_sub_state_on_zero_shared(AppleAssocSubState* s) {
-    if (s) reinterpret_cast<void (*)(AppleAssocSubState*)>(s->vptr[1])(s);  // the deleting destructor (D0)
+    if (s) x86::callable(reinterpret_cast<void (*)(AppleAssocSubState*)>(s->vptr[1]))(s);  // the deleting destructor (D0)
 }
 void d_assoc_sub_state_execute(AppleAssocSubState*) {
     fut_log_once("__assoc_sub_state::__execute called (a deferred std::async task); not supported, ignored");
@@ -1238,7 +1252,7 @@ AppleAssocSubState* new_assoc_sub_state() {
 void fut_add_shared(AppleAssocSubState* s) { __atomic_fetch_add(&s->shared_owners, 1, __ATOMIC_RELAXED); }
 void fut_release_shared(AppleAssocSubState* s) {
     if (__atomic_fetch_sub(&s->shared_owners, 1, __ATOMIC_ACQ_REL) == 0) {
-        reinterpret_cast<void (*)(AppleAssocSubState*)>(s->vptr[2])(s);  // __on_zero_shared
+        x86::callable(reinterpret_cast<void (*)(AppleAssocSubState*)>(s->vptr[2]))(s);  // __on_zero_shared
     }
 }
 bool fut_has_value(const AppleAssocSubState* s) { return (s->state & kFutConstructed) || s->exception != nullptr; }
@@ -1373,7 +1387,8 @@ void d_future_void_get(DarwinPromiseVoid* self) {
     d_assoc_sub_state_copy(s);
 }
 struct DarwinStrPod {
-#ifdef MLR_TEST_GUEST_X86_64  // see DarwinString
+    static constexpr const char* kNotation = "{LLL}";
+#ifdef MLR_LIBCXX_X86_LAYOUT  // see DarwinString
     union {
         struct {
             size_t cap_is_long;
@@ -1574,8 +1589,9 @@ void ndk_runtime_err_assign() __asm__("_ZNSt13runtime_erroraSERKS_");
 void ndk_exc_ptr_copy(void*, const void*) __asm__("_ZNSt13exception_ptrC1ERKS_");
 void ndk_exc_ptr_dtor() __asm__("_ZNSt13exception_ptrD1Ev");
 void ndk_exc_ptr_assign() __asm__("_ZNSt13exception_ptraSERKS_");
-void ndk_current_exception() __asm__("_ZSt17current_exceptionv");
-void ndk_rethrow_exception() __asm__("_ZSt17rethrow_exceptionSt13exception_ptr");
+struct MadeForCaller { void* p; ~MadeForCaller(); };  // an exception_ptr: made at an address the caller gives
+extern "C++" MadeForCaller ndk_current_exception() __asm__("_ZSt17current_exceptionv");
+void ndk_rethrow_exception(void* const&) __asm__("_ZSt17rethrow_exceptionSt13exception_ptr");
 void ndk_cxa_call_unexpected() __asm__("__cxa_call_unexpected");
 void ndk_cxa_demangle() __asm__("__cxa_demangle");
 extern void* ndk_zti_logic_err[] __asm__("_ZTISt11logic_error");
@@ -1866,7 +1882,7 @@ void ndk_future_error_c1(void*, std::error_code) __asm__("_ZNSt6__ndk112future_e
 void ndk_future_error_d1(void*) __asm__("_ZNSt6__ndk112future_errorD1Ev");
 const void* ndk_future_category() __asm__("_ZNSt6__ndk115future_categoryEv");
 void ndk_sleep_for(const void*) __asm__("_ZNSt6__ndk111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILl1ELl1000000000EEEEE");
-void* ndk_set_new_handler(void*) __asm__("_ZSt15set_new_handlerPFvvE");
+void (*ndk_set_new_handler(void (*)()))() __asm__("_ZSt15set_new_handlerPFvvE");
 void* ndk_cxa_get_exception_ptr(void*) __asm__("__cxa_get_exception_ptr");
 int ndk_istream_peek(void*) __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE4peekEv");
 void* ndk_istream_unget(void*) __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE5ungetEv");
@@ -2102,7 +2118,11 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
 
     auto reg = [&](const char* name, auto ptr) {
         static_assert(TakenAsApplePasses<std::remove_pointer_t<decltype(ptr)>>::value, "a 16-byte argument: take its two halves");
-        resolver.register_host_library_symbol("libc++.1.dylib", name, reinterpret_cast<void*>(ptr));
+        // void(): declared here for its address alone, whatever it takes
+        if constexpr (std::is_same_v<decltype(ptr), void (*)()>)
+            resolver.register_host_library_symbol("libc++.1.dylib", name, x86::host_fn_any(reinterpret_cast<const void*>(ptr)));
+        else
+            resolver.register_host_library_symbol("libc++.1.dylib", name, x86::host_fn(ptr));
     };
 
     // C++ ABI / Exceptions / Unwind
@@ -2131,7 +2151,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
             const auto raw = reinterpret_cast<uintptr_t>(static_cast<const char* const*>(tinfo)[1]);
             if (const auto masked = raw & ~(uintptr_t{1} << 63)) obs(thrown, reinterpret_cast<const char*>(masked));
         }
-        __cxa_throw(thrown, tinfo, dest);
+        __cxa_throw(thrown, tinfo, x86::callable(dest));
     });
     reg("___cxa_begin_catch", &__cxa_begin_catch);
     reg("___cxa_end_catch", &__cxa_end_catch);
@@ -2149,28 +2169,28 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZSt9terminatev", &std::terminate);
 
     // Weak fallback for global new/delete (overridden by guest executable exports if present)
-    resolver.register_macho_export("libc++.1.dylib", "__Znwm", reinterpret_cast<void*>(static_cast<void* (*)(size_t)>(&::operator new)), true);
-    resolver.register_macho_export("libc++.1.dylib", "__Znam", reinterpret_cast<void*>(static_cast<void* (*)(size_t)>(&::operator new[])), true);
-    resolver.register_macho_export("libc++.1.dylib", "__ZdlPv", reinterpret_cast<void*>(static_cast<void (*)(void*)>(&::operator delete)), true);
-    resolver.register_macho_export("libc++.1.dylib", "__ZdaPv", reinterpret_cast<void*>(static_cast<void (*)(void*)>(&::operator delete[])), true);
-    resolver.register_macho_export("libc++.1.dylib", "__ZdlPvSt11align_val_t", reinterpret_cast<void*>(static_cast<void (*)(void*, std::align_val_t)>(&::operator delete)), true);
-    resolver.register_macho_export("libc++.1.dylib", "__ZnwmRKSt9nothrow_t", reinterpret_cast<void*>(static_cast<void* (*)(size_t, const std::nothrow_t&)>(&::operator new)), true);
+    resolver.register_macho_export("libc++.1.dylib", "__Znwm", ::machlator::x86::host_fn(static_cast<void* (*)(size_t)>(&::operator new)), true);
+    resolver.register_macho_export("libc++.1.dylib", "__Znam", ::machlator::x86::host_fn(static_cast<void* (*)(size_t)>(&::operator new[])), true);
+    resolver.register_macho_export("libc++.1.dylib", "__ZdlPv", ::machlator::x86::host_fn(static_cast<void (*)(void*)>(&::operator delete)), true);
+    resolver.register_macho_export("libc++.1.dylib", "__ZdaPv", ::machlator::x86::host_fn(static_cast<void (*)(void*)>(&::operator delete[])), true);
+    resolver.register_macho_export("libc++.1.dylib", "__ZdlPvSt11align_val_t", ::machlator::x86::host_fn(static_cast<void (*)(void*, std::align_val_t)>(&::operator delete)), true);
+    resolver.register_macho_export("libc++.1.dylib", "__ZnwmRKSt9nothrow_t", ::machlator::x86::host_fn(static_cast<void* (*)(size_t, const std::nothrow_t&)>(&::operator new)), true);
     // Aligned, sized and nothrow forms. Control's libmetalirconverter.dylib (0.1.58 log 150033) looked up
     // "__ZnwmSt11align_val_t" weakly, got null and crashed writing through it.
     {
         using std::align_val_t;
         using std::nothrow_t;
-        resolver.register_macho_export("libc++.1.dylib", "__ZnwmSt11align_val_t", reinterpret_cast<void*>(static_cast<void* (*)(size_t, align_val_t)>(&::operator new)), true);
-        resolver.register_macho_export("libc++.1.dylib", "__ZnamSt11align_val_t", reinterpret_cast<void*>(static_cast<void* (*)(size_t, align_val_t)>(&::operator new[])), true);
-        resolver.register_macho_export("libc++.1.dylib", "__ZnwmSt11align_val_tRKSt9nothrow_t", reinterpret_cast<void*>(static_cast<void* (*)(size_t, align_val_t, const nothrow_t&)>(&::operator new)), true);
-        resolver.register_macho_export("libc++.1.dylib", "__ZnamSt11align_val_tRKSt9nothrow_t", reinterpret_cast<void*>(static_cast<void* (*)(size_t, align_val_t, const nothrow_t&)>(&::operator new[])), true);
-        resolver.register_macho_export("libc++.1.dylib", "__ZdaPvSt11align_val_t", reinterpret_cast<void*>(static_cast<void (*)(void*, align_val_t)>(&::operator delete[])), true);
-        resolver.register_macho_export("libc++.1.dylib", "__ZdlPvm", reinterpret_cast<void*>(static_cast<void (*)(void*, size_t)>(&::operator delete)), true);
-        resolver.register_macho_export("libc++.1.dylib", "__ZdaPvm", reinterpret_cast<void*>(static_cast<void (*)(void*, size_t)>(&::operator delete[])), true);
-        resolver.register_macho_export("libc++.1.dylib", "__ZdlPvmSt11align_val_t", reinterpret_cast<void*>(static_cast<void (*)(void*, size_t, align_val_t)>(&::operator delete)), true);
-        resolver.register_macho_export("libc++.1.dylib", "__ZdaPvmSt11align_val_t", reinterpret_cast<void*>(static_cast<void (*)(void*, size_t, align_val_t)>(&::operator delete[])), true);
-        resolver.register_macho_export("libc++.1.dylib", "__ZdlPvRKSt9nothrow_t", reinterpret_cast<void*>(static_cast<void (*)(void*, const nothrow_t&)>(&::operator delete)), true);
-        resolver.register_macho_export("libc++.1.dylib", "__ZdaPvRKSt9nothrow_t", reinterpret_cast<void*>(static_cast<void (*)(void*, const nothrow_t&)>(&::operator delete[])), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZnwmSt11align_val_t", ::machlator::x86::host_fn(static_cast<void* (*)(size_t, align_val_t)>(&::operator new)), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZnamSt11align_val_t", ::machlator::x86::host_fn(static_cast<void* (*)(size_t, align_val_t)>(&::operator new[])), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZnwmSt11align_val_tRKSt9nothrow_t", ::machlator::x86::host_fn(static_cast<void* (*)(size_t, align_val_t, const nothrow_t&)>(&::operator new)), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZnamSt11align_val_tRKSt9nothrow_t", ::machlator::x86::host_fn(static_cast<void* (*)(size_t, align_val_t, const nothrow_t&)>(&::operator new[])), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdaPvSt11align_val_t", ::machlator::x86::host_fn(static_cast<void (*)(void*, align_val_t)>(&::operator delete[])), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdlPvm", ::machlator::x86::host_fn(static_cast<void (*)(void*, size_t)>(&::operator delete)), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdaPvm", ::machlator::x86::host_fn(static_cast<void (*)(void*, size_t)>(&::operator delete[])), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdlPvmSt11align_val_t", ::machlator::x86::host_fn(static_cast<void (*)(void*, size_t, align_val_t)>(&::operator delete)), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdaPvmSt11align_val_t", ::machlator::x86::host_fn(static_cast<void (*)(void*, size_t, align_val_t)>(&::operator delete[])), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdlPvRKSt9nothrow_t", ::machlator::x86::host_fn(static_cast<void (*)(void*, const nothrow_t&)>(&::operator delete)), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdaPvRKSt9nothrow_t", ::machlator::x86::host_fn(static_cast<void (*)(void*, const nothrow_t&)>(&::operator delete[])), true);
     }
 
     // Apple 24-byte DarwinString methods
@@ -2698,7 +2718,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt9exceptionD1Ev", &ThisReturning<&ndk_exception_d1>::call);
     reg("__ZSt15set_new_handlerPFvvE", &ndk_set_new_handler);
     // The handler is the game's own code, called by the host's std::terminate as on a Mac.
-    reg("__ZSt13set_terminatePFvvE", +[](std::terminate_handler h) { return std::set_terminate(h); });
+    reg("__ZSt13set_terminatePFvvE", +[](std::terminate_handler h) { return x86::program_handler(std::set_terminate(x86::callable(h))); });
     reg("___cxa_get_exception_ptr", &ndk_cxa_get_exception_ptr);
     // std::wstring, the wchar_t streams, locales and facets, stream positions.
     add_host_streambuf_vtable(apple_stringbuf_vtable() + 2);
@@ -2711,4 +2731,4 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTINSt3__117__assoc_sub_stateE", &g_assoc_sub_state_ti);
 }
 
-}  // namespace machlator::darwin
+}  // namespace machlator::MLR_LIBCXX_NS

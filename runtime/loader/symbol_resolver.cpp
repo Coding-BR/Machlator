@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include "../core/logger.hpp"
+#include "../x86/guest.hpp"
 
 namespace machlator::loader {
 namespace {
@@ -93,6 +94,14 @@ void SymbolResolver::register_host_library_symbol(
     // of darwin_compat_shims instead of the Mach thread suspension of darwin_libsystem_ext that replaces them.
     auto [it, inserted] = host_symbols_.try_emplace(name, addr);
     if (!inserted && replaced != nullptr && it->second == replaced) it->second = addr;
+}
+
+void SymbolResolver::replace_host_symbol(const std::string& name, void* addr) {
+    WriteLock lock(tables_lock_);
+    for (auto& [lib, symbols] : lib_symbols_) {
+        if (auto it = symbols.find(name); it != symbols.end()) it->second = addr;
+    }
+    host_symbols_[name] = addr;
 }
 
 bool SymbolResolver::has_library(const std::string& lib_basename) const {
@@ -214,9 +223,21 @@ bool SymbolResolver::lookup_tables(const std::string& base, const std::string& s
 // pthread_cancel ends the thread. Nothing here ends one there, so the second name is the first. What .NET builds into a
 // program (NativeAOT) calls the second kind throughout; until 0.6.35 all but close were unresolved, and Hytale's client got 0
 // for the descriptor of every file it opened: "End of Central Directory record not found" about a sound archive.
+//
+// An Intel program has more of them: a function that changed kept its name for old programs and got one with a suffix for
+// the rest ("stat$INODE64", "fopen$DARWIN_EXTSN", "select$1050"). The new form is the only one arm64 ever had.
 static std::string cancellable_name(const std::string& sym_name) {
-    static constexpr std::string_view kSuffix = "$NOCANCEL";
-    return sym_name.ends_with(kSuffix) ? sym_name.substr(0, sym_name.size() - kSuffix.size()) : std::string();
+    std::string name = sym_name;
+    const auto drop = [&name](std::string_view suffix) {
+        if (!name.ends_with(suffix)) return false;
+        name.resize(name.size() - suffix.size());
+        return true;
+    };
+    bool cut = drop("$NOCANCEL");
+    if (x86::active()) {
+        while (drop("$INODE64") || drop("$UNIX2003") || drop("$DARWIN_EXTSN") || drop("$1050") || drop("$NOCANCEL")) cut = true;
+    }
+    return cut ? name : std::string();
 }
 
 void* SymbolResolver::find(const std::string& lib_name, const std::string& sym_name) const {

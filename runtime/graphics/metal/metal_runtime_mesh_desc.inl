@@ -1004,9 +1004,9 @@ void offer_methods() {
         using objc::IMP;
         using objc::SEL;
         objc::register_method(g_cls_device, "newRenderPipelineStateWithMeshDescriptor:options:reflection:error:",
-                              reinterpret_cast<IMP>(&new_pipeline_state));
+                              ::machlator::x86::host_fn(&new_pipeline_state));
         objc::register_method(g_cls_device, "newRenderPipelineStateWithMeshDescriptor:options:completionHandler:",
-            reinterpret_cast<IMP>(+[](MlrMTLDevice* dev, SEL sel, Desc* d, uint64_t options, void* block) {
+            ::machlator::x86::host_fn(+[](MlrMTLDevice* dev, SEL sel, Desc* d, uint64_t options, void* block) {
                 void* err = nullptr;
                 void* pso = new_pipeline_state(dev, sel, d, options, nullptr, &err);
                 devextra::call_handler(block, pso, err, true, "newRenderPipelineState");
@@ -1018,7 +1018,7 @@ void offer_methods() {
         objc::register_method(g_cls_render_enc, "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", MLR_ENC_IMP(&enc_draw_threads));
         objc::register_method(g_cls_render_enc, "drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", MLR_ENC_IMP(&enc_draw_groups_indirect));
         const auto ask = [](const char* sel, uint64_t (*fn)(MlrMTLRenderPipelineState*, SEL)) {
-            objc::register_method(g_cls_pso, sel, reinterpret_cast<IMP>(fn));
+            objc::register_method(g_cls_pso, sel, ::machlator::x86::host_fn(fn));
         };
         ask("maxTotalThreadsPerObjectThreadgroup", +[](MlrMTLRenderPipelineState* s, SEL) -> uint64_t { return s && s->mesh ? s->mesh->max_threads[kObject] : 0; });
         ask("maxTotalThreadsPerMeshThreadgroup", +[](MlrMTLRenderPipelineState* s, SEL) -> uint64_t { return s && s->mesh ? s->mesh->max_threads[kMesh] : 0; });
@@ -1044,8 +1044,8 @@ void set_linked(Desc* d, objc::SEL, objc::ObjcObject* l) {
 }
 template <int S, class V, V (Desc::*Field)[2]>
 void pair_property(objc::ObjcClass* c, const char* getter, const char* setter) {
-    objc::register_method(c, getter, reinterpret_cast<objc::IMP>(+[](Desc* d, objc::SEL) -> V { return d ? (d->*Field)[S] : V{}; }));
-    objc::register_method(c, setter, reinterpret_cast<objc::IMP>(+[](Desc* d, objc::SEL, V v) { if (d) (d->*Field)[S] = v; }));
+    objc::register_method(c, getter, ::machlator::x86::host_fn(+[](Desc* d, objc::SEL) -> V { return d ? (d->*Field)[S] : V{}; }));
+    objc::register_method(c, setter, ::machlator::x86::host_fn(+[](Desc* d, objc::SEL, V v) { if (d) (d->*Field)[S] = v; }));
 }
 
 void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
@@ -1053,7 +1053,7 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     using objc::SEL;
     mesh_fallback::g_cls_keeper = objc::register_class("MlrMeshWork", nsobj, sizeof(mesh_fallback::Keeper));
     static objc::ObjcClass* const s_cls = objc::register_class("MlrMTLMeshRenderPipelineDescriptor", g_cls_pso_desc, sizeof(Desc));
-    const auto on = [](const char* sel, auto fn) { objc::register_method(s_cls, sel, reinterpret_cast<IMP>(fn)); };
+    const auto on = [](const char* sel, auto fn) { objc::register_method(s_cls, sel, ::machlator::x86::host_fn(fn)); };
     on("init", &desc_init);
     on("reset", &desc_reset);
     on("copyWithZone:", &desc_copy);

@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../x86/guest.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "cold_memory.hpp"
 #include "clone_tree.hpp"
@@ -655,6 +656,8 @@ struct ThreadSlot {
     // thread_abort / thread_abort_safely made on the thread, counted: a Mach semaphore wait it is in ends with
     // KERN_ABORTED (thread_abort_counter).
     std::atomic<uint32_t> aborts{0};
+    // an Intel program: its registers, in the processor's numbering
+    uint64_t intel[16] = {}, rip = 0;
 };
 constexpr int kMaxSlots = 1024;
 ThreadSlot g_slots[kMaxSlots];
@@ -716,6 +719,12 @@ void suspend_handler(int, siginfo_t*, void* uc_raw) {
     s->regs[31] = m.sp;
     s->regs[32] = m.pc;
     s->regs[33] = m.pstate;
+    if (x86::active()) {
+        if (!x86::program_state(uc, &s->rip, s->intel)) {
+            std::memset(s->intel, 0, sizeof s->intel);
+            s->rip = 0;
+        }
+    }
     s->have_fp = false;
     // The FP/SIMD record in the signal frame (struct fpsimd_context, magic 0x46508001).
     const auto* rec = reinterpret_cast<const uint8_t*>(m.__reserved);
@@ -987,7 +996,33 @@ static_assert(sizeof(RecursiveLock) == 8, "os_unfair_recursive_lock is 8 bytes")
 }  // namespace
 
 namespace {
+// x86_THREAD_STATE64 (4), x86_THREAD_STATE (7: {flavor, count} in front), x86_FLOAT_STATE64 (5), x86_EXCEPTION_STATE64 (6)
+constexpr int kX86ThreadState64 = 4, kX86FloatState64 = 5, kX86ExceptionState64 = 6, kX86ThreadState = 7;
+constexpr uint32_t kX86State64Count = 42, kX86Float64Count = 131, kX86Exception64Count = 4;
+bool intel_flavor(int flavor) { return flavor >= kX86ThreadState64 && flavor <= kX86ThreadState; }
+int fill_intel_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count) {
+    const uint32_t need = flavor == kX86ThreadState64 ? kX86State64Count : flavor == kX86ThreadState ? kX86State64Count + 2
+                          : flavor == kX86FloatState64 ? kX86Float64Count : kX86Exception64Count;
+    if (*count < need) return kKernInvalidArgument;
+    std::memset(state, 0, need * 4);
+    *count = need;
+    if (flavor == kX86FloatState64 || flavor == kX86ExceptionState64) return kKernSuccess;
+    if (flavor == kX86ThreadState) {
+        state[0] = kX86ThreadState64;
+        state[1] = kX86State64Count;
+        state += 2;
+    }
+    uint64_t out[21] = {};  // rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp, r8 .. r15, rip, rflags, cs, fs, gs
+    static constexpr int kOrder[16] = {0, 3, 1, 2, 7, 6, 5, 4, 8, 9, 10, 11, 12, 13, 14, 15};
+    for (int i = 0; i < 16; ++i) out[i] = s.intel[kOrder[i]];
+    out[16] = s.rip;
+    out[17] = 0x202;
+    out[18] = 0x2b;
+    std::memcpy(state, out, sizeof out);
+    return kKernSuccess;
+}
 int fill_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count) {
+    if (x86::active()) return fill_intel_state(s, flavor, state, count);
     if (flavor == kArmThreadState64 || flavor == kArmThreadState) {
         uint32_t* out = state;
         if (flavor == kArmThreadState) {  // arm_unified_thread_state: {flavor, count} then the 64-bit state
@@ -1025,15 +1060,20 @@ int fill_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count
 int mach_thread_get_state(uint32_t port, int flavor, uint32_t* state, uint32_t* count) {
     if (!state || !count) return kKernInvalidArgument;
     const auto tid = static_cast<int32_t>(port);
-    if (flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64 &&
-        flavor != kArmExceptionState64) {
-        MLR_LOGW(kTag, "thread_get_state(flavor %d) from %s: not a flavor of arm64 (KERN_INVALID_ARGUMENT)", flavor,
+    if (x86::active() ? !intel_flavor(flavor)
+                      : flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64 &&
+                            flavor != kArmExceptionState64) {
+        MLR_LOGW(kTag, "thread_get_state(flavor %d) from %s: not a flavor of this processor (KERN_INVALID_ARGUMENT)", flavor,
                  caller_text(__builtin_return_address(0)).c_str());
         return kKernInvalidArgument;
     }
     if (tid == static_cast<int32_t>(gettid())) {
         // The calling thread's own state: what it is at this call (macOS gives the state at the kernel entry).
         ThreadSlot me;
+        if (x86::active()) {
+            x86::program_state(nullptr, &me.rip, me.intel);
+            return fill_state(me, flavor, state, count);
+        }
 #if defined(__aarch64__)
         __asm__ volatile(
             "stp x19, x20, [%0, #152]\n"
@@ -1077,7 +1117,7 @@ int mach_thread_get_state(uint32_t port, int flavor, uint32_t* state, uint32_t* 
 int mach_thread_set_state(uint32_t port, int flavor, const uint32_t* state, uint32_t count) {
     if (!state) return kKernInvalidArgument;
     const auto tid = static_cast<int32_t>(port);
-    if (flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64) {
+    if (x86::active() || (flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64)) {
         MLR_LOGW(kTag, "thread_set_state(flavor %d, count %u) from %s: not supported (KERN_INVALID_ARGUMENT)", flavor,
                  count, caller_text(__builtin_return_address(0)).c_str());
         return kKernInvalidArgument;
@@ -1936,8 +1976,9 @@ int uname_impl(char* out) {
     std::snprintf(out + 256, 256, "%s", h.nodename[0] ? h.nodename : "localhost");
     std::snprintf(out + 512, 256, "24.5.0");
     std::snprintf(out + 768, 256,
-                  "Darwin Kernel Version 24.5.0: Thu Apr 17 11:00:00 PDT 2025; root:xnu-11417.121.6~2/RELEASE_ARM64_T8132");
-    std::snprintf(out + 1024, 256, "arm64");
+                  "Darwin Kernel Version 24.5.0: Thu Apr 17 11:00:00 PDT 2025; root:xnu-11417.121.6~2/%s",
+                  x86::active() ? "RELEASE_X86_64" : "RELEASE_ARM64_T8132");
+    std::snprintf(out + 1024, 256, "%s", x86::active() ? "x86_64" : "arm64");
     return 0;
 }
 
@@ -3395,7 +3436,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     g_game_main = pthread_self();
     darwin_qos_note_main_thread();
     auto reg = [&](const char* lib, const char* name, auto fn) {
-        resolver.register_host_library_symbol(lib, name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol(lib, name, ::machlator::x86::host_fn(fn));
     };
     const char* sys = "libSystem.B.dylib";
 
@@ -3578,12 +3619,14 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         uint8_t* lo = nullptr;
         size_t size = 0;
         const pthread_t h = t ? guest_to_host(t) : pthread_self();
+        if (uintptr_t low = 0, high = 0; h && x86::program_stack(h, &low, &high)) return reinterpret_cast<void*>(high);
         return h && thread_stack(h, &lo, &size) ? lo + size : nullptr;
     });
     reg(sys, "_pthread_get_stacksize_np", +[](pthread_t t) -> size_t {
         uint8_t* lo = nullptr;
         size_t size = 0;
         const pthread_t h = t ? guest_to_host(t) : pthread_self();
+        if (uintptr_t low = 0, high = 0; h && x86::program_stack(h, &low, &high)) return high - low;
         return h && thread_stack(h, &lo, &size) ? size : 0;
     });
     reg(sys, "_pthread_attr_set_qos_class_np", &darwin_pthread_attr_set_qos_class_np);
@@ -3647,7 +3690,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     // qsort_b / bsearch_b: the comparison is a block (its function at +16 takes the block first).
     reg(sys, "_qsort_b", +[](void* base, size_t count, size_t width, void* block) {
         if (!base || width == 0 || !block || count < 2) return;
-        const auto compare = *reinterpret_cast<int (**)(void*, const void*, const void*)>(static_cast<uint8_t*>(block) + 16);
+        const auto compare = x86::callable(*reinterpret_cast<int (**)(void*, const void*, const void*)>(static_cast<uint8_t*>(block) + 16));
         auto* const bytes = static_cast<uint8_t*>(base);
         const std::vector<uint8_t> from(bytes, bytes + count * width);
         std::vector<size_t> at(count);
@@ -3659,7 +3702,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     });
     reg(sys, "_bsearch_b", +[](const void* key, const void* base, size_t count, size_t width, void* block) -> const void* {
         if (!base || !block) return nullptr;
-        const auto compare = *reinterpret_cast<int (**)(void*, const void*, const void*)>(static_cast<uint8_t*>(block) + 16);
+        const auto compare = x86::callable(*reinterpret_cast<int (**)(void*, const void*, const void*)>(static_cast<uint8_t*>(block) + 16));
         size_t lo = 0, hi = count;
         while (lo < hi) {
             const size_t mid = lo + (hi - lo) / 2;

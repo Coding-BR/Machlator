@@ -264,15 +264,17 @@ def link_and_strip(objs: list[Path], link_flags: list[str], name: str, version_n
 def build_aarchx(out: Path, version_name: str) -> None:
     """Compiles and links libocerz.so, the x86_64 guest translator (AArchX core, Android port).
 
-    The sources are in runtime/third_party/aarchx/ (vendored, LGPL-2.1): the modules that translate
-    and run x86_64 code, with the Android glue (android_compat.h, android_stubs.c, android_syscall.c,
-    android_run.c, android_bridge.c) in place of the macOS-only parts of the original.  The two .s
-    files are Mach-O assembler syntax and are converted to ELF by the vendored tools/macho2elf.py.
+    The sources are in runtime/third_party/aarchx/ (vendored, LGPL-2.1): the modules that translate and run
+    x86_64 code, and mlr_{vm,mem,host}.c, which make them a part of this process (include/ocerz/mlr.h). What the
+    standalone program needs besides is kept with them and left out here. The two .s files are Mach-O assembler
+    syntax and are converted to ELF by the vendored tools/macho2elf.py.
     """
     folder = ROOT / "runtime" / "third_party" / "aarchx"
     base = [*ARCH_FLAGS, "-fPIC", "-w", "-DNDEBUG", "-gline-tables-only", "-fno-omit-frame-pointer",
-            f"-I{folder / 'include'}"]
-    sources = sorted((folder / "src").glob("*.c"))
+            "-fno-emulated-tls", f"-I{folder / 'include'}"]
+    standalone = {"vm", "mem", "loader", "stack", "blocks", "android_bridge", "android_dylib", "android_imports",
+                  "android_objc", "android_run", "android_syscall"}
+    sources = [p for p in sorted((folder / "src").glob("*.c")) if p.stem not in standalone]
     # CLANGXX is clang++: -x c is what makes it compile the C files as C
     objs = compile_units(sources, ["-x", "c", "-std=gnu11", "-O2", *base], {}, "aarchx")
     for name in ("leaf", "abicall"):
@@ -643,9 +645,8 @@ def main() -> int:
     # Lossless.dll, so a build problem or a missing file here can never keep the game from starting.
     build_lsfg(WORK / "lib" / "arm64-v8a" / "libmlr_lsfg.so", version_name)
 
-    # 1e. libocerz.so: the x86_64 guest translator (AArchX core, Android port). A library of its own so that a build
-    # problem here can never keep an arm64 game from starting; the launcher opens it with dlopen when a game whose
-    # binaries are x86_64 only is to be tried.
+    # 1e. libocerz.so: the translator of x86_64 code (AArchX). A library of its own, opened with dlopen for an Intel
+    # program only (runtime/x86/guest.cpp): it is LGPL, and nothing of it is in a process with an arm64 game.
     build_aarchx(WORK / "lib" / "arm64-v8a" / "libocerz.so", version_name)
 
     # 1d. libmlr_steamhost.so: the Steam host of the ":steam" process (android-app/src/main/cpp/steam_host/). It loads
