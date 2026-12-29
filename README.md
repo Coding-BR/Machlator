@@ -6,7 +6,7 @@
 
 <p align="center">
   Runs <b>native macOS games built for Apple silicon (arm64)</b> on Android phones with Snapdragon chips,<br>
-  with no CPU emulation, no Wine and no virtual machine.
+  with no CPU emulation, no Wine and no virtual machine. Games for Intel Macs: experimental.
 </p>
 
 ---
@@ -17,9 +17,13 @@ Darwin system layer, the Objective-C runtime, the frameworks games call (Foundat
 CoreAudio and others) and **Metal on top of Vulkan**, with its own AIR → SPIR-V shader translator and a persistent
 pipeline cache.
 
-It is not a macOS emulator and not a virtual machine. There is no x86 emulation either: only games with an arm64 or
-universal Mac build can run. **Intel-only Mac games will not start.** Anything a game asks for that is not implemented
-is written to the log by name.
+It is not a macOS emulator and not a virtual machine, and a game with an arm64 or universal Mac build never goes through
+an emulator. Anything a game asks for that is not implemented is written to the log by name.
+
+**Games built only for Intel Macs are an experiment**, on by default: their x86_64 code is translated while they run, by a
+changed version of [AArchX](https://github.com/mont127/AArchX), and they use the same runtime as the arm64 games. Few
+have been tried, some will not start, and most run slowly for now. 32-bit games will not start at all. The switch is in
+**Settings → Games for Intel Macs**.
 
 > **You need your own copy of each game, in its macOS version.** Machlator contains no game files and never will.
 > Do not open issues asking for them, and do not attach them anywhere.
@@ -82,8 +86,8 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
 - **Game library.** Add a game from its folder, or install it from your own Mac disk image (`.dmg`, HFS+ or APFS); the
   launcher reads the bundle, icon, engine and store by itself.
 - **Stores (experimental).** Sign in to **Steam**, **Epic Games** or **GOG** and download the Mac builds of games your
-  account owns. The list shows the games whose files hold an arm64 build; a switch in the Steam settings shows every Mac
-  game, with the reason beside those that will not run (Intel only, Wine).
+  account owns. The list shows the games whose files hold an arm64 build, and those for Intel Macs with a mark; a switch
+  in the Steam settings shows every Mac game, with the reason beside those that will not run (32-bit only, Wine).
 - **Games on a USB SSD or a memory card (experimental).** Download store games to an external drive, or add a game that
   is already on it. FAT, exFAT and NTFS drives are recognised, as far as the phone itself can mount them. If the drive
   is unplugged during a download, plug it back in and continue.
@@ -132,7 +136,8 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
 
 **Games** (yours)
 
-- The **macOS** version of the game, with an arm64 (Apple silicon) or universal binary.
+- The **macOS** version of the game, with an arm64 (Apple silicon) or universal binary. 64-bit Intel-only games are an
+  experiment.
 - Either a Mac disk image (`.dmg`), the installed game folder (the folder with the `.app`) copied to the phone, or a
   download from a store where your account owns the game.
 

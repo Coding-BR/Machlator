@@ -21,8 +21,8 @@ import kotlin.math.roundToInt
 
 /**
  * Games built only for Intel Macs. The runtime translates their code (runtime/x86, libocerz.so); nothing of that is in a
- * process with a game for Apple silicon. One switch, off by default: without it the launcher treats such a game as it
- * always has. What the switch changes is decided by [MachO.Info.runs] and [StoreListing.state].
+ * process with a game for Apple silicon. One switch, on by default since 0.6.62: without it the launcher says of such a
+ * game that it needs an arm64 build. What the switch changes is decided by [MachO.Info.runs] and [StoreListing.state].
  */
 object IntelGames {
     private const val KEY = "intel_games"
@@ -32,7 +32,7 @@ object IntelGames {
 
     /** Before anything of the process asks ([MachlatorApp]). */
     fun load(ctx: Context) {
-        MachO.intelRuns = prefs(ctx).getBoolean(KEY, false)
+        MachO.intelRuns = prefs(ctx).getBoolean(KEY, true)
     }
 
     fun set(ctx: Context, on: Boolean) {

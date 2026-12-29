@@ -289,7 +289,7 @@ object MachO {
     const val CPU_ARM64 = 0x0100000C
     const val CPU_X86_64 = 0x01000007
 
-    /** Programs built only for Intel Macs may run too, their code translated (IntelGames.kt sets it; off by default). */
+    /** Programs built only for Intel Macs may run too, their code translated (IntelGames.kt sets it from the player's switch). */
     @Volatile
     var intelRuns = false
 
