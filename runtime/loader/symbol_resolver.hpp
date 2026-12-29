@@ -56,14 +56,7 @@ public:
     void register_host_symbol(const std::string& name, void* addr);
     // What resolve() finds in the tables, without its fallback for a missing name (nullptr then, nothing logged).
     void* find(const std::string& lib_name, const std::string& sym_name) const;
-    // `notation`: the ABI signature of a host function (the notation include/ocerz/abi.h defines:
-    // i(ppi) for int f(id, void*), d(d) for double sin(double)), when the caller knows it -- the x86
-    // translator's bridge needs it to move arguments between the two calling conventions.  nullptr
-    // when unknown (a data symbol, or a type the notation cannot describe); a non-function is never
-    // given one.
     void register_host_library_symbol(const std::string& lib_basename, const std::string& name, void* addr);
-    void register_host_library_symbol(const std::string& lib_basename, const std::string& name, void* addr,
-                                      const char* notation, int variadic = 0);
     // True when symbols were registered for that library name (host shims of a system framework such as "Metal",
     // or a loaded image's exports): the runtime provides at least part of it.
     bool has_library(const std::string& lib_basename) const;
@@ -107,24 +100,6 @@ public:
     void set_export_interceptor(ExportInterceptor interceptor) { export_interceptor_ = std::move(interceptor); }
     void set_lazy_provider(LazyProvider provider) { lazy_provider_ = provider; }
 
-    // Every host symbol registered so far (name -> address), a copy taken under the
-    // shared lock: for the x86 translator (son art of the machine in another
-    // arch) that binds a translated image's imports to the same shims this runtime
-    // gives an arm64 image.  Sorted by name so the order does not depend on the
-    // hash table; the flat table holds one entry per name (first registration wins,
-    // a later one by the same library replaces it).
-    struct HostSymbol {
-        std::string name;
-        void* addr;
-        const char* notation;   // nullptr when unknown
-        int variadic;           // 0 not variadic, else the mode (1 one int, 2 printf, 3 scanf)
-    };
-    // Same, with each symbol's ABI notation (nullptr when unknown).
-    std::vector<HostSymbol> host_symbol_notated_snapshot() const;
-    std::vector<std::pair<std::string, void*>> host_symbol_snapshot() const;
-    // The notation registered for `name`, or nullptr.
-    const char* host_symbol_notation(const std::string& name) const;
-
     // Not synchronized (a reference into the list): for tests and reports while no image is being loaded.
     const std::vector<std::string>& unresolved_log() const MLR_NO_THREAD_SAFETY_ANALYSIS { return unresolved_symbols_; }
 
@@ -138,8 +113,6 @@ private:
 
     mutable pthread_rwlock_t tables_lock_ = PTHREAD_RWLOCK_INITIALIZER;  // the tables below
     std::unordered_map<std::string, void*> host_symbols_;
-    std::unordered_map<std::string, std::string> host_notations_;   // name -> ABI notation (only for functions that gave one)
-    std::unordered_map<std::string, int> host_variadic_;           // name -> variadic mode (0 when absent)
     std::unordered_map<std::string, std::unordered_map<std::string, void*>> lib_symbols_;
     // Keys are views: into a mapped image's __LINKEDIT (images are never unmapped while the game runs) or into
     // interned_names_ (a deque: its strings never move).

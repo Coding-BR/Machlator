@@ -13,7 +13,6 @@
 //    that collate and numpunct return.
 
 #include <atomic>
-#include "../x86/x86_sig.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cwchar>
@@ -770,14 +769,7 @@ void add_host_streambuf_vtable(const void* vptr) {
 
 void register_libcxx_wide_symbols(loader::SymbolResolver& resolver) {
     const auto reg = [&](const char* name, auto ptr) {
-        using F = std::remove_pointer_t<decltype(ptr)>;
-        const char* notation = ::machlator::x86::notation_of<F>();
-        int variadic = 0;
-        if constexpr (::machlator::x86::is_variadic_v<F>) {
-            notation = ::machlator::x86::variadic_named_notation_of<F>();
-            variadic = ::machlator::x86::variadic_mode_of(name);
-        }
-        resolver.register_host_library_symbol("libc++.1.dylib", name, reinterpret_cast<void*>(ptr), notation, variadic);
+        resolver.register_host_library_symbol("libc++.1.dylib", name, reinterpret_cast<void*>(ptr));
     };
     const auto data = [&](const char* name, const void* ptr) {
         resolver.register_host_library_symbol("libc++.1.dylib", name, const_cast<void*>(ptr));

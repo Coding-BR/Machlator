@@ -94,14 +94,14 @@ typedef uint64_t mach_vm_size_t;
 typedef int mach_port_t;
 #define KERN_SUCCESS 0
 static inline mach_port_t mach_task_self(void) { return 0; }
+size_t ocerz_safe_read(void *to, uint64_t from, size_t n);   /* src/mlr_mem.c */
 static inline int mach_vm_read_overwrite(mach_port_t target, mach_vm_address_t src,
                                           mach_vm_size_t len, mach_vm_address_t dst, mach_vm_size_t *out)
 {
     (void)target;
-    if (out) *out = len;
-    if (len == 0) return 0;
-    memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, (size_t)len);
-    return 0;
+    const size_t got = ocerz_safe_read((void *)(uintptr_t)dst, src, (size_t)len);
+    if (out) *out = got;
+    return got == len ? 0 : 1;   /* a bad address is an error, not a fault */
 }
 
 /* ---- pthread_setname_np: Linux takes (thread, name), macOS takes (name) --- */

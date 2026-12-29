@@ -12,6 +12,4 @@ int ocerz_verbose;
 FILE *ocerz_stderr;
 __thread int ocerz_critical_depth;
 
-int ocerz_mode;
-
 char ocerz_cmdline_summary[256];

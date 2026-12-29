@@ -9,7 +9,6 @@
 // present give the frame the window's pacing, overlay and statistics.
 
 #include <pthread.h>
-#include "../../x86/x86_sig.hpp"
 #include <unistd.h>
 
 #include <algorithm>
@@ -1221,14 +1220,7 @@ void register_opengl_framework(loader::SymbolResolver& resolver, vk::VkContext* 
     g_vk = vk_ctx;
     pthread_key_create(&g_thread_key, thread_exit);
     auto reg = [&](const char* name, auto fn) {
-        using F = std::remove_pointer_t<decltype(fn)>;
-        const char* notation = ::machlator::x86::notation_of<F>();
-        int variadic = 0;
-        if constexpr (::machlator::x86::is_variadic_v<F>) {
-            notation = ::machlator::x86::variadic_named_notation_of<F>();
-            variadic = ::machlator::x86::variadic_mode_of(name);
-        }
-        resolver.register_host_library_symbol("OpenGL", name, reinterpret_cast<void*>(fn), notation, variadic);
+        resolver.register_host_library_symbol("OpenGL", name, reinterpret_cast<void*>(fn));
     };
     reg("_CGLChoosePixelFormat", &cgl_choose_pixel_format);
     reg("_CGLDestroyPixelFormat", &cgl_destroy_pixel_format);

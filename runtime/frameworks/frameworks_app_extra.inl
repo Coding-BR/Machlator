@@ -1113,14 +1113,7 @@ size_t surface_plane_field(const IoSurface* s, size_t plane) {
 void register_io_surface(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
     g_cls_iosurface = objc::register_class("IOSurface", nsobj, sizeof(IoSurface));
     auto reg = [&](const char* name, auto fn) {
-        using F = std::remove_pointer_t<decltype(fn)>;
-        const char* notation = ::machlator::x86::notation_of<F>();
-        int variadic = 0;
-        if constexpr (::machlator::x86::is_variadic_v<F>) {
-            notation = ::machlator::x86::variadic_named_notation_of<F>();
-            variadic = ::machlator::x86::variadic_mode_of(name);
-        }
-        resolver.register_host_library_symbol("IOSurface", name, reinterpret_cast<void*>(fn), notation, variadic);
+        resolver.register_host_library_symbol("IOSurface", name, reinterpret_cast<void*>(fn));
     };
     reg("_IOSurfaceCreate", &io_surface_create);
     reg("_IOSurfaceGetWidth", &surface_field<&SurfacePlane::width>);

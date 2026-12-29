@@ -66,6 +66,7 @@
  */
 #include <unistd.h>
 #include <string.h>
+#include "ocerz/mlr.h"
 #include "ocerz/interp.h"
 #include "ocerz/interp_common.h"
 #include "ocerz/vm.h"
@@ -1662,6 +1663,8 @@ int ocerz_interp_step(struct OcerzVM *vm, OcerzCPU *cpu)
     }
 
     ocerz_flags_materialize(cpu);
+    if (!ocerz_guest_code(cpu->rip))
+        return ocerz_host_step(vm, cpu);   /* Machlator: a host function, or no code at all */
     if (cpu->rip - OCERZ_DYLDAPI_LO < (OCERZ_DYLDAPI_HI - OCERZ_DYLDAPI_LO))
         return ocerz_dyldapi_dispatch(vm, cpu);
 

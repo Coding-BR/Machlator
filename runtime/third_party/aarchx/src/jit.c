@@ -865,6 +865,8 @@
 #include "ocerz/x87.h"
 #include "ocerz/m32.h"
 
+#include "ocerz/abi.h"
+#include "ocerz/mlr.h"
 #include "ocerz/android_compat.h"
 #include <sys/mman.h>
 #include <sys/time.h>
@@ -1431,9 +1433,17 @@ static int g_blk_flipped;   /* decode folded a jcc (flip): edge shapes differ, n
 /* the block being translated is an m32 trap's: `jmp [slot]` (m32_trap_slot), whose fast call has no fallback that
  * jumps to the trap again */
 static int g_trap_block;
+static OcerzHostFn *g_host_fn;   /* Machlator: the host function the block being translated stands for */
 
 static int jit_decode(uint64_t pc, X86Insn *out, int mode32)
 {
+    if (!ocerz_guest_code(pc)) {
+        /* Machlator: not the guest's code. A host function is one ret, and the block made for it calls the function first
+           (emit_host_call); anything else is no code at all. */
+        static const uint8_t ret = 0xc3;
+        g_tc_bad = 1;
+        return ocerz_host_get(pc) ? ocerz_decode_mode(&ret, 1, pc, out, 0) : OCERZ_EUNSUP;
+    }
     if (mode32 && pc - OCERZ_DYLDAPI_LO < (uint64_t)(OCERZ_DYLDAPI_HI - OCERZ_DYLDAPI_LO)) {
         uint32_t slot = m32_active ? m32_trap_slot(pc) : 0;
         if (!slot)
@@ -3130,10 +3140,8 @@ static int slot_guest_target(const X86Operand *o, uint64_t *out)
 {
     if (ocerz_mode != OCERZ_MODE_NATIVE)
         return slot_read_now(o, out);
-    if (!slot_read_now(o, out) || !g_xlat_jit)
-        return 0;
-    JitBlock *t = cache_lookup(g_xlat_jit, *out, g_xlat_mode32);
-    return t && t->code;
+    /* Machlator: a host function has a block like any other (emit_host_call) */
+    return slot_read_now(o, out) && (ocerz_guest_code(*out) || ocerz_host_find(*out));
 }
 /*
  * Where a jmp through a rip-relative slot goes, for judging the flags the
@@ -3166,7 +3174,7 @@ static int slot_flow_target(const X86Operand *o, uint64_t *out)
         return 0;
     if (ocerz_mode != OCERZ_MODE_NATIVE)
         return 1;
-    return ocerz_host_in_guest_reservation(ocerz_g2h(*out)) ? 1 : 2;
+    return ocerz_guest_code(*out) ? 1 : 2;
 }
 /*
  * What a rip-relative 8-byte slot holds while the block is translated, or
@@ -21360,6 +21368,324 @@ static void emit_bridge_fastcall(A64Buf *b, const X86Insn *insns, int i,
     a64_patch_bcond(to_deep, plain);
 }
 
+/* ---- Machlator: the block of a host function (include/ocerz/mlr.h) ---------------------------------------------- */
+
+/*
+ * A host function's block is one ret, which the ordinary code for a ret translates. What comes before it is emitted
+ * here: the arguments go from the guest's registers and stack to where arm64 wants them, the function is called, and its
+ * result goes where x86-64 wants it. Everything the guest may count on over a call is in registers the function keeps
+ * (rbx, rsp and rbp are x24 to x26) or is stored in the cpu (r12 to r15), and so is what a call back into the guest
+ * reads and puts back.
+ *
+ * Signatures this cannot place, and special functions, go through ocerz_host_call with all registers stored.
+ */
+#define HOST_CALL_DEPTH_K 16   /* 64 KB of return addresses: then the frame is made anew by the run loop */
+
+typedef struct { int kind, from, to; } HostMove;   /* see host_plan */
+enum { HM_INT, HM_INT_STACK, HM_FP, HM_FP_STACK, HM_ADDR, HM_OUT };
+typedef struct {
+    HostMove m[48];
+    int n;
+    int out;         /* eight-byte slots of arguments the function finds on its stack */
+    int ret_ptr;     /* the result is written through rdi: 1 by the function itself (x8), 2 from v0 to v3 here */
+    int ret_step;    /* the size of an element of a floating point aggregate */
+    int ret_n;       /* how many of them */
+    int ret_two;     /* a second integer register */
+} HostPlan;
+
+static int host_move(HostPlan *p, int kind, int from, int to)
+{
+    if (p->n >= (int)(sizeof p->m / sizeof p->m[0]))
+        return 0;
+    p->m[p->n++] = (HostMove){ kind, from, to };
+    return 1;
+}
+
+/* the element of an aggregate of up to four floats or four doubles, or 0 */
+static int host_fp_aggregate(const OcerzAbiStruct *st)
+{
+    if (st->nmember < 1 || st->nmember > 4 || (st->member[0] != 'f' && st->member[0] != 'd'))
+        return 0;
+    for (int i = 1; i < st->nmember; i++)
+        if (st->member[i] != st->member[0])
+            return 0;
+    return st->member[0] == 'f' ? 4 : 8;
+}
+static int host_all_int(const OcerzAbiStruct *st)
+{
+    for (int i = 0; i < st->nmember; i++)
+        if (st->member[i] == 'f' || st->member[i] == 'd' || st->member[i] == 'D')
+            return 0;
+    return 1;
+}
+
+/* gi, gf, gs: the guest's next integer register, vector register and stack slot; nx, nv, out: the function's. */
+static int host_plan(const OcerzAbiSig *sig, HostPlan *p)
+{
+    memset(p, 0, sizeof *p);
+    int gi = 0, gf = 0, gs = 0, nx = 0, nv = 0;
+    if (sig->ret == '{') {
+        const OcerzAbiStruct *st = &sig->ret_struct;
+        const int fp = host_fp_aggregate(st);
+        if (fp) {
+            p->ret_step = fp;
+            p->ret_n = st->nmember;
+        } else if (st->size <= 16 && !host_all_int(st)) {
+            return 0;
+        }
+        if (st->size > 16) {
+            p->ret_ptr = fp ? 2 : 1;
+            gi = 1;
+        } else if (!fp) {
+            p->ret_two = st->size > 8;
+        }
+    } else if (sig->ret == 'D' || sig->ret == 'T') {
+        return 0;
+    }
+    for (int i = 0; i < sig->nargs; i++) {
+        const char c = sig->arg[i];
+        if (c == 'D' || c == 'T' || c == 'c' || c == 'k')
+            return 0;
+        if (c == 'f' || c == 'd') {
+            const int from = gf < 8 ? gf++ : -1;
+            if (nv < 8) {
+                if (!host_move(p, from >= 0 ? HM_FP : HM_FP_STACK, from >= 0 ? from : gs++, nv++))
+                    return 0;
+            } else if (from >= 0 || !host_move(p, HM_OUT, gs++, p->out++)) {
+                return 0;
+            }
+            continue;
+        }
+        if (c != '{') {
+            const int from = gi < 6 ? gi++ : -1;
+            if (nx < 8) {
+                if (!host_move(p, from >= 0 ? HM_INT : HM_INT_STACK, from >= 0 ? from : gs++, nx++))
+                    return 0;
+            } else if (from >= 0 || !host_move(p, HM_OUT, gs++, p->out++)) {
+                return 0;
+            }
+            continue;
+        }
+        const OcerzAbiStruct *st = &sig->arg_struct[i];
+        const int words = (st->size + 7) / 8, fp = host_fp_aggregate(st);
+        if (st->align > 8)
+            return 0;
+        if (fp == 8 && nv + st->nmember <= 8) {
+            const int in_regs = st->size <= 16 && gf + st->nmember <= 8;
+            for (int k = 0; k < st->nmember; k++)
+                if (!host_move(p, in_regs ? HM_FP : HM_FP_STACK, in_regs ? gf++ : gs++, nv++))
+                    return 0;
+        } else if (!fp && st->size > 16 && nx < 8) {
+            /* by value on the guest's stack, by address of a copy the function may change: that very copy */
+            if (!host_move(p, HM_ADDR, gs, nx++))
+                return 0;
+            gs += words;
+        } else if (!fp && st->size <= 16 && host_all_int(st) && nx + words <= 8) {
+            const int in_regs = gi + words <= 6;
+            for (int k = 0; k < words; k++)
+                if (!host_move(p, in_regs ? HM_INT : HM_INT_STACK, in_regs ? gi++ : gs++, nx++))
+                    return 0;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void emit_host_leave_registers(A64Buf *b)
+{
+    a64_stp_off(b, 24, 25, 20, GPR_OFF(OCERZ_RBX));
+    a64_str(b, 8, 26, 20, GPR_OFF(OCERZ_RBP));
+    a64_stp_off(b, 7, 8, 20, GPR_OFF(OCERZ_R12));
+    a64_stp_off(b, 1, 2, 20, GPR_OFF(OCERZ_R14));
+}
+
+static void emit_host_call_in_place(A64Buf *b, const OcerzHostFn *hf, const OcerzAbiSig *sig, const HostPlan *p)
+{
+    static const uint8_t arg_reg[6] = { 28, 27, 23, 22, 3, 4 };   /* rdi rsi rdx rcx r8 r9 */
+    const int rsp = 25;
+    emit_host_leave_registers(b);
+    for (int i = 0; i < p->n; i++) {
+        const HostMove *m = &p->m[i];
+        if (m->kind == HM_FP)
+            a64_v_mov(b, m->to, xmm_vreg((unsigned)m->from));
+        else if (m->kind == HM_FP_STACK)
+            a64_ldr_v(b, 8, m->to, rsp, 8 + 8 * (uint32_t)m->from);
+    }
+    const uint32_t room = ((uint32_t)p->out * 8 + 15) & ~15u;
+    if (room)
+        a64_sub_imm(b, 1, 31, 31, room);
+    for (int i = 0; i < p->n; i++)
+        if (p->m[i].kind == HM_OUT) {
+            a64_ldr(b, 8, JT0, rsp, 8 + 8 * (uint32_t)p->m[i].from);
+            a64_str(b, 8, JT0, 31, 8 * (uint32_t)p->m[i].to);
+        }
+    /* from the last to the first: x3 and x4 hold r8 and r9, whose places are never below their own */
+    for (int i = p->n - 1; i >= 0; i--) {
+        const HostMove *m = &p->m[i];
+        if (m->kind == HM_INT) {
+            if (arg_reg[m->from] != m->to)
+                a64_mov_reg(b, 1, m->to, arg_reg[m->from]);
+        } else if (m->kind == HM_INT_STACK) {
+            a64_ldr(b, 8, m->to, rsp, 8 + 8 * (uint32_t)m->from);
+        } else if (m->kind == HM_ADDR) {
+            a64_add_imm(b, 1, m->to, rsp, 8 + 8 * (uint32_t)m->from);
+        }
+    }
+    if (p->ret_ptr == 1)
+        a64_mov_reg(b, 1, 8, 28);
+    a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)hf->fn);
+    a64_blr(b, 16);
+    g_callout_seq++;
+    if (room)
+        a64_add_imm(b, 1, 31, 31, room);
+
+    const int rax = 21, rdx = 23;
+    if (p->ret_ptr) {
+        if (p->ret_ptr == 2)
+            for (int k = 0; k < p->ret_n; k++)
+                a64_str_v(b, p->ret_step, k, 28, (uint32_t)(k * p->ret_step));
+        a64_mov_reg(b, 1, rax, 28);
+    } else if (p->ret_n) {
+        if (p->ret_step == 8) {
+            for (int k = 0; k < p->ret_n; k++)
+                a64_fmov_d_d(b, xmm_vreg((unsigned)k), k);
+        } else {
+            /* two floats to a register */
+            for (int k = 0; k < p->ret_n; k += 2) {
+                a64_fmov_s_s(b, xmm_vreg((unsigned)k / 2), k);
+                if (k + 1 < p->ret_n)
+                    a64_ins_s_s(b, xmm_vreg((unsigned)k / 2), 1, k + 1, 0);
+            }
+        }
+    } else {
+        switch (sig->ret) {
+        case 'v': break;
+        case 'f': a64_fmov_s_s(b, xmm_vreg(0), 0); break;
+        case 'd': a64_fmov_d_d(b, xmm_vreg(0), 0); break;
+        case 'b': a64_sxtb(b, 0, rax, 0); break;
+        case 'B': a64_uxtb(b, rax, 0); break;
+        case 'h': a64_sxth(b, 0, rax, 0); break;
+        case 'H': a64_uxth(b, rax, 0); break;
+        case 'i': case 'u': a64_mov_reg(b, 0, rax, 0); break;
+        default: a64_mov_reg(b, 1, rax, 0); break;
+        }
+        if (p->ret_two)
+            a64_mov_reg(b, 1, rdx, 1);
+    }
+    a64_ldp_off(b, 7, 8, 20, GPR_OFF(OCERZ_R12));
+    a64_ldp_off(b, 1, 2, 20, GPR_OFF(OCERZ_R14));
+    emit_pk_consts_load(b);
+    emit_reload_jgb(b);
+    emit_reload_mem_base(b);
+}
+
+/* rip into JT1, and on to the block there with every register loaded */
+static void emit_host_go_on(A64Buf *b, uint32_t **epi_sites, int *n_epi)
+{
+    g_ind_call_cont = NULL;
+    g_ind_treg = JT1;
+    emit_indirect_tail(b, epi_sites, n_epi);
+}
+
+/* eor rd, rn, rm, lsr #by */
+static void emit_eor_lsr(A64Buf *b, int rd, int rn, int rm, int by)
+{
+    a64_emit32(b, 0xca400000u | ((uint32_t)rm << 16) | ((uint32_t)by << 10) | ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+
+/* objc_msgSend with the method in ocerz_method_cache: the guest's registers are the method's as they are */
+static void emit_host_msgsend(A64Buf *b, uint32_t **epi_sites, int *n_epi, uint32_t *miss[3], uint32_t **nil)
+{
+    const int self = 28, sel = 27;
+    *nil = a64_label(b); a64_cbz(b, 1, self, 0);
+    a64_ldr(b, 8, JT0, self, 0);
+    a64_lsr_imm(b, 1, JT2, JT0, 4);
+    emit_eor_lsr(b, JT2, JT2, sel, 3);
+    emit_eor_lsr(b, JT2, JT2, sel, 17);
+    emit_eor_lsr(b, JT2, JT2, JT2, 14);
+    a64_ubfx(b, 1, JT2, JT2, 0, 14);
+    a64_mov_imm64(b, JTT, (uint64_t)(uintptr_t)ocerz_method_cache);
+    a64_ldr_regoff(b, 8, JT2, JTT, JT2, 1);
+    miss[0] = a64_label(b); a64_cbz(b, 1, JT2, 0);
+    a64_ldp_off(b, JTF, JTU, JT2, 0);
+    a64_subs_reg(b, 1, A64_ZR, JTF, JT0, 0);
+    miss[1] = a64_label(b); a64_bcond(b, A64_NE, 0);
+    a64_subs_reg(b, 1, A64_ZR, JTU, sel, 0);
+    miss[2] = a64_label(b); a64_bcond(b, A64_NE, 0);
+    a64_ldr(b, 8, JT1, JT2, offsetof(OcerzMethodHit, imp));
+    emit_host_go_on(b, epi_sites, n_epi);
+}
+
+static void emit_host_call(A64Buf *b, uint32_t **epi_sites, int *n_epi)
+{
+    OcerzHostFn *hf = g_host_fn;
+    l0_flush_all(b);
+    g_ymmh_zero = 0;
+    const int pinned = g_pin_class == 3 && g_n_pinned == 16 && xmm_global_enabled() && g_xmm_pinned == 0xffff;
+
+    uint32_t *miss[3] = { NULL, NULL, NULL }, *nil = NULL;
+    if ((hf->flags & OCERZ_HF_MSGSEND) && pinned)
+        emit_host_msgsend(b, epi_sites, n_epi, miss, &nil);
+    if (miss[0]) {
+        a64_patch_cbz(miss[0], a64_label(b));
+        a64_patch_bcond(miss[1], a64_label(b));
+        a64_patch_bcond(miss[2], a64_label(b));
+    }
+
+    /* The host's stack holds a return address for every guest call that has not returned: when there are many, the run
+       loop starts the frame anew, and the block runs again from there. */
+    a64_ldr(b, 8, JT0, 20, JIT_FP_OFF);
+    a64_add_imm(b, 1, JTT, 31, 0);
+    a64_sub_reg(b, 1, JT0, JT0, JTT, 0);
+    a64_subs_imm_sh12(b, 1, A64_ZR, JT0, HOST_CALL_DEPTH_K);
+    uint32_t *deep = a64_label(b); a64_bcond(b, A64_HI, 0);
+
+    const OcerzAbiSig *sig = hf->special || !hf->notation ? NULL : ocerz_sig_of(hf->notation);
+    HostPlan plan;
+    static int in_place = -1;
+    if (in_place < 0) in_place = getenv("OCERZ_NO_HOST_IN_PLACE") ? 0 : 1;
+    if (sig && pinned && in_place && host_plan(sig, &plan)) {
+        emit_host_call_in_place(b, hf, sig, &plan);
+    } else {
+        emit_xmm_pin_spill_all(b);
+        emit_spill_pinned(b);
+        a64_mov_reg(b, 1, 0, 19);
+        a64_mov_reg(b, 1, 1, 20);
+        a64_mov_imm64(b, 2, (uint64_t)(uintptr_t)hf);
+        a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&ocerz_host_call);
+        a64_blr(b, 16);
+        g_callout_seq++;
+        a64_mov_reg(b, 0, JT0, 0);
+        emit_fill_pinned(b);
+        emit_xmm_pin_load_all(b);
+        emit_reload_jgb(b);
+        emit_reload_mem_base(b);
+        uint32_t *returns = a64_label(b); a64_cbz(b, 0, JT0, 0);
+        a64_ldr(b, 8, JT1, 20, RIP_OFF);
+        emit_host_go_on(b, epi_sites, n_epi);
+        a64_patch_cbz(returns, a64_label(b));
+    }
+    uint32_t *done = a64_label(b); a64_b(b, 0);
+
+    a64_patch_bcond(deep, a64_label(b));
+    a64_mov_imm64(b, JT1, (uint64_t)(uintptr_t)hf->fn);
+    a64_str(b, 8, JT1, 20, RIP_OFF);
+    a64_mov_imm64(b, 0, OCERZ_STEP_OK);
+    epi_sites[*n_epi] = a64_label(b);
+    a64_b(b, 0);
+    (*n_epi)++;
+
+    if (nil) {
+        a64_patch_cbz(nil, a64_label(b));
+        a64_mov_imm64(b, 21, 0);
+        a64_mov_imm64(b, 23, 0);
+        a64_v_zero(b, xmm_vreg(0));
+        a64_v_zero(b, xmm_vreg(1));
+    }
+    a64_patch_b(done, a64_label(b));
+}
+
 /*
  * The i386 form of emit_bridge_fastcall, for m32 programs.  An m32 import
  * stub is a lone `jmp dword [slot]` whose slot holds the export's own trap
@@ -26894,6 +27220,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
     g_tc_dbar = 0;
     g_tc_img_lo = g_tc_img_hi = g_tc_img_id = 0;
     g_trap_block = mode32 && rip - OCERZ_DYLDAPI_LO < (uint64_t)(OCERZ_DYLDAPI_HI - OCERZ_DYLDAPI_LO);
+    g_host_fn = ocerz_guest_code(rip) ? NULL : ocerz_host_get(rip);
     if (tcm != OCERZ_TC_OFF)
         tc_log_init();
     if (tcm == OCERZ_TC_ROUNDTRIP && tc_usable(jit))
@@ -28427,6 +28754,8 @@ promo_push_fallthrough:
             continue;
         }
         if (i == n - 1 && (insn->op == OCERZ_OP_CALL || insn->op == OCERZ_OP_RET)) {
+            if (g_host_fn)
+                emit_host_call(&b, epi_sites, &n_epi);
             if (emit_call_ret(&b, insn, exit_sites, &n_exits, epi_sites, &n_epi) ||
                 emit_indirect_call(&b, insn, exit_sites, &n_exits, epi_sites, &n_epi)) {
                 blk->n_inlined++;

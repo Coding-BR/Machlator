@@ -461,6 +461,9 @@ static inline uint64_t ocerz_abi_round_of_mxcsr(uint32_t mxcsr)
     return mode[(mxcsr >> 13) & 3];
 }
 
+/* an x87 value as the double it is nearest to */
+double ocerz_f80_double(uint64_t mant, uint16_t se);
+
 void ocerz_abi_call_native(const void *fn, const uint64_t *x, const uint64_t *v,
                            const uint64_t *stack, uint64_t stackbytes, void *x8,
                            uint64_t *out_x, uint64_t *out_v);

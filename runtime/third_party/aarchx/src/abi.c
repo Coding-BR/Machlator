@@ -275,6 +275,7 @@
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
 #else
+#include "ocerz/mlr.h"
 #include "ocerz/android_compat.h"
 #endif
 #include <math.h>
@@ -319,7 +320,7 @@ static int abi_is_fp(char c)
     return c == 'f' || c == 'd' || c == 'D';
 }
 
-static double abi_f80_to_double(uint64_t mant, uint16_t se)
+double ocerz_f80_double(uint64_t mant, uint16_t se)
 {
     int sign = (se >> 15) & 1, exp = se & 0x7fff;
     double v;
@@ -828,15 +829,13 @@ uint64_t ocerz_abi_dtime_to_guest(uint64_t t)
     return abi_dtime(t, 0);
 }
 
-static size_t abi_host_stack_at(size_t off, int size)
-{
-    return abi_align_up(off, (size_t)size);
-}
-
+/* Machlator: the arm64 standard gives every argument on the stack whole eight-byte slots; packing them by size is the
+ * Mac's own rule, which no function here follows. */
 static int abi_push_host_bytes(OcerzAbiCall *call, size_t *off, const uint8_t *bytes, size_t len,
                                size_t align)
 {
-    size_t at = abi_align_up(*off, align);
+    (void)align;
+    size_t at = abi_align_up(*off, 8);
 
     if (at + len > sizeof call->stack)
         return OCERZ_ETOOLONG;
@@ -850,25 +849,26 @@ static int abi_push_host_stack(OcerzAbiCall *call, size_t *off, uint64_t val, in
 {
     uint8_t bytes[8];
 
+    (void)size;
     memcpy(bytes, &val, sizeof bytes);
-    return abi_push_host_bytes(call, off, bytes, (size_t)size, (size_t)size);
+    return abi_push_host_bytes(call, off, bytes, 8, 8);
 }
 
 static uint64_t abi_pull_host_stack(const uint8_t *stack, size_t *off, int size)
 {
-    size_t step = (size_t)size;
-    size_t at = abi_host_stack_at(*off, size);
+    size_t at = abi_align_up(*off, 8);
     uint64_t val = 0;
 
-    memcpy(&val, stack + at, step);
-    *off = at + step;
+    memcpy(&val, stack + at, (size_t)size);
+    *off = at + 8;
     return val;
 }
 
 static void abi_pull_host_bytes(const uint8_t *stack, size_t *off, uint8_t *bytes, size_t len,
                                 size_t align)
 {
-    size_t at = abi_align_up(*off, align);
+    (void)align;
+    size_t at = abi_align_up(*off, 8);
 
     memcpy(bytes, stack + at, len);
     *off = at + len;
@@ -999,7 +999,7 @@ static int abi_read_guest(const OcerzAbiSig *sig, const OcerzCPU *cpu, OcerzAbiC
         if (c == 'D') {
             guest_slot += guest_slot & 1;
             uint64_t at = cpu->gpr[OCERZ_RSP] + 8 + 8 * (uint64_t)guest_slot;
-            double d = abi_f80_to_double(ocerz_ld(at, 8), (uint16_t)ocerz_ld(at + 8, 2));
+            double d = ocerz_f80_double(ocerz_ld(at, 8), (uint16_t)ocerz_ld(at + 8, 2));
             guest_slot += 2;
             memcpy(&raw, &d, sizeof raw);
         } else {
@@ -1115,7 +1115,7 @@ int ocerz_abi_va_arg(OcerzAbiVaList *va, const OcerzCPU *cpu, char cls, uint64_t
     if (cls == 'D') {
         va->gslot += va->gslot & 1;
         uint64_t at = cpu->gpr[OCERZ_RSP] + 8 + 8 * (uint64_t)va->gslot;
-        double d = abi_f80_to_double(ocerz_ld(at, 8), (uint16_t)ocerz_ld(at + 8, 2));
+        double d = ocerz_f80_double(ocerz_ld(at, 8), (uint16_t)ocerz_ld(at + 8, 2));
         va->gslot += 2;
         memcpy(out, &d, sizeof d);
         return OCERZ_OK;
@@ -1192,10 +1192,7 @@ static inline __attribute__((always_inline)) void abi_write_scalar_result(char r
         cpu->gpr[OCERZ_RAX] = abi_narrow(ret, rx0);
         break;
     }
-
-    uint64_t rsp = cpu->gpr[OCERZ_RSP];
-    cpu->rip = ocerz_ld(rsp, 8);
-    cpu->gpr[OCERZ_RSP] = rsp + 8;
+    /* Machlator: the return itself is made by whoever asked for the call (src/mlr_host.c, src/jit.c) */
 }
 
 /* A function a native call answers: the guest's own when it is one of ocerz's
@@ -1208,14 +1205,8 @@ static uint64_t abi_function_to_guest(uint64_t native, const char *notation)
     uint64_t guest = 0;
     if (ocerz_abi_callback_sig((const void *)(uintptr_t)native, &guest) && guest)
         return guest;
-    uint64_t as_guest = ocerz_h2g((const void *)(uintptr_t)native);
-    if (ocerz_abi_is_guest_code(as_guest))
-        return as_guest;
-    uint64_t thunk = ocerz_bridge_native_thunk((const void *)(uintptr_t)native, "(returned function)", notation);
-    if (!thunk)
-        fprintf(stderr, "ocerz: abi: native code returned function %#llx (%s), and no thunk could be made for"
-                " the guest to call it, so the guest is handed null\n", (unsigned long long)native, notation);
-    return thunk;
+    (void)notation;
+    return native;   /* Machlator: the guest calls host functions by their own address */
 }
 
 void ocerz_abi_write_result(const OcerzAbiSig *sig, OcerzCPU *cpu, const OcerzAbiCall *call)
@@ -1227,17 +1218,11 @@ void ocerz_abi_write_result(const OcerzAbiSig *sig, OcerzCPU *cpu, const OcerzAb
         double d;
         memcpy(&d, &call->rv[0], sizeof d);
         ocerz_x87_push(cpu, d);
-        uint64_t rsp = cpu->gpr[OCERZ_RSP];
-        cpu->rip = ocerz_ld(rsp, 8);
-        cpu->gpr[OCERZ_RSP] = rsp + 8;
         return;
     }
 
     if (sig->ret == 'c') {
         cpu->gpr[OCERZ_RAX] = abi_function_to_guest(call->rx[0], sig->ret_cb);
-        uint64_t rsp = cpu->gpr[OCERZ_RSP];
-        cpu->rip = ocerz_ld(rsp, 8);
-        cpu->gpr[OCERZ_RSP] = rsp + 8;
         return;
     }
 
@@ -1247,9 +1232,6 @@ void ocerz_abi_write_result(const OcerzAbiSig *sig, OcerzCPU *cpu, const OcerzAb
             fprintf(stderr, "ocerz: abi: native code returned block %#llx, which could not be made a block"
                     " guest code can call, so the guest is handed null\n", (unsigned long long)call->rx[0]);
         cpu->gpr[OCERZ_RAX] = g;
-        uint64_t rsp = cpu->gpr[OCERZ_RSP];
-        cpu->rip = ocerz_ld(rsp, 8);
-        cpu->gpr[OCERZ_RSP] = rsp + 8;
         return;
     }
 
@@ -1258,10 +1240,6 @@ void ocerz_abi_write_result(const OcerzAbiSig *sig, OcerzCPU *cpu, const OcerzAb
         return;
     }
     abi_guest_struct_result(&sig->ret_struct, cpu, call);
-
-    uint64_t rsp = cpu->gpr[OCERZ_RSP];
-    cpu->rip = ocerz_ld(rsp, 8);
-    cpu->gpr[OCERZ_RSP] = rsp + 8;
 }
 
 int ocerz_abi_register_only(const OcerzAbiSig *sig)
@@ -1443,14 +1421,10 @@ static const AbiShape *abi_shape_locked(uint64_t guest_fn, const char *notation,
         free(made);
         return NULL;
     }
-    for (int i = 0; i < made->sig.nargs; i++) {
-        if (made->sig.arg[i] == 'c') {
-            OCERZ_LOG("abi: callback %#llx is declared %s, which takes a callback of its own\n",
-                      (unsigned long long)guest_fn, notation);
-            free(made);
-            return NULL;
-        }
-    }
+    /* Machlator: a function the host hands over is called by its address, a block by the block's own pointer */
+    for (int i = 0; i < made->sig.nargs; i++)
+        if (made->sig.arg[i] == 'c' || made->sig.arg[i] == 'k')
+            made->sig.arg[i] = 'p';
     made->next = g_abi_shapes[b];
     g_abi_shapes[b] = made;
     return made;
@@ -1524,93 +1498,9 @@ const OcerzAbiSig *ocerz_abi_callback_sig(const void *slot_address, uint64_t *gu
     return &g_abi_cb[slot].shape->sig;
 }
 
-/*
- * Native code that calls a guest function directly.  A crossing converts every guest function a signature says
- * it passes, but a program can also store an x86 function pointer where native code reads one: HandBrake points
- * stderr->_write at its own function to collect its log, and in native mode stderr is the host's FILE, so libc's
- * _swrite jumped into x86 code.  The fault that jump takes (ocerz_abi_bounce_from_fault, from the fault handler,
- * native mode only) resumes the thread in ocerz_abi_bounce with the native call's registers as they were, so the
- * guest function runs as a callback with x0 to x5 as rdi to r9, and its rax goes back to the native caller as x0.
- * That is right for a function taking only integers and pointers, which is every libc hook of this kind; one
- * taking floating point or a structure by value cannot be told apart and gets garbage there.  Each such function
- * is named once on stderr.  OCERZ_NO_NATIVE_BOUNCE=1 lets the fault stop the process as before.
- */
-static __thread uint64_t t_bounce_target;
-
-uint64_t ocerz_abi_bounce(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
-{
-    uint64_t target = t_bounce_target;
-    OcerzCPU *cpu = ocerz_vm_current_cpu();
-    if (!cpu)
-        cpu = ocerz_thread_attach(ocerz_vm_process());
-    if (!cpu || !cpu->vm || cpu->vm->exited || !target)
-        return 0;
-    OcerzGuestCall call;
-    memset(&call, 0, sizeof call);
-    call.gpr[0] = a0;
-    call.gpr[1] = a1;
-    call.gpr[2] = a2;
-    call.gpr[3] = a3;
-    call.gpr[4] = a4;
-    call.gpr[5] = a5;
-    uint64_t stack_top = (cpu->gpr[OCERZ_RSP] - 128) & ~0xfull;
-    struct OcerzBridgeFrame saved;
-    ocerz_bridge_guest_enter(&saved);
-    uint64_t fpcr = ocerz_abi_round_swap(ocerz_abi_round_of_mxcsr(cpu->mxcsr));
-    ocerz_vm_call_abi(cpu->vm, target, &call, stack_top);
-    ocerz_abi_round_swap(fpcr & OCERZ_ABI_ROUND_MASK);
-    ocerz_bridge_guest_leave(&saved);
-    return call.rax;
-}
-
-int ocerz_abi_bounce_from_fault(uint64_t guest_fn, uint64_t *pc_out)
-{
-    static int off = -1;
-    if (off < 0)
-        off = getenv("OCERZ_NO_NATIVE_BOUNCE") ? 1 : 0;
-    if (off || !ocerz_abi_is_guest_code(guest_fn))
-        return 0;
-    static uint64_t named[64];
-    static int nnamed;
-    int seen = 0;
-    for (int i = 0; i < nnamed && !seen; i++)
-        seen = named[i] == guest_fn;
-    if (!seen) {
-        if (nnamed < 64)
-            named[nnamed++] = guest_fn;
-        char line[160];
-        int n = snprintf(line, sizeof line, "ocerz: native: native code called guest function %#llx directly; it"
-                         " runs with its integer arguments\n", (unsigned long long)guest_fn);
-        if (n > 0)
-            write(2, line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
-    }
-    t_bounce_target = guest_fn;
-    *pc_out = (uint64_t)(uintptr_t)ocerz_abi_bounce;
-    return 1;
-}
-
 int ocerz_abi_is_guest_code(uint64_t gptr)
 {
-    if (gptr < 0x10000)
-        return 0;
-    const void *host = ocerz_g2h(gptr);
-
-    if (ocerz_host_in_guest_reservation(host))
-        return 1;
-    /* Native mode maps everything the guest runs inside the arena, synthesized
-       system libraries included.  Anonymous memory outside it is native code
-       dyld never registered (libobjc's imp_implementationWithBlock trampolines,
-       a host's own JIT), and taking that for x86 ran arm64 bytes as guest code. */
-    if (ocerz_mode == OCERZ_MODE_NATIVE)
-        return 0;
-
-    size_t cache_len = 0;
-    const void *cache = _dyld_get_shared_cache_range(&cache_len);
-    if (cache && (uintptr_t)host - (uintptr_t)cache < cache_len)
-        return 0;
-
-    Dl_info info;
-    return dladdr(host, &info) ? 0 : 1;
+    return ocerz_guest_code(gptr);   /* Machlator: the map of x86 pages (include/ocerz/mlr.h) */
 }
 
 int ocerz_abi_callback_convert(uint64_t gptr, const char *notation, uint64_t *out)
@@ -1797,10 +1687,8 @@ static void abi_callback_dispatch(unsigned slot, const uint64_t *x, const uint64
     if (!vm || vm->exited)
         return;
 
-    if (cpu->gs_base) {
-        *gs_out = cpu->gs_base;
-        ocerz_st(cpu->gs_base + OCERZ_ERRNO_SLOT, 4, (uint32_t)entered_errno);
-    }
+    (void)entered_errno;   /* Machlator: errno is one and the same for both sides */
+    (void)gs_out;
 
     OcerzGuestCall call;
     memset(&call, 0, sizeof call);
@@ -1864,7 +1752,8 @@ static void abi_callback_dispatch(unsigned slot, const uint64_t *x, const uint64
 
         uint64_t val;
         if (c == 'p') {
-            val = raw ? ocerz_h2g((const void *)(uintptr_t)raw) : 0;
+            uint64_t own = raw ? ocerz_callable_guest((const void *)(uintptr_t)raw) : 0;
+            val = own ? own : raw;
         } else if (c == 'k') {
             uint64_t made = 0;
             if (ocerz_block_to_guest(raw, sig->cb[i], &val, &made) != OCERZ_OK) {
@@ -1982,8 +1871,5 @@ void ocerz_abi_callback_dispatch(unsigned slot, const uint64_t *x, const uint64_
         g_abi_foreign(slot, x, v, stack, x8, out_x, out_v);
         return;
     }
-    int entered = errno;
-    uint64_t gs = 0;
-    abi_callback_dispatch(slot, x, v, stack, x8, out_x, out_v, entered, &gs);
-    errno = gs ? (int)ocerz_ld(gs + OCERZ_ERRNO_SLOT, 4) : entered;
+    abi_callback_dispatch(slot, x, v, stack, x8, out_x, out_v, 0, NULL);
 }
