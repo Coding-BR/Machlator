@@ -23,6 +23,7 @@ import com.K1rAQu.Machlator.NpuFiles
 import com.K1rAQu.Machlator.NpuPacks
 import com.K1rAQu.Machlator.NxNativeFiles
 import com.K1rAQu.Machlator.PadGeometry
+import com.K1rAQu.Machlator.CpuFeatures
 import com.K1rAQu.Machlator.ProcessEnd
 import com.K1rAQu.Machlator.RunRecord
 import com.K1rAQu.Machlator.SteamCm
@@ -1102,10 +1103,23 @@ private fun textTableTests(folder: java.io.File) {
     eq("text table: names", small.names, setOf("a", "b#one", "b#other"))
 }
 
+/** A processor without ARMv8.1's atomic commands cannot run the library (CpuFeatures.kt). */
+private fun oldProcessorTests() {
+    fun info(vararg features: String) = features.withIndex().joinToString("") { (i, f) -> "processor\t: $i\nBogoMIPS\t: 38.40\nFeatures\t: $f\n\n" }
+    val v80 = "fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid"
+    val v82 = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp"
+    check("ARMv8.0 is too old", CpuFeatures.tooOld(info(v80, v80)))
+    check("ARMv8.2 is not", !CpuFeatures.tooOld(info(v82, v82)))
+    check("a word that only begins like it is not it", CpuFeatures.tooOld(info("$v80 atomics128")))
+    check("one core without them", CpuFeatures.tooOld(info(v82, v80)))
+    check("no list is no answer", !CpuFeatures.tooOld("") && !CpuFeatures.tooOld("processor\t: 0\nFeatures\t: \n"))
+}
+
 fun main(args: Array<String>) {
     textTableTests(java.io.File(args[0]))
     nxNativeTests()
     processEndTests()
+    oldProcessorTests()
     runRecordTests()
     gameOptionsTests()
     driverCachesTests()

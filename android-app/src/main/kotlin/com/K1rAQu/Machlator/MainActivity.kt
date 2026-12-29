@@ -75,6 +75,7 @@ class MainActivity : Activity(), TurnedScreen {
         super.onCreate(savedInstanceState)
         latest = java.lang.ref.WeakReference(this)
         L10n.load(this)
+        if (OldProcessorActivity.instead(this)) return
         // Opened by a game that quit and asked for another app of its own ([Relaunch]): that app's page, started at once.
         val relaunchExe = intent.getStringExtra(Relaunch.EXTRA_EXE)
         if (relaunchExe != null) {

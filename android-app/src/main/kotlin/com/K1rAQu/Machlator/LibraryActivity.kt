@@ -121,6 +121,7 @@ class LibraryActivity : Activity(), TurnedScreen {
         super.onCreate(savedInstanceState)
         StoreLog.init(this)
         L10n.load(this)
+        if (OldProcessorActivity.instead(this)) return
         // Steam signs in with the app (unless switched off in the Steam settings): only on a fresh start of the screen.
         if (savedInstanceState == null) SteamHost.startWithApp(this)
         ui = UiKit(this, oncePerPress = true)

@@ -3194,12 +3194,14 @@ bool is_key_slot(int slot) { return slot >= kKeySlotBase && slot < kKeySlotBase 
 // How often the game read each button while it was down: in the log with the button's release. A press the game never
 // read was lost on our side; one it read and did nothing with was not.
 std::atomic<uint32_t> g_gp_reads[kSlotPadBase];
+std::atomic<float> g_gp_told[kSlotCount];  // the value of each slot the last time anything read it
 
 float gp_slot_value(int slot) {
     if (is_key_slot(slot)) return g_kb_values[slot - kKeySlotBase].load(std::memory_order_relaxed);
     if (is_mouse_slot(slot)) return g_ms_values[slot - kMouseSlotBase].load(std::memory_order_relaxed);
     if (slot < 0 || slot >= kSlotCount) return 0.0f;
     const float v = g_gp_values[slot].load(std::memory_order_relaxed);
+    g_gp_told[slot].store(v, std::memory_order_relaxed);
     if (v != 0.0f && slot < kSlotPadBase) g_gp_reads[slot].fetch_add(1, std::memory_order_relaxed);
     return v;
 }
@@ -3213,10 +3215,19 @@ float elem_value(const GCElementObj* e) {
 }
 
 // -[GCController capture] snapshots (UE4 keeps the previous one to find presses: it compares two captures, so they
-// must be distinct objects). A ring, reused round-robin: the caller holds at most the last two.
+// must be distinct objects). A ring, reused round-robin: the caller holds at most the last two. One that the game holds
+// for longer (Oceanhorn 2 takes one and tells it a new state at every frame) is passed over.
 constexpr size_t kGcSnapshots = 8;
 GCControllerObj* g_gc_snapshots[kGcSnapshots] = {};
 std::atomic<uint32_t> g_gc_snapshot_next{0};
+GCControllerObj* gc_free_snapshot() {
+    GCControllerObj* s = nullptr;
+    for (size_t k = 0; k < kGcSnapshots; ++k) {
+        s = g_gc_snapshots[g_gc_snapshot_next.fetch_add(1, std::memory_order_relaxed) % kGcSnapshots];
+        if (s && objc::retain_count(s) <= 1 && objc::retain_count(s->gamepad) <= 1) return s;
+    }
+    return s;  // all are held, or counted so by a program whose releases do not arrive: round-robin
+}
 
 void gp_compute(const VirtualGamepadState& s, float out[kSlotCount]) {
     auto bit = [&](uint32_t b) { return ((s.buttons >> b) & 1u) ? 1.0f : 0.0f; };
@@ -4149,7 +4160,7 @@ void register_virtual_game_controller() {
         g_gc_pad_read.store(true, std::memory_order_release);
         if (!c || !c->gamepad) return nullptr;
         if (c->gamepad->is_snap) return c;  // a snapshot's capture is itself (frozen anyway)
-        GCControllerObj* s = g_gc_snapshots[g_gc_snapshot_next.fetch_add(1, std::memory_order_relaxed) % kGcSnapshots];
+        GCControllerObj* s = gc_free_snapshot();
         if (!s) return c;
         for (int i = 0; i < kSlotCount; ++i) s->gamepad->snap[i] = gp_slot_value(i);
         s->player_index = c->player_index;
@@ -4169,6 +4180,23 @@ void register_virtual_game_controller() {
                      v[kSlotPadBase + 11], v[kSlotPadBase + 16], v[kSlotPadBase + 17]);
         }
         return s;
+    }));
+    // An empty pad of the game's own, to be told states.
+    for (const char* sel : {"controllerWithExtendedGamepad", "controllerWithMicroGamepad"}) {
+        objc::register_class_method(cls_ctrl, sel, reinterpret_cast<IMP>(+[](objc::ObjcClass*, objc::SEL) -> void* {
+            return g_gc_build_controller ? g_gc_build_controller(true) : nullptr;
+        }));
+    }
+    // UE4 as Oceanhorn 2 has it (issue 251): it takes one -capture when the pad appears, reads the live elements at every
+    // frame, compares them with that capture and then tells the capture what they were. Without this the capture stayed at
+    // zero for good: a stick let go was no change, so its end never reached the game and the hero walked on.
+    objc::register_method(cls_gp, "setStateFromExtendedGamepad:", reinterpret_cast<IMP>(+[](GCGamepadObj* g, objc::SEL, GCGamepadObj* from) {
+        if (!g || !from || !g->is_snap) return;  // the state of a real pad is its own, as on a Mac
+        // Of the live pad what the game has read, not what came in since: that is the next frame's change.
+        for (int i = 0; i < kSlotCount; ++i) {
+            g->snap[i] = from->is_snap ? from->snap[i] : g_gp_told[i].load(std::memory_order_relaxed);
+        }
+        if (log_first_time("gc-set-state-from")) MLR_LOGI(kTag, "GameController: the game keeps the pad's last state itself (-setStateFromExtendedGamepad:)");
     }));
     objc::register_method(cls_ctrl, "handlerQueue", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* { return c ? c->handler_queue : nullptr; }));
     objc::register_method(cls_ctrl, "setHandlerQueue:", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL, void* q) {
@@ -5656,6 +5684,30 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_notification, "name", reinterpret_cast<objc::IMP>(+[](NSNotificationObj* n, objc::SEL) -> void* { return n ? n->name : nullptr; }));
     objc::register_method(g_cls_notification, "object", reinterpret_cast<objc::IMP>(+[](NSNotificationObj* n, objc::SEL) -> void* { return n ? n->object : nullptr; }));
     objc::register_method(g_cls_notification, "userInfo", reinterpret_cast<objc::IMP>(+[](NSNotificationObj* n, objc::SEL) -> void* { return n ? n->user_info : nullptr; }));
+    // One the game makes itself and posts later (Lies of P). It holds what it was given.
+    static void* (*const made_by_game)(void*, void*, void*) = +[](void* name, void* object, void* info) -> void* {
+        if (!name) return nullptr;
+        for (void* o : {name, object, info}) {
+            if (o) objc::retain_object(static_cast<objc::ObjcObject*>(o));
+        }
+        NSNotificationObj* const n = make_notification(name, object, info);
+        objc::set_object_dtor(n, +[](objc::ObjcObject* o) {
+            const auto* const gone = static_cast<NSNotificationObj*>(o);
+            for (void* held : {gone->name, gone->object, gone->user_info}) {
+                if (held) objc::release_object(static_cast<objc::ObjcObject*>(held));
+            }
+        });
+        // Released with its pool, as on a Mac: nothing here keeps a notification by plain pointer.
+        objc::autorelease_owed(n);
+        objc::vouch_unkept(n);
+        return n;
+    };
+    objc::register_class_method(g_cls_notification, "notificationWithName:object:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void* name, void* object) -> void* {
+        return made_by_game(name, object, nullptr);
+    }));
+    objc::register_class_method(g_cls_notification, "notificationWithName:object:userInfo:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void* name, void* object, void* info) -> void* {
+        return made_by_game(name, object, info);
+    }));
     objc::register_method(g_cls_nsnotification_center, "postNotification:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSNotificationObj* n) {
         post_notification(n);
     }));
@@ -6290,6 +6342,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         struct MixParamsObj : objc::ObjcObject {
             objc::ObjcObject* track = nullptr;
             objc::ObjcObject* tap = nullptr;
+            int32_t track_id = 0;
             float volume = 1.0f;
             ~MixParamsObj() {
                 for (objc::ObjcObject* o : {track, tap}) {
@@ -6563,6 +6616,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(track_cls, "isPlayable", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
         objc::register_method(track_cls, "mediaType", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> void* {
             return cf_make_string(t && !t->video ? "soun" : "vide");
+        }));
+        // CMPersistentTrackID: a movie has one picture and one sound track here. UE4's player names the sound's volume by it.
+        objc::register_method(track_cls, "trackID", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> int32_t {
+            return !t ? 0 : t->video ? 1 : 2;
         }));
 
         // Key-value observing. "status" (items and players): the observer is told once, on the main queue a moment later
@@ -6854,8 +6911,14 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             auto* p = objc::make_object<MixParamsObj>(c);
             if (track) objc::retain_object(track);
             p->track = track;
+            if (track && track->isa == objc::lookup_class("AVAssetTrack")) p->track_id = static_cast<TrackObj*>(track)->video ? 1 : 2;
             return objc::autorelease_object(p);
         }));
+        objc::register_class_method(mix_params_cls, "audioMixInputParameters", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+            return objc::autorelease_object(objc::make_object<MixParamsObj>(c));
+        }));
+        objc::register_method(mix_params_cls, "setTrackID:", reinterpret_cast<objc::IMP>(+[](MixParamsObj* p, objc::SEL, int32_t id) { p->track_id = id; }));
+        objc::register_method(mix_params_cls, "trackID", reinterpret_cast<objc::IMP>(+[](MixParamsObj* p, objc::SEL) -> int32_t { return p->track_id; }));
         objc::register_method(mix_params_cls, "setAudioTapProcessor:", reinterpret_cast<objc::IMP>(+[](MixParamsObj* p, objc::SEL, objc::ObjcObject* tap) {
             if (tap) objc::retain_object(tap);
             if (p->tap) objc::release_object(p->tap);

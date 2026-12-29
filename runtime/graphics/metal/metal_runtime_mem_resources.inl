@@ -973,7 +973,9 @@ bool came_zeroed(const vk::VkAllocatedBuffer& b, uint64_t len) {
 
 // `zero_from`: bytes below it are written by the caller right after creation (newBufferWithBytes:), so only the
 // rest needs zeroing.
-MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uint64_t zero_from) {
+// `for_game` false: the runtime's own (a texture's CPU copy, a texture's backing), whose GPU writes it follows itself: its CPU
+// address stays the memory the GPU writes to.
+MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uint64_t zero_from, bool for_game = true) {
     auto* buf = static_cast<MlrMTLBuffer*>(objc::alloc_object(g_cls_buffer, sizeof(MlrMTLBuffer)));
     buf->device = dev;
     buf->options = opts;
@@ -1066,7 +1068,7 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
             }
         }
         // The game's CPU works in the default cache mode's buffers; those of heaps and of its own memory stay where they are.
-        if (storage <= 1 && wc == 0 && !share && !heapmem::t_heap) mirrors::attach(buf->vk_buf, zero_from);
+        if (for_game && storage <= 1 && wc == 0 && !share && !heapmem::t_heap) mirrors::attach(buf->vk_buf, zero_from);
         std::string label = "MTLBuffer(len=" + std::to_string(len) + ")";
         // One in a heap takes no memory of its own, and a game may make it anew every frame (Unity: 25 000 lines in 14 minutes of
         // Sniper Elite 4): only the first ones are told.
@@ -1899,8 +1901,7 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
         MlrMTLBuffer* backing = t_tbuf_backing;
         uint64_t off = t_tbuf_backing_off;
         if (!backing) {
-            backing = static_cast<MlrMTLBuffer*>(dev_new_buffer_len(dev, nullptr, std::max<uint64_t>(16, tex->width * bpp),
-                                                                    desc->resource_options));
+            backing = new_mtl_buffer(dev, std::max<uint64_t>(16, tex->width * bpp), desc->resource_options, 0, /*for_game=*/false);
             off = 0;
         } else {
             objc::retain_object(backing);
@@ -2446,7 +2447,7 @@ MlrMTLBuffer* tex_cpu_shadow(MlrMTLTexture* t) {
     if (t->cpu_shadow) return t->cpu_shadow;
     const uint64_t bytes = static_cast<uint64_t>(t->vk_img.width) * t->vk_img.height * bb;
     if (bytes == 0 || bytes > (64ull << 20)) return nullptr;
-    auto* b = static_cast<MlrMTLBuffer*>(dev_new_buffer_len(t->device ? t->device : g_default_device, nullptr, bytes, 0));
+    auto* b = new_mtl_buffer(t->device ? t->device : g_default_device, bytes, 0, 0, /*for_game=*/false);
     if (!b || !b->vk_buf.mapped || b->vk_buf.buffer == VK_NULL_HANDLE) {
         if (b) objc::release_object(b);
         return nullptr;
@@ -2513,7 +2514,7 @@ bool tex_read_back(MlrMTLTexture* t, void* out, uint64_t bpr, const MTLRegion& r
     static std::mutex s_mtx;  // one queue for all of them
     std::lock_guard lock(s_mtx);
     static void* s_queue = dev_new_command_queue(t->device ? t->device : g_default_device, nullptr);
-    auto* b = static_cast<MlrMTLBuffer*>(dev_new_buffer_len(t->device ? t->device : g_default_device, nullptr, bytes, 0));
+    auto* b = new_mtl_buffer(t->device ? t->device : g_default_device, bytes, 0, 0, /*for_game=*/false);
     if (!s_queue || !b || !b->vk_buf.mapped) {
         if (b) objc::release_object(b);
         return false;

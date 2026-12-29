@@ -24,6 +24,7 @@ add_library(machlator SHARED
     src/main/cpp/jni_bridge.cpp
     "${RUNTIME_DIR}/core/logger.cpp"
     "${RUNTIME_DIR}/core/heap_guard.cpp"
+    "${RUNTIME_DIR}/core/heap_census.cpp"
     "${RUNTIME_DIR}/core/device_info.cpp"
     "${RUNTIME_DIR}/core/trampoline_pool.cpp"
     "${RUNTIME_DIR}/core/uncached_memory.cpp"

@@ -53,6 +53,7 @@
 
 #include "../audio/audio_shim.hpp"
 #include "../core/device_info.hpp"
+#include "../core/heap_census.hpp"
 #include "../core/heap_guard.hpp"
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
@@ -1949,6 +1950,7 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
             MLR_LOGI(kTag, "The player's variable: %s=%s", k.c_str(), v.c_str());
         }
         if (const char* v = std::getenv("MACHLATOR_HEAP_GUARD"); v && std::strcmp(v, "1") == 0) start_heap_check();
+        if (cfg.perf_diagnostics && !core::heap_census::start()) MLR_LOGW(kTag, "Heap census: no memory for it, off");
         // The shader audit also names the static initializers the translator could not work out (air_decode.cpp).
         if (const char* v = std::getenv("MACHLATOR_SHADER_AUDIT"); v && *v && std::strcmp(v, "0") != 0) {
             setenv("MACHLATOR_AIR_STATIC_INIT_TRACE", "1", 0);

@@ -2973,6 +2973,88 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(cal, "timeZone", +[](void*, SEL) -> void* {
         return fw_msg(objc::lookup_class("NSTimeZone"), "localTimeZone");
     });
+    for (const char* sel : {"calendarWithIdentifier:", "autoupdatingCurrentCalendar"}) {
+        CM(cal, sel, +[](ObjcClass* c, SEL, void*) -> void* { return fw_msg(c, "currentCalendar"); });
+    }
+
+    // Year, month ... second of a date, in the phone's time zone. Resident Evil Village asks for them for each of its saves
+    // and got nil: the list had no dates.
+    {
+        enum : uint64_t { kEra, kYear, kMonth, kDay, kHour, kMinute, kSecond, kWeekday, kNanosecond, kParts };
+        static constexpr int64_t kUndefined = INT64_MAX;  // NSDateComponentUndefined: a part nobody asked for
+        struct DateParts : ObjcObject {
+            int64_t part[kParts];
+        };
+        static ObjcClass* const s_parts = cls_or_new("NSDateComponents", nsobj, sizeof(DateParts));
+        s_parts->instance_size = std::max<size_t>(s_parts->instance_size, sizeof(DateParts));
+        objc::set_pool_managed(s_parts, true);  // nothing here keeps one
+        static DateParts* (*const empty)() = +[]() -> DateParts* {
+            auto* d = static_cast<DateParts*>(objc::alloc_object(s_parts, sizeof(DateParts)));
+            std::fill(std::begin(d->part), std::end(d->part), kUndefined);
+            return d;
+        };
+        static bool (*const split)(void*, int64_t (&)[kParts]) = +[](void* date, int64_t (&out)[kParts]) -> bool {
+            if (!date) return false;
+            const double at = fw_msg<double>(date, "timeIntervalSince1970"), whole = std::floor(at);
+            const auto t = static_cast<std::time_t>(whole);
+            std::tm tm{};
+            if (!localtime_r(&t, &tm)) return false;
+            const int64_t all[kParts] = {1, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
+                                         tm.tm_wday + 1, static_cast<int64_t>((at - whole) * 1e9)};
+            std::copy(std::begin(all), std::end(all), out);
+            return true;
+        };
+        // NSCalendarUnit's bit of each part.
+        static constexpr uint64_t kUnit[kParts] = {1u << 1, 1u << 2, 1u << 3, 1u << 4, 1u << 5, 1u << 6, 1u << 7, 1u << 9, 1u << 15};
+        M(cal, "components:fromDate:", +[](void*, SEL, uint64_t units, void* date) -> void* {
+            int64_t all[kParts];
+            if (!split(date, all)) return nullptr;
+            DateParts* const d = empty();
+            for (size_t i = 0; i < kParts; ++i) {
+                if ((units & kUnit[i]) != 0) d->part[i] = all[i];
+            }
+            return objc::autorelease_object(d);
+        });
+        M(cal, "component:fromDate:", +[](void*, SEL, uint64_t unit, void* date) -> int64_t {
+            int64_t all[kParts];
+            if (!split(date, all)) return kUndefined;
+            for (size_t i = 0; i < kParts; ++i) {
+                if (unit == kUnit[i]) return all[i];
+            }
+            return kUndefined;
+        });
+        M(cal, "dateFromComponents:", +[](void*, SEL, DateParts* d) -> void* {
+            if (!d) return nullptr;
+            const auto get = [&](size_t i, int64_t none) { return d->part[i] == kUndefined ? none : d->part[i]; };
+            std::tm tm{};
+            tm.tm_year = static_cast<int>(get(kYear, 1) - 1900);
+            tm.tm_mon = static_cast<int>(get(kMonth, 1) - 1);
+            tm.tm_mday = static_cast<int>(get(kDay, 1));
+            tm.tm_hour = static_cast<int>(get(kHour, 0));
+            tm.tm_min = static_cast<int>(get(kMinute, 0));
+            tm.tm_sec = static_cast<int>(get(kSecond, 0));
+            tm.tm_isdst = -1;
+            const double at = static_cast<double>(mktime(&tm)) + static_cast<double>(get(kNanosecond, 0)) / 1e9;
+            return fw_msg<void*>(objc::lookup_class("NSDate"), "dateWithTimeIntervalSince1970:", at);
+        });
+        M(s_parts, "init", +[](DateParts* d, SEL) -> void* {
+            if (d) std::fill(std::begin(d->part), std::end(d->part), kUndefined);
+            return d;
+        });
+#define MLR_DATE_PART(get, set, i)                                                                       \
+        M(s_parts, get, +[](DateParts* d, SEL) -> int64_t { return d ? d->part[i] : kUndefined; });      \
+        M(s_parts, set, +[](DateParts* d, SEL, int64_t v) { if (d) d->part[i] = v; })
+        MLR_DATE_PART("era", "setEra:", kEra);
+        MLR_DATE_PART("year", "setYear:", kYear);
+        MLR_DATE_PART("month", "setMonth:", kMonth);
+        MLR_DATE_PART("day", "setDay:", kDay);
+        MLR_DATE_PART("hour", "setHour:", kHour);
+        MLR_DATE_PART("minute", "setMinute:", kMinute);
+        MLR_DATE_PART("second", "setSecond:", kSecond);
+        MLR_DATE_PART("weekday", "setWeekday:", kWeekday);
+        MLR_DATE_PART("nanosecond", "setNanosecond:", kNanosecond);
+#undef MLR_DATE_PART
+    }
 
     {
         struct UUIDObj : ObjcObject { uint8_t bytes[16]{}; };
@@ -3024,10 +3106,12 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(df, "setDateFormat:", +[](void*, SEL, void*) {});
     M(df, "setLocale:", +[](void*, SEL, void*) {});
     M(df, "setTimeZone:", +[](void*, SEL, void*) {});
-    M(df, "stringFromDate:", +[](void*, SEL, void*) -> void* {
-        const std::time_t now = std::time(nullptr);
+    // Of the date that is given; up to 0.6.52 every date came out as the present moment.
+    M(df, "stringFromDate:", +[](void*, SEL, void* date) -> void* {
+        if (!date) return nullptr;
+        const auto at = static_cast<std::time_t>(std::floor(fw_msg<double>(date, "timeIntervalSince1970")));
         std::tm tm{};
-        localtime_r(&now, &tm);
+        localtime_r(&at, &tm);
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
                       tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);

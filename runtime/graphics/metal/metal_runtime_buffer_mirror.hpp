@@ -46,8 +46,7 @@ public:
         return m->cpu_ && m->given_ ? m : nullptr;
     }
     ~BufferMirror() {
-        if (cpu_) ::munmap(cpu_, room_);
-        if (given_) ::munmap(given_, room_);
+        if (cpu_) ::munmap(cpu_, 2 * room_);
     }
     BufferMirror(const BufferMirror&) = delete;
     BufferMirror& operator=(const BufferMirror&) = delete;
@@ -110,20 +109,19 @@ public:
 
 private:
     BufferMirror(uint8_t* gpu, size_t bytes) : gpu_(gpu), bytes_(bytes), room_((bytes + kPage - 1) & ~(kPage - 1)) {
-        cpu_ = memory("machlator CPU copy of a buffer");
-        given_ = memory("machlator what the GPU was given");
-        if (given_) marks_.assign(room_ / kPage, mark_of(given_));
-    }
-
-    uint8_t* memory(const char* name) const {
-        void* const p = ::mmap(nullptr, room_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (p == MAP_FAILED) return nullptr;
+        // Both copies in one mapping and under one name: those of many small buffers grow together in the kernel's list, of
+        // which a process may have 65530.
+        void* const p = ::mmap(nullptr, 2 * room_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) return;
 #if defined(PR_SET_VMA) && defined(PR_SET_VMA_ANON_NAME)
-        ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, reinterpret_cast<uintptr_t>(p), room_, reinterpret_cast<uintptr_t>(name));
-#else
-        (void)name;
+        ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, reinterpret_cast<uintptr_t>(p), 2 * room_,
+                reinterpret_cast<uintptr_t>("machlator CPU copy of a buffer"));
 #endif
-        return static_cast<uint8_t*>(p);
+        cpu_ = static_cast<uint8_t*>(p);
+        given_ = cpu_ + room_;
+        static constexpr uint8_t kZeros[kPage] = {};
+        static const uint64_t s_zeros = mark_of(kZeros);
+        marks_.assign(room_ / kPage, s_zeros);
     }
 
     // The words of `now`, `n` bytes of a line, that are not in `given`: put there, and to(offset, size) for each.

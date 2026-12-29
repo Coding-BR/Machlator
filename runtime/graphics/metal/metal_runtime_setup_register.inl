@@ -2832,7 +2832,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             uint64_t len = row_pitch * (rows - 1) + packed_bpr;
             if (depth_n > 1) len += (sbpi >= row_pitch * rows ? sbpi : row_pitch * rows) * (depth_n - 1);
             if (soff + len <= src->vk_buf.size && len <= staging_check::kMaxBytes) {
-                snap = new_mtl_buffer(dst->device, len, 0, len);  // Shared, not zeroed (all of it is written)
+                snap = new_mtl_buffer(dst->device, len, 0, len, /*for_game=*/false);  // Shared, not zeroed (all of it is written)
                 if (snap && snap->vk_buf.mapped && snap->vk_buf.buffer != VK_NULL_HANDLE) {
                     std::memcpy(snap->vk_buf.mapped, static_cast<const uint8_t*>(src->vk_buf.mapped) + soff,
                                 static_cast<size_t>(len));

@@ -205,6 +205,7 @@
     <string name="switch_uncached_atomics">On by default on phones with Xclipse, and with Mali and other chips whose graphics memory the processor sees without its cache: locks and counters a game keeps there are worked with in a safe way. Off, NBA 2K games and others may close or restart the phone, as up to 0.6.42. Try it only when a game got slower with 0.6.43. Has no effect on Snapdragon.</string>
     <string name="switch_cpu_copy">A test for games that are slow on phones with Xclipse or Mali, where the processor sees graphics memory without its cache: a game\'s large shared buffers (32 MB and more) lie in ordinary memory, and only what changed in them goes to the graphics chip. Takes up to twice the size of the buffers in memory. A game whose shaders write into such a buffer may go wrong.</string>
     <string name="switch_cpu_copy_on">On by default in NBA 2K on phones without Snapdragon where the processor sees graphics memory without its cache: the game\'s objects lie in ordinary memory, and only what changed goes to the graphics chip. Off, the game works in graphics memory, as up to 0.6.43.</string>
+    <string name="switch_cpu_copy_small">A test for NBA 2K on phones with Mali or Xclipse that is slow though its large buffer already lies in ordinary memory: every shared buffer of the game does, not only the large one. Takes about 200 MB more memory. With MACHLATOR_CPU_COPY only: in other games switch that on as well.</string>
     <string name="switch_mali_counters">Only for Mali: the load and the clock of the graphics chip go into the log, read from its own counters. Few phones allow it; the log says when one does not. Has no effect on other graphics chips.</string>
     <string name="switch_mali_const_hoist">A speed test for Mali with the phone\'s own driver. Shaders read their constants where they are used, not all at the start; with PanVK it is always so. Compare the FPS in the same place with it and without it. The first start with it builds the shaders anew.</string>
     <string name="blue">Blue</string>
@@ -1274,6 +1275,8 @@
     <string name="problem_script_target_missing">the launch script %1$s starts %2$s, which is missing</string>
     <string name="problem_script_unreadable">the launch script %1$s could not be read</string>
     <string name="processor">Processor</string>
+    <string name="processor_too_old">This phone\'s processor is too old</string>
+    <string name="processor_too_old_about">Mac games are built for Apple\'s M1 and later and use processor commands (ARMv8.1 atomics) that %1$s does not have, so none of them can run here, and Machlator itself cannot either. No setting or driver changes this. A phone with a newer processor is needed: Snapdragon 845 and later have these commands, for example.</string>
     <string name="profile">Profile</string>
     <string name="profile_section_note">Settings made for this game</string>
     <string name="profiled_times_every_pass_on_the">profiled times every pass on the GPU in both modes and keeps the faster one. The sysmem / gmem flags of TU_DEBUG override this choice.</string>

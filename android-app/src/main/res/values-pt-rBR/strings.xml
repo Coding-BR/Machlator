@@ -202,6 +202,7 @@
     <string name="switch_uncached_atomics">Ativado por padrão em celulares com Xclipse, e com Mali e outros chips cuja memória gráfica o processador vê sem o cache: as travas e os contadores que um jogo guarda ali são tratados de forma segura. Desativado, os jogos NBA 2K e outros podem fechar ou reiniciar o celular, como até a 0.6.42. Teste só se um jogo ficou mais lento a partir da 0.6.43. Não tem efeito no Snapdragon.</string>
     <string name="switch_cpu_copy">Teste para jogos lentos em celulares com Xclipse ou Mali, onde o processador vê a memória gráfica sem o cache: os buffers compartilhados grandes do jogo (32 MB ou mais) ficam na memória comum, e só o que mudou vai para o chip gráfico. Ocupa na memória até o dobro do tamanho desses buffers. Um jogo cujos shaders gravam em um buffer desses pode dar errado.</string>
     <string name="switch_cpu_copy_on">Ativado por padrão no NBA 2K em celulares sem Snapdragon onde o processador vê a memória gráfica sem o cache: os objetos do jogo ficam na memória comum, e só o que mudou vai para o chip gráfico. Desativado, o jogo trabalha na memória gráfica, como até a 0.6.43.</string>
+    <string name="switch_cpu_copy_small">Teste para NBA 2K em celulares com Mali ou Xclipse quando está lento mesmo com o buffer grande já na memória comum: todos os buffers compartilhados do jogo ficam nela, não só o grande. Ocupa cerca de 200 MB a mais de memória. Só funciona junto com MACHLATOR_CPU_COPY: em outros jogos, ative-o também.</string>
     <string name="switch_mali_counters">Só para Mali: a carga e a frequência do chip gráfico vão para o log, lidas dos próprios contadores dele. Poucos celulares permitem isso; quando não é possível, o log avisa. Não tem efeito em outros chips gráficos.</string>
     <string name="switch_mali_const_hoist">Teste de velocidade para Mali com o driver do próprio celular. Os shaders leem suas constantes onde são usadas, não todas no início; com o PanVK é sempre assim. Compare o FPS no mesmo lugar com ele e sem ele. A primeira inicialização com ele cria os shaders de novo.</string>
     <string name="blue">Azul</string>
@@ -1240,6 +1241,8 @@
     <string name="problem_script_target_missing">O script %1$s inicia %2$s, que está ausente</string>
     <string name="problem_script_unreadable">Não foi possível ler o script de inicialização %1$s</string>
     <string name="processor">Processador</string>
+    <string name="processor_too_old">O processador deste celular é antigo demais</string>
+    <string name="processor_too_old_about">Os jogos de Mac são feitos para o M1 da Apple e posteriores e usam instruções do processador (atômicas do ARMv8.1) que o %1$s não tem, então nenhum deles funciona aqui, nem o próprio Machlator. Nenhum ajuste ou driver muda isso. É preciso um celular com processador mais novo: o Snapdragon 845 e posteriores, por exemplo, têm essas instruções.</string>
     <string name="profile">Perfil</string>
     <string name="profile_section_note">Ajustes feitos para este jogo</string>
     <string name="profiled_times_every_pass_on_the">profiled mede o tempo de cada passagem na GPU nos dois modos e fica com o mais rápido. As opções sysmem / gmem de TU_DEBUG prevalecem sobre esta escolha.</string>

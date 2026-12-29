@@ -11,10 +11,13 @@
 //
 // MACHLATOR_CPU_COPY: "auto" where the CPU sees GPU memory uncached, which a profile sets for a game known to keep its
 // objects in such a buffer and not to write there from shaders (profiles/nba2k); 1 for every game on every chip; else off.
+// MACHLATOR_CPU_COPY_SMALL=1: with it, every Shared buffer from a page on, not only the largest. A test: with a Mali-G720 the
+// game's own threads needed 1353 ms of CPU time a frame on the court though the large buffer was ordinary memory (issue 235),
+// and 100 MiB in 3300 small buffers were not.
 
 namespace mirrors {
 
-constexpr uint64_t kMinBytes = 32ull << 20;
+constexpr uint64_t kLargeBytes = 32ull << 20;
 constexpr size_t kPartPages = 256;  // of one step of a helper thread: 1 MiB
 
 struct Entry {
@@ -29,9 +32,22 @@ struct GpuWrite {
 // Leaf locks: g_mtx for the list and for both sides of every mirror, g_writes_mtx for g_writes. The two are never held together.
 std::mutex g_mtx, g_writes_mtx;
 std::vector<Entry>& g_list = *new std::vector<Entry>;  // never destroyed: the game's threads outlive main
+// g_list as work for the helper threads: pages of one mirror, and the pieces of each step (about kPartPages together). Made
+// anew after the list has changed.
+struct Piece {
+    BufferMirror* mirror;
+    size_t first, last;
+};
+struct Steps {
+    std::vector<Piece> pieces;
+    std::vector<size_t> begin;  // of each step in `pieces`, and the end
+    bool stale = true;
+};
+Steps& g_steps = *new Steps;
 std::vector<GpuWrite>& g_writes = *new std::vector<GpuWrite>;
 std::atomic<uint32_t> g_count{0}, g_writes_count{0};
 PartTeam& g_team = *new PartTeam;
+std::atomic<uint64_t> g_all_pages{0};  // of all the buffers there are
 // Since the last line of the log.
 std::atomic<uint64_t> g_runs{0}, g_run_ns{0}, g_run_max_ns{0}, g_pages{0}, g_bytes{0}, g_back{0}, g_back_bytes{0};
 
@@ -43,9 +59,17 @@ bool wanted() {
     return s_mode == 2 || (s_mode == 1 && core::uncached::on());
 }
 
+uint64_t least_bytes() {
+    static const uint64_t s_least = [] {
+        const char* v = std::getenv("MACHLATOR_CPU_COPY_SMALL");
+        return v && v[0] == '1' ? uint64_t{BufferMirror::kPage} : kLargeBytes;
+    }();
+    return s_least;
+}
+
 // A new Shared buffer nobody has seen yet, zeroed from `unset` on.
 void attach(vk::VkAllocatedBuffer& b, uint64_t unset) {
-    if (b.size < kMinBytes || !b.mapped || b.buffer == VK_NULL_HANDLE || !wanted()) return;
+    if (b.size < least_bytes() || !b.mapped || b.buffer == VK_NULL_HANDLE || !wanted()) return;
     if (unset != 0) std::memset(b.mapped, 0, static_cast<size_t>(std::min<uint64_t>(unset, b.size)));
     auto m = BufferMirror::make(b.mapped, static_cast<size_t>(b.size));
     const double mib = static_cast<double>(b.size) / (1 << 20);
@@ -54,10 +78,17 @@ void attach(vk::VkAllocatedBuffer& b, uint64_t unset) {
         return;
     }
     b.mapped = m->cpu();
-    MLR_LOGI(kTag, "CPU copies: a Shared buffer of %.1f MiB is ordinary memory for the game's CPU; what it changes there goes to "
-             "the GPU at every commit", mib);
+    static std::atomic<uint32_t> s_told{0};
+    if (b.size >= kLargeBytes) {
+        MLR_LOGI(kTag, "CPU copies: a Shared buffer of %.1f MiB is ordinary memory for the game's CPU; what it changes there goes to "
+                 "the GPU at every commit", mib);
+    } else if (s_told.fetch_add(1, std::memory_order_relaxed) == 0) {
+        MLR_LOGI(kTag, "CPU copies: the small Shared buffers too (MACHLATOR_CPU_COPY_SMALL), the first one of %.3f MiB", mib);
+    }
     const std::lock_guard lock(g_mtx);
     g_list.push_back({heapmem::handle_of(b.buffer), std::move(m)});
+    g_steps.stale = true;
+    g_all_pages.fetch_add(g_list.back().mirror->pages(), std::memory_order_relaxed);
     g_count.fetch_add(1, std::memory_order_release);
 }
 
@@ -70,22 +101,47 @@ void drain() {
 #endif
 }
 
+void lay_out(const std::vector<Entry>& list, Steps& to) {
+    to.pieces.clear();
+    to.begin.assign(1, 0);
+    size_t in_step = 0;
+    for (const Entry& e : list) {
+        for (size_t at = 0, all = e.mirror->pages(); at < all;) {
+            const size_t n = std::min(all - at, kPartPages - in_step);
+            to.pieces.push_back({e.mirror.get(), at, at + n});
+            at += n;
+            in_step += n;
+            if (in_step < kPartPages) continue;
+            to.begin.push_back(to.pieces.size());
+            in_step = 0;
+        }
+    }
+    if (in_step != 0) to.begin.push_back(to.pieces.size());
+    to.stale = false;
+}
+
 struct Job {
-    BufferMirror* mirror;
+    const Steps* steps;
     std::atomic<uint64_t> pages{0}, bytes{0};
 };
 void hand_over_part(void* ctx, size_t i) {
     auto* const j = static_cast<Job*>(ctx);
-    const BufferMirror::Sent s = j->mirror->hand_over(i * kPartPages, (i + 1) * kPartPages);
-    if (s.pages == 0) return;
+    BufferMirror::Sent all;
+    for (size_t k = j->steps->begin[i]; k < j->steps->begin[i + 1]; ++k) {
+        const Piece& p = j->steps->pieces[k];
+        const BufferMirror::Sent s = p.mirror->hand_over(p.first, p.last);
+        all.pages += s.pages;
+        all.bytes += s.bytes;
+    }
+    if (all.pages == 0) return;
     drain();
-    j->pages.fetch_add(s.pages, std::memory_order_relaxed);
-    j->bytes.fetch_add(s.bytes, std::memory_order_relaxed);
+    j->pages.fetch_add(all.pages, std::memory_order_relaxed);
+    j->bytes.fetch_add(all.bytes, std::memory_order_relaxed);
 }
 // g_mtx held.
-void hand_over(BufferMirror& m) {
-    Job j{&m};
-    g_team.run((m.pages() + kPartPages - 1) / kPartPages, &hand_over_part, &j);
+void hand_over(const Steps& steps) {
+    Job j{&steps};
+    g_team.run(steps.begin.size() - 1, &hand_over_part, &j);
     g_pages.fetch_add(j.pages.load(std::memory_order_relaxed), std::memory_order_relaxed);
     g_bytes.fetch_add(j.bytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
@@ -96,7 +152,8 @@ void flush() {
     const int64_t t0 = mono_now_ns();
     {
         const std::lock_guard lock(g_mtx);
-        for (const Entry& e : g_list) hand_over(*e.mirror);
+        if (g_steps.stale) lay_out(g_list, g_steps);
+        hand_over(g_steps);
     }
     const auto ns = static_cast<uint64_t>(mono_now_ns() - t0);
     g_runs.fetch_add(1, std::memory_order_relaxed);
@@ -114,10 +171,17 @@ std::shared_ptr<BufferMirror> detach(vk::VkAllocatedBuffer& b) {
     const auto it = std::find_if(g_list.begin(), g_list.end(),
                                  [&](const Entry& e) { return e.buffer == heapmem::handle_of(b.buffer); });
     if (it == g_list.end()) return nullptr;
-    std::shared_ptr<BufferMirror> m = std::move(it->mirror);
-    g_list.erase(it);
+    std::vector<Entry> gone;
+    gone.push_back(std::move(*it));
+    *it = std::move(g_list.back());
+    g_list.pop_back();
+    g_steps.stale = true;
     g_count.fetch_sub(1, std::memory_order_release);
-    hand_over(*m);
+    Steps last;
+    lay_out(gone, last);
+    hand_over(last);
+    std::shared_ptr<BufferMirror> m = std::move(gone.front().mirror);
+    g_all_pages.fetch_sub(m->pages(), std::memory_order_relaxed);
     b.mapped = m->gpu();
     return m;
 }
@@ -182,8 +246,9 @@ void log_window(double seconds) {
                    bytes = g_bytes.exchange(0, std::memory_order_relaxed), back = g_back.exchange(0, std::memory_order_relaxed),
                    back_bytes = g_back_bytes.exchange(0, std::memory_order_relaxed);
     const double each = n ? 1.0 / static_cast<double>(n) : 0.0;
-    MLR_LOGI(kTag, "CPU copies %.1fs: %u buffers, handed over %llu times, %.2f ms each (%.2f at most), %.0f pages changed each time, "
+    MLR_LOGI(kTag, "CPU copies %.1fs: %u buffers of %.1f MiB, handed over %llu times, %.2f ms each (%.2f at most), %.0f pages changed each time, "
              "%.0f KiB of them written | from the GPU: %llu times, %.1f KiB", seconds, g_count.load(std::memory_order_relaxed),
+             static_cast<double>(g_all_pages.load(std::memory_order_relaxed) * BufferMirror::kPage) / (1 << 20),
              static_cast<unsigned long long>(n), static_cast<double>(ns) / 1e6 * each, static_cast<double>(mx) / 1e6,
              static_cast<double>(pages) * each, static_cast<double>(bytes) / 1024.0 * each, static_cast<unsigned long long>(back),
              static_cast<double>(back_bytes) / 1024.0);

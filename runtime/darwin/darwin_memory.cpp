@@ -3,6 +3,7 @@
 #include "freed_memory.hpp"
 #include "map_packer.hpp"
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -20,9 +21,11 @@
 #include <string>
 #include <vector>
 
+#include "../core/heap_census.hpp"
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "../loader/lazy_code.hpp"
+#include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
 #include "memory_names.hpp"
 
@@ -808,11 +811,52 @@ void start_cold_memory(const std::string& dir) {
     cold::start(std::move(o));
 }
 
+// "Heap census" lines (core/heap_census.hpp): the calls whose blocks of the malloc heap hold most. Addresses of the game as its
+// binary has them, those of the runtime and the system as <library>+<offset>.
+static void log_heap_holders() {
+    namespace hc = core::heap_census;
+    if (!hc::on()) return;
+    static hc::Holder top[12];  // one thread reports at a time (darwin_log_memory_owners)
+    const size_t n = hc::holders(top, std::size(top));
+    const hc::Total t = hc::total();
+    MLR_LOGI(kTag, "Heap census: %.1f MiB in %lld blocks from the runtime's and the game's calls of malloc, %lld of them of %zu KiB "
+             "and more (smaller ones by a sample of 1 in %u)%s; those that hold most:", static_cast<double>(t.bytes) / 1048576.0,
+             static_cast<long long>(t.blocks), static_cast<long long>(t.large_blocks), hc::kLargeBytes >> 10, hc::kSmallPart,
+             t.missed ? ", more than could be written down" : "");
+    for (size_t i = 0; i < n; ++i) {
+        std::string by;
+        for (uint32_t k = 0; k < top[i].calls; ++k) {
+            const auto* const pc = reinterpret_cast<const void*>(top[i].pc[k] - 4);
+            char one[96];
+            Dl_info info{};
+            if (const uint64_t vm = objc::game_vm_address(pc)) {
+                std::snprintf(one, sizeof(one), "0x%llx", static_cast<unsigned long long>(vm));
+            } else if (dladdr(pc, &info) != 0 && info.dli_fname) {
+                const char* const slash = std::strrchr(info.dli_fname, '/');
+                std::snprintf(one, sizeof(one), "%.40s+0x%zx", slash ? slash + 1 : info.dli_fname,
+                              static_cast<size_t>(reinterpret_cast<uintptr_t>(pc) - reinterpret_cast<uintptr_t>(info.dli_fbase)));
+            } else {
+                std::snprintf(one, sizeof(one), "0x%llx", static_cast<unsigned long long>(top[i].pc[k]));
+            }
+            if (k) by += " < ";
+            by += one;
+        }
+        MLR_LOGI(kTag, "Heap census #%zu: %.1f MiB (%+.1f since the last time) in %lld blocks of %.1f KiB on average, made at %s", i + 1,
+                 static_cast<double>(top[i].bytes) / 1048576.0, static_cast<double>(top[i].grown) / 1048576.0,
+                 static_cast<long long>(top[i].blocks),
+                 top[i].blocks > 0 ? static_cast<double>(top[i].bytes) / 1024.0 / static_cast<double>(top[i].blocks) : 0.0,
+                 by.empty() ? "?" : by.c_str());
+    }
+}
+
 // One line with the process's memory by owner: resident and swapped megabytes of every kind of mapping in
 // /proc/self/smaps. Reading that file takes tens of milliseconds in a process this size, so the caller runs this on
 // a thread of its own, about once a minute.
 extern "C" void darwin_log_memory_owners() {
+    static std::mutex s_one;
+    const std::lock_guard one(s_one);
     log_guest_maps();
+    log_heap_holders();
     FILE* f = std::fopen("/proc/self/smaps", "re");
     if (!f) {
         MLR_LOGW(kTag, "Memory by owner: /proc/self/smaps is not readable (errno %d)", errno);

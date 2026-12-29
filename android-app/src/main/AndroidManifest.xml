@@ -89,6 +89,11 @@
             android:launchMode="singleTask"
             android:theme="@android:style/Theme.NoDisplay" />
 
+        <!-- A phone whose processor cannot run Mac games: what the launcher says instead of closing (CpuFeatures.kt). -->
+        <activity
+            android:name=".OldProcessorActivity"
+            android:exported="false" />
+
         <!-- The editor of a game's on-screen layout, without the game: always on its side, as the layout is used. -->
         <activity
             android:name=".LayoutEditActivity"

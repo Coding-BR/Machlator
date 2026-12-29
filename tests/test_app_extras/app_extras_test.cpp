@@ -1892,6 +1892,105 @@ static void test_polled_pad() {
     msg<void>(keys, "setKeyChangedHandler:", static_cast<void*>(nullptr));
 }
 
+// The pad as UE4 of Oceanhorn 2 reads it (issue 251): one -capture taken when the pad appears, the live elements compared with
+// it at every frame, then the capture told what they were. A stick let go has to be a change as well.
+static void test_kept_pad_state() {
+    const auto turns = [](const fw::VirtualGamepadState& st) {
+        fw::set_virtual_gamepad_state(st);
+        for (int i = 0; i < 40; ++i) {
+            objc::AutoreleasePoolScope pool;
+            fw::main_run_loop_tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    };
+    const auto x_of = [](void* gamepad) { return msg<float>(msg(msg(gamepad, "leftThumbstick"), "xAxis"), "value"); };
+    const auto a_of = [](void* gamepad) { return msg<bool>(msg(gamepad, "buttonA"), "isPressed"); };
+    void* const pad = msg(msg(cls("GCController"), "controllers"), "firstObject");
+    void* const live = msg(pad, "extendedGamepad");
+    turns({});
+    void* const taken = msg(msg(pad, "capture"), "retain");
+    void* const kept = msg(taken, "extendedGamepad");
+    CHECK(kept && kept != live && x_of(kept) == 0.0f && !a_of(kept));
+
+    fw::VirtualGamepadState st{};
+    st.lx = 0.5f;
+    st.buttons = 1u << fw::kVgpA;
+    turns(st);
+    CHECK(x_of(live) == 0.5f && a_of(live) && x_of(kept) == 0.0f && !a_of(kept));
+    st.lx = 1.0f;
+    turns(st);  // came in after the game had read the stick: the next frame's change, not a part of this state
+    msg<void>(kept, "setStateFromExtendedGamepad:", live);
+    CHECK(x_of(kept) == 0.5f && a_of(kept));
+    CHECK(x_of(live) == 1.0f);
+    msg<void>(kept, "setStateFromExtendedGamepad:", live);
+    CHECK(x_of(kept) == 1.0f);
+    turns({});
+    CHECK(x_of(live) == 0.0f && !a_of(live) && x_of(kept) == 1.0f && a_of(kept));
+    // Its values are the game's, however many captures come after it.
+    for (int i = 0; i < 100; ++i) {
+        objc::AutoreleasePoolScope pool;
+        CHECK(msg(pad, "capture") != taken);
+    }
+    CHECK(x_of(kept) == 1.0f && a_of(kept));
+    msg<void>(live, "setStateFromExtendedGamepad:", kept);  // a real pad is not told
+    CHECK(x_of(live) == 0.0f && !a_of(live));
+    void* const own = msg(msg(cls("GCController"), "controllerWithExtendedGamepad"), "extendedGamepad");
+    CHECK(own && own != live && own != kept && x_of(own) == 0.0f);
+    msg<void>(own, "setStateFromExtendedGamepad:", kept);
+    CHECK(x_of(own) == 1.0f && a_of(own));
+    msg<void>(kept, "setStateFromExtendedGamepad:", live);
+    CHECK(x_of(kept) == 0.0f && !a_of(kept) && x_of(own) == 1.0f);
+    msg<void>(taken, "release");
+}
+
+// The parts of a date, a date made of parts, a date written out (all three in the phone's time zone), and a notification the
+// game makes itself.
+static void test_dates_and_own_notifications() {
+    void* const calendar = msg(cls("NSCalendar"), "currentCalendar");
+    const std::time_t at = 1700000000;
+    std::tm tm{};
+    localtime_r(&at, &tm);
+    void* const date = msg(cls("NSDate"), "dateWithTimeIntervalSince1970:", static_cast<double>(at) + 0.25);
+    const uint64_t day = 1u << 2 | 1u << 3 | 1u << 4, clock = 1u << 5 | 1u << 6 | 1u << 7;
+    void* const parts = msg(calendar, "components:fromDate:", day | clock, date);
+    CHECK(msg<int64_t>(parts, "year") == tm.tm_year + 1900 && msg<int64_t>(parts, "month") == tm.tm_mon + 1 &&
+          msg<int64_t>(parts, "day") == tm.tm_mday && msg<int64_t>(parts, "hour") == tm.tm_hour &&
+          msg<int64_t>(parts, "minute") == tm.tm_min && msg<int64_t>(parts, "second") == tm.tm_sec);
+    CHECK(msg<int64_t>(parts, "weekday") == INT64_MAX);  // not asked for
+    CHECK(msg<int64_t>(calendar, "component:fromDate:", uint64_t{1u << 9}, date) == tm.tm_wday + 1);
+    CHECK(msg<double>(msg(calendar, "dateFromComponents:", parts), "timeIntervalSince1970") == static_cast<double>(at));
+    void* const own = msg(msg(cls("NSDateComponents"), "alloc"), "init");
+    CHECK(msg<int64_t>(own, "year") == INT64_MAX);
+    msg<void>(own, "setYear:", int64_t{2001});
+    msg<void>(own, "setMonth:", int64_t{2});
+    msg<void>(own, "setDay:", int64_t{3});
+    void* const made = msg(calendar, "dateFromComponents:", own);
+    CHECK(msg<int64_t>(calendar, "component:fromDate:", uint64_t{1u << 4}, made) == 3 &&
+          msg<int64_t>(calendar, "component:fromDate:", uint64_t{1u << 5}, made) == 0);
+    msg<void>(own, "release");
+    CHECK(msg(calendar, "components:fromDate:", day, static_cast<void*>(nullptr)) == nullptr);
+
+    void* const format = msg(msg(cls("NSDateFormatter"), "alloc"), "init");
+    msg<void>(format, "setDateFormat:", str("yyyy-MM-dd HH:mm:ss"));
+    char want[32];
+    std::strftime(want, sizeof(want), "%Y-%m-%d %H:%M:%S", &tm);
+    CHECK_TEXT(text(msg(format, "stringFromDate:", date)), want);
+    msg<void>(format, "release");
+
+    void* kept = nullptr;
+    void* const object = msg(msg(cls("NSObject"), "alloc"), "init");
+    {
+        objc::AutoreleasePoolScope pool;
+        kept = msg(msg(cls("NSNotification"), "notificationWithName:object:", str("MachlatorTest"), object), "retain");
+    }
+    CHECK_TEXT(text(msg(kept, "name")), "MachlatorTest");
+    CHECK(msg(kept, "object") == object && msg(kept, "userInfo") == nullptr);
+    CHECK(objc::retain_count(static_cast<objc::ObjcObject*>(object)) == 2);
+    msg<void>(kept, "release");
+    CHECK(objc::retain_count(static_cast<objc::ObjcObject*>(object)) == 1);
+    msg<void>(object, "release");
+}
+
 // The pad through -[GCController input] (macOS 14), as NX2Apple's front end takes it: no player index until a press has come,
 // a handler of the older interface on the home button only, and in the live handler a -capture whose time must be later
 // than the one taken when the pad was found.
@@ -3082,8 +3181,9 @@ static void test_sound_nodes() {
     s_buffer = planar;
     static Block again{nullptr, 0, 0, reinterpret_cast<void*>(+[](void* self, int64_t type) {
                            if (type != 1) return;
-                           ++g_unit.handled;
+                           // Counted last: whoever sees the count knows the next buffer is in.
                            if (g_unit.feed) msg<void>(s_player, "scheduleBuffer:completionCallbackType:completionHandler:", s_buffer, int64_t{1}, self);
+                           ++g_unit.handled;
                        }), nullptr};
     for (int i = 0; i < 2; ++i) msg<void>(player, "scheduleBuffer:completionCallbackType:completionHandler:", planar, int64_t{1}, &again);
     CHECK(!msg<bool>(player, "isPlaying"));
@@ -3109,11 +3209,12 @@ static void test_sound_nodes() {
     graph.render(out.data(), 480, 48000);
     CHECK(out[0] == 0.25f && g_unit.renders == 41);
     // A stop hands both buffers back, and the handler that is running may schedule more: those wait for the next play.
+    for (int w = 0; w < 500 && g_unit.handled < 42 * 480 / 1024; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     g_unit.feed = false;
     const int handled = g_unit.handled;
     msg<void>(player, "stop");
     for (int w = 0; w < 500 && g_unit.handled < handled + 2; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    CHECK(g_unit.handled == handled + 2);
+    CHECK_TEXT(std::to_string(handled) + " + " + std::to_string(g_unit.handled - handled), "19 + 2");
     msg<void>(engine, "stop");
     CHECK(!graph.active() && !msg<bool>(engine, "isRunning"));
     msg<void>(engine, "detachNode:", player);
@@ -3164,6 +3265,8 @@ int main(int argc, char** argv) {
     test_quick_clicks();
     test_polled_pad();
     test_live_pad_input();
+    test_kept_pad_state();
+    test_dates_and_own_notifications();
     test_controller_plugin(std::string(argv[1]) + "/..");
     test_cloudkit();
     test_typed_text();

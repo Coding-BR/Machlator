@@ -204,6 +204,7 @@
     <string name="switch_uncached_atomics">在 Xclipse 以及 Mali 等芯片（处理器访问显存时不经过缓存）的手机上默认开启：游戏放在显存里的锁和计数器会以安全的方式处理。关闭后，NBA 2K 等游戏可能会闪退或使手机重启，与 0.6.42 及更早版本相同。只有当游戏从 0.6.43 起变慢时才需要尝试关闭。对骁龙手机没有影响。</string>
     <string name="switch_cpu_copy">用于测试在 Xclipse 或 Mali 手机上运行缓慢的游戏（这类芯片上处理器访问显存时不经过缓存）：游戏的大型共享缓冲区（32 MB 及以上）放在普通内存中，只有发生变化的内容才会传给图形芯片。最多会占用相当于这些缓冲区两倍大小的内存。如果游戏的着色器会写入这类缓冲区，可能会出现错误。</string>
     <string name="switch_cpu_copy_on">在处理器访问显存时不经过缓存的非骁龙手机上，NBA 2K 默认开启：游戏的对象放在普通内存中，只有发生变化的内容才会传给图形芯片。关闭后，游戏直接使用显存，与 0.6.43 及更早版本相同。</string>
+    <string name="switch_cpu_copy_small">用于测试 Mali 或 Xclipse 手机上的 NBA 2K：如果大型缓冲区已在普通内存中但游戏仍然很慢，则把游戏的所有共享缓冲区都放进普通内存，而不仅是最大的那个。大约多占用 200 MB 内存。必须与 MACHLATOR_CPU_COPY 一起使用：在其他游戏中请同时开启该项。</string>
     <string name="switch_mali_counters">仅用于 Mali：从图形芯片自带的计数器读取其负载和频率并写入日志。只有少数手机允许读取；不允许时日志会注明。对其他图形芯片没有影响。</string>
     <string name="switch_mali_const_hoist">针对使用手机自带驱动的 Mali 的速度测试。着色器会在用到常量时再读取，而不是在开始时全部读取；使用 PanVK 时一直如此。请在同一位置对比开启和不开启时的 FPS。开启后首次启动会重新构建着色器。</string>
     <string name="blue">蓝色</string>
@@ -1265,6 +1266,8 @@
     <string name="problem_script_target_missing">启动脚本 %1$s 启动了 %2$s，但该文件不存在</string>
     <string name="problem_script_unreadable">无法读取启动脚本 %1$s</string>
     <string name="processor">处理器</string>
+    <string name="processor_too_old">这部手机的处理器太旧</string>
+    <string name="processor_too_old_about">Mac 游戏是为 Apple M1 及更新的芯片制作的，使用了 %1$s 没有的处理器指令（ARMv8.1 原子指令），因此这里无法运行任何 Mac 游戏，Machlator 本身也无法运行。任何设置或驱动都无法改变这一点。需要处理器更新的手机，例如骁龙 845 及更新的型号就有这些指令。</string>
     <string name="profile">配置</string>
     <string name="profile_section_note">针对此游戏所做的设置</string>
     <string name="profiled_times_every_pass_on_the">会分别测量两种模式下 GPU 上每个渲染通道的耗时，并选用更快的一种。TU_DEBUG 的 sysmem / gmem 标志会覆盖此选择。</string>

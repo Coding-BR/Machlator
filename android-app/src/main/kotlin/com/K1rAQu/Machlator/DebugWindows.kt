@@ -142,6 +142,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             (GameProfiles.isNba2k(setup.game.bundleId) && !File("/dev/kgsl-3d0").exists()).let { itself ->
                 RuntimeSwitch("MACHLATOR_CPU_COPY", if (itself) "0" else "1", str(if (itself) R.string.switch_cpu_copy_on else R.string.switch_cpu_copy), onByDefault = itself)
             },
+            RuntimeSwitch("MACHLATOR_CPU_COPY_SMALL", "1", str(R.string.switch_cpu_copy_small)),
             RuntimeSwitch("MACHLATOR_MALI_COUNTERS", "1", str(R.string.switch_mali_counters)),
             RuntimeSwitch("MACHLATOR_ADDRESS_REPORT", "1", str(R.string.when_the_graphics_driver_fails_the)),
             RuntimeSwitch("MACHLATOR_GPU_FAULT_GO_ON", "0", str(R.string.switch_gpu_fault_go_on), onByDefault = true),
