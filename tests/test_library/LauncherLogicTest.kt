@@ -770,6 +770,15 @@ private fun steamCmTests() {
         SteamCm.forceForClient(dir, null)
         eq("steam servers: a file with other commands stays", config.readText(), "log_something 1\n")
     } finally { dir.deleteRecursively() }
+
+    val r = listOf("a:443", "b:443", "${SteamCm.PLAIN}c:27017")
+    val f1 = SteamCm.nextAfterFailure(r, null, emptyList())!!
+    eq("steam servers: after Valve's choice fails, the quickest web socket", f1.first, "a:443")
+    val f2 = SteamCm.nextAfterFailure(r, f1.first, f1.second)
+    eq("steam servers: after a forced server fails, back to Valve's own choice", f2.first, null)
+    val f3 = SteamCm.nextAfterFailure(r, f2.first, f2.second)
+    eq("steam servers: if Valve's choice fails too, a different forced one (not the one that just failed)", f3.first, "b:443")
+    eq("steam servers: no web socket answers, nothing forced", SteamCm.nextAfterFailure(emptyList(), null, emptyList()).first, null)
 }
 private fun npuPacksTests() {
     val files = java.io.File(System.getProperty("java.io.tmpdir"), "mlr_packs_${System.nanoTime()}").apply { mkdirs() }
