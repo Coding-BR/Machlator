@@ -155,6 +155,12 @@ private fun testMachO() {
     check("universal has arm64", probe(fat).hasArm64)
     val fatX86 = be32(0xCAFEBABE.toInt()) + be32(1) + be32(MachO.CPU_X86_64) + be32(3) + be32(0x4000) + be32(100) + be32(14)
     check("universal with x86_64 only has no arm64", probe(fatX86).isMachO && !probe(fatX86).hasArm64)
+    // Games for Intel Macs: a switch, off by default (IntelGames.kt).
+    eq("what runs here", listOf(thinArm, thinX86, thin386, fat, fatX86).map { probe(it).runs }, listOf(MachO.CPU_ARM64, null, null, MachO.CPU_ARM64, null))
+    MachO.intelRuns = true
+    eq("what runs with Intel games on", listOf(thinArm, thinX86, thin386, fat, fatX86).map { probe(it).runs },
+        listOf(MachO.CPU_ARM64, MachO.CPU_X86_64, null, MachO.CPU_ARM64, MachO.CPU_X86_64))
+    MachO.intelRuns = false
     // A Java class file starts with the same magic; its "count" is the class file version.
     val javaClass = be32(0xCAFEBABE.toInt()) + be32(52) + ByteArray(64)
     check("a Java class file is not Mach-O", !probe(javaClass).isMachO)
@@ -188,8 +194,8 @@ private fun testGameGuide(tmp: File) {
     File(macos, "Civ6_Exe_Child").writeBytes(fat + ByteArray(0x1000 - fat.size) + thinArm64(MachO.MH_EXECUTE))
     File(macos, "libtbb.dylib").writeBytes(thinArm64(6))
     File(macos, "GameCore_XP2.dll").writeBytes(thinArm64(6))
-    eq("arm64 file type of a universal executable", MachO.arm64FileType(File(macos, "Civ6_Exe_Child")), MachO.MH_EXECUTE)
-    eq("arm64 file type of a dylib", MachO.arm64FileType(File(macos, "libtbb.dylib")), 6)
+    eq("arm64 file type of a universal executable", MachO.fileType(File(macos, "Civ6_Exe_Child")), MachO.MH_EXECUTE)
+    eq("arm64 file type of a dylib", MachO.fileType(File(macos, "libtbb.dylib")), 6)
     val b = MacBundles.inspect(app)
     eq("Game Guide: the game's executable", b?.executable?.name, "Civ6_Exe_Child")
     eq("Game Guide: problem", b?.problem, null)
@@ -253,9 +259,10 @@ private fun testStubLauncher(tmp: File) {
     // The program it starts has no arm64 code: the reason names that program.
     launcher("%s/../Game/valheim.app/Contents/MacOS/Valheim", "_execl")
     game.writeBytes(byteArrayOf(0xCF.toByte(), 0xFA.toByte(), 0xED.toByte(), 0xFE.toByte(), 0x07, 0, 0, 1) + ByteArray(64))
-    // A pure x86_64 program is not refused any more (it runs through libocerz.so): no problem, and `runsHere`.
-    check("x86_64 only: no problem", MacBundles.inspect(app)?.problem == null)
-    check("x86_64 only: runs here", MacBundles.inspect(app)?.arch?.runsHere == true)
+    check("x86_64 only: the problem says so", MacBundles.inspect(app)?.problem?.contains("x86_64 only") == true)
+    MachO.intelRuns = true
+    eq("x86_64 only, Intel games on: no problem", MacBundles.inspect(app)?.problem, null)
+    MachO.intelRuns = false
     tmp.deleteRecursively()
 }
 

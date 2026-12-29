@@ -373,15 +373,15 @@ class MainActivity : Activity(), TurnedScreen {
             if (found != null) StoreLog.i("MLR_STEAM", "branch ${b.name} of ${steam.name}: ${found.describe()}")
             runOnUiThread {
                 if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
-                val runs = found?.result == StoreListing.ARM64 ||
-                    (found?.result == StoreListing.INTEL_ONLY && found?.reason?.startsWith(StoreListing.REASON_X86_64) == true)
-                dialog.setMessage(note + "\n\n" + str(when {
-                    found == null -> R.string.no_answer_from_steam
-                    runs -> R.string.branch_will_run
-                    found?.result == StoreListing.INTEL_ONLY -> R.string.branch_is_for_intel
+                val translated = found != null && found.result == StoreListing.INTEL_ONLY &&
+                    StoreListing.state(found.result, "", found.reason, false, false, MachO.intelRuns) == StoreListing.State.TRANSLATED
+                dialog.setMessage(note + "\n\n" + str(when (found?.result) {
+                    null -> R.string.no_answer_from_steam
+                    StoreListing.ARM64 -> R.string.branch_will_run
+                    StoreListing.INTEL_ONLY -> if (translated) R.string.intel_note else R.string.branch_is_for_intel
                     else -> R.string.branch_has_no_mac_program
                 }))
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = runs
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = found?.result == StoreListing.ARM64 || translated
             }
         }, "mlr-steam-branch").start()
     }

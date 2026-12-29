@@ -316,20 +316,32 @@ const uint8_t kLock[] = {
     0x48, 0x8b, 0x47, 0x08, 0x48, 0x83, 0xf8, 0xff, 0x74, 0x0e, 0x48, 0x8d, 0x48, 0x01, 0xf0, 0x48, 0x0f, 0xb1,
     0x4f, 0x08, 0x75, 0xee, 0xeb, 0x02, 0x31, 0xff, 0x48, 0x89, 0xf8, 0xc3};
 
+// The C library's functions that call one of the program's for every comparison (own_code/sort.c).
+#include "own_code/sort_code.inc"
+
+// Their frames as compact_unwind_encoding.h says it: an exception may come through them out of the program's function.
+constexpr uint32_t kPlainFrame = 0x02010000;  // nothing but the return address
+constexpr uint32_t kRbxFrame = 0x02020400;    // and rbx
+constexpr uint32_t kFullFrame = 0x01050000 | 1 | 2 << 3 | 3 << 6 | 4 << 9 | 5 << 12;  // rbp, r15 to r12, rbx (build_own_code.py)
+
 struct OwnCode {
     const char* name;
     const uint8_t* code;
     size_t size;
+    uint32_t frame;
 };
-#define MLR_CODE(name, array) {name, array, sizeof(array)}
+#define MLR_CODE(name, array, frame) {name, array, sizeof(array), frame}
 const OwnCode kOwnCode[] = {
-    MLR_CODE("__ZNSt3__119__shared_weak_count14__release_weakEv", kReleaseWeak),
-    MLR_CODE("__ZNSt3__119__shared_weak_count16__release_sharedEv", kReleaseShared),
-    MLR_CODE("__ZNSt3__119__shared_weak_count12__add_sharedEv", kAddShared),
-    MLR_CODE("__ZNSt3__119__shared_weak_count10__add_weakEv", kAddWeak),
-    MLR_CODE("__ZNSt3__119__shared_weak_count4lockEv", kLock),
-    MLR_CODE("__ZNSt3__114__shared_count12__add_sharedEv", kAddShared),
-    MLR_CODE("__ZNSt3__114__shared_count16__release_sharedEv", kCountReleaseShared),
+    MLR_CODE("__ZNSt3__119__shared_weak_count14__release_weakEv", kReleaseWeak, kPlainFrame),
+    MLR_CODE("__ZNSt3__119__shared_weak_count16__release_sharedEv", kReleaseShared, kRbxFrame),
+    MLR_CODE("__ZNSt3__119__shared_weak_count12__add_sharedEv", kAddShared, kPlainFrame),
+    MLR_CODE("__ZNSt3__119__shared_weak_count10__add_weakEv", kAddWeak, kPlainFrame),
+    MLR_CODE("__ZNSt3__119__shared_weak_count4lockEv", kLock, kPlainFrame),
+    MLR_CODE("__ZNSt3__114__shared_count12__add_sharedEv", kAddShared, kPlainFrame),
+    MLR_CODE("__ZNSt3__114__shared_count16__release_sharedEv", kCountReleaseShared, kRbxFrame),
+    MLR_CODE("_qsort", kOwnQsort, kFullFrame),
+    MLR_CODE("_qsort_r", kOwnQsortR, kFullFrame),
+    MLR_CODE("_bsearch", kOwnBsearch, kFullFrame),
 };
 #undef MLR_CODE
 
@@ -337,16 +349,24 @@ void register_own_code(loader::SymbolResolver& resolver)
 {
     static uint8_t* s_page = nullptr;
     constexpr size_t kSize = 0x4000;
+    static_assert(sizeof(kOwnQsort) + sizeof(kOwnQsortR) + sizeof(kOwnBsearch) < kSize - 1024);
     if (!s_page) {
         void* const p = mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return;
         std::memset(p, 0xcc, kSize);
         s_page = static_cast<uint8_t*>(p);
         size_t at = 0;
+        UnwindImage frames;
+        frames.name = "our own code";
+        frames.base = frames.lo = reinterpret_cast<uintptr_t>(p);
+        frames.hi = frames.lo + kSize;
         for (const OwnCode& c : kOwnCode) {
             std::memcpy(s_page + at, c.code, c.size);
+            frames.functions.push_back({static_cast<uint32_t>(at), c.frame, 0});
             at += (c.size + 31) & ~size_t{31};
         }
+        frames.end = static_cast<uint32_t>(at);
+        add_unwind_image(std::move(frames));
         mprotect(p, kSize, PROT_READ);
         set_code(reinterpret_cast<uintptr_t>(p), reinterpret_cast<uintptr_t>(p) + kSize, PROT_READ | PROT_EXEC);
     }
@@ -471,7 +491,8 @@ bool begin(Guest guest)
     *MLR_X86_VARIABLE(ocerz_format_of_object) = format_of_object;
     *MLR_X86_VARIABLE(ocerz_guest_handles) = +[](int sig) { return g_fault_has && g_fault_has(sig) ? 1 : 0; };
     *MLR_X86_VARIABLE(ocerz_guest_fault) = guest_fault;
-    // 0: loads and stores are ordered as the program needs them, found out block by block; 1: not at all; 2: always
+    // 0: loads and stores are ordered from the program's second thread on; 1: not at all, locked instructions stay
+    // atomic; 2: from the start
     const char* const order = std::getenv("MACHLATOR_X86_ORDER");
     if (!g_lib.ocerz_mlr_start(order ? std::atoi(order) : 0)) {
         MLR_LOGE(kTag, "the translator of Intel programs did not start");

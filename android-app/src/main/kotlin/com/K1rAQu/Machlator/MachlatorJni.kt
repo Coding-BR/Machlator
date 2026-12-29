@@ -8,6 +8,10 @@ object MachlatorJni {
         System.loadLibrary("machlator")
     }
 
+    /** The speed test of the page of Intel games (runtime/x86/speed_test.hpp). Only in its own process ([SpeedTestService]). */
+    @JvmStatic
+    external fun nativeSpeedTest(program: String, order: Int): String
+
     // --- The game's controller rumble (runtime/frameworks/core_haptics.cpp -> Rumble.kt) ---
 
     /** Called by the runtime's haptics mixer thread: each handle's motor 0..255 for durationMs, both 0 = stop. */

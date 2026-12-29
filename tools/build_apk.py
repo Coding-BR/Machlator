@@ -285,8 +285,8 @@ def build_aarchx(out: Path, version_name: str) -> None:
         obj.parent.mkdir(parents=True, exist_ok=True)
         run([str(CLANGXX), TARGET, *base, "-Wno-unused-command-line-argument", "-c", str(elf), "-o", str(obj)])
         objs.append(obj)
-    link_and_strip(objs, ["-nostdlib++", "-ldl", "-llog", "-lm", "-Wl,--no-undefined"], "libocerz.so", version_name,
-                   out)
+    link_and_strip(objs, ["-nostdlib++", "-ldl", "-llog", "-lm", "-Wl,--no-undefined", "-Wl,-z,max-page-size=16384"],
+                   "libocerz.so", version_name, out)
 
 
 def build_lsfg(out: Path, version_name: str) -> None:
@@ -764,8 +764,11 @@ def main() -> int:
     for so in steam_libs.native_for_apk(download=not args.no_download):
         shutil.copy2(so, WORK / "lib" / "arm64-v8a" / so.name)
     native_libs = sorted((WORK / "lib" / "arm64-v8a").glob("*.so"))
-    keystore = ROOT / "work" / "debug.keystore"
+    # MACHLATOR_KEYSTORE: a second checkout signs with the key of the first one, so its APK installs over the other's.
+    keystore = Path(os.environ.get("MACHLATOR_KEYSTORE") or ROOT / "work" / "debug.keystore")
     if not keystore.exists():
+        if os.environ.get("MACHLATOR_KEYSTORE"):
+            sys.exit(f"MACHLATOR_KEYSTORE: {keystore} is missing")
         run([
             KEYTOOL,
             "-genkeypair",

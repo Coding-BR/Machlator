@@ -604,6 +604,7 @@ class StoreTab(
     private fun mark(state: StoreListing.State, shop: String, wrapper: String?, checking: Boolean): Pair<String, Int>? = when (state) {
         StoreListing.State.ARM, StoreListing.State.DECLARED -> null
         StoreListing.State.EON -> str(R.string.eon_a_windows_game_with_its) to Ui.WARN
+        StoreListing.State.TRANSLATED -> str(R.string.intel_store_mark) to Ui.WARN
         StoreListing.State.INTEL -> str(R.string.intel_only_needs_rosetta_will_not) to Ui.DANGER
         StoreListing.State.WRAPPER -> wrapperMark(wrapper ?: "Wine") to Ui.DANGER
         StoreListing.State.CONFLICT -> str(R.string.the_publisher_says_apple_silicon_the) to Ui.WARN
@@ -931,8 +932,9 @@ class StoreTab(
             setPadding(0, dp(6), 0, 0)
         })
         // A wrapper with its own translator for arm64 (newer eON ports): nothing speaks against trying it.
-        val tryWrapper = exe?.info?.runsHere == true && wrapper?.translatesForArm == true
-        val arm = exe?.info?.runsHere == true && (wrapper == null || tryWrapper)
+        val tryWrapper = exe?.info?.hasArm64 == true && wrapper?.translatesForArm == true
+        val arm = exe?.info?.hasArm64 == true && (wrapper == null || tryWrapper)
+        val translated = !arm && exe?.info?.runs == MachO.CPU_X86_64 && wrapper == null
         when {
             tryWrapper -> line(str(R.string.a_windows_game_in_an_eon), Ui.WARN)
             // A second check beside the executable's: an arm64 executable may be the wrapper itself.
@@ -941,11 +943,12 @@ class StoreTab(
             !exe.info.isMachO -> line(str(R.string.what_the_game_starts_with_is, exe.path), Ui.WARN)
             // arm64 is what most listed games are: nothing to say (the player's remark: too much text here).
             arm -> {}
+            translated -> line(str(R.string.intel_note), Ui.WARN)
             // The file the answer was read from is named: the player may have read elsewhere that the game has an arm64
             // build (2026-12-15, Mafia III), and what counts is what this store gives.
             else -> line(str(R.string.checked_just_now_the_store_s, exe.path, exe.info.describe()), Ui.DANGER)
         }
-        if (arm) onlineNote(notes).takeIf { it.isNotEmpty() }?.let { line(it, Ui.WARN) }
+        if (arm || translated) onlineNote(notes).takeIf { it.isNotEmpty() }?.let { line(it, Ui.WARN) }
         line(str(R.string.size) + gb(plan.bytes) +
             (if (remaining < plan.bytes) str(R.string.already_downloaded) + gb(plan.bytes - remaining) else ""), Ui.TEXT)
         line(str(R.string.into) + plan.dest.absolutePath)
@@ -964,7 +967,7 @@ class StoreTab(
             .setView(android.widget.ScrollView(activity).apply { addView(content) })
             .setNegativeButton(str(R.string.cancel), null)
             .setNeutralButton(str(R.string.another_folder)) { _, _ -> pickFolder { chosen -> another(chosen) } }
-        if (enough) b.setPositiveButton(if (arm || (exe == null && wrapper == null)) str(R.string.download_2) else str(R.string.download_anyway)) { _, _ ->
+        if (enough) b.setPositiveButton(if (arm || translated || (exe == null && wrapper == null)) str(R.string.download_2) else str(R.string.download_anyway)) { _, _ ->
             // The download's notification needs the player's leave on Android 13 and later; the download works without it.
             if (activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
                 runCatching { activity.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 0) }

@@ -28,7 +28,9 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
     private fun forCronos(name: String, value: String, hint: String, itself: Boolean = cronosWithTurnip, why: Int = R.string.switch_on_with_turnip) =
         if (itself) RuntimeSwitch(name, "0", str(why) + " " + hint, onByDefault = true) else RuntimeSwitch(name, value, hint)
 
-    private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = listOf(
+    private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = (if (!setup.game.intelOnly) emptyList() else listOf(
+        str(R.string.intel_games) to listOf(RuntimeSwitch("MACHLATOR_X86_ORDER", "1", str(R.string.switch_x86_order))),
+    )) + listOf(
         str(R.string.shaders) to listOf(
             RuntimeSwitch("MACHLATOR_SHADER_AUDIT", "1", str(R.string.the_shader_translator_s_warnings_in)),
             RuntimeSwitch("MACHLATOR_ONLY_DRAWN", "1", str(R.string.switch_only_drawn)),

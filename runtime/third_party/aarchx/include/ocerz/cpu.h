@@ -206,6 +206,8 @@ void ocerz_afp_restore(uint64_t fpcr);
 void ocerz_afp_off_i386(void);
 void ocerz_afp_native_clear(void);
 void ocerz_afp_native_restore(uint64_t fpcr);
+int ocerz_exact_nan(void);
+void ocerz_order_not_kept(void);
 /* Hardware TSO (src/cpu.c).  ocerz_hwtso_on: every thread that runs guest code has the x86 memory order from the
  * processor, so ordered translations need not keep it themselves; main decides it (ocerz_hwtso_enable) and only
  * ocerz_hwtso_off, under the JIT lock, takes it back.  ocerz_hwtso_thread asks for the calling thread once and

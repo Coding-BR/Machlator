@@ -11,6 +11,7 @@ class MachlatorApp : Application() {
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
         L10n.attach(base)
+        IntelGames.load(base)
         Https.log = { StoreLog.i("MLR_STORE", it) }
     }
 }

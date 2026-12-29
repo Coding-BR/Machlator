@@ -10665,7 +10665,7 @@ static void fpb_scan_v1(const X86Insn *insns, int n, int8_t *bat)
     g_n_fpb_sites = 0;
     for (int i = 0; i < n; i++) { bat[i] = -1; g_fpb_member[i] = 0; g_fpb_det[i] = 0; g_fpb_sidechk[i] = 0; }
     int planned_sites = 0;
-    if (g_fpb_disabled < 0) g_fpb_disabled = getenv("OCERZ_NO_FPBATCH") ? 1 : 0;
+    if (g_fpb_disabled < 0) g_fpb_disabled = !ocerz_exact_nan() || getenv("OCERZ_NO_FPBATCH") ? 1 : 0;
     if (g_fpb_disabled || !sse_enabled() || !xmm_global_enabled()) return;
     int i = 0;
     while (i < n) {
@@ -11038,7 +11038,7 @@ static void fpb_scan_v2(const X86Insn *insns, int n, int8_t *bat)
         g_fpb_stchk[i] = 0; g_fpb_stlane[i] = 0; g_fpb_stdbl[i] = 0; g_fpb_live[i] = 0xffff;
         fpb_undo_clear(i);
     }
-    if (g_fpb_disabled < 0) g_fpb_disabled = getenv("OCERZ_NO_FPBATCH") ? 1 : 0;
+    if (g_fpb_disabled < 0) g_fpb_disabled = !ocerz_exact_nan() || getenv("OCERZ_NO_FPBATCH") ? 1 : 0;
     if (g_fpb_disabled || !sse_enabled() || !xmm_global_enabled() || n <= 0) return;
     int selfloop = (insns[n - 1].op == OCERZ_OP_JCC || insns[n - 1].op == OCERZ_OP_JMP) && insns[n - 1].nops == 1 &&
                    insns[n - 1].ops[0].kind == OCERZ_OPK_IMM && insns[n - 1].ops[0].imm == insns[0].rip;
@@ -12170,7 +12170,7 @@ static int emit_sse_fp_extra(A64Buf *b, const X86Insn *insn, uint32_t **exit_sit
         else                                                a64_v_fsub(b, dbl, VX2, va, vb);
     }
     static int inexact_env = -1;
-    if (inexact_env < 0) inexact_env = getenv("OCERZ_INEXACT_NAN") ? 1 : 0;
+    if (inexact_env < 0) inexact_env = ocerz_exact_nan() ? 0 : 1;
     if (!(inexact_env || g_fpb_fast || ocerz_afp()))
         emit_nan_fix_packed2(b, dbl, VX2, va, vb, VX3, VX3);
     emit_xmm_st(b, VX2, d->reg);
@@ -12254,7 +12254,7 @@ static int emit_sse_fparith(A64Buf *b, const X86Insn *insn, uint32_t **exit_site
     }
     int esz = dbl ? 8 : 4;
     static int inexact_env = -1;
-    if (inexact_env < 0) inexact_env = getenv("OCERZ_INEXACT_NAN") ? 1 : 0;
+    if (inexact_env < 0) inexact_env = ocerz_exact_nan() ? 0 : 1;
     int inexact_nan = inexact_env || g_fpb_fast || ocerz_afp();
     int vb;
     int dst_pinned = xmm_is_pinned(d->reg);
@@ -15099,7 +15099,7 @@ static int emit_vex_shift_imm(A64Buf *b, const X86Insn *insn, int kind, int esz,
 static int inexact_nan_env(void)
 {
     static int v = -1;
-    if (v < 0) v = getenv("OCERZ_INEXACT_NAN") ? 1 : 0;
+    if (v < 0) v = ocerz_exact_nan() ? 0 : 1;
     return v;
 }
 static int emit_vex_fp_op(A64Buf *b, int kind, int dbl, int vr, int va, int vb)

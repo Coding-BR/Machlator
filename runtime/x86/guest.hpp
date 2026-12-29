@@ -7,7 +7,8 @@
 //    signature of f noted down;
 //  - what a program gave the runtime to call (a callback, a block's function) is written as callable(f): an arm64
 //    address with the same meaning.
-// Nothing here does anything for an arm64 program: both give back what they were given.
+// Nothing here does anything for an arm64 program: both give back what they were given. On another processor than arm64
+// (parts of the runtime in the tests on a PC) there is no translator, and no_guest.hpp says so without a library.
 #pragma once
 
 #include <atomic>
@@ -20,7 +21,11 @@
 namespace machlator::x86 {
 
 enum class Guest : int { kUnknown = 0, kArm64 = 1, kIntel = 2 };
+#if defined(__aarch64__)
 extern std::atomic<Guest> g_guest;
+#else
+inline std::atomic<Guest> g_guest{Guest::kArm64};
+#endif
 
 // Whether the program is an Intel one. Known before the first image is loaded and the first symbol registered.
 inline bool active() { return g_guest.load(std::memory_order_relaxed) == Guest::kIntel; }
@@ -187,3 +192,7 @@ bool program_stack(unsigned long pthread, std::uintptr_t* lo, std::uintptr_t* hi
 int run_main(std::uintptr_t entry, bool start_routine, int argc, char** argv, char** envp, char** apple);
 
 }  // namespace machlator::x86
+
+#if !defined(__aarch64__)
+#include "no_guest.hpp"
+#endif

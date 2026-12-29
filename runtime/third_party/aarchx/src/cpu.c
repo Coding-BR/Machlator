@@ -126,6 +126,17 @@ void ocerz_afp_off_i386(void)
     OCERZ_LOG("cpu: NaN results come from translated checks (an i386 program)\n");
 }
 
+/* Machlator: the sign and the payload of a NaN an operation makes are the arm64 processor's by default, as in the
+ * translators Windows games are run with: a check behind every sum and product halves the speed of code that computes,
+ * and only a program that looks at a NaN's bits can tell. OCERZ_EXACT_NAN=1 keeps x86's. */
+int ocerz_exact_nan(void)
+{
+    static int v = -1;
+    if (v < 0)
+        v = getenv("OCERZ_EXACT_NAN") ? 1 : 0;
+    return v;
+}
+
 int ocerz_hwtso_on;
 static int g_hwtso_decided, g_hwtso_pretend, g_hwtso_refuse_at, g_hwtso_asks;
 static kern_return_t (*g_hwtso_set)(uint32_t enable);
@@ -171,6 +182,16 @@ void ocerz_hwtso_enable(void)
         OCERZ_LOG("hardware TSO: off (kr=%d)\n", (int)kr);
     else
         OCERZ_LOG("hardware TSO: on%s\n", g_hwtso_pretend ? " (pretended, OCERZ_PRETEND_HW_TSO: unsafe)" : "");
+}
+
+/* Machlator: loads and stores are made without order while locked instructions stay atomic: the translator takes the
+ * order to be the processor's. For a player who wants speed more than safety, and for a processor without the ordered
+ * accesses at any address the translator writes (before Armv8.4). */
+void ocerz_order_not_kept(void)
+{
+    g_hwtso_decided = 1;
+    g_hwtso_pretend = 1;
+    __atomic_store_n(&ocerz_hwtso_on, 1, __ATOMIC_RELEASE);
 }
 
 int ocerz_hwtso_thread(void)

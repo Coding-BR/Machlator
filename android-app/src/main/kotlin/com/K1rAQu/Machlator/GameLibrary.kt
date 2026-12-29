@@ -73,11 +73,17 @@ class GameEntry(
     /** The bundle's CFBundleIdentifier: what the game itself, its profile and its save archives go by. */
     val bundleId: String get() = LibraryIds.bundleIdOf(id)
 
+    /** Built for Intel Macs only: started where such games are switched on ([MachO.intelRuns]), its code translated. */
+    val intelOnly: Boolean get() = "x86_64" in arch && "arm64" !in arch
+
     /** [problem] for the player, in the interface language. */
     fun shownProblem(): String = when {
         wrapper.isNotEmpty() -> str(R.string.a_windows_game_in_a_wrapper, wrapper)
-        else -> localizedProblem(problem, problemRu, problemUk)
+        else -> localizedProblem(problem, problemRu, problemUk) + if (intelOnly && !MachO.intelRuns) "\n" + str(R.string.intel_can_be_tried) else ""
     }
+
+    /** What stands in the entry of a game for Intel Macs is not what the switch says now: it is read again. */
+    fun intelSwitched(): Boolean = intelOnly && problem.contains("(arm64) build is needed") == MachO.intelRuns
 
     enum class Verdict { SUPPORTED, TRY, BROKEN, MISSING }
 
@@ -88,7 +94,7 @@ class GameEntry(
     fun verdict(): Verdict = when {
         !File(appDir).isDirectory -> Verdict.MISSING
         problem.isNotEmpty() -> Verdict.BROKEN
-        GameLibrary.isConfirmed(this) -> Verdict.SUPPORTED
+        GameLibrary.isConfirmed(this) && !intelOnly -> Verdict.SUPPORTED
         else -> Verdict.TRY
     }
 
@@ -553,7 +559,7 @@ object GameLibrary {
             val exe = File(e.exePath)
             val same = plist != null && plist.lastModified() == e.plistMtime &&
                 (e.exePath.isEmpty() || (exe.length() == e.exeSize && exe.lastModified() == e.exeMtime)) &&
-                e.profileId == profileFor(e.bundleId) && e.checks == CHECKS
+                e.profileId == profileFor(e.bundleId) && e.checks == CHECKS && !e.intelSwitched()
             if (same) return@mapNotNull null
             val b = MacBundles.inspect(app) ?: return@mapNotNull null
             b.wrapper?.let { StoreLog.i("MLR_STORE", "library: ${b.name} is a Windows game in a wrapper: ${it.describe()}") }

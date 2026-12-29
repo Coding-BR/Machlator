@@ -129,6 +129,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/darwin/libcxx_wide_x86.cpp"
     "${RUNTIME_DIR}/x86/exceptions.cpp"
     "${RUNTIME_DIR}/x86/guest.cpp"
+    "${RUNTIME_DIR}/x86/speed_test.cpp"
     "${RUNTIME_DIR}/game/cpu_profiler.cpp"
     "${RUNTIME_DIR}/game/game_runner.cpp"
     "${RUNTIME_DIR}/game/swift_program.cpp"

@@ -23,6 +23,7 @@
 #include "loader/dyld_compat.hpp"
 #include "objc/objc_runtime.hpp"
 #include "x86/guest.hpp"
+#include "x86/speed_test.hpp"
 
 using namespace machlator;
 
@@ -196,6 +197,10 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: runtime_bench <x86-64 Mach-O program> [arguments]\n");
         return 2;
+    }
+    if (argc > 2 && std::strcmp(argv[1], "--speed") == 0) {  // the launcher speed test, with a memory order
+        std::fputs(x86::speed_test(argv[2], argc > 3 ? std::atoi(argv[3]) : 0).c_str(), stdout);
+        return 0;
     }
     struct sigaction sa {};
     sa.sa_sigaction = &on_crash;

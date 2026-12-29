@@ -41,6 +41,7 @@
 #include "media/game_recorder.hpp"
 #include "vfs/net_crypto.hpp"
 #include "vfs/net_vfs.hpp"
+#include "x86/speed_test.hpp"
 
 #include <vector>
 
@@ -888,6 +889,12 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
         ANativeWindow_release(window);
     }
     return static_cast<jint>(ret);
+}
+
+// The speed test of translated code (IntelGames.kt), in its own process: x86/speed_test.hpp.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSpeedTest(JNIEnv* env, jclass /*clazz*/, jstring program, jint order) {
+    return env->NewStringUTF(machlator::x86::speed_test(jstring_to_std(env, program), order).c_str());
 }
 
 // The game library's question "is there a profile for this bundle?": the profile's id for a CFBundleIdentifier, ""

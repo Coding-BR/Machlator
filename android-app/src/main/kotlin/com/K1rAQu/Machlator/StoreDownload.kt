@@ -385,16 +385,12 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             exe.info.hasArm64 -> StoreListing.ARM64
             else -> StoreListing.INTEL_ONLY
         }
-        val pureX86 = exe != null && exe.info.isMachO && exe.info.hasX86_64 && !exe.info.hasArm64
-        val why = when {
-            result == StoreListing.NOTHING -> listOf(when {
-                exe != null -> "${exe.path} is not a program for the Mac"
-                StoreListing.bundles(plan.files.map { it.path }, emptyList()).isEmpty() -> StoreListing.REASON_NO_APP
-                else -> "no executable found in the .app"
-            }) + plan.leftOut.filter { "not owned" in it }
-            pureX86 -> listOf(StoreListing.REASON_X86_64) + plan.leftOut.filter { "not owned" in it }
-            else -> plan.leftOut.filter { "not owned" in it }
-        }
+        val why = if (result == StoreListing.INTEL_ONLY && exe?.info?.hasX86_64 == false) listOf(StoreListing.REASON_32_BIT)
+        else if (result != StoreListing.NOTHING) emptyList() else listOf(when {
+            exe != null -> "${exe.path} is not a program for the Mac"
+            StoreListing.bundles(plan.files.map { it.path }, emptyList()).isEmpty() -> StoreListing.REASON_NO_APP
+            else -> "no executable found in the .app"
+        }) + plan.leftOut.filter { "not owned" in it }
         return Look(result, why.joinToString("; "), exe, if (main != null) main.second else plan.wrapper, plan.notes)
     }
 
@@ -414,23 +410,19 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         var best: Pair<Executable, WrapperCheck.Found?>? = null
         var bestRank = 0
         for (app in apps.take(MAX_BUNDLES)) {
-            // A runnable program (arm64 or pure x86_64) is there already: only another one the store starts may be better.
-            if (bestRank >= 3 && app.lowercase() !in started) continue
+            // An arm64 program is there already: only another one the store starts may be better than it.
+            if (bestRank >= 4 && app.lowercase() !in started) continue
             val e = executableOf(plan, app, byPath) ?: continue
             val wrapper = plan.wrapperOf(app)
-            // Preference: a native arm64 program with no wrapper wins; then one in a wrapper that has its own
-            // arm64 translator; then a wrapped arm64 program; a pure x86_64 program (through libocerz.so) is
-            // runnable too but ranks below any arm64 one.
             val rank = when {
                 !e.info.isMachO -> 1
-                e.info.hasArm64 && wrapper == null -> 5
-                e.info.hasArm64 && wrapper?.translatesForArm == true -> 4
-                e.info.hasArm64 -> 3
-                e.info.runsHere -> 2
-                else -> 2
+                !e.info.hasArm64 -> if (e.info.hasX86_64) 3 else 2
+                wrapper == null -> 6
+                wrapper.translatesForArm -> 5
+                else -> 4
             }
             if (rank > bestRank) { best = e to wrapper; bestRank = rank }
-            if (rank == 5) break
+            if (rank == 6) break
         }
         return best
     }

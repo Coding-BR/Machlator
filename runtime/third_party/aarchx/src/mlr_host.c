@@ -28,6 +28,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
 
 /* Machlator always runs the guest beside its own native code */
 int ocerz_mode = OCERZ_MODE_NATIVE;
@@ -835,9 +837,15 @@ struct OcerzVM *ocerz_mlr_start(int memory_order)
         setvbuf(ocerz_stderr, NULL, _IOLBF, 1024);
     if (ocerz_vm_init(&vm) != OCERZ_OK)
         return NULL;
-    vm.tso_mode = memory_order;
-    vm.jit_plain_mem = memory_order != OCERZ_TSO_ORDERED;
-    vm.jit_ordered_required = memory_order == OCERZ_TSO_ORDERED;
+    if (memory_order == 0 && (~getauxval(AT_HWCAP) & (HWCAP_ILRCPC | HWCAP_USCAT))) {
+        ocerz_mlr_logf("this processor has no ordered accesses at any address: loads and stores are not kept in order");
+        memory_order = 1;
+    }
+    if (memory_order == 1)
+        ocerz_order_not_kept();
+    vm.tso_mode = memory_order == 2 ? OCERZ_TSO_ORDERED : OCERZ_TSO_ADAPTIVE;
+    vm.jit_plain_mem = vm.tso_mode != OCERZ_TSO_ORDERED;
+    vm.jit_ordered_required = vm.tso_mode == OCERZ_TSO_ORDERED;
     ocerz_vm_adopt(&vm);
     if (!vm.jit) {
         ocerz_mlr_logf("no memory for translated code");

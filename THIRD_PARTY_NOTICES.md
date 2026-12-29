@@ -416,16 +416,16 @@ THE SOFTWARE.
 AArchX (<https://github.com/mont127/AArchX>) is a from-scratch x86-64 to arm64 translator for macOS, an open-source
 alternative to Rosetta 2. Machlator carries its translation core (decoder, lifter, arm64 code generator, JIT, signal
 handling) as `runtime/third_party/aarchx/`, ported to Android: the macOS-only parts of the original (dyld shared
-cache, the BSD/Mach syscall layer, the Objective-C bridge, the native-mode bridge, the translation cache) are left out
-and replaced by `src/android_*.c` there. It is built as its own library, `libocerz.so` (target `aarchx`,
-`build_aarchx`), not linked into `libmachlator.so`; the launcher opens it with `dlopen` when it has to try a Mac game
-whose binaries are x86_64 only.
+cache, the BSD/Mach syscall layer, the Objective-C bridge, the native-mode bridge) are left out, and `src/mlr_vm.c`,
+`src/mlr_mem.c`, `src/mlr_host.c` make it a part of Machlator's own process. It is built as its own library,
+`libocerz.so` (`build_aarchx` in `tools/build_apk.py`), not linked into `libmachlator.so`; it is opened with `dlopen` only when a
+Mac game whose program is x86_64 only is started, or for the launcher's speed test.
 
-Changes from the upstream sources: `include/ocerz/android_compat.h` added (macOS API shims), conditional compilation
-for the macOS headers in `jit.c` / `mem.c` / `cpu.c` / `loader.c` / `interp_ext.c` / `tcache.c` / `vm.c` / `abi.c` /
-`types.h`, `vm.c` signal handling switched to `sigaltstack`, plus the Android glue (`src/android_stubs.c`,
-`src/android_syscall.c`, `src/android_run.c`, `src/android_bridge.c`) and `tools/macho2elf.py` (Mach-O assembler
-syntax to ELF, for `leaf.s` and `abicall.s`).
+Changes from the upstream sources: `include/ocerz/android_compat.h` (macOS API shims) and `include/ocerz/mlr.h` with
+`src/mlr_*.c` added; conditional compilation for the macOS headers; the memory order, NaN results and flags of some
+instructions in `jit.c` and `cpu.c`; calls between translated code and the process in `abi.c` and `abicall.s`; and
+`tools/macho2elf.py` (Mach-O assembler syntax to ELF, for `leaf.s` and `abicall.s`). The history of
+`runtime/third_party/aarchx/` in Machlator's repository shows every change.
 
 AArchX is licensed under the GNU Lesser General Public License, version 2.1 or (at your option) any later version; the
 text is shipped in the APK as `AArchX-LGPL-2.1.txt` (source: `runtime/third_party/aarchx/LICENSE`).

@@ -46,3 +46,7 @@ void unwind_forget_frame(const void* fde);
 int program_backtrace(void** to, int max);
 
 }  // namespace machlator::x86
+
+#if !defined(__aarch64__)
+#include "no_guest.hpp"
+#endif
