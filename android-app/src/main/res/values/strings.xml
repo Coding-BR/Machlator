@@ -170,7 +170,7 @@
     <string name="intel_store_mark">For Intel Macs: the code is translated, experimental</string>
     <string name="intel_switch">Games for Intel Macs (experimental)</string>
     <string name="intel_switch_note">Shows and starts games that were built only for Intel Macs. Their code is translated while they run, so they are slower, and some will not start. Games for Apple silicon run as before.</string>
-    <string name="intel_task_back">System sort with the game\'s comparison</string>
+    <string name="intel_task_back">System sort</string>
     <string name="intel_task_calls">Function calls</string>
     <string name="intel_task_double">Double precision</string>
     <string name="intel_task_float">Floating point</string>

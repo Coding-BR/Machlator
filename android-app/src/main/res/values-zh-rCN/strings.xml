@@ -169,7 +169,7 @@
     <string name="intel_store_mark">适用于 Intel Mac：代码经翻译运行，实验性</string>
     <string name="intel_switch">Intel Mac 游戏（实验性）</string>
     <string name="intel_switch_note">显示并启动只为 Intel Mac 制作的游戏。其代码在运行时翻译，因此速度较慢，有些游戏无法启动。Apple 芯片游戏不受影响。</string>
-    <string name="intel_task_back">使用游戏比较函数的系统排序</string>
+    <string name="intel_task_back">系统排序</string>
     <string name="intel_task_calls">函数调用</string>
     <string name="intel_task_double">双精度运算</string>
     <string name="intel_task_float">浮点运算</string>

@@ -168,7 +168,7 @@
     <string name="intel_store_mark">Para Mac con Intel: código traducido, experimental</string>
     <string name="intel_switch">Juegos para Mac con Intel (experimental)</string>
     <string name="intel_switch_note">Muestra e inicia juegos creados solo para Mac con Intel. Su código se traduce mientras se ejecutan, por eso son más lentos y algunos no arrancan. Los juegos para Apple Silicon funcionan como antes.</string>
-    <string name="intel_task_back">Ordenación del sistema con comparación del juego</string>
+    <string name="intel_task_back">Ordenación del sistema</string>
     <string name="intel_task_calls">Llamadas a funciones</string>
     <string name="intel_task_double">Doble precisión</string>
     <string name="intel_task_float">Coma flotante</string>

@@ -167,7 +167,7 @@
     <string name="intel_store_mark">Для Mac на Intel: код перекладається, експериментально</string>
     <string name="intel_switch">Ігри для Mac на Intel (експериментально)</string>
     <string name="intel_switch_note">Показує й запускає ігри, зібрані лише для Mac на Intel. Їхній код перекладається на ходу, тому вони повільніші, а деякі не запустяться. Ігри для Apple Silicon працюють як раніше.</string>
-    <string name="intel_task_back">Системне сортування з порівнянням гри</string>
+    <string name="intel_task_back">Системне сортування</string>
     <string name="intel_task_calls">Виклики функцій</string>
     <string name="intel_task_double">Подвійна точність</string>
     <string name="intel_task_float">Дробові числа</string>
