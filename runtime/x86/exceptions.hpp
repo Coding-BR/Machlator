@@ -32,6 +32,7 @@ struct FrameLibrary {
     void (*leave)(void* level);
     void (*land)(void* level, const uint64_t regs[8], uint64_t rax, uint64_t rdx);
     int (**personality)(int, int, uint64_t, void*, void*);
+    int (**rbp_frame)(uint64_t);
 };
 void start_exceptions(const FrameLibrary& library);
 

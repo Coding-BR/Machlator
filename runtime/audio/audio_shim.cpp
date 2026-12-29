@@ -1278,6 +1278,21 @@ int32_t aq_reset(void* aq) {
     return 0;
 }
 
+// The buffers stay queued: AudioQueueStart goes on where it was.
+int32_t aq_pause(void* aq) {
+    auto* q = static_cast<AudioQueueObj*>(aq);
+    if (!q) return -50;
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
+    {
+        std::lock_guard slock(g_aq_streams_mtx);
+        if (q->stream) AAudioStream_requestPause(q->stream);
+    }
+#endif
+    std::lock_guard lock(q->mtx);
+    q->started = false;
+    return 0;
+}
+
 int32_t aq_stop(void* aq, uint8_t /*immediate*/) {
     auto* q = static_cast<AudioQueueObj*>(aq);
     if (!q) return -50;
@@ -2470,6 +2485,7 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     reg_at("_AudioQueueEnqueueBufferWithParameters", &aq_enqueue_buffer_with_params);
     reg_at("_AudioQueueStart", &aq_start);
     reg_at("_AudioQueueStop", &aq_stop);
+    reg_at("_AudioQueuePause", &aq_pause);
     reg_at("_AudioQueueFlush", &aq_flush);
     reg_at("_AudioQueueReset", &aq_reset);
     reg_at("_AudioQueueDispose", &aq_dispose);

@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <cmath>
 #include <cstdlib>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../loader/dyld_compat.hpp"
 #include "../loader/symbol_resolver.hpp"
 #include "../loader/tls_manager.hpp"
 #include "../objc/objc_runtime.hpp"
@@ -39,7 +41,7 @@ constexpr const char* kTag = "MLR_X86";
 #define MLR_X86_LIBRARY(X)                                                                                            \
     X(ocerz_mlr_start) X(ocerz_mem_set_guest) X(ocerz_host_add) X(ocerz_host_add_va) X(ocerz_host_find)               \
     X(ocerz_guest_callable) X(ocerz_callable_guest) X(ocerz_guest_call) X(ocerz_guest_start) X(ocerz_guest_stack)     \
-    X(ocerz_method_cache_flush) X(ocerz_vm_fault) X(ocerz_guest_state) X(ocerz_guest_page) X(ocerz_guest_resume)      \
+    X(ocerz_method_cache_flush) X(ocerz_vm_fault) X(ocerz_guest_state) X(ocerz_guest_not_now) X(ocerz_guest_page) X(ocerz_guest_resume)      \
     X(ocerz_this_cpu) X(ocerz_notation_of_types) X(ocerz_jit_arena) X(ocerz_guest_frame) X(ocerz_guest_leave)         \
     X(ocerz_guest_in_signal) X(ocerz_guest_alt_stack) X(ocerz_guest_reset) X(ocerz_registers_read) X(ocerz_registers_write)                    \
     X(ocerz_guest_land) X(ocerz_vm_call_sentinel) X(ocerz_host_setjmp) X(ocerz_host_longjmp) X(ocerz_host_nothing)    \
@@ -263,6 +265,7 @@ struct Variadic {
 const Variadic kVariadic[] = {
     {"_sscanf", "i(pp)", Varargs::kScanf, 1},
     {"_fscanf", "i(pp)", Varargs::kScanf, 1},
+    {"_swscanf", "i(pp)", Varargs::kWords, 0},
     {"_execl", "i(pp)", Varargs::kNilEnded, 0},
     {"_execlp", "i(pp)", Varargs::kNilEnded, 0},
     {"_execle", "i(pp)", Varargs::kNilEnded, 0},
@@ -509,12 +512,29 @@ bool begin(Guest guest)
     frames.leave = g_lib.ocerz_guest_leave;
     frames.land = g_lib.ocerz_guest_land;
     frames.personality = MLR_X86_VARIABLE(ocerz_personality);
+    frames.rbp_frame = MLR_X86_VARIABLE(ocerz_rbp_frame);
     start_exceptions(frames);
     // .NET writes the code it makes through a second mapping of the same pages, which nothing here can watch.
     setenv("DOTNET_EnableWriteXorExecute", "0", 0);
     MLR_LOGI(kTag, "an Intel program: its code is translated (memory order %s, %llu MiB for the translations)",
              order ? order : "0", static_cast<unsigned long long>((frames.hi - frames.lo) >> 20));
     return true;
+}
+
+namespace {
+std::string g_library_dir;
+}
+void set_library_dir(const std::string& dir) { g_library_dir = dir; }
+
+void add_libraries(loader::DyldRuntime& dyld)
+{
+    if (!active()) return;
+    const std::string file = g_library_dir + "/libstdc++.6.dylib";
+    if (g_library_dir.empty() || ::access(file.c_str(), R_OK) != 0) {
+        MLR_LOGW(kTag, "No libstdc++.6.dylib at '%s': a program built before 2013 will miss it", g_library_dir.c_str());
+        return;
+    }
+    dyld.add_system_library("/usr/lib/libstdc++.6.dylib", file);
 }
 
 void register_intel_symbols(loader::SymbolResolver& resolver)
@@ -594,6 +614,10 @@ bool fault(int sig, void* siginfo, void* ucontext)
 bool program_state(void* ucontext, uint64_t* rip, uint64_t gpr[16])
 {
     return active() && g_lib.ocerz_guest_state(ucontext, rip, gpr) == 1;
+}
+bool not_now(int sig, const void* siginfo)
+{
+    return active() && siginfo && g_lib.ocerz_guest_not_now(sig, static_cast<const siginfo_t*>(siginfo)) != 0;
 }
 void set_fault_handler(bool (*has)(int), bool (*handle)(int, uint64_t, int, uint32_t, Registers&))
 {

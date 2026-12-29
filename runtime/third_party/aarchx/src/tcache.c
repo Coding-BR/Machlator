@@ -139,6 +139,7 @@
  * find to the translator's thread; under verify there is no profile and so no
  * warm thread.
  */
+#include "ocerz/mlr_heap.h"
 #include "ocerz/tcache.h"
 #include "ocerz/cache.h"
 #include "ocerz/mem.h"

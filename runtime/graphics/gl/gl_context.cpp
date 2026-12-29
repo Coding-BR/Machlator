@@ -1249,6 +1249,9 @@ void register_opengl_framework(loader::SymbolResolver& resolver, vk::VkContext* 
     reg("_CGLSetVirtualScreen", &cgl_set_virtual_screen);
     reg("_CGLGetVirtualScreen", &cgl_get_virtual_screen);
     reg("_CGLGetVersion", &cgl_get_version);
+    // up to 10.6: the picture fills the screen anyway
+    reg("_CGLSetFullScreen", +[](void*) -> int32_t { return 0; });
+    reg("_CGLSetFullScreenOnDisplay", +[](void*, uint32_t) -> int32_t { return 0; });
     reg("_CGLErrorString", &cgl_error_string);
     reg("_CGLGetShareGroup", &cgl_get_share_group);
     reg("_CGLSetOption", &cgl_set_option);

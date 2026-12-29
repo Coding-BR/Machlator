@@ -209,6 +209,11 @@ struct DysymtabCommand {
     uint32_t nlocrel;
 };
 
+struct Relocation {  // relocation_info
+    int32_t address;
+    uint32_t bits;  // 24 of the symbol's number, pc-relative, 2 of the length, external, 4 of the type
+};
+
 struct DyldInfoCommand {
     uint32_t cmd;
     uint32_t cmdsize;

@@ -11,5 +11,6 @@
 int ocerz_verbose;
 FILE *ocerz_stderr;
 __thread int ocerz_critical_depth;
+__thread int ocerz_critical_late;
 
 char ocerz_cmdline_summary[256];

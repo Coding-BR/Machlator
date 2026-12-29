@@ -662,6 +662,123 @@ bool apply_dyld_info_bind_region(
     return true;
 }
 
+// Images linked for macOS before 10.6 have none of the opcodes: relocations for the pointers in the data, and the
+// indirect symbol table for the sections of pointers __stubs and the code read. Divinity: Original Sin's
+// libsteam_api.dylib is one (its first read of the stack guard's address was a null pointer until 2026-12-29).
+bool apply_old_fixups(LoadedImage& img, SymbolResolver& resolver, std::string& out_error) {
+    const ParsedImage& p = img.parsed;
+    const auto& d = p.dysymtab;
+    const auto inside = [&](uint64_t off, uint64_t size) { return off + size <= p.slice_size; };
+    if (!inside(d.indirectsymoff, uint64_t{d.nindirectsyms} * 4) ||
+        !inside(d.extreloff, uint64_t{d.nextrel} * sizeof(macho::Relocation)) ||
+        !inside(d.locreloff, uint64_t{d.nlocrel} * sizeof(macho::Relocation)) ||
+        !inside(p.symtab.symoff, uint64_t{p.symtab.nsyms} * sizeof(macho::Nlist64)) ||
+        !inside(p.symtab.stroff, p.symtab.strsize)) {
+        out_error = "Relocations or symbols outside the file";
+        return false;
+    }
+    const uint8_t* slice = p.slice_data();
+    const auto* syms = reinterpret_cast<const macho::Nlist64*>(slice + p.symtab.symoff);
+    const char* strs = reinterpret_cast<const char*>(slice + p.symtab.stroff);
+    const ImportUses uses(p);
+    const bool speaks_for_game = !names_controllers_for_itself(p.path);
+
+    const auto address_of = [&](uint32_t n, ImportUse use, uint64_t at, uint64_t& to) {
+        if (n >= p.symtab.nsyms || syms[n].n_strx >= p.symtab.strsize) {
+            out_error = "A relocation names symbol " + std::to_string(n) + ", the image has " + std::to_string(p.symtab.nsyms);
+            return false;
+        }
+        const macho::Nlist64& sym = syms[n];
+        const char* s = strs + sym.n_strx;
+        const std::string name(s, strnlen(s, p.symtab.strsize - sym.n_strx));
+        const bool own = (sym.n_type & macho::kNType) == macho::kNSect;
+        if (own && !((sym.n_type & macho::kNExt) && (sym.n_desc & macho::kNWeakDef))) {
+            to = sym.n_value + static_cast<uint64_t>(img.slide);
+            return true;
+        }
+        int32_t ord = own ? macho::kOrdinalWeakLookup : macho::kOrdinalFlatLookup;
+        if (!own && (p.header.flags & 0x80u /* MH_TWOLEVEL */)) {
+            ord = sym.n_desc >> 8;
+            if (ord >= 0xFE) ord -= 0x100;  // the main executable, dynamic lookup
+        }
+        if (!valid_lib_ordinal(p, ord)) {
+            out_error = "Symbol " + name + " uses library ordinal " + std::to_string(ord) + ", the image names " +
+                        std::to_string(p.dylibs.size()) + " libraries";
+            return false;
+        }
+        if (speaks_for_game) note_controller_api(name);
+        const std::string lib = lib_name_from_ordinal(p, ord);
+        const bool weak = own || (sym.n_desc & macho::kNWeakRef) != 0;
+        void* found = ord == macho::kOrdinalFlatLookup ? resolver.find(lib, name) : nullptr;
+        if (!found && ord == macho::kOrdinalFlatLookup) img.flat_bind_sites.push_back({static_cast<uintptr_t>(at), name, 0});
+        if (!found) found = resolver.resolve(lib, name, weak, use == ImportUse::kUnknown ? uses.use_of(name) : use);
+        if (!found && weak && use == ImportUse::kCall && (lib.rfind("/System/", 0) == 0 || lib.rfind("/usr/lib/", 0) == 0)) {
+            found = resolver.resolve_missing_weak_call(lib, name);
+        }
+        to = reinterpret_cast<uint64_t>(found);
+        return true;
+    };
+
+    // an entry's place counts from the first writable segment on x86-64
+    uint64_t from = p.preferred_base;
+    for (const auto& s : p.segments) {
+        if (s.initprot & 0x2u /* VM_PROT_WRITE */) {
+            from = s.vmaddr;
+            break;
+        }
+    }
+    size_t rebased = 0, bound = 0;
+    const auto relocations = [&](uint32_t off, uint32_t count, bool external) {
+        for (uint32_t i = 0; i < count; ++i) {
+            macho::Relocation r;
+            std::memcpy(&r, slice + off + uint64_t{i} * sizeof(r), sizeof(r));
+            const bool pointer = (static_cast<uint32_t>(r.address) & 0x80000000u) == 0 && (r.bits >> 24 & 1u) == 0 &&
+                                 (r.bits >> 25 & 3u) == 3 && (r.bits >> 28) == 0;
+            void* const at = pointer ? img.vm_to_host(from + static_cast<uint32_t>(r.address)) : nullptr;
+            if (!at || !img.vm_to_host(from + static_cast<uint32_t>(r.address) + 7)) {
+                out_error = "Relocation " + std::to_string(i) + " at " + hex_str(static_cast<uint32_t>(r.address)) +
+                            " is not of a pointer in the image";
+                return false;
+            }
+            uint64_t v;
+            std::memcpy(&v, at, 8);
+            uint64_t add = static_cast<uint64_t>(img.slide);
+            if (external && !address_of(r.bits & 0xFFFFFFu, ImportUse::kUnknown, reinterpret_cast<uint64_t>(at), add)) return false;
+            v = external && add == 0 ? 0 : v + add;
+            std::memcpy(at, &v, 8);
+            ++(external ? bound : rebased);
+        }
+        return true;
+    };
+    if (!relocations(d.locreloff, d.nlocrel, false) || !relocations(d.extreloff, d.nextrel, true)) return false;
+
+    const auto* indirect = reinterpret_cast<const uint32_t*>(slice + d.indirectsymoff);
+    for (const auto& seg : p.segments) {
+        for (const auto& s : seg.sections) {
+            const uint32_t type = s.flags & 0xFFu;
+            const bool lazy = type == 0x7 /* S_LAZY_SYMBOL_POINTERS */;
+            if (!lazy && type != 0x6 /* S_NON_LAZY_SYMBOL_POINTERS */) continue;
+            for (uint64_t i = 0; i < s.size / 8 && s.reserved1 + i < d.nindirectsyms; ++i) {
+                void* const at = img.vm_to_host(s.addr + i * 8);
+                if (!at) continue;
+                const uint32_t n = indirect[s.reserved1 + i];
+                uint64_t v;
+                std::memcpy(&v, at, 8);
+                if (n & 0x40000000u) continue;  // INDIRECT_SYMBOL_ABS
+                if (n & 0x80000000u) {          // INDIRECT_SYMBOL_LOCAL
+                    v += static_cast<uint64_t>(img.slide);
+                } else if (!address_of(n, lazy ? ImportUse::kCall : ImportUse::kUnknown, reinterpret_cast<uint64_t>(at), v)) {
+                    return false;
+                }
+                std::memcpy(at, &v, 8);
+                ++bound;
+            }
+        }
+    }
+    MLR_LOGI(kTag, "Applied relocations (an image from before macOS 10.6): %zu pointers moved, %zu bound", rebased, bound);
+    return true;
+}
+
 bool is_defined_external(const macho::Nlist64& sym) {
     return (sym.n_type & macho::kNStab) == 0 && (sym.n_type & macho::kNType) == macho::kNSect &&
            (sym.n_type & macho::kNExt) != 0;
@@ -1009,6 +1126,8 @@ std::unique_ptr<LoadedImage> map_macho_image(
             !apply_dyld_info_bind_region(*img, resolver, di.lazy_bind_off, di.lazy_bind_size, true, false, out_error)) {
             return nullptr;
         }
+    } else if (img->parsed.has_symtab && img->parsed.has_dysymtab) {
+        if (!apply_old_fixups(*img, resolver, out_error)) return nullptr;
     }
 
     // Initialize Darwin TLS descriptors (__thread_vars)

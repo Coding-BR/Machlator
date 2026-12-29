@@ -71,7 +71,7 @@ void ocerz_mem_set_guest(uint64_t lo, uint64_t hi, int prot)
     hi = (hi + 0xfff) & ~0xfffull;
     uint8_t now = prot & PROT_EXEC ? OCERZ_PG_EXEC | (prot & PROT_WRITE ? OCERZ_PG_WRITE : 0) : 0;
     int was_code = 0;
-    pthread_mutex_lock(&g_map_lock);
+    ocerz_lock(&g_map_lock);
     for (uint64_t p = lo; p < hi;) {
         uint8_t *leaf = leaf_of(p, now != 0);
         if (!leaf) {   /* nothing of this gigabyte is known: go on behind it */
@@ -85,7 +85,7 @@ void ocerz_mem_set_guest(uint64_t lo, uint64_t hi, int prot)
         __atomic_store_n(f, now, __ATOMIC_RELEASE);
         p += 0x1000;
     }
-    pthread_mutex_unlock(&g_map_lock);
+    ocerz_unlock(&g_map_lock);
     /* A program that makes code at run time opens the pages for writing and closes them again: what was translated from
      * them before may be old. */
     if (was_code && ocerz_vm_process())
@@ -106,7 +106,7 @@ int ocerz_mem_arm_exec(uint64_t lo, uint64_t hi)
             f |= ocerz_page_flags(g);
         if ((f & (OCERZ_PG_EXEC | OCERZ_PG_WRITE | OCERZ_PG_ARMED)) != (OCERZ_PG_EXEC | OCERZ_PG_WRITE))
             continue;
-        pthread_mutex_lock(&g_map_lock);
+        ocerz_lock(&g_map_lock);
         uint8_t *leaf = leaf_of(p, 0);
         uint8_t *at = leaf ? &leaf[(p >> 12) & 0x3ffff] : NULL;
         if (at && !(*at & OCERZ_PG_ARMED) && mprotect((void *)(uintptr_t)p, size, PROT_READ) == 0) {
@@ -114,7 +114,7 @@ int ocerz_mem_arm_exec(uint64_t lo, uint64_t hi)
             atomic_fetch_add_explicit(&g_armed, 1, memory_order_relaxed);
             n++;
         }
-        pthread_mutex_unlock(&g_map_lock);
+        ocerz_unlock(&g_map_lock);
     }
     return n;
 }
@@ -122,7 +122,7 @@ int ocerz_mem_arm_exec(uint64_t lo, uint64_t hi)
 static int disarm_page(uint64_t page, uint64_t size)
 {
     int hit = 0;
-    pthread_mutex_lock(&g_map_lock);
+    ocerz_lock(&g_map_lock);
     uint8_t *leaf = leaf_of(page, 0);
     uint8_t *at = leaf ? &leaf[(page >> 12) & 0x3ffff] : NULL;
     if (at && (*at & OCERZ_PG_ARMED)) {
@@ -134,7 +134,7 @@ static int disarm_page(uint64_t page, uint64_t size)
     } else if (at && (*at & OCERZ_PG_WRITE)) {
         hit = 2;   /* another thread's write gave it back meanwhile */
     }
-    pthread_mutex_unlock(&g_map_lock);
+    ocerz_unlock(&g_map_lock);
     return hit;
 }
 
@@ -226,6 +226,29 @@ static struct { uint64_t lo, hi; } g_text[1024];
 static int g_text_n;
 static pthread_mutex_t g_text_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* /proc/self/maps line by line, without the C library's streams, which take memory; -1: the end */
+typedef struct { int fd, at, n; char buf[4096]; } Lines;
+static int line_of(Lines *in, char *line, int size)
+{
+    for (int len = 0;;) {
+        if (in->at == in->n) {
+            in->at = 0;
+            in->n = (int)TEMP_FAILURE_RETRY(read(in->fd, in->buf, sizeof in->buf));
+            if (in->n <= 0) {
+                in->n = 0;
+                return -1;
+            }
+        }
+        const char c = in->buf[in->at++];
+        if (c == '\n') {
+            line[len] = '\0';
+            return len;
+        }
+        if (len < size - 1)
+            line[len++] = c;
+    }
+}
+
 static int text_has(uint64_t a)
 {
     for (int i = 0; i < g_text_n; i++)
@@ -238,14 +261,14 @@ int ocerz_host_code(uint64_t a)
 {
     if (a < 0x1000 || a >> 47 || (a & 3) || ocerz_guest_code(a))
         return 0;
-    pthread_mutex_lock(&g_text_lock);
+    ocerz_lock(&g_text_lock);
     int hit = text_has(a);
     if (!hit) {
-        FILE *f = fopen("/proc/self/maps", "re");
-        if (f) {
-            char line[512];
+        Lines in = { .fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC) };
+        if (in.fd >= 0) {
+            char line[128];
             g_text_n = 0;
-            while (fgets(line, sizeof line, f)) {
+            while (line_of(&in, line, sizeof line) >= 0) {
                 char *end;
                 uint64_t lo = strtoull(line, &end, 16), hi = *end == '-' ? strtoull(end + 1, &end, 16) : 0;
                 if (hi <= lo || end[0] != ' ' || end[3] != 'x')
@@ -259,11 +282,11 @@ int ocerz_host_code(uint64_t a)
                     g_text_n++;
                 }
             }
-            fclose(f);
+            close(in.fd);
             hit = text_has(a);
         }
     }
-    pthread_mutex_unlock(&g_text_lock);
+    ocerz_unlock(&g_text_lock);
     return hit;
 }
 

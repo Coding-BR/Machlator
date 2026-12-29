@@ -2350,6 +2350,15 @@ void register_controls(loader::SymbolResolver& resolver) {
         s_note_rect(out, r);
         return out;
     });
+    // A window made small and then given its size (Divinity: Original Sin makes it 100x100): that is the size it asked for.
+    // Intel programs only: the arm64 games keep what they were tested with.
+    if (x86::active()) {
+        static void* const s_old = find_imp(win, objc::register_selector("setFrame:display:"));
+        M(win, "setFrame:display:", +[](ObjcObject* w, SEL, NSRect r, bool display) {
+            if (s_old) call_imp(s_old, w, "setFrame:display:", r, display);
+            if (r.w > 0.0 && r.h > 0.0) s_note_rect(w, r);
+        });
+    }
     M(win, "setContentView:", +[](ObjcObject* w, SEL, void* v) {
         if (!w) return;
         if (g_old_win_set_content_view) call_imp(g_old_win_set_content_view, w, "setContentView:", v);

@@ -6,7 +6,8 @@ a static arm64 Android program under qemu-aarch64 in WSL.
     python tests/test_x86/run_runtime_test.py --program FILE [arguments]      any x86-64 Mach-O program
 
 The programs are the C, Objective-C and C++ sources in programs/: the NDK's clang compiles them for x86_64-apple-macos
-and its lld links them, once with the bind opcodes of old macOS versions and once with chained fixups. Each prints
+and its lld links them, once with the bind opcodes of old macOS versions and once with chained fixups; the first is also
+rewritten into the format from before macOS 10.6 (old_format.py). Each prints
 "ok" or "FAIL" lines and ends with "all passed".
 
 What this cannot tell: speed on a phone, and anything of Metal, OpenGL, sound and the screen."""
@@ -25,6 +26,7 @@ CORE = RUNTIME / "third_party" / "aarchx"
 SWIFT = HERE.parent / "test_swift"
 QEMU = os.environ.get("QEMU_AARCH64", "~/x86/qemu/usr/bin/qemu-aarch64")
 sys.path.insert(0, str(HERE))
+from old_format import as_before_10_6  # noqa: E402
 from run_core_test import ARM, LEFT_OUT, NDK, wsl  # noqa: E402
 
 FOLDERS = ("loader", "objc", "core", "darwin", "frameworks", "audio", "x86")
@@ -115,7 +117,21 @@ def build_programs(out: pathlib.Path, names) -> list[tuple[str, pathlib.Path]]:
                 if r.returncode:
                     sys.exit(f"{src.name}, link: {r.stderr[:4000]}")
             made.append((f"{src.stem} ({tag})", exe))
+            if tag == "old":
+                oldest = folder / f"{src.stem}_10.5"
+                if not oldest.exists() or oldest.stat().st_mtime < max(exe.stat().st_mtime, (HERE / "old_format.py").stat().st_mtime):
+                    oldest.write_bytes(as_before_10_6(exe.read_bytes()))
+                made.append((f"{src.stem} (10.5)", oldest))
     return made
+
+
+def cxx_library(out: pathlib.Path) -> pathlib.Path:
+    """gnu_cxx_test.cpp as a Mac library (needs g++ in WSL)."""
+    lib, src = out / "programs" / "gnu_cxx_test.dylib", HERE / "gnu_cxx_test.cpp"
+    tool = ROOT / "tools" / "build_gnu_cxx.py"
+    if not lib.exists() or lib.stat().st_mtime < max(src.stat().st_mtime, tool.stat().st_mtime):
+        subprocess.run([sys.executable, str(tool), "--test", str(src), str(lib)], check=True, stdout=subprocess.DEVNULL)
+    return lib
 
 
 def start(exe: pathlib.Path, program: str, args, timeout=100, env=""):
@@ -139,9 +155,12 @@ def main() -> int:
     programs = build_programs(args.out, args.names)
     if args.build_only:
         return 0
+    programs = [p for p in programs if p[0] != "gnu_cxx (arm)"]  # that library is for Intel programs only
+    extra = [wsl(cxx_library(args.out))] if any(p[0].startswith("gnu_cxx") for p in programs) else []
     bad = 0
     with cf.ThreadPoolExecutor(4) as pool:
-        results = list(pool.map(lambda p: start(exe, wsl(p[1]), []), programs))
+        results = list(pool.map(lambda p: start(exe, wsl(p[1]), extra if p[0].startswith("gnu_cxx") else [], env="BENCH_LIBRARIES=" + wsl(
+            ROOT / "android-app" / "src" / "main" / "assets" / "x86")), programs))
     for (name, _), r in zip(programs, results):
         lines = r.stdout.splitlines()
         ok = r.returncode == 0 and "all passed" in lines and not any(x.startswith("FAIL") for x in lines)

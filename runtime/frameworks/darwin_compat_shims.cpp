@@ -3296,6 +3296,10 @@ uint32_t compat_io_iterator_next(uint32_t it) {
     if (found == g_io_iterators.end() || found->second.pos >= found->second.items.size()) return 0;
     return found->second.items[found->second.pos++];
 }
+void compat_io_iterator_reset(uint32_t it) {
+    std::lock_guard<std::mutex> lock(g_io_mtx);
+    if (auto found = g_io_iterators.find(it); found != g_io_iterators.end()) found->second.pos = 0;
+}
 int32_t compat_io_object_release(uint32_t obj) {
     std::lock_guard<std::mutex> lock(g_io_mtx);
     g_io_iterators.erase(obj);
@@ -4113,9 +4117,15 @@ void rl_source_schedule_host(void* run_loop, void* source, void* mode, bool add)
 }
 void rl_source_signal_host(void* source) { compat_cf_runloop_source_signal(source); }
 
+namespace {
+#include "old_mac_api.inl"
+}
+
 // =====================================================================================================================
 void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) {
     g_dyld = &dyld;
+    old_mac::register_all(resolver);
+    old_mac::register_classes(resolver);
     // CoreCLR's globalization shim opens macOS's /usr/lib/libicucore.dylib; answer it from Android's system ICU
     // (libicuuc.so + libicui18n.so), as .NET for Android does. With no ICU the managed runtime stops at startup
     // ("Couldn't find a valid ICU package").
@@ -4693,11 +4703,11 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             std::memcpy(&tag, ref, 4);
             std::memcpy(&type, ref + 4, 4);
         }
-        if (!path || tag != kFolderRefTag) {
-            log_once("FSRefMakePath", __builtin_return_address(0), "not an FSRef made by FSFindFolder: paramErr");
+        if (!path || (tag != kFolderRefTag && tag != old_mac::kPathRefTag)) {
+            log_once("FSRefMakePath", __builtin_return_address(0), "not an FSRef made by FSFindFolder or FSPathMakeRef: paramErr");
             return -50;  // paramErr
         }
-        const std::string p = folder_type_path(type);
+        const std::string p = tag == kFolderRefTag ? folder_type_path(type) : old_mac::path_of_ref(type);
         if (p.size() >= max) return -2110;  // pathTooLongErr
         std::memcpy(path, p.c_str(), p.size() + 1);
         return 0;
@@ -6092,6 +6102,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(io, "_IORegistryEntryCreateCFProperty", &compat_io_registry_create_property);
     reg(io, "_IOServiceGetMatchingServices", &compat_io_service_get_matching_services);
     reg(io, "_IOIteratorNext", &compat_io_iterator_next);
+    reg(io, "_IOIteratorReset", &compat_io_iterator_reset);
     reg(io, "_IOObjectRelease", &compat_io_object_release);
     reg(io, "_IOObjectRetain", &io_object_retain);
     reg(io, "_IOObjectGetClass", &io_object_get_class);

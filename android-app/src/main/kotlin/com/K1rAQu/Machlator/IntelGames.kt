@@ -40,6 +40,26 @@ object IntelGames {
         prefs(ctx).edit().putBoolean(KEY, on).apply()
     }
 
+    /**
+     * The folder with the libraries that were a part of macOS for Intel programs (GNU's C++ library), out of the APK. The
+     * files of another build of the app are not reused.
+     */
+    fun libraries(ctx: Context): String {
+        val all = File(ctx.filesDir, "x86")
+        val build = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).lastUpdateTime }.getOrDefault(0L)
+        val dir = File(all, build.toString())
+        for (name in ctx.assets.list("x86").orEmpty()) {
+            val file = File(dir, name)
+            if (file.exists()) continue
+            all.listFiles()?.filter { it != dir }?.forEach { it.deleteRecursively() }
+            dir.mkdirs()
+            val part = File(dir, "$name.part")
+            ctx.assets.open("x86/$name").use { from -> part.outputStream().use { from.copyTo(it) } }
+            part.renameTo(file)
+        }
+        return dir.path
+    }
+
     /** The last result of [measure], as it is kept: "" for none. */
     fun lastSpeed(ctx: Context): String = prefs(ctx).getString(KEY_SPEED, "").orEmpty()
 

@@ -3283,6 +3283,17 @@ void rt_objc_setProperty_atomic_copy(void* self, SEL /*cmd*/, void* new_value, p
 void rt_objc_setProperty_nonatomic_copy(void* self, SEL /*cmd*/, void* new_value, ptrdiff_t offset) {
     set_property_owned(self, offset, copy_for_property(new_value), false);
 }
+// The one function all of them were before 10.8; programs for older systems still call it. should_copy: 1 -copy, 2 -mutableCopy.
+void rt_objc_setProperty(void* self, SEL /*cmd*/, ptrdiff_t offset, void* new_value, bool atomic, signed char should_copy) {
+    if (should_copy == 2 && new_value) {
+        static const SEL s_mutable = register_selector("mutableCopy");
+        set_property_owned(self, offset, reinterpret_cast<void* (*)(void*, SEL)>(&mlr_objc_msgSend)(new_value, s_mutable), atomic);
+    } else if (should_copy) {
+        set_property_owned(self, offset, copy_for_property(new_value), atomic);
+    } else {
+        set_property_impl(self, offset, new_value, atomic);
+    }
+}
 void* rt_objc_getProtocol(const char* name) {
     if (!name) return nullptr;
     std::shared_lock lock(g_protocol_mtx);
@@ -4464,6 +4475,7 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_objc_getRequiredClass", &rt_lookup_class_logged);
     reg("_objc_getProtocol", &rt_objc_getProtocol);
     reg("_objc_getProperty", &rt_objc_getProperty);
+    reg("_objc_setProperty", &rt_objc_setProperty);
     reg("_objc_setProperty_atomic", &rt_objc_setProperty_atomic);
     reg("_objc_setProperty_nonatomic", &rt_objc_setProperty_nonatomic);
     reg("_objc_setProperty_atomic_copy", &rt_objc_setProperty_atomic_copy);

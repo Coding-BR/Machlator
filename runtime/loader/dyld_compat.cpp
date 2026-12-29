@@ -153,8 +153,14 @@ void DyldRuntime::set_system_library_dir(const std::string& prefix, const std::s
     system_library_dir_ = dir;
 }
 
+void DyldRuntime::add_system_library(const std::string& install_name, const std::string& file) {
+    std::lock_guard lock(mtx_);
+    system_libraries_[install_name] = file;
+}
+
 std::string DyldRuntime::system_library_file(const std::string& install_name) const {
     std::lock_guard lock(mtx_);
+    if (auto it = system_libraries_.find(install_name); it != system_libraries_.end()) return it->second;
     if (system_library_dir_.empty() || system_library_prefix_.empty()) return {};
     if (install_name.compare(0, system_library_prefix_.size(), system_library_prefix_) != 0) return {};
     const std::string rest = install_name.substr(system_library_prefix_.size());

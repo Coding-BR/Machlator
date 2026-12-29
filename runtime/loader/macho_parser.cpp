@@ -300,6 +300,11 @@ bool ParsedImage::release_file_bytes(const uint8_t* mapped_linkedit) {
              inside(dyld_info.lazy_bind_off, dyld_info.lazy_bind_size) &&
              inside(dyld_info.export_off, dyld_info.export_size);
     }
+    if (has_dysymtab && !has_dyld_info && !has_chained_fixups) {
+        ok = ok && inside(dysymtab.indirectsymoff, uint64_t{dysymtab.nindirectsyms} * 4) &&
+             inside(dysymtab.extreloff, uint64_t{dysymtab.nextrel} * sizeof(macho::Relocation)) &&
+             inside(dysymtab.locreloff, uint64_t{dysymtab.nlocrel} * sizeof(macho::Relocation));
+    }
     if (has_symtab) {
         ok = ok && inside(symtab.symoff, uint64_t{symtab.nsyms} * sizeof(macho::Nlist64)) &&
              inside(symtab.stroff, symtab.strsize);

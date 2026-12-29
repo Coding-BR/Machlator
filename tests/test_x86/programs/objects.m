@@ -170,6 +170,29 @@ static volatile int g_threads;
 - (int)twice { return age_ * 2; }
 @end
 
+/* the first message to a class runs its +initialize, with the message's own arguments on their way */
+static double g_spent;
+__attribute__((noinline)) static double spend(long a, long b, long c, long d, long e, long f, double x, double y, double z, double w)
+{
+    g_spent += a * x + b * y + c * z + d * w + e + f;
+    return g_spent;
+}
+@interface Late : NSObject
+@end
+@implementation Late
++ (void)initialize { spend(11, 22, 33, 44, 55, 66, 7.5, 8.5, 9.5, 10.5); }
++ (long)a:(long)a b:(long)b c:(long)c d:(long)d x:(double)x y:(double)y z:(double)z w:(double)w
+{
+    return a + b * 10 + c * 100 + d * 1000 + (long)(x * 1e4 + y * 1e5 + z * 1e6 + w * 1e7) + (self == [Late class] ? 0 : 5);
+}
+@end
+@interface Later : NSObject
+@end
+@implementation Later
++ (void)initialize { spend(12, 23, 34, 45, 56, 67, 1.5, 2.5, 3.5, 4.5); }
++ (CGRect)x:(double)x y:(double)y n:(long)n m:(long)m { return (CGRect){{x, y}, {n, m}}; }
+@end
+
 static double added(id self, SEL op, double x, int n) { return x * n + ((Animal*)self)->age_; }
 static int replaced(id self, SEL op) { return -((Animal*)self)->age_; }
 static long compare_longs(const void* a, const void* b, void* ctx) { return (long)a - (long)b; }
@@ -184,6 +207,9 @@ int main(int argc, char** argv)
     Animal* a = [Animal new];
     Dog* d = [Dog new];
     check(g_initialized == 1, "+initialize");
+    check([Late a:1 b:2 c:3 d:4 x:5 y:6 z:7 w:8] == 87654321, "+initialize leaves the message's arguments as they are");
+    CGRect first = [Later x:1.25 y:2.5 n:3 m:4];
+    check(first.origin.x == 1.25 && first.origin.y == 2.5 && first.size.width == 3 && first.size.height == 4 && g_spent != 0, "and a structure's place");
     a.age = 5; a.speed = 12.5; a.weight = 3.5f; a.wild = 1; a.name = @"Name";
     check(a.age == 5 && a.speed == 12.5 && a.weight == 3.5f && a.wild == 1 && same(a.name, "Name"), "properties");
     check([d bones] == 77 && d->age_ == 3 && [d twice] == 6, "ivars of a subclass, a category");

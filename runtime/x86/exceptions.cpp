@@ -242,6 +242,21 @@ bool find_function(uint64_t pc, Function& f)
     return d && read_fde(d->at, cie, f, &from, &end);
 }
 
+// The translator leaves a function's arrays among its locals out of x86's memory order when rbp holds the frame.
+int rbp_frame(uint64_t pc)
+{
+    const unsigned n = g_image_count.load(std::memory_order_acquire);
+    for (unsigned i = 0; i < n; ++i) {
+        const UnwindImage& im = g_images[i].load(std::memory_order_relaxed)->from;
+        if (pc < im.lo || pc >= im.hi) continue;
+        const auto off = static_cast<uint32_t>(pc - im.base);
+        auto it = std::upper_bound(im.functions.begin(), im.functions.end(), off,
+                                   [](uint32_t a, const UnwindImage::Function& g) { return a < g.off; });
+        return it != im.functions.begin() && off < im.end && ((it - 1)->enc & kModeMask) == kModeRbp;
+    }
+    return 0;
+}
+
 // ---- one frame up ----------------------------------------------------------------------------------------------------
 
 bool step_compact(const Function& f, Frame& fr)
@@ -762,6 +777,7 @@ void start_exceptions(const FrameLibrary& library)
 {
     g_lib = library;
     *library.personality = frame_personality;
+    *library.rbp_frame = rbp_frame;
 
     // Every block of translated code has the same frame, found by x29 (ocerz_jit_arena): one description for all of it.
     static std::vector<uint8_t> text;

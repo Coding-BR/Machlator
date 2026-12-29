@@ -27,7 +27,31 @@ enum {
 };
 
 extern int ocerz_verbose;
+
+/*
+ * Machlator: the program may stop a thread wherever it is, by thread_suspend or by a signal whose handler waits, as
+ * garbage collectors do. A thread that holds a lock of the translator must not be stopped: the thread that stopped it
+ * needs that lock for the next new code it runs. Between enter and leave a stop is put off (ocerz_guest_not_now) and
+ * comes again with the last leave.
+ */
 extern __thread int ocerz_critical_depth;
+extern __thread int ocerz_critical_late;   /* signals wait for the end */
+void ocerz_critical_over(void);
+static inline void ocerz_critical_enter(void)
+{
+    ocerz_critical_depth++;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+}
+static inline void ocerz_critical_leave(void)
+{
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    ocerz_critical_depth--;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(ocerz_critical_late, 0) && !ocerz_critical_depth)
+        ocerz_critical_over();
+}
+#define ocerz_lock(mutex) (ocerz_critical_enter(), (void)pthread_mutex_lock(mutex))
+#define ocerz_unlock(mutex) ((void)pthread_mutex_unlock(mutex), ocerz_critical_leave())
 
 /* ocerz's own diagnostics go through a FILE of its own on descriptor 2, which
    ocerz_diag_init opens unbuffered as the real one is.  In native mode the

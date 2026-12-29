@@ -747,6 +747,20 @@ int mlr_vwprintf_stk(const wchar_t* raw_fmt, void* stk) {
     MLR_LOGI("MLR_STDIO", "wprintf: %ls", buf);
     return r;
 }
+int mlr_vfwprintf_stk(FILE* fp, const wchar_t* raw_fmt, void* stk) {
+    const DarwinFormat<wchar_t> fmt(raw_fmt);
+    va_list ap = make_stack_va(stk);
+    if (fp != stdout && fp != stderr) return std::vfwprintf(fp, fmt, ap);
+    wchar_t buf[1024] = {};
+    const int r = std::vswprintf(buf, std::size(buf), fmt ? fmt : L"", ap);
+    MLR_LOGI("MLR_STDIO", "fwprintf(%s): %ls", fp == stderr ? "stderr" : "stdout", buf);
+    return r;
+}
+int mlr_vswscanf_stk(const wchar_t* s, const wchar_t* raw_fmt, void* stk) {
+    const DarwinFormat<wchar_t> fmt(raw_fmt);
+    va_list ap = make_stack_va(stk);
+    return std::vswscanf(s, fmt, ap);
+}
 int mlr_vsprintf_chk_stk(char* dst, int /*flag*/, size_t dstlen, const char* raw_fmt, void* stk) {
     const DarwinFormat<char> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
@@ -799,6 +813,9 @@ int mlr_darwin_sprintf_chk(char*, int, size_t, const char*, ...);
 int mlr_darwin_snprintf_chk(char*, size_t, int, size_t, const char*, ...);
 int mlr_darwin_swprintf(wchar_t*, size_t, const wchar_t*, ...);
 int mlr_darwin_wprintf(const wchar_t*, ...);
+int mlr_darwin_fwprintf(FILE*, const wchar_t*, ...);
+int mlr_darwin_swprintf_l(wchar_t*, size_t, void*, const wchar_t*, ...);  // the locale is not looked at
+int mlr_darwin_swscanf(const wchar_t*, const wchar_t*, ...);
 int mlr_darwin_asprintf(char**, const char*, ...);
 int mlr_darwin_open(const char*, int, ...);
 int mlr_darwin_openat(int, const char*, int, ...);
@@ -858,6 +875,19 @@ __asm__(
     "mlr_darwin_swprintf:\n"
     "  mov x3, sp\n"
     "  b mlr_vswprintf_stk\n"
+    ".global mlr_darwin_swprintf_l\n"
+    "mlr_darwin_swprintf_l:\n"
+    "  mov x2, x3\n"
+    "  mov x3, sp\n"
+    "  b mlr_vswprintf_stk\n"
+    ".global mlr_darwin_fwprintf\n"
+    "mlr_darwin_fwprintf:\n"
+    "  mov x2, sp\n"
+    "  b mlr_vfwprintf_stk\n"
+    ".global mlr_darwin_swscanf\n"
+    "mlr_darwin_swscanf:\n"
+    "  mov x2, sp\n"
+    "  b mlr_vswscanf_stk\n"
     ".global mlr_darwin_asprintf\n"
     "mlr_darwin_asprintf:\n"
     "  mov x2, sp\n"
@@ -1965,6 +1995,9 @@ void register_darwin_symbols(
     reg("_vsscanf", &mlr_vsscanf_stk);
     reg("_vswprintf", &mlr_vswprintf_stk);
     reg("_swprintf", &mlr_darwin_swprintf);  // Civilization VI 1.4.6 (unresolved until 0.2.89)
+    reg("_swprintf_l", &mlr_darwin_swprintf_l);
+    reg("_fwprintf", &mlr_darwin_fwprintf);
+    reg("_swscanf", &mlr_darwin_swscanf);
     reg("_fileno", &darwin_fileno);
     reg("_perror", &darwin_perror);
     reg("_remove", errno_synced<static_cast<int (*)(const char*)>(&std::remove), Fails::kMinusOne>);
@@ -2097,6 +2130,16 @@ void register_darwin_symbols(
     reg("_wcstombs_l", +[](char* d, const wchar_t* s, size_t n, void*) -> size_t { return std::wcstombs(d, s, n); });
     reg("_mbstowcs_l", +[](wchar_t* d, const char* s, size_t n, void*) -> size_t { return std::mbstowcs(d, s, n); });
     reg("_wmemset", &std::wmemset);
+    reg("_wmemmove", &std::wmemmove);
+    reg("_wcsncat", &std::wcsncat);
+    reg("_wcscasecmp", &::wcscasecmp);
+    reg("_wcsncasecmp", &::wcsncasecmp);
+    reg("_bcopy", +[](const void* from, void* to, size_t n) { std::memmove(to, from, n); });
+    reg("_getwc", errno_synced<&std::fgetwc, Fails::kMinusOne>);
+    reg("_fgetwc", errno_synced<&std::fgetwc, Fails::kMinusOne>);
+    reg("_ungetwc", errno_synced<&std::ungetwc, Fails::kMinusOne>);
+    reg("_putwc", errno_synced<&std::fputwc, Fails::kMinusOne>);
+    reg("_fputwc", errno_synced<&std::fputwc, Fails::kMinusOne>);
     reg("_wmemcpy", &std::wmemcpy);
     reg("_btowc", &std::btowc);
     reg("_ldiv", +[](long a, long b) -> std::ldiv_t { return std::ldiv(a, b); });
@@ -2806,6 +2849,12 @@ void register_darwin_symbols(
 
     // Signals & setjmp/longjmp
     reg("_sigprocmask", &darwin_sigprocmask);
+    reg("_sigsetmask", +[](int mask) -> int {
+        const uint32_t set = static_cast<uint32_t>(mask);
+        uint32_t old = 0;
+        darwin_sigprocmask(3 /* SIG_SETMASK */, &set, &old);
+        return static_cast<int>(old);
+    });
     reg("_sigsuspend", &darwin_sigsuspend);
     reg("_pthread_sigmask", &darwin_pthread_sigmask);
     reg("_sigaction", &darwin_sigaction);

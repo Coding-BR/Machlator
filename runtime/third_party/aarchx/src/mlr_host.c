@@ -7,6 +7,7 @@
  * (ocerz_host_call) for the rest.
  */
 #define _GNU_SOURCE
+#include "ocerz/mlr_heap.h"
 #include "ocerz/types.h"
 #include "ocerz/abi.h"
 #include "ocerz/cpu.h"
@@ -56,7 +57,7 @@ static int log_write(void *cookie, const char *data, int n)
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static char line[1024];
     static size_t at;
-    pthread_mutex_lock(&lock);
+    ocerz_lock(&lock);
     for (int i = 0; i < n; i++) {
         if (data[i] != '\n' && at < sizeof line - 1) {
             line[at++] = data[i];
@@ -69,7 +70,7 @@ static int log_write(void *cookie, const char *data, int n)
         if (data[i] != '\n')
             line[at++] = data[i];
     }
-    pthread_mutex_unlock(&lock);
+    ocerz_unlock(&lock);
     return n;
 }
 
@@ -103,7 +104,7 @@ OcerzHostFn *ocerz_host_add(const void *fn, const char *notation, const char *na
     static unsigned pool_left;
     if (!fn)
         return NULL;
-    pthread_mutex_lock(&g_hf_lock);
+    ocerz_lock(&g_hf_lock);
     unsigned i = hf_slot((uint64_t)(uintptr_t)fn);
     OcerzHostFn *e;
     while ((e = atomic_load_explicit(&g_hf[i], memory_order_relaxed)) && e->fn != fn)
@@ -131,7 +132,7 @@ OcerzHostFn *ocerz_host_add(const void *fn, const char *notation, const char *na
             atomic_store_explicit(&g_hf[i], e, memory_order_release);
         }
     }
-    pthread_mutex_unlock(&g_hf_lock);
+    ocerz_unlock(&g_hf_lock);
     return e;
 }
 
@@ -204,10 +205,10 @@ const OcerzAbiSig *ocerz_sig_of(const char *notation)
     if (made->sig.ret == 'k')
         made->sig.ret = 'p';
     made->notation = strdup(notation);
-    pthread_mutex_lock(&g_sigs_lock);
+    ocerz_lock(&g_sigs_lock);
     made->next = atomic_load_explicit(&g_sigs[h], memory_order_relaxed);
     atomic_store_explicit(&g_sigs[h], made, memory_order_release);
-    pthread_mutex_unlock(&g_sigs_lock);
+    ocerz_unlock(&g_sigs_lock);
     return &made->sig;
 }
 
@@ -539,6 +540,31 @@ uint64_t ocerz_method_of(uint64_t self, uint64_t sel)
     return imp;
 }
 
+/* Looking a method up may run the program's code: +initialize, +resolveInstanceMethod:. What it leaves in the registers of
+ * arguments is not what the message was sent with. */
+typedef struct { uint64_t gpr[8]; Ocerz128 xmm[8]; } SentWith;
+static const uint8_t sent_in[8] = { OCERZ_RAX, OCERZ_RDI, OCERZ_RSI, OCERZ_RDX, OCERZ_RCX, OCERZ_R8, OCERZ_R9, OCERZ_R10 };
+static void sent_save(const OcerzCPU *cpu, SentWith *s)
+{
+    for (int i = 0; i < 8; i++)
+        s->gpr[i] = cpu->gpr[sent_in[i]];
+    memcpy(s->xmm, cpu->xmm, sizeof s->xmm);
+}
+static void sent_restore(OcerzCPU *cpu, const SentWith *s)
+{
+    for (int i = 0; i < 8; i++)
+        cpu->gpr[sent_in[i]] = s->gpr[i];
+    memcpy(cpu->xmm, s->xmm, sizeof s->xmm);
+}
+static uint64_t method_for(OcerzCPU *cpu, uint64_t self, uint64_t sel)
+{
+    SentWith s;
+    sent_save(cpu, &s);
+    const uint64_t imp = ocerz_method_of(self, sel);
+    sent_restore(cpu, &s);
+    return imp;
+}
+
 /* objc_msgSend with the method not in the cache (or, from the interpreter, at all): goes on at the method */
 int ocerz_host_msgsend(OcerzCPU *cpu, const OcerzHostFn *hf)
 {
@@ -549,7 +575,7 @@ int ocerz_host_msgsend(OcerzCPU *cpu, const OcerzHostFn *hf)
         memset(&cpu->xmm[0], 0, 2 * sizeof cpu->xmm[0]);
         return OCERZ_HOST_RETURN;
     }
-    cpu->rip = ocerz_method_of(self, sel);
+    cpu->rip = method_for(cpu, self, sel);
     return OCERZ_HOST_GO;
 }
 
@@ -562,7 +588,7 @@ int ocerz_host_msgsend_stret(OcerzCPU *cpu, const OcerzHostFn *hf)
         cpu->gpr[OCERZ_RAX] = cpu->gpr[OCERZ_RDI];
         return OCERZ_HOST_RETURN;
     }
-    cpu->rip = ocerz_method_of(self, cpu->gpr[OCERZ_RDX]);
+    cpu->rip = method_for(cpu, self, cpu->gpr[OCERZ_RDX]);
     return OCERZ_HOST_GO;
 }
 
@@ -579,7 +605,11 @@ static int send_super(OcerzCPU *cpu, int at, int from_superclass)
 {
     static const uint8_t arg[3] = { OCERZ_RDI, OCERZ_RSI, OCERZ_RDX };
     const uint64_t super = cpu->gpr[arg[at]];
-    cpu->rip = ocerz_method_lookup_super(super, cpu->gpr[arg[at + 1]], from_superclass);
+    SentWith s;
+    sent_save(cpu, &s);
+    const uint64_t imp = ocerz_method_lookup_super(super, cpu->gpr[arg[at + 1]], from_superclass);
+    sent_restore(cpu, &s);
+    cpu->rip = imp;
     cpu->gpr[arg[at]] = ocerz_ld(super, 8);
     return OCERZ_HOST_GO;
 }
@@ -739,7 +769,7 @@ uint64_t ocerz_guest_any(uint64_t guest_fn, uint64_t from)
     unsigned i = (unsigned)((guest_fn * 0x9e3779b97f4a7c15ull) >> (64 - ANY_BITS));
     void *at = NULL;
     int first = 0;
-    pthread_mutex_lock(&g_any_lock);
+    ocerz_lock(&g_any_lock);
     while (g_any[i].fn && g_any[i].fn != guest_fn)
         i = (i + 1) & mask;
     if (g_any[i].fn) {
@@ -756,7 +786,7 @@ uint64_t ocerz_guest_any(uint64_t guest_fn, uint64_t from)
             first = 1;
         }
     }
-    pthread_mutex_unlock(&g_any_lock);
+    ocerz_unlock(&g_any_lock);
     if (first)
         ocerz_mlr_logf("the program's function 0x%llx is called without a signature, from 0x%llx",
                        (unsigned long long)guest_fn, (unsigned long long)from);

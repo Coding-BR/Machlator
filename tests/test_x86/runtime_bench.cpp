@@ -14,6 +14,7 @@
 #include <unordered_map>
 
 #include "audio/audio_shim.hpp"
+#include "core/logger.hpp"
 #include "darwin/darwin_crt.hpp"
 #include "darwin/libcxx_bridge.hpp"
 #include "frameworks/darwin_compat_shims.hpp"
@@ -129,6 +130,14 @@ void* unresolved(const std::string& lib, const std::string& sym, loader::ImportU
     if (auto it = s_made.find(sym); it != s_made.end()) return it->second;
     std::fprintf(stderr, "UNRESOLVED %s (%s, %s)\n", sym.c_str(), loader::dylib_basename(lib).c_str(),
                  use == loader::ImportUse::kCall ? "called" : use == loader::ImportUse::kAddress ? "address" : "by name");
+    if (sym.rfind("_OBJC_CLASS_$_", 0) == 0 || sym.rfind("_OBJC_METACLASS_$_", 0) == 0) {  // as game_runner.cpp does it
+        const bool is_class = sym.rfind("_OBJC_CLASS_$_", 0) == 0;
+        const char* name = strdup(sym.c_str() + (is_class ? 14 : 18));
+        objc::ObjcClass* cls = objc::lookup_class(name);
+        if (!cls) cls = objc::register_class(name, objc::lookup_class("NSObject"));
+        return is_class ? static_cast<void*>(cls) : static_cast<void*>(cls->isa);
+    }
+    if (use == loader::ImportUse::kAddress) return s_made.emplace(sym, std::calloc(1, 256)).first->second;
     static uint8_t* page = nullptr;
     static size_t used = 4096;
     if (used + 64 > 4096) {
@@ -182,12 +191,14 @@ void* run_program(void* p) {
 }
 bool is_intel(const char* path)
 {
-    unsigned head[2] = {};
+    unsigned head[12] = {};
     if (std::FILE* f = std::fopen(path, "rb")) {
-        if (std::fread(head, sizeof head, 1, f) != 1) head[1] = 0;
+        if (std::fread(head, sizeof head, 1, f) != 1) head[0] = head[1] = 0;
         std::fclose(f);
     }
-    return head[1] == 0x01000007;  // CPU_TYPE_X86_64
+    // CPU_TYPE_X86_64; in a file for several processors the first or the second
+    if (head[0] == 0xBEBAFECA) return head[2] == 0x07000001 || head[7] == 0x07000001;
+    return head[1] == 0x01000007;
 }
 }  // namespace
 
@@ -207,6 +218,9 @@ int main(int argc, char** argv) {
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGABRT}) sigaction(s, &sa, nullptr);
 
+    if (std::getenv("BENCH_LOG")) {  // everything the runtime says
+        machlator::set_log_sink([](machlator::LogLevel, const char* tag, const char* text) { std::fprintf(stderr, "[%s] %s\n", tag, text); });
+    }
     if (is_intel(argv[1]) && !x86::begin(x86::Guest::kIntel)) return 6;
     static loader::SymbolResolver resolver;
     static loader::DyldRuntime dyld(resolver);
@@ -216,6 +230,20 @@ int main(int argc, char** argv) {
     if (std::getenv("BENCH_SWIFT")) {  // what prepare_for_swift does, and as early
         objc::set_arc_program(true);
         objc::set_raw_class_identity(true);
+    }
+    if (const size_t inside = program.rfind("/Contents/MacOS/"); inside != std::string::npos) {  // a program of an app
+        const std::string bundle = program.substr(0, inside);
+        std::string id = "bench.program";
+        if (std::FILE* plist = std::fopen((bundle + "/Contents/Info.plist").c_str(), "rb")) {
+            std::string text(1u << 20, '\0');
+            text.resize(std::fread(text.data(), 1, text.size(), plist));
+            std::fclose(plist);
+            const std::string own = frameworks::info_plist_string(text, "CFBundleIdentifier");
+            if (!own.empty()) id = own;
+        }
+        const char* const home = std::getenv("HOME");
+        frameworks::set_app_paths(bundle, home ? home : "/tmp");
+        frameworks::set_app_identity(id, program.substr(program.rfind('/') + 1));
     }
     // the order of game_runner.cpp
     darwin::register_darwin_symbols(resolver, &dyld, program);
@@ -239,6 +267,8 @@ int main(int argc, char** argv) {
     dyld.set_image_mapped_hook([](loader::LoadedImage& img) { objc::register_macho_objc_metadata(img); });
     dyld.set_before_initializers_hook([] { objc::run_pending_loads(); });
     if (const char* swift = std::getenv("BENCH_SWIFT")) dyld.set_system_library_dir("/usr/lib/swift/", swift);
+    if (const char* libraries = std::getenv("BENCH_LIBRARIES")) x86::set_library_dir(libraries);
+    if (x86::active()) x86::add_libraries(dyld);
 
     Run run{program, argc - 1, argv + 1, 0};
     pthread_attr_t attr;

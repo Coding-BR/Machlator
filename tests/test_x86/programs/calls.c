@@ -254,6 +254,12 @@ static void on_fault(int sig, struct siginfo* si, struct ucontext* uc)
     uc->mc->rip += 3;  // over the store of three bytes below
     uc->mc->rax = 77;
 }
+static void on_two(int sig, struct siginfo* si, struct ucontext* uc)
+{
+    g_fault_at = si->addr;
+    g_signals++;
+    uc->mc->rip += ((const uint8_t*)uc->mc->rip)[2] >> 6 ? 4 : 3;  // a displacement of one byte or none
+}
 static void on_divide(int sig, struct siginfo* si, struct ucontext* uc)
 {
     g_signals = sig;
@@ -274,6 +280,18 @@ static void signals(void)
     long out = 1;
     __asm__ volatile("movq $0x1230, %%rcx\n xorl %%eax, %%eax\n movq %%rax, (%%rcx)\n movq %%rax, %0\n" : "=r"(out) : : "rax", "rcx", "memory");
     check(g_signals == 1 && g_fault_at == (void*)0x1230 && out == 77, "a fault mended by the program's handler");
+    // two loads side by side, which the translator joins: each is a fault of its own
+    sa.h.any = (void*)on_two;
+    sigaction(11, &sa, 0);
+    sigaction(10, &sa, 0);
+    long two = 0;
+    for (int i = 0; i < 3; i++) {
+        g_signals = 0;
+        __asm__ volatile("movq $0x2000, %%rcx\n movl $5, %%eax\n movl $6, %%edx\n movq (%%rcx), %%rax\n movq 8(%%rcx), %%rdx\n"
+                         " addq %%rdx, %%rax\n movq %%rax, %0\n" : "=r"(out) : : "rax", "rcx", "rdx", "memory");
+        two += g_signals == 2 && g_fault_at == (void*)0x2008 && out == 11;
+    }
+    check(two == 3, "two joined loads at a wrong address");
     sa.h.any = (void*)on_divide;
     sigaction(8, &sa, 0);
     int r = setjmp(g_buf);
@@ -304,6 +322,79 @@ static void memory(void)
     int (*print)(char*, size_t, const char*, ...) = dlsym((void*)-2, "snprintf");
     char t[20];
     check(print && print(t, 20, "%d", 5) == 1, "dlsym");
+}
+
+// What a garbage collector does: it stops the other threads wherever they are, reads their registers and runs on, also
+// through code that has never run before.
+int atoi(const char*);
+uint32_t pthread_mach_thread_np(void*);
+int thread_suspend(uint32_t);
+int thread_resume(uint32_t);
+int thread_get_state(uint32_t, int, uint32_t*, uint32_t*);
+static volatile int g_stop, g_ready;
+void keep_registers(volatile int* stop, volatile int* ready);
+__asm__(".text\n_keep_registers:\n"
+        " pushq %rbp\n pushq %rbx\n pushq %r12\n pushq %r13\n pushq %r14\n pushq %r15\n subq $24, %rsp\n"
+        " movq %rdi, (%rsp)\n movq %rsi, 8(%rsp)\n"
+        " movl $0x111, %r12d\n movl $0x222, %r13d\n movl $0x333, %r14d\n movl $0x444, %r15d\n movl $0x555, %ebx\n"
+        " movl $1, (%rsi)\n"
+        "1: leaq L_a_text(%rip), %rdi\n call _strlen\n movl %eax, %edi\n call _abs\n"
+        " movq (%rsp), %rax\n cmpl $0, (%rax)\n je 1b\n"
+        " addq $24, %rsp\n popq %r15\n popq %r14\n popq %r13\n popq %r12\n popq %rbx\n popq %rbp\n retq\n"
+        ".cstring\nL_a_text: .asciz \"abc\"\n.text\n");
+static void* keeper(void* arg)
+{
+    keep_registers(&g_stop, &g_ready);
+    return 0;
+}
+// n functions of their own in new memory, each called once
+static int new_code(int n)
+{
+    int fine = 0;
+    uint8_t* p = mmap(0, 65536, 7, 0x1002, -1, 0);
+    for (int i = 0; i < n; i++) {
+        uint8_t* q = p + 16 * i;  // mov eax, i; ret
+        q[0] = 0xb8;
+        memcpy(q + 1, &i, 4);
+        q[5] = 0xc3;
+        fine += ((int (*)(void))q)() == i;
+    }
+    munmap(p, 65536);
+    return fine;
+}
+static void* code_maker(void* arg)
+{
+    long bad = 0;
+    while (!g_stop) bad += new_code(200) != 200;
+    return (void*)bad;
+}
+static void stops(int n_stops)
+{
+    void *t[3], *r;
+    pthread_create(&t[0], 0, keeper, 0);
+    pthread_create(&t[1], 0, code_maker, 0);
+    pthread_create(&t[2], 0, code_maker, 0);
+    while (!g_ready) usleep(100);
+    int stopped = 0, kept = 0, ran = 0;
+    for (int i = 0; i < n_stops; i++) {
+        uint64_t s[21];  // rax rbx rcx rdx rdi rsi rbp rsp r8 ... r15 rip rflags cs fs gs
+        uint32_t n = 42;
+        uint32_t at[3];
+        for (int k = 0; k < 3; k++) stopped += thread_suspend(at[k] = pthread_mach_thread_np(t[k])) == 0;
+        kept += thread_get_state(at[0], 4, (uint32_t*)s, &n) == 0 && s[12] == 0x111 && s[13] == 0x222 && s[14] == 0x333 &&
+                s[15] == 0x444 && s[1] == 0x555;
+        ran += new_code(5) == 5;
+        for (int k = 0; k < 3; k++) thread_resume(at[k]);
+    }
+    g_stop = 1;
+    long bad = 0;
+    for (int k = 0; k < 3; k++) {
+        pthread_join(t[k], &r);
+        bad += (long)r;
+    }
+    check(stopped == 3 * n_stops && ran == n_stops && !bad, "new code while other threads are stopped");
+    check(kept == n_stops, "the registers of a stopped thread");
+    if (kept != n_stops) printf("%d of %d\n", kept, n_stops);
 }
 
 static void system_(void)
@@ -352,6 +443,7 @@ int main(int argc, char** argv, char** envp, char** apple)
     blocks();
     jumps();
     memory();
+    stops(argc > 1 ? atoi(argv[1]) : 400);
     system_();
     signals();
     g_ends = 1;

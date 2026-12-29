@@ -41,6 +41,7 @@
 #include "media/game_recorder.hpp"
 #include "vfs/net_crypto.hpp"
 #include "vfs/net_vfs.hpp"
+#include "x86/guest.hpp"
 #include "x86/speed_test.hpp"
 
 #include <vector>
@@ -1167,6 +1168,11 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetNfruFile(JNIEnv* env, jclass /*c
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetSwiftLibraries(JNIEnv* env, jclass /*clazz*/, jstring dir) {
     machlator::game::set_swift_library_dir(jstring_to_std(env, dir));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetIntelLibraries(JNIEnv* env, jclass /*clazz*/, jstring dir) {
+    machlator::x86::set_library_dir(jstring_to_std(env, dir));
 }
 
 // FSR 4 Lite: out[0] = 0 not chosen, 1 runs on the GPU, 2 on the NPU, 3 being built (FSR 3.1 meanwhile), 4 cannot run

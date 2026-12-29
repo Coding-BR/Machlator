@@ -28,6 +28,7 @@
 #include "../loader/lazy_code.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
+#include "no_stop.hpp"
 #include "memory_names.hpp"
 
 #ifndef PR_SET_VMA
@@ -405,6 +406,7 @@ extern "C" bool darwin_is_jit_address(uintptr_t addr) {
 
 // pthread_jit_write_protect_np(enabled): 0 = this thread writes MAP_JIT memory, non-zero = it executes it.
 extern "C" void darwin_pthread_jit_write_protect_np(int enabled) {
+    const NoStop whole;
     if (x86::active()) return;  // Intel Macs have no such protection
     const bool protect = enabled != 0;
     const uint64_t n = g_jit_switches.fetch_add(1, std::memory_order_relaxed);
@@ -499,6 +501,7 @@ static void log_mapping_count(uint32_t n) {
 }
 
 extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
+    const NoStop whole;
     if ((flags & kDarwinMapFixed) && in_art_low_range(addr, len)) {
         log_low_range_refused("mmap MAP_FIXED", addr, len);
         *darwin_errno_ptr() = kDarwinEINVAL;
@@ -600,6 +603,7 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
 }
 
 extern "C" int darwin_munmap(void* addr, size_t len) {
+    const NoStop whole;
     if (in_art_low_range(addr, len)) {
         log_low_range_refused("munmap", addr, len);
         *darwin_errno_ptr() = kDarwinEINVAL;
@@ -626,17 +630,20 @@ extern "C" int darwin_munmap(void* addr, size_t len) {
 // Memory the game got or gave back through Mach calls (mach_vm_allocate, mach_vm_deallocate): counted and named as its
 // own mappings, like mmap's.
 extern "C" void darwin_note_vm_allocate(void* p, size_t len, const void* caller) {
+    const NoStop whole;
     ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, len, kGuestVmaName);
     MapCaller by;
     by.pc[0] = reinterpret_cast<uintptr_t>(caller);
     note_guest_map(p, len, true, by);
 }
 extern "C" void darwin_note_vm_deallocate(void* p, size_t len) {
+    const NoStop whole;
     if (x86::active()) x86::code_gone(reinterpret_cast<uintptr_t>(p), reinterpret_cast<uintptr_t>(p) + len);
     note_guest_unmap(p, len);
 }
 
 extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
+    const NoStop whole;
     if (in_art_low_range(addr, len)) {
         log_low_range_refused("mprotect", addr, len);
         *darwin_errno_ptr() = kDarwinEINVAL;
@@ -1007,6 +1014,7 @@ extern "C" void* darwin_sbrk(int incr) {
     static std::mutex s_mtx;
     static char* s_base = nullptr;
     static size_t s_used = 0;
+    const NoStop whole;
     std::lock_guard lock(s_mtx);
     if (!s_base) {
         void* p = ::mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

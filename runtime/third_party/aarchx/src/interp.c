@@ -166,10 +166,15 @@ static inline uint32_t *unal_lock_for(uint64_t gaddr)
 }
 static inline void unal_lock(uint32_t *l)
 {
+    ocerz_critical_enter();
     while (__atomic_exchange_n(l, 1u, __ATOMIC_ACQUIRE))
         while (__atomic_load_n(l, __ATOMIC_RELAXED)) __builtin_arm_yield();
 }
-static inline void unal_unlock(uint32_t *l) { __atomic_store_n(l, 0u, __ATOMIC_RELEASE); }
+static inline void unal_unlock(uint32_t *l)
+{
+    __atomic_store_n(l, 0u, __ATOMIC_RELEASE);
+    ocerz_critical_leave();
+}
 static inline int unal_misaligned(uint64_t gaddr, int size) { return (gaddr & (uint64_t)(size - 1)) != 0; }
 static inline uint64_t unal_load(const void *p, int size)
 {

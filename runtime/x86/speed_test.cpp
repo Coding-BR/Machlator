@@ -8,10 +8,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "core/logger.hpp"
@@ -56,13 +58,12 @@ void on_fault(int sig, siginfo_t* si, void* context) {
     signal(sig, SIG_DFL);  // once more, and the process ends
 }
 
-// The fastest core this process may use, so that both sides and both runs have the same one.
-int choose_core(long* khz) {
+// The cores this process may use with their highest clocks, the fastest last.
+std::vector<std::pair<long, int>> cores_by_speed() {
+    std::vector<std::pair<long, int>> out;
     cpu_set_t may;
     CPU_ZERO(&may);
-    if (sched_getaffinity(0, sizeof(may), &may) != 0) return -1;
-    int best = -1;
-    *khz = 0;
+    if (sched_getaffinity(0, sizeof(may), &may) != 0) return out;
     for (int i = 0; i < CPU_SETSIZE; ++i) {
         if (!CPU_ISSET(i, &may)) continue;
         char path[96];
@@ -72,17 +73,23 @@ int choose_core(long* khz) {
             if (std::fscanf(f, "%ld", &v) != 1) v = 0;
             std::fclose(f);
         }
-        if (v > *khz) {
-            *khz = v;
-            best = i;
-        }
+        out.emplace_back(v, i);
     }
-    if (best < 0) return -1;
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// The fastest of them, so that both sides and both runs have the same one.
+int choose_core(const std::vector<std::pair<long, int>>& cores) {
+    if (cores.empty() || cores.back().first <= 0) return -1;
+    const int best = cores.back().second;
     cpu_set_t one;
     CPU_ZERO(&one);
     CPU_SET(best, &one);
     return sched_setaffinity(0, sizeof(one), &one) == 0 ? best : -1;
 }
+
+#include "x86/speed/order_cost.inl"
 
 struct Job {
     std::string program;
@@ -117,11 +124,12 @@ std::string run_translated(const std::string& program, int order) {
 
 void* work(void* p) {
     auto* const job = static_cast<Job*>(p);
-    long khz = 0;
-    const int core = choose_core(&khz);
+    const auto cores = cores_by_speed();
+    if (!job->order) job->said = order_costs(cores);
+    const int core = choose_core(cores);
     char text[160];
-    std::snprintf(text, sizeof(text), "# core %d, up to %ld MHz\n", core, khz / 1000);
-    job->said = text;
+    std::snprintf(text, sizeof(text), "# core %d, up to %ld MHz\n", core, core < 0 ? 0 : cores.back().first / 1000);
+    job->said += text;
     own::speed_tests();
     if (!job->program.empty()) {
         const std::string why = run_translated(job->program, job->order);

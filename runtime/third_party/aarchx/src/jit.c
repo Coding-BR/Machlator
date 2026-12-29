@@ -842,6 +842,7 @@
  * benchmark.
  */
 #if !defined(__BIONIC__) || (defined(__ANDROID_API__) && __ANDROID_API__ >= 33)
+#include "ocerz/mlr_heap.h"
 #include <execinfo.h>
 #endif
 #include <dlfcn.h>
@@ -2050,7 +2051,7 @@ static void jl_wait(void)
 
 static void jl_acquire(int site)
 {
-    ocerz_critical_depth++;
+    ocerz_critical_enter();
     if (g_jl_log < 0)
         g_jl_log = getenv("OCERZ_JITLOCKLOG") ? 1 : 0;
     if (jl_held)
@@ -2070,9 +2071,9 @@ static void jl_acquire(int site)
 /* the JIT lock if it is free, else 0 with nothing taken (the tcache installer) */
 static int jl_try_acquire(void)
 {
-    ocerz_critical_depth++;
+    ocerz_critical_enter();
     if (pthread_mutex_trylock(&jit_lock) != 0) {
-        ocerz_critical_depth--;
+        ocerz_critical_leave();
         return 0;
     }
     jl_held++;
@@ -2088,7 +2089,7 @@ static void jl_release(void)
     }
     jl_held--;
     pthread_mutex_unlock(&jit_lock);
-    ocerz_critical_depth--;
+    ocerz_critical_leave();
 }
 
 static int g_xlp_log = -1;
@@ -2119,7 +2120,7 @@ static void xlatpage_note(uint64_t rip)
 
 static void jl_lock_step(uint64_t rip)
 {
-    ocerz_critical_depth++;
+    ocerz_critical_enter();
     if (g_jl_log < 0)
         g_jl_log = getenv("OCERZ_JITLOCKLOG") ? 1 : 0;
     if (jl_held)
@@ -2142,7 +2143,7 @@ static void jl_unlock_step(void)
         __atomic_store_n(&g_jl_phase, 3, __ATOMIC_RELAXED);
     jl_held--;
     pthread_mutex_unlock(&jit_lock);
-    ocerz_critical_depth--;
+    ocerz_critical_leave();
     if (g_jl_log > 0) {
         __atomic_store_n(&g_jl_phase, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_jl_owner, 0, __ATOMIC_RELAXED);
@@ -2206,18 +2207,40 @@ static const X86Operand *g_dep_plain_op;
  * uses rbp as an ordinary register often enough that a Wine process orders it.
  * A tclsh loop in ordered mode: 505 -> 446 ms, of 403 with no ordering at all.
  * OCERZ_NO_RBP_PLAIN=1 orders them everywhere.
+ *
+ * With an index it is an array among the locals only where rbp surely is the
+ * frame's: the runtime says so from the image's unwind table (ocerz_rbp_frame),
+ * for all such operands of the block or for none (rbp_frame_mark).
  */
+int (*ocerz_rbp_frame)(uint64_t rip);
+static int g_blk_rbp_frame;
+static void rbp_frame_mark(const X86Insn *insns, int n)
+{
+    int all = ocerz_rbp_frame != NULL;
+    for (int i = 0; i < n && all; i++)
+        for (int k = 0; k < insns[i].nops; k++) {
+            const X86Operand *m = &insns[i].ops[k];
+            if (m->kind == OCERZ_OPK_MEM && !m->riprel && m->base == OCERZ_RBP && m->index != OCERZ_REG_NONE &&
+                m->disp < 0) {
+                all = !insns[i].mode32 && ocerz_rbp_frame(insns[i].rip);
+                break;
+            }
+        }
+    g_blk_rbp_frame = all;
+}
 static inline int rbp_local(const X86Operand *m)
 {
     static int on = -1;
     if (on < 0) on = !getenv("OCERZ_NO_RBP_PLAIN") && !ocerz_wine_process;
-    return on && m->base == OCERZ_RBP && m->index == OCERZ_REG_NONE && m->disp < 0;
+    return on && m->base == OCERZ_RBP && (m->index == OCERZ_REG_NONE || g_blk_rbp_frame) && m->disp < 0;
 }
+/* The destination of the store being emitted when it is one of a loop that fills an array (fill_loop_mark). */
+static const X86Operand *g_fill_op;
 
 static inline int mem_plain_access_ok(const X86Operand *m)
 {
     if (g_plain_mem || hw_tso_ordered()) return 1;
-    if (m && m == g_dep_plain_op) return 1;
+    if (m && (m == g_dep_plain_op || m == g_fill_op)) return 1;
     return stack_plain_ok() && (m->base == OCERZ_RSP || rbp_local(m)) && !m->riprel;
 }
 static inline int jgb_usable(void);
@@ -3761,6 +3784,7 @@ static void emit_defer_flags(A64Buf *b, uint32_t ccop, int src_reg, int dst_reg)
 
 static void emit_xmm_pin_load_all(A64Buf *b);
 static void emit_xmm_pin_spill_all(A64Buf *b);
+static void emit_spill_pinned(A64Buf *b);
 static void emit_spill_pinned_callersaved(A64Buf *b);
 static void emit_fill_pinned_callersaved(A64Buf *b);
 static uint16_t g_lane_used;
@@ -3820,7 +3844,7 @@ static void emit_materialize(A64Buf *b)
         a64_patch_bcond(miss, a64_label(b));
     }
     emit_xmm_pin_spill_all(b);
-    emit_spill_pinned_callersaved(b);
+    emit_spill_pinned(b);   /* all of them: a collector that stops the thread in there looks for them in the CPU's structure */
     for (int v = 4; v < 16; v += 2)
         if (g_lane_used & (3u << (v - 4)))
             a64_stp_q_pre(b, v, v + 1, 31, -32);
@@ -5430,7 +5454,7 @@ static int emit_mem_ea(A64Buf *b, const X86Insn *insn, const X86Operand *op, int
      */
     g_ea_plain = (ocerz_low_base != 0 && insn->seg == OCERZ_SEG_NONE && mem_plain_access_ok(op) &&
                   (!insn->mode32 || !ENV_ON("OCERZ_NO_M32_STACK_PLAIN"))) ||
-                 (g_dep_plain_op && op == g_dep_plain_op);
+                 (op && (op == g_dep_plain_op || op == g_fill_op));
     uint64_t fold = ea_fold();
     int seg = insn->seg;
     if (seg != OCERZ_SEG_NONE) {
@@ -24411,6 +24435,94 @@ static int dep_store_release(const X86Insn *in)
     return d->riprel || (d->base != OCERZ_REG_NONE && (d->base & 15) != OCERZ_RSP);
 }
 
+/*
+ * A loop whose only stores to shared memory write one array, element after
+ * element.  In order each of them is a release, and on Cortex cores the loop
+ * then runs at the pace the releases leave the store buffer.  Here they are
+ * plain, and barriers before the loop keep what came earlier before them; the
+ * next release after the loop keeps them before itself, as it does any store.
+ * What is lost is the order of the elements among themselves, which x86 does
+ * not promise for its own string stores either.
+ *
+ * It takes a block that jumps back to itself, movs of one size through the
+ * same registers, of which the loop moves at least one, and no other store but
+ * to the thread's own stack: a flag set in the same loop would need the order.
+ * Several stores must lie side by side (an unrolled loop) and be of bytes or
+ * words, or they could as well be the fields of a structure, one of them the
+ * flag of the others.  OCERZ_NO_FILL_PLAIN=1 turns it off.
+ */
+static uint8_t g_fill[JIT_MAX_BLOCK_INSNS];
+static int fill_op_harmless(const X86Insn *in)
+{
+    switch (in->op) {
+    case OCERZ_OP_CMP: case OCERZ_OP_TEST: case OCERZ_OP_JCC: case OCERZ_OP_JMP: case OCERZ_OP_NOP:
+    case OCERZ_OP_PREFETCH: case OCERZ_OP_BT:
+        return 1;
+    case OCERZ_OP_MOV: case OCERZ_OP_MOVZX: case OCERZ_OP_MOVSX: case OCERZ_OP_MOVSXD: case OCERZ_OP_LEA:
+    case OCERZ_OP_BSWAP: case OCERZ_OP_CMOVCC: case OCERZ_OP_SETCC: case OCERZ_OP_CBW: case OCERZ_OP_CWD:
+    case OCERZ_OP_ADD: case OCERZ_OP_ADC: case OCERZ_OP_SUB: case OCERZ_OP_SBB: case OCERZ_OP_AND: case OCERZ_OP_OR:
+    case OCERZ_OP_XOR: case OCERZ_OP_INC: case OCERZ_OP_DEC: case OCERZ_OP_NEG: case OCERZ_OP_NOT:
+    case OCERZ_OP_IMUL: case OCERZ_OP_SHL: case OCERZ_OP_SHR: case OCERZ_OP_SAR: case OCERZ_OP_ROL: case OCERZ_OP_ROR:
+    case OCERZ_OP_SHLD: case OCERZ_OP_SHRD: case OCERZ_OP_BSF: case OCERZ_OP_BSR: case OCERZ_OP_POPCNT:
+        return in->nops == 0 || in->ops[0].kind != OCERZ_OPK_MEM;
+    default:
+        return in->op > OCERZ_OP_SSE_FIRST && in->op < OCERZ_OP_VPMASKMOVD && in->nops > 1 &&
+               in->ops[0].kind != OCERZ_OPK_MEM && in->ops[0].kind != OCERZ_OPK_MMX;
+    }
+}
+static int fill_loop_mark(const X86Insn *insns, int n, uint64_t rip)
+{
+    static int off = -1, log = -1;
+    if (off < 0) off = getenv("OCERZ_NO_FILL_PLAIN") ? 1 : 0;
+    if (log < 0) log = getenv("OCERZ_DEP_PLAIN_LOG") ? 1 : 0;
+    if (off || g_plain_mem || hw_tso_ordered() || g_xlat_mode32 || n < 2) return 0;
+    const X86Insn *t = &insns[n - 1];
+    if ((t->op != OCERZ_OP_JCC && t->op != OCERZ_OP_JMP) || t->nops != 1 || t->ops[0].kind != OCERZ_OPK_IMM ||
+        t->ops[0].imm != rip)
+        return 0;
+    enum { MOST = 16 };
+    int at[MOST], count = 0;
+    for (int i = 0; i < n - 1; i++) {
+        const X86Insn *in = &insns[i];
+        if (in->mode32 || in->lock || in->rep) return 0;
+        if (fill_op_harmless(in)) continue;
+        if (in->op != OCERZ_OP_MOV || in->nops != 2 || in->ops[0].kind != OCERZ_OPK_MEM || in->addrsize != 8 ||
+            in->seg != OCERZ_SEG_NONE)
+            return 0;
+        const X86Operand *d = &in->ops[0], *v = &in->ops[1];
+        if (v->kind != OCERZ_OPK_IMM && !(v->kind == OCERZ_OPK_REG && !(v->reg & ~15))) return 0;
+        if (mem_plain_access_ok(d)) continue;
+        if (d->riprel || d->base == OCERZ_REG_NONE || count == MOST) return 0;
+        if (count) {
+            const X86Operand *first = &insns[at[0]].ops[0];
+            if (d->base != first->base || d->index != first->index || d->scale != first->scale || d->size != first->size ||
+                d->size > 2)
+                return 0;
+        }
+        at[count++] = i;
+    }
+    if (!count) return 0;
+    const X86Operand *first = &insns[at[0]].ops[0];
+    int64_t lo = first->disp;
+    for (int k = 1; k < count; k++)
+        if (insns[at[k]].ops[0].disp < lo) lo = insns[at[k]].ops[0].disp;
+    unsigned seen = 0;
+    for (int k = 0; k < count; k++) {
+        const int64_t d = insns[at[k]].ops[0].disp - lo;
+        if (d % first->size || d / first->size >= count) return 0;
+        seen |= 1u << (d / first->size);
+    }
+    if (seen != (1u << count) - 1) return 0;
+    int moves = 0;
+    for (int i = 0; i < n && !moves; i++)
+        moves = insn_may_write_gpr(&insns[i], first->base) ||
+                (first->index != OCERZ_REG_NONE && insn_may_write_gpr(&insns[i], first->index));
+    if (!moves) return 0;
+    for (int k = 0; k < count; k++) g_fill[at[k]] = 1;
+    if (log) fprintf(stderr, "ocerz: FILL_PLAIN %#llx, %d stores of %d\n", (unsigned long long)rip, count, first->size);
+    return count;
+}
+
 static void dep_plain_mark(const X86Insn *insns, int n)
 {
     static int off = -1, log = -1;
@@ -24438,7 +24550,7 @@ static void dep_plain_mark(const X86Insn *insns, int n)
                             (unsigned long long)m->rip);
                 break;
             }
-            if (dep_store_release(m)) continue;
+            if (dep_store_release(m) && !g_fill[j]) continue;
             if (!dep_reg_step(m, &t)) break;
         }
     }
@@ -27460,6 +27572,8 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
     g_n_stop_extra = 0;
     g_xlat_jit = jit;
     g_self_rip = rip;
+    rbp_frame_mark(blk->insns, n);
+    memset(g_fill, 0, (size_t)n);
     g_body_entry = NULL;
     g_loop_entry = NULL;
     g_l0_fixed = 0;
@@ -27914,6 +28028,11 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
             a64_blr(&b, 16);
             a64_patch_bcond(okl, a64_label(&b));
         }
+        if (fill_loop_mark(blk->insns, n, rip)) {
+            /* what the first store as a release had: every load and every store before it */
+            a64_dmb_ishld(&b);
+            a64_dmb_ishst(&b);
+        }
         if (!xmm_global_enabled())
             emit_xmm_pin_load_all(&b);
         { static int la = -1; if (la < 0) { const char *e = getenv("OCERZ_LOOP_ALIGN"); la = e ? (int)strtol(e, NULL, 0) : 32; }
@@ -28316,6 +28435,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
         const X86Insn *insn = &blk->insns[i];
         g_dep_at[i] = b.p;
         g_dep_plain_op = g_dep_plain[i] ? &insn->ops[1] : NULL;
+        g_fill_op = g_fill[i] ? &insn->ops[0] : NULL;
         if (regen_after >= 0 && i > regen_after) {
             if (b.overflow || !a64_words_keep_nzcv(regen_from, b.p))
                 nzcv_regen_emit(&b, &blk->insns[regen_k], regen_k);
@@ -28838,6 +28958,7 @@ promo_push_fallthrough:
     if (!b.overflow && ENV_ON("OCERZ_DEP_PLAIN_CHECK"))
         dep_plain_check(blk->insns, n, b.p);
 
+    g_fill_op = NULL;
     g_dep_plain_op = NULL;
     g_cur_live_after = OCERZ_FL_ALL;
     if (fpb_open >= 0) {
@@ -29827,6 +29948,48 @@ static uint64_t guest_rsp_from_host(const JitBlock *b, uint64_t value)
     return value - ocerz_guest_base;
 }
 
+/*
+ * Around a call out of translated code the registers that hold r8 ... r15 are taken for the call's arguments, and after it
+ * they are anything, until they are loaded again: between the store of r14 and the load of it the guest's registers are in
+ * the CPU's structure. So they are at the entry of a block, which loads them all. 0: not there; 1: a host function called
+ * in place (emit_host_call_in_place), which stores only those a function keeps; 2: all of them are there.
+ */
+static int sets_x0(uint32_t i)   /* mov x0, xN or mov x0, #n */
+{
+    return (i & 0xffe0ffffu) == 0xaa0003e0u || (i & 0xffe0001fu) == 0xd2800000u;
+}
+
+static int regs_put_away(const JitBlock *b, const uint32_t *pc)
+{
+    const uint32_t slot = GPR_OFF(OCERZ_R14) / 8;
+    const uint32_t str = 0xf9000000u | slot << 10 | 20u << 5 | 1u, ldr = str | 1u << 22;
+    const uint32_t stp = 0xa9000000u | slot << 15 | 2u << 10 | 20u << 5 | 1u, ldp = stp | 1u << 22;
+    /* ret with an answer in x0 leaves the block, after "ldp x29, x30, [sp], #16"; a return of the guest's sets no x0 */
+    const uint32_t ret = 0xd65f03c0u, back = 0xa8c17bfdu;
+    if ((pc[0] == ret && (sets_x0(pc[-1]) || pc[-1] == back)) || (sets_x0(pc[0]) && pc[1] == ret))
+        return 2;
+    const uint32_t *lo = blk_base(b);
+    for (int n = 0; n < 48; n++) {   /* the entry is some 30 instructions */
+        const uint32_t i = pc[n];
+        if (i == ldr)
+            return 2;
+        if (i == ldp)
+            return 1;
+        if (i == str || i == stp || (i & 0x1c000000u) == 0x14000000u)   /* any branch */
+            break;
+    }
+    for (int n = 0; n < 160 && pc > lo; n++) {
+        const uint32_t i = *--pc;
+        if (i == stp)
+            return 1;
+        if (i == str)
+            return 2;
+        if (i == ldr || i == ldp || (i & 0xfc000000u) == 0x14000000u || (i & 0xffbffc1fu) == 0xd61f0000u)
+            return 0;   /* loaded, or nothing goes on from there to here (b, br, ret) */
+    }
+    return 0;
+}
+
 int ocerz_jit_guest_gprs_at(const struct OcerzVM *vm, const void *host_pc,
                             const uint64_t *host_x, const OcerzCPU *cpu, uint64_t out[16])
 {
@@ -29834,10 +29997,20 @@ int ocerz_jit_guest_gprs_at(const struct OcerzVM *vm, const void *host_pc,
     const JitBlock *b = fault_block(jit, (const uint32_t *)host_pc);
     if (!b || !host_x)
         return 0;
+    const int away = b->pin_class == 3 && b->n_pinned == 16 ? regs_put_away(b, (const uint32_t *)host_pc) : 0;
+    memcpy(out, cpu->gpr, sizeof cpu->gpr);
+    if (away == 2) {
+        /* r15 is stored and loaded by the instruction after r14's */
+        if (*(const uint32_t *)host_pc == (0xf9000000u | (GPR_OFF(OCERZ_R15) / 8) << 10 | 20u << 5 | 2u))
+            out[OCERZ_R15] = host_x[2];
+        return 1;
+    }
     int in_callout = host_x[1] == (uint64_t)(uintptr_t)cpu;
     for (int i = 0; i < b->n_pinned; i++) {
         int hr = pin_hreg(i);
         if (in_callout && (hr == 1 || hr == 2))
+            continue;
+        if (away && hr < 9)
             continue;
         uint64_t value = host_x[hr];
         if ((b->pin_class == 2 ||
@@ -29846,6 +30019,8 @@ int ocerz_jit_guest_gprs_at(const struct OcerzVM *vm, const void *host_pc,
             value = guest_rsp_from_host(b, value);
         out[b->host_holds[i]] = value;
     }
+    if (away)
+        out[OCERZ_RAX] = host_x[0];   /* what the function gave back may not be in rax's register yet */
     out[OCERZ_RSP] += (uint64_t)lazy_rsp_behind(b, host_pc);
     return 1;
 }

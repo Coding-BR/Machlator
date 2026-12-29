@@ -64,6 +64,7 @@ LICENSE_FILES = [
     (ROOT / "LICENSE", "LICENSE.txt"),
     (ROOT / "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
     (ROOT / "runtime" / "third_party" / "aarchx" / "LICENSE", "AArchX-LGPL-2.1.txt"),
+    (ROOT / "runtime" / "x86" / "gnu_cxx" / "COPYING.RUNTIME", "GCC-RUNTIME-EXCEPTION-3.1.txt"),
     (ROOT / "runtime" / "third_party" / "lsfg" / "LICENSE", "GPL-3.0.txt"),
     (ROOT / "runtime" / "third_party" / "dxbc" / "LICENSE.md", "DXVK-zlib.txt"),
     (ROOT / "runtime" / "third_party" / "fsr3" / "LICENSE.txt", "AMD-FidelityFX-MIT.txt"),

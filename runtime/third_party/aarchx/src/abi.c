@@ -257,6 +257,7 @@
  * refused at run time is a wrong answer handed to native code that carries on
  * regardless.
  */
+#include "ocerz/mlr_heap.h"
 #include "ocerz/dyld.h"
 #include "ocerz/abi.h"
 #include "ocerz/mode.h"
@@ -1461,25 +1462,25 @@ void *ocerz_abi_callback_intern(uint64_t guest_fn, const char *notation)
         return NULL;
     }
 
-    pthread_mutex_lock(&g_abi_cb_lock);
+    ocerz_lock(&g_abi_cb_lock);
 
     const AbiShape *shape = abi_shape_locked(guest_fn, notation, len);
     if (!shape) {
-        pthread_mutex_unlock(&g_abi_cb_lock);
+        ocerz_unlock(&g_abi_cb_lock);
         return NULL;
     }
 
     unsigned b = abi_callback_hash(guest_fn, shape);
     for (uint32_t k = g_abi_cb_bucket[b]; k; k = g_abi_cb[k - 1].next) {
         if (g_abi_cb[k - 1].guest_fn == guest_fn && g_abi_cb[k - 1].shape == shape) {
-            pthread_mutex_unlock(&g_abi_cb_lock);
+            ocerz_unlock(&g_abi_cb_lock);
             return abi_callback_address(k - 1);
         }
     }
 
     unsigned cap = abi_callback_capacity();
     if (g_abi_cb_n >= cap) {
-        pthread_mutex_unlock(&g_abi_cb_lock);
+        ocerz_unlock(&g_abi_cb_lock);
         fprintf(stderr,
                 "ocerz: abi: the callback bank is exhausted: all %u slots are bound, so guest function"
                 " %#llx declared %s gets none\n",
@@ -1496,7 +1497,7 @@ void *ocerz_abi_callback_intern(uint64_t guest_fn, const char *notation)
     g_abi_cb_bucket[b] = slot + 1;
     g_abi_cb_n = slot + 1;
 
-    pthread_mutex_unlock(&g_abi_cb_lock);
+    ocerz_unlock(&g_abi_cb_lock);
     return abi_callback_address(slot);
 }
 
@@ -1873,10 +1874,10 @@ static OcerzAbiForeignDispatch g_abi_foreign;
 
 void *ocerz_abi_callback_reserve(OcerzAbiForeignDispatch dispatch, unsigned *slot_out)
 {
-    pthread_mutex_lock(&g_abi_cb_lock);
+    ocerz_lock(&g_abi_cb_lock);
     unsigned cap = abi_callback_capacity();
     if (g_abi_cb_n >= cap) {
-        pthread_mutex_unlock(&g_abi_cb_lock);
+        ocerz_unlock(&g_abi_cb_lock);
         fprintf(stderr, "ocerz: abi: the callback bank is exhausted (%u slots)\n", cap);
         return NULL;
     }
@@ -1885,7 +1886,7 @@ void *ocerz_abi_callback_reserve(OcerzAbiForeignDispatch dispatch, unsigned *slo
     g_abi_cb[slot].shape = NULL;
     g_abi_cb[slot].used = 2;
     g_abi_foreign = dispatch;
-    pthread_mutex_unlock(&g_abi_cb_lock);
+    ocerz_unlock(&g_abi_cb_lock);
     *slot_out = slot;
     return abi_callback_address(slot);
 }

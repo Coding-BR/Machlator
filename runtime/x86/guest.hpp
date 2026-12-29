@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <string>
 #include <tuple>
 #include <type_traits>
 
@@ -95,6 +96,12 @@ inline void* host_fn_as(const void* fn)
     }(fn, static_cast<std::add_pointer_t<std::remove_pointer_t<F>>>(nullptr));
     return const_cast<void*>(fn);
 }
+// The same, with the signature as text.
+inline void* host_fn_noted(const void* fn, const char* notation)
+{
+    detail::noted(fn, notation);
+    return const_cast<void*>(fn);
+}
 // A function whose C++ type here is made up (declared for its address only).
 inline void* host_fn_any(const void* fn)
 {
@@ -154,11 +161,15 @@ bool begin(Guest guest);
 
 }  // namespace machlator::x86
 
-namespace machlator::loader { class SymbolResolver; }
+namespace machlator::loader { class DyldRuntime; class SymbolResolver; }
 namespace machlator::x86 {
 
 // After every symbol is registered: the functions only an Intel program asks for, and the ones that need its registers.
 void register_intel_symbols(loader::SymbolResolver& resolver);
+// The folder with libraries of the system that only Intel programs have (GNU's C++ library, tools/build_gnu_cxx.py), and
+// those of them that are there handed to the loader. The folder before the game starts; "" = none.
+void set_library_dir(const std::string& dir);
+void add_libraries(loader::DyldRuntime& dyld);
 
 // code of the program: the pages [lo, hi) with the rights it asked for (PROT_*); never executable for the processor
 void set_code(std::uintptr_t lo, std::uintptr_t hi, int prot);
@@ -185,6 +196,9 @@ bool signal_stack(const std::uint64_t* now, std::uint64_t old[2]);
 void left_by_jump();
 // what the program was doing in this context; false when the thread runs none of it
 bool program_state(void* ucontext, std::uint64_t* rip, std::uint64_t gpr[16]);
+// In a signal handler that stops the thread or runs one of the program's: true when the thread holds a lock of the
+// translator, which whoever sent the signal may need. The handler returns then, and the signal comes again.
+bool not_now(int sig, const void* siginfo);
 // the program's stack of a thread
 bool program_stack(unsigned long pthread, std::uintptr_t* lo, std::uintptr_t* hi);
 

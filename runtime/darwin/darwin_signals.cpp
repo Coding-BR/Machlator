@@ -20,6 +20,7 @@
 #include "../game/game_runner.hpp"  // report_fault: the runtime's crash report for a guest-handled fatal signal
 #include "../loader/lazy_code.hpp"
 #include "../x86/guest.hpp"
+#include "no_stop.hpp"
 
 extern "C" bool darwin_is_jit_address(uintptr_t addr);  // darwin_memory.cpp
 
@@ -539,6 +540,8 @@ void disarm_guest_handler_watch() {
 // (nxnative's shader translator: another shader failed or came out wrong in every run).
 void call_guest_handler(int lsig, siginfo_t* info, void* uctx) {
     if (lsig <= 0 || lsig >= 65) return;
+    // sent by a thread, not a fault: it may come later (no_stop.hpp)
+    if (info && info->si_code <= 0 && (x86::not_now(lsig, info) || stop_put_off(lsig, info))) return;
     const DarwinSigaction act = g_guest_actions[lsig];
     if (reinterpret_cast<uintptr_t>(act.handler) <= 1) return;
     if (act.sa_flags & 0x0004 /* SA_RESETHAND */) {  // the kernel went back to SIG_DFL when it called us

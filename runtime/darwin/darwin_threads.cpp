@@ -1328,7 +1328,7 @@ extern "C" void darwin_pthread_exit(void* value) {
     if (GuestThread* h = t_self) {
         while (auto* rec = static_cast<DarwinHandlerRec*>(h->cleanup_stack)) {
             h->cleanup_stack = rec->next;
-            if (rec->routine) rec->routine(rec->arg);
+            if (rec->routine) x86::callable(rec->routine)(rec->arg);
         }
     }
     pthread_exit(value);

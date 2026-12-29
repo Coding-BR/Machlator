@@ -4,6 +4,10 @@
 #define IMPORT __declspec(dllimport)
 IMPORT int QueryPerformanceCounter(u64*);
 IMPORT int QueryPerformanceFrequency(u64*);
+IMPORT void* GetCurrentProcess(void);
+IMPORT void* GetCurrentThread(void);
+IMPORT int GetProcessAffinityMask(void*, u64*, u64*);
+IMPORT u64 SetThreadAffinityMask(void*, u64);
 IMPORT void* VirtualAlloc(void*, u64, u32, u32);
 IMPORT u32 GetModuleFileNameA(void*, char*, u32);
 IMPORT void* CreateFileA(const char*, u32, u32, void*, u32, u32, void*);
@@ -35,11 +39,8 @@ void side_sort(void* at, u64 count, u64 size, int (*compare)(const void*, const 
 void side_copy(void* to, const void* from, u64 bytes) { memmove(to, from, bytes); }
 double side_sine(double x) { return sin(x); }
 void* side_memory(u64 bytes) { return VirtualAlloc(0, bytes + 64, 0x3000, 4); }
-void side_result(const char* name, double ns, u64 sum)
+static void put_number(double ns)
 {
-    u32 n = 0;
-    for (; name[n]; n++) put(name[n]);
-    for (; n < 24; n++) put(' ');
     char digits[24];
     int k = 0;
     for (u64 v = (u64)(ns * 1000.0 + 0.5); v || k < 5; v /= 10) {
@@ -48,12 +49,49 @@ void side_result(const char* name, double ns, u64 sum)
     }
     for (int i = k; i < 10; i++) put(' ');
     while (k) put(digits[--k]);
+}
+void side_result(const char* name, double ns, u64 sum)
+{
+    u32 n = 0;
+    for (; name[n]; n++) put(name[n]);
+    for (; n < 24; n++) put(' ');
+    put_number(ns);
     put(' '); put('n'); put('s'); put(' '); put(' ');
     for (int i = 15; i >= 0; i--) put("0123456789abcdef"[sum >> 4 * i & 15]);
     put('\r'); put('\n');
 }
+/* The fastest core this process may use, as the launcher's own test does it. Which one that is, a Windows program does
+ * not know: each runs the first task for a moment. */
+static void choose_core(void)
+{
+    u64 may = 0, all = 0, chosen = 0;
+    double best = 1e9;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &may, &all)) return;
+    for (u32 core = 0; core < 64; core++) {
+        const u64 one = 1ull << core;
+        if (!(may & one) || !SetThreadAffinityMask(GetCurrentThread(), one)) continue;
+        double least = 1e9;
+        const u64 began = side_nanoseconds();
+        u64 sum = 0;
+        while (side_nanoseconds() - began < 40000000) {
+            const u64 from = side_nanoseconds();
+            sum += hashes(100000);
+            const double ns = (double)(side_nanoseconds() - from) / 100000;
+            if (ns < least) least = ns;
+        }
+        for (const char* p = "core "; *p; p++) put(*p);
+        if (core > 9) put((char)('0' + core / 10));
+        put((char)('0' + core % 10));
+        put(sum ? ':' : '.');
+        put_number(least);
+        put('\r'); put('\n');
+        if (least < best * 0.98) best = least, chosen = one;
+    }
+    if (chosen) SetThreadAffinityMask(GetCurrentThread(), chosen);
+}
 void start(void)
 {
+    choose_core();
     speed_tests();
     static char path[1024];
     u32 n = GetModuleFileNameA(0, path, sizeof path - 16);

@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 /* ---- what src/jit.c and the interpreter read of the original's debugging aids; all off -------------------------------- */
@@ -95,7 +96,7 @@ typedef struct Level {
     OcerzCPU *cpu;
     uint64_t rsp;      /* where the guest's stack pointer is once the function has returned */
     uint64_t save[7];  /* what the outer level's code still needs: kept[] below, and the rest */
-    uint64_t rip, jit_fp, cur_rip;
+    uint64_t rip, jit_fp, cur_rip, slow_op;
     uint64_t jit_mark;
     Jump jump;
 } Level;
@@ -182,14 +183,14 @@ void ocerz_vm_adopt(OcerzVM *vm)
 static void thread_end(void *p)
 {
     Thread *t = p;
-    pthread_mutex_lock(&g_threads_lock);
+    ocerz_lock(&g_threads_lock);
     if (t->prev)
         t->prev->next = t->next;
     else
         g_threads = t->next;
     if (t->next)
         t->next->prev = t->prev;
-    pthread_mutex_unlock(&g_threads_lock);
+    ocerz_unlock(&g_threads_lock);
     t_cpu = NULL;
     t_thread = NULL;
     if (t->sig_map && sigaltstack(&t->sig_before, NULL) == 0)
@@ -248,15 +249,18 @@ OcerzCPU *ocerz_thread_attach(OcerzVM *vm)
     cpu->host_pthread = (void *)pthread_self();
     cpu->jit_lock_depth = ocerz_jit_lock_depth_ptr();
     cpu->gs_base = t->hi + 0x100;
+    /* %fs is nothing on macOS; code made for Linux (GNU's C++ library, tools/build_gnu_cxx.py) reads its stack guard there */
+    static uint64_t nothing[16];
+    cpu->fs_base = (uint64_t)(uintptr_t)nothing;
     ocerz_st(cpu->gs_base, 8, cpu->gs_base);
     cpu->gpr[OCERZ_RSP] = t->hi - 16;
 
-    pthread_mutex_lock(&g_threads_lock);
+    ocerz_lock(&g_threads_lock);
     t->next = g_threads;
     if (g_threads)
         g_threads->prev = t;
     g_threads = t;
-    pthread_mutex_unlock(&g_threads_lock);
+    ocerz_unlock(&g_threads_lock);
     pthread_setspecific(g_key, t);
     t_thread = t;
     t_cpu = cpu;
@@ -268,7 +272,7 @@ OcerzCPU *ocerz_thread_attach(OcerzVM *vm)
 int ocerz_guest_stack(uint64_t pthread, uint64_t *lo, uint64_t *hi)
 {
     int found = 0;
-    pthread_mutex_lock(&g_threads_lock);
+    ocerz_lock(&g_threads_lock);
     for (Thread *t = g_threads; t && !found; t = t->next) {
         if (pthread_equal(t->thread, (pthread_t)pthread)) {
             *lo = t->lo;
@@ -276,7 +280,7 @@ int ocerz_guest_stack(uint64_t pthread, uint64_t *lo, uint64_t *hi)
             found = 1;
         }
     }
-    pthread_mutex_unlock(&g_threads_lock);
+    ocerz_unlock(&g_threads_lock);
     return found;
 }
 
@@ -296,22 +300,22 @@ void ocerz_vm_purge_jit_ras_if(OcerzVM *vm, int (*stale)(const void *, void *), 
 {
     if (!vm)
         return;
-    pthread_mutex_lock(&g_threads_lock);
+    ocerz_lock(&g_threads_lock);
     for (Thread *t = g_threads; t; t = t->next)
         ras_clear(&t->cpu, stale, arg);
-    pthread_mutex_unlock(&g_threads_lock);
+    ocerz_unlock(&g_threads_lock);
 }
 void ocerz_vm_purge_jit_ras(OcerzVM *vm) { ocerz_vm_purge_jit_ras_if(vm, NULL, NULL); }
 void ocerz_vm_purge_jit_refs(OcerzVM *vm)
 {
     if (!vm)
         return;
-    pthread_mutex_lock(&g_threads_lock);
+    ocerz_lock(&g_threads_lock);
     for (Thread *t = g_threads; t; t = t->next) {
         ras_clear(&t->cpu, NULL, NULL);
         t->cpu.side_blk = NULL;
     }
-    pthread_mutex_unlock(&g_threads_lock);
+    ocerz_unlock(&g_threads_lock);
 }
 
 /* out of a helper that translated code called, to the run loop, which goes on as if the block had answered r */
@@ -355,17 +359,30 @@ static void fatal(OcerzCPU *cpu)
     abort();
 }
 
+/* One instruction by the interpreter. slow_op says so meanwhile, as src/jit.c has it say for the instructions it hands
+ * over: a fault in our own code is the program's then (ocerz_vm_fault). */
+static int step(OcerzVM *vm, OcerzCPU *cpu)
+{
+    cpu->slow_op = 1;
+    __asm__ volatile("" ::: "memory");
+    const int r = ocerz_interp_step(vm, cpu);
+    __asm__ volatile("" ::: "memory");
+    cpu->slow_op = 0;
+    return r;
+}
+
 static void run(OcerzVM *vm, OcerzCPU *cpu, Level *lv)
 {
     lv->jit_mark = ocerz_jit_thread_mark();
     const int back = jump_set(&lv->jump);
     int r = OCERZ_STEP_OK;
     if (back) {
+        cpu->slow_op = 0;
         ocerz_jit_thread_restore(lv->jit_mark);
         if (back == BACK_ESCAPE) {
             r = t_escape;
             if (r == OCERZ_EUNSUP)
-                r = ocerz_interp_step(vm, cpu);
+                r = step(vm, cpu);
         } else if (back == BACK_FAULT && !ocerz_signal_deliver(cpu, t_fault.sig, t_fault.addr, t_fault.code, t_fault.err)) {
             ocerz_mlr_logf("signal %d at address 0x%llx, which the program did not take", t_fault.sig,
                            (unsigned long long)t_fault.addr);
@@ -380,12 +397,12 @@ static void run(OcerzVM *vm, OcerzCPU *cpu, Level *lv)
         t_rips[t_nrips++ & 31] = cpu->rip;
         if (__builtin_expect(cpu->interp_once, 0)) {
             cpu->interp_once = 0;
-            r = ocerz_interp_step(vm, cpu);
+            r = step(vm, cpu);
             continue;
         }
         r = ocerz_jit_step(vm, cpu);
         if (r == OCERZ_EUNSUP)
-            r = ocerz_interp_step(vm, cpu);
+            r = step(vm, cpu);
     }
 }
 
@@ -400,6 +417,8 @@ static void level_enter(Level *lv, OcerzCPU *cpu)
     lv->rip = cpu->rip;
     lv->jit_fp = cpu->jit_fp;
     lv->cur_rip = cpu->cur_rip;
+    lv->slow_op = cpu->slow_op;
+    cpu->slow_op = 0;
 }
 
 static void level_leave(Level *lv)
@@ -411,6 +430,7 @@ static void level_leave(Level *lv)
     cpu->rip = lv->rip;
     cpu->jit_fp = lv->jit_fp;
     cpu->cur_rip = lv->cur_rip;
+    cpu->slow_op = lv->slow_op;
 }
 
 /* Calls the guest function at func. stack_top: where its stack may begin, below everything the outer frames use. */
@@ -643,6 +663,23 @@ static int recover(OcerzVM *vm, const mcontext_t *mc, const void *hpc, OcerzCPU 
     return 1;
 }
 
+/* our own code, which the linker gives the ends of */
+extern const char __ehdr_start[] __attribute__((visibility("hidden"))), etext[] __attribute__((visibility("hidden")));
+static int own_code(uint64_t pc)
+{
+    return pc - (uint64_t)(uintptr_t)__ehdr_start < (uint64_t)(etext - __ehdr_start);
+}
+
+static void hand_over(mcontext_t *mc, int sig, uint64_t addr, int write)
+{
+    const int mapped = ocerz_addr_committed(addr) == 1;
+    t_fault.sig = sig;
+    t_fault.addr = addr;
+    t_fault.code = mapped ? 2 : 1;
+    t_fault.err = 4u | (mapped ? 1u : 0u) | (write ? 2u : 0u);
+    back_to_loop(mc, BACK_FAULT);
+}
+
 int ocerz_vm_fault(int sig, siginfo_t *si, void *ctx)
 {
     OcerzVM *vm = g_vm;
@@ -716,12 +753,15 @@ int ocerz_vm_fault(int sig, siginfo_t *si, void *ctx)
             back_to_loop(mc, BACK_RETRY);
             return 1;
         }
-        const int mapped = ocerz_addr_committed(addr) == 1;
-        t_fault.sig = sig;
-        t_fault.addr = addr;
-        t_fault.code = mapped ? 2 : 1;
-        t_fault.err = 4u | (mapped ? 1u : 0u) | (write ? 2u : 0u);
-        back_to_loop(mc, BACK_FAULT);
+        hand_over(mc, sig, addr, write);
+        return 1;
+    }
+
+    /* an instruction of the program the interpreter was at: its registers are in cpu already */
+    if (cpu && cpu->slow_op && !fetch && !unaligned && own_code(pc) && ocerz_guest_handles && ocerz_guest_handles(SIGSEGV)) {
+        cpu->rip = cpu->cur_rip;
+        ocerz_flags_materialize(cpu);
+        hand_over(mc, sig, addr, write);
         return 1;
     }
 
@@ -813,6 +853,42 @@ void ocerz_guest_reset(void)
         return;
     t_level = NULL;
     t_cpu->gpr[OCERZ_RSP] = (t_thread->hi - 256) & ~15ull;
+}
+
+/* ---- a stop that comes at a wrong moment --------------------------------------------------------------------------- */
+
+static __thread struct { int n; siginfo_t info[8]; } t_late;
+
+int ocerz_guest_not_now(int sig, const siginfo_t *info)
+{
+    if (!ocerz_critical_depth)
+        return 0;
+    for (int i = 0; i < t_late.n; i++)
+        if (t_late.info[i].si_signo == sig)
+            return 1;   /* it waits already: a signal that is pending does not become two */
+    if (t_late.n == (int)(sizeof t_late.info / sizeof t_late.info[0]))
+        return 0;
+    t_late.info[t_late.n] = *info;
+    t_late.info[t_late.n].si_signo = sig;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    t_late.n++;
+    ocerz_critical_late = 1;
+    return 1;
+}
+
+void ocerz_critical_over(void)
+{
+    sigset_t all, before;
+    sigfillset(&all);
+    const int err = errno;
+    if (pthread_sigmask(SIG_SETMASK, &all, &before) != 0)
+        return;
+    for (int i = 0; i < t_late.n; i++)
+        syscall(SYS_rt_tgsigqueueinfo, getpid(), gettid(), t_late.info[i].si_signo, &t_late.info[i]);
+    t_late.n = 0;
+    ocerz_critical_late = 0;
+    pthread_sigmask(SIG_SETMASK, &before, NULL);   /* here they come */
+    errno = err;
 }
 
 int ocerz_guest_state(void *ctx, uint64_t *rip, uint64_t gpr[16])

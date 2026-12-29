@@ -151,6 +151,9 @@ uint64_t ocerz_guest_start(uint64_t entry, const uint64_t *words, size_t n);
 /* The personality routine of the frames that stand for guest code: the translated code, which the runtime describes to
  * its unwinder itself, and the interpreter's calls into the host. */
 extern int (*ocerz_personality)(int version, int actions, uint64_t cls, void *exception, void *context);
+/* Whether rbp is the frame pointer of the function at rip, by its image's unwind table (src/jit.c); asked with the
+ * translator's lock held. */
+extern int (*ocerz_rbp_frame)(uint64_t rip);
 /* translated code is in [lo, hi); every block's frame: x29 + frame is the stack pointer its caller had, x29 and x30 lie
  * below that, x19 and x20 below them, then d8 to d15 and x21 to x28, in pairs */
 void ocerz_jit_arena(uint64_t *lo, uint64_t *hi, uint32_t *frame);
@@ -231,6 +234,10 @@ void ocerz_guest_reset(void);
 
 /* A SIGSEGV, SIGBUS, SIGILL or SIGTRAP: 1 when the thread may go on, 0 when it is not the translator's affair. */
 int ocerz_vm_fault(int sig, siginfo_t *si, void *ctx);
+
+/* A signal that stops this thread, or runs a handler of the program: 1 when the thread is in the middle of something of the
+ * translator's that others may wait for. The signal is sent again when that is over; its handler returns at once. */
+int ocerz_guest_not_now(int sig, const siginfo_t *info);
 
 /* What the guest was doing when the host's registers were these (a crash report): 1 with rip and the registers. */
 int ocerz_guest_state(void *ctx, uint64_t *rip, uint64_t gpr[16]);

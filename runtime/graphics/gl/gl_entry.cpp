@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../../core/logger.hpp"
+#include "../../x86/guest.hpp"
 #ifdef __ANDROID__
 #include <cstdlib>
 
@@ -50,6 +51,7 @@ extern "C" __attribute__((visibility("hidden"))) void* g_gl_thunk_targets[];
 
 namespace machlator::gfx::gl {
 #include "gl_entries.inc"
+#include "gl_signatures.inc"
 }  // namespace machlator::gfx::gl
 
 extern "C" {
@@ -459,11 +461,8 @@ void* gl_proc(const char* name) {
 }
 }  // namespace
 
-void* resolve_gl_import(const std::string& lib_base, const std::string& sym) {
-    if (!(lib_base.empty() || lib_base == "OpenGL" || lib_base == "libGL.dylib")) return nullptr;
-    if (sym.size() < 4 || sym[0] != '_' || sym[1] != 'g' || sym[2] != 'l') return nullptr;
-    const GlEntry* entry = find_entry(std::string_view(sym).substr(1));
-    if (!entry) return nullptr;  // macOS does not export it
+namespace {
+void* resolve_for_arm64(const GlEntry* entry, const std::string& lib_base) {
     if (entry->bind == GlBind::kNone) {
         MLR_LOGW(kTag, "%s: not implemented (%s)", entry->name, lib_base.empty() ? "dlsym" : "import");
         return nullptr;
@@ -485,6 +484,18 @@ void* resolve_gl_import(const std::string& lib_base, const std::string& sym) {
     if (!g_gl_thunk_targets[entry->index]) MLR_LOGI(kTag, "%s: bound through a calling-convention thunk", entry->name);
     g_gl_thunk_targets[entry->index] = host;
     return kGlThunks[entry->index];
+}
+}  // namespace
+
+void* resolve_gl_import(const std::string& lib_base, const std::string& sym) {
+    if (!(lib_base.empty() || lib_base == "OpenGL" || lib_base == "libGL.dylib")) return nullptr;
+    if (sym.size() < 4 || sym[0] != '_' || sym[1] != 'g' || sym[2] != 'l') return nullptr;
+    const GlEntry* entry = find_entry(std::string_view(sym).substr(1));
+    if (!entry) return nullptr;  // macOS does not export it
+    void* fn = resolve_for_arm64(entry, lib_base);
+    if (!fn || !x86::active()) return fn;
+    const GlSignature& how = kGlSignatures[entry - kGlEntries];
+    return x86::host_fn_noted(how.host ? gl_proc(entry->name) : fn, how.notation);
 }
 
 }  // namespace machlator::gfx::gl

@@ -66,6 +66,7 @@
 #include "darwin_libarchive.hpp"
 #include "thread_policy.hpp"
 #include "../vfs/net_vfs.hpp"
+#include "no_stop.hpp"
 
 extern "C" {  // compiler-rt
 _Complex double __muldc3(double, double, double, double);
@@ -689,7 +690,8 @@ ThreadSlot* slot_get(int32_t tid) {
 
 #if !defined(__aarch64__)
 // The PC bench (tests/test_swift): a thread parks, its registers are not read.
-void suspend_handler(int, siginfo_t*, void*) {
+void suspend_handler(int sig, siginfo_t* info, void*) {
+    if (stop_put_off(sig, info)) return;
     const int saved_errno = errno;
     ThreadSlot* s = slot_find(static_cast<int32_t>(syscall(SYS_gettid)));
     if (s) {
@@ -704,7 +706,8 @@ void suspend_handler(int, siginfo_t*, void*) {
     errno = saved_errno;
 }
 #else
-void suspend_handler(int, siginfo_t*, void* uc_raw) {
+void suspend_handler(int sig, siginfo_t* info, void* uc_raw) {
+    if (x86::not_now(sig, info) || stop_put_off(sig, info)) return;
     const int saved_errno = errno;
     ThreadSlot* s = slot_find(static_cast<int32_t>(syscall(SYS_gettid)));
     if (!s) {

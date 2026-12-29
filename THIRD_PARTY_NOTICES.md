@@ -3,7 +3,7 @@
 Machlator's own code is under the MIT licence (`LICENSE`). This file lists third-party code that is part of the
 repository or the APK, its licence, and where it is used.
 
-The APK contains the LSFG frame-generation engine and the FSR 4 Lite engine, which are under the GPL-3.0. The APK as a whole is therefore
+The APK contains the LSFG frame-generation engine, the FSR 4 Lite engine and GNU's C++ library, which are under the GPL-3.0. The APK as a whole is therefore
 distributed under the terms of the GPL-3.0 (`GPL-3.0.txt` below); the licences of the other components allow that.
 Its source is the Machlator repository at the tag of the release, <https://github.com/K1rAQu/Machlator>, built with
 `tools/build_apk.py`. Machlator's own code stays available under the MIT licence on its own.
@@ -15,6 +15,8 @@ The APK carries these texts under `assets/licenses/`:
 | `LICENSE.txt` | `LICENSE` |
 | `THIRD_PARTY_NOTICES.md` | this file |
 | `GPL-3.0.txt` | `runtime/third_party/lsfg/LICENSE` |
+| `GCC-RUNTIME-EXCEPTION-3.1.txt` | `runtime/x86/gnu_cxx/COPYING.RUNTIME` |
+| `AArchX-LGPL-2.1.txt` | `runtime/third_party/aarchx/LICENSE` |
 | `DXVK-zlib.txt` | `runtime/third_party/dxbc/LICENSE.md` |
 | `AMD-FidelityFX-MIT.txt` | `runtime/third_party/fsr3/LICENSE.txt` |
 | `AMD-FidelityFX-SDK-MIT.txt` | `runtime/third_party/fsr4lite/AMD-FidelityFX-SDK-MIT.txt` |
@@ -35,6 +37,7 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
 |---|---|---|---|
 | LSFG frame-generation engine | GPL-3.0 | `runtime/third_party/lsfg/` | yes, as the separate `libmlr_lsfg.so` |
 | AArchX (x86_64 → ARM64 translator, Android port) | **LGPL-2.1-or-later** | `runtime/third_party/aarchx/` | yes, as the separate `libocerz.so` |
+| GNU's C++ library, libstdc++ (GCC 15.2.0), as a Mac library for games built for Intel Macs | GPL-3.0 with the GCC Runtime Library Exception 3.1 | `android-app/src/main/assets/x86/libstdc++.6.dylib`, made by `tools/build_gnu_cxx.py` | yes, as `assets/x86/libstdc++.6.dylib` |
 | DXVK DXBC → SPIR-V translator 2.6.2 | zlib | `runtime/third_party/dxbc/` | yes, inside `libmlr_lsfg.so` |
 | Khronos SPIR-V headers (`spirv.hpp`, `GLSL.std.450.h`) | Khronos (MIT-style) | `runtime/third_party/dxbc/include/spirv/thirdparty/` | compiled in |
 | AMD FidelityFX Super Resolution 1 (EASU, RCAS) | MIT | `runtime/graphics/metal/shaders/mtlfx_rcas.comp`, `fsr1_easu.frag`, `fsr1_rcas.frag` | yes, as SPIR-V inside `libmachlator.so` |
@@ -429,6 +432,24 @@ instructions in `jit.c` and `cpu.c`; calls between translated code and the proce
 
 AArchX is licensed under the GNU Lesser General Public License, version 2.1 or (at your option) any later version; the
 text is shipped in the APK as `AArchX-LGPL-2.1.txt` (source: `runtime/third_party/aarchx/LICENSE`).
+
+---
+
+## GNU's C++ library (libstdc++): GPL-3.0 with the GCC Runtime Library Exception
+
+Games built for Intel Macs up to about 2017 use `/usr/lib/libstdc++.6.dylib`, GNU's C++ library, which was a part of macOS.
+`android-app/src/main/assets/x86/libstdc++.6.dylib` is that library made anew: the x86-64 code of the static library of
+GCC 15.2.0 (<https://gcc.gnu.org>, the package 15.2.0-16ubuntu1 of Ubuntu), linked with two files of ours that give it the
+sizes and functions of macOS (`runtime/x86/gnu_cxx/`), and written out as a Mach-O file by `tools/build_gnu_cxx.py`. It is
+used only by such games, whose translated code calls it; nothing of it is linked into Machlator's own libraries. No file of
+Apple's is in it.
+
+- Copyright (C) Free Software Foundation, Inc.
+- Licence: GNU General Public License, version 3 or (at your option) any later version, with the additional permissions of
+  the GCC Runtime Library Exception, version 3.1. The texts are in the APK as `assets/licenses/GPL-3.0.txt` and
+  `assets/licenses/GCC-RUNTIME-EXCEPTION-3.1.txt` (source: `runtime/x86/gnu_cxx/COPYING.RUNTIME`).
+- Source: GCC 15.2.0, <https://ftp.gnu.org/gnu/gcc/gcc-15.2.0/>, directory `libstdc++-v3`; Ubuntu's package `gcc-15`,
+  <https://launchpad.net/ubuntu/+source/gcc-15>; and the files named above in this repository.
 
 ---
 

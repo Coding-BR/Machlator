@@ -3139,6 +3139,7 @@ int run_game(const RunnerConfig& cfg) {
     g_dyld_for_crash = &dyld;
     dyld.set_library_path(g_library_path);
     if (!swift_dir.empty()) use_swift_libraries(dyld, swift_dir);
+    if (intel) x86::add_libraries(dyld);
     // When the world ends with this function, a late crash report must not read it.
     struct ClearDyld {
         const std::unique_ptr<GameWorld>& world;

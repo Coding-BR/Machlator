@@ -500,6 +500,10 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetSwiftLibraries(dir: String)
 
+    /** The folder with the system's libraries that only games for Intel Macs use ([IntelGames.libraries]). Before the game starts. */
+    @JvmStatic
+    external fun nativeSetIntelLibraries(dir: String)
+
     // FSR 4 Lite: out (3): [0] MtlfxUpscaler.LITE_*, [1] / [2] its GPU / NPU time in µs (0 = not measured yet). Returns why it
     // cannot run, or what the NPU does.
     @JvmStatic
