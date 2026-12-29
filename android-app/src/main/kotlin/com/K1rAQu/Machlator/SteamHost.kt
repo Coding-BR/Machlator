@@ -198,7 +198,7 @@ object SteamHostJni {
 class SteamHostService : Service() {
     /** Nothing is called through it: the game's binding holds the process at the game's priority (SteamHost.holdForGame). */
     private val binder = android.os.Binder()
-    override fun onBind(intent: Intent?): IBinder? = binder
+    override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == SteamHost.ACTION_STOP) {
@@ -217,6 +217,8 @@ class SteamHostService : Service() {
         val appId = intent.getIntExtra(SteamHost.EXTRA_APP_ID, 0)
         val log = intent.getStringExtra(SteamHost.EXTRA_LOG_PATH) ?: File(SteamHost.dir(this), "steam_host.log").path
         goForeground()
+        main.removeCallbacks(watch)
+        main.postDelayed(watch, WATCH_MS)
         worker = Thread({
             val home = File(SteamRuntime.root(this), "home").apply { mkdirs() }
             val ca = File(home, "cacert.pem")
@@ -240,8 +242,8 @@ class SteamHostService : Service() {
     /**
      * A plain background service (and a cached process once the launcher is left) is stopped by Android within
      * minutes on its own, and that takes the signed-in client down with it; as a foreground service the host stays
-     * up between games. Same start() path as GameKeepAliveService: if startForeground is refused, the host still
-     * runs as long as the system allows.
+     * up between games, until [watch] ends it. Same start() path as GameKeepAliveService: if startForeground is
+     * refused, the host still runs as long as the system allows.
      */
     private fun goForeground() {
         try {
@@ -268,9 +270,43 @@ class SteamHostService : Service() {
         }
     }
 
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private val idle = SteamHostIdle(IDLE_MS)
+
+    /** Looks whether the host is still needed ([SteamHostIdle]): Android ends a foreground service by itself no more. */
+    private val watch = object : Runnable {
+        override fun run() {
+            val all = runCatching { (getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).runningAppProcesses }.getOrNull()
+            val over = all != null && idle.over(android.os.SystemClock.elapsedRealtime(),
+                gameRuns = all.any { it.processName.endsWith(":game") },
+                launcherOnScreen = all.any { !it.processName.endsWith(":steam") && !it.processName.endsWith(":game") &&
+                    (it.importance == android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND ||
+                        it.importance == android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) })
+            if (!over) {
+                main.postDelayed(this, if (idle.leaving) LEAVING_MS else WATCH_MS)
+                return
+            }
+            Log.i("MLR_STEAM", "steam host: no game and no launcher on screen any more: signing off")
+            if (worker?.isAlive == true) runCatching { SteamHostJni.stop() }
+            // Its process ends with the worker; one stuck in a call to a server that is gone is not waited for.
+            main.postDelayed({ android.os.Process.killProcess(android.os.Process.myPid()) }, STOP_MS)
+        }
+    }
+
+    /** The player swiped the app away in the recent apps: the host goes too, after the game with its saves. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        idle.swipedAway()
+        main.removeCallbacks(watch)
+        main.postDelayed(watch, LEAVING_MS)
+    }
+
     companion object {
         private const val CHANNEL_ID = "machlator_steam_host"
         private const val NOTIFICATION_ID = 2078
+        private const val WATCH_MS = 60_000L
+        private const val LEAVING_MS = 3_000L
+        private const val STOP_MS = 10_000L
+        private const val IDLE_MS = 10 * 60_000L
     }
 
     private var worker: Thread? = null
@@ -300,10 +336,11 @@ object SteamHost {
      * server forced (skipping ones that recently failed). The failure history is cleared once a host signs in.
      */
     fun chooseServerForNextTime(ctx: Context, used: String?) {
-        val s = status(ctx)
-        if (s["state"] != "login_failed" || (s["detail"] != "timeout" && s["detail"] != "no_connection")) return
-        moveToAnotherServer(ctx, used, "no answer from")
+        if (unanswered(ctx)) moveToAnotherServer(ctx, used, "no answer from")
     }
+
+    /** The host ended because no server answered it, not because Steam said no: another start may find one that does. */
+    fun unanswered(ctx: Context): Boolean = status(ctx).let { it["state"] == "login_failed" && (it["detail"] == "timeout" || it["detail"] == "no_connection") }
 
     private fun moveToAnotherServer(ctx: Context, used: String?, why: String) {
         val avoidFile = File(dir(ctx), "cm_avoid")
@@ -520,24 +557,25 @@ object SteamHost {
 
     /**
      * Waits (off the UI thread) until the host is ready or has failed, at most [timeoutMs]. Returns null when ready,
-     * else the host's own words on why not. With [stallMs] > 0, a host that stays in starting/signing_in that long
-     * without reaching the network is killed (a blackholed CM can block the client's own callback calls, so the
-     * process's deadline never runs), recorded as no_connection and moved to another server.
+     * else the host's own words on why not. With [stallMs] > 0, a host that makes no step forward for that long before
+     * it is signed in (its state, or "connected" in its detail) is killed (a blackholed CM can block the client's own
+     * callback calls, so the process's deadline never runs), recorded as no_connection and moved to another server.
      */
     fun waitReady(ctx: Context, timeoutMs: Long, skipped: () -> Boolean = { false }, onStage: ((String) -> Unit)? = null,
                   stallMs: Long = 0): String? {
         val until = System.currentTimeMillis() + timeoutMs
         var seenAlive = false
         var last = ""
-        var lastState = ""
-        var stateSince = System.currentTimeMillis()
+        var lastStep = ""
+        var stepSince = System.currentTimeMillis()
         while (System.currentTimeMillis() < until) {
             if (skipped()) return str(R.string.skipped)
             val s = status(ctx)
             val alive = alive(ctx)
             if (alive) seenAlive = true
             val state = s["state"] ?: ""
-            if (state != lastState) { lastState = state; stateSince = System.currentTimeMillis() }
+            val step = "$state ${s["detail"].orEmpty()}"
+            if (step != lastStep) { lastStep = step; stepSince = System.currentTimeMillis() }
             when (state) {
                 "ready" -> if (alive) { clearServerAvoid(ctx); return null }
                 "failed", "login_failed", "stopped" -> {
@@ -549,7 +587,7 @@ object SteamHost {
                 }
             }
             if (stallMs > 0 && alive && (state == "starting" || state == "signing_in") &&
-                System.currentTimeMillis() - stateSince >= stallMs) {
+                System.currentTimeMillis() - stepSince >= stallMs) {
                 abortStalledHost(ctx)
                 return describe(ctx)
             }

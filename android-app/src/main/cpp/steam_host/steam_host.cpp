@@ -399,9 +399,14 @@ int run_host(const std::string& lib_dir, const std::string& home, const std::str
                 if (auth_refused(r)) refused = r;
             } else if (msg.id == 101) {
                 logf("connected to Steam");
-                if (!connected) { connected = true; connected_at = std::chrono::steady_clock::now(); }
+                if (!connected) {
+                    connected = true;
+                    connected_at = std::chrono::steady_clock::now();
+                    status("signing_in", "connected");  // a step forward for who waits (SteamHost.waitReady)
+                }
             } else if (msg.id == 103 && msg.data && msg.size >= 4) {  // SteamServersDisconnected_t
                 logf("disconnected: EResult %d", *reinterpret_cast<int32_t*>(msg.data));
+                if (connected) status("signing_in");
                 connected = false;
             }
             free_callback(pipe);

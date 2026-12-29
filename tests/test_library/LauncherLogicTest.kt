@@ -27,6 +27,7 @@ import com.K1rAQu.Machlator.CpuFeatures
 import com.K1rAQu.Machlator.ProcessEnd
 import com.K1rAQu.Machlator.RunRecord
 import com.K1rAQu.Machlator.SteamCm
+import com.K1rAQu.Machlator.SteamHostIdle
 import com.K1rAQu.Machlator.SteamOffline
 import com.K1rAQu.Machlator.StoreInstalls
 import com.K1rAQu.Machlator.RunningGameNotice
@@ -772,7 +773,7 @@ private fun steamCmTests() {
     } finally { dir.deleteRecursively() }
 
     val r = listOf("a:443", "b:443", "${SteamCm.PLAIN}c:27017")
-    val f1 = SteamCm.nextAfterFailure(r, null, emptyList())!!
+    val f1 = SteamCm.nextAfterFailure(r, null, emptyList())
     eq("steam servers: after Valve's choice fails, the quickest web socket", f1.first, "a:443")
     val f2 = SteamCm.nextAfterFailure(r, f1.first, f1.second)
     eq("steam servers: after a forced server fails, back to Valve's own choice", f2.first, null)
@@ -780,6 +781,23 @@ private fun steamCmTests() {
     eq("steam servers: if Valve's choice fails too, a different forced one (not the one that just failed)", f3.first, "b:443")
     eq("steam servers: no web socket answers, nothing forced", SteamCm.nextAfterFailure(emptyList(), null, emptyList()).first, null)
 }
+
+/** When the Steam host goes by itself (SteamHostIdle.kt). */
+private fun steamHostIdleTests() {
+    val i = SteamHostIdle(600)
+    check("steam host: the launcher on screen holds it", !i.over(0, false, true) && !i.over(5000, false, true))
+    check("steam host: a game holds it", !i.over(9000, true, false))
+    check("steam host: neither, its time runs from there", !i.over(9100, false, false) && !i.over(9699, false, false) && i.over(9700, false, false))
+    check("steam host: back in time, it begins anew", !i.over(9800, false, true) && !i.over(9900, false, false) && !i.over(10400, false, false) && i.over(10500, false, false))
+    val s = SteamHostIdle(600)
+    s.swipedAway()
+    check("steam host: swiped away, the game that closes is waited for", !s.over(0, true, false) && s.leaving)
+    check("steam host: ... then it goes at once", s.over(3, false, false))
+    val b = SteamHostIdle(600)
+    b.swipedAway()
+    check("steam host: swiped away and opened again: it stays", !b.over(0, false, true) && !b.leaving && !b.over(3, false, false) && b.over(603, false, false))
+}
+
 private fun npuPacksTests() {
     val files = java.io.File(System.getProperty("java.io.tmpdir"), "mlr_packs_${System.nanoTime()}").apply { mkdirs() }
     val arm = 183
@@ -1136,6 +1154,7 @@ fun main(args: Array<String>) {
     nfruFileTests()
     httpsTests()
     steamCmTests()
+    steamHostIdleTests()
     steamOfflineTests()
     npuPacksTests()
     launchOptionsTests()

@@ -2,6 +2,7 @@
 import hashlib
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -69,7 +70,8 @@ class Phone:
         elif game:
             script = game
         e = dict(os.environ, SteamAppId="1", MACHLATOR_CLOUD_SAVES="sync", FAKE_CLOUD_DIR=str(self.cloud),
-                 FAKE_STEAMCLIENT=str(W / "steamclient.so"), FAKE_RULES=str(ROOT / "linux/tests/cloud_rules.txt"))
+                 FAKE_STEAMCLIENT=str(W / "steamclient.so"), FAKE_RULES=str(ROOT / "linux/tests/cloud_rules.txt"),
+                 CLOUD_AT_ONCE="1")  # most sessions here are about the order of things
         e.update({k: v for k, v in env.items() if v is not None})
         (self.cloud / "calls").unlink(missing_ok=True)
         r = subprocess.run([str(W / "driver"), str(self.data), str(self.home), before, after, script, str(choice)],
@@ -272,6 +274,46 @@ def broken():
     check("the start's listing failed: the end uploads by itself", p.tree(p.up) == {"a.sav": "one", "b.sav": "two"}, p.out)
 
 
+def at_once():
+    """Several transfers at once, as on a phone: through Steam's client alone, then through the phone's own HTTP stack."""
+    files = {f"s/{i}.sav": f"file {i} " + "x" * (i * 50) for i in range(8)}
+    newer = {k: v + " more" for k, v in files.items()}
+    up = {k: v for k, v in files.items()}
+    for name, env in (("steam", {}), ("phone", {"PHONE_HTTP": "ok", "FAKE_TLS": "1"}), ("fallback", {"PHONE_HTTP": "fail", "FAKE_TLS": "1"})):
+        env = dict(env, CLOUD_AT_ONCE="4")
+        p = Phone("at_once_" + name).run(game=files, FAKE_SLOW="200", PHONE_SLOW="100", **env)
+        check(f"four at once ({name}): all is up, whole", p.tree(p.up) == up, p.out)
+        check("... one call at a time in Steam's pipe", "two threads" not in p.calls(), p.calls())
+        order = [x.split("\t")[1] for x in p.end.splitlines() if x.startswith("UPLOAD 1\t")]
+        check("... told to the screen file by file, in order", order[:10] == ["0", "0"] + [str(i) for i in range(1, 9)], p.end)
+        took = re.search(r"done in ([0-9.]+) s", p.end)
+        # 18 answers of 200 ms: one after another 3.6 s, by fours about 1.2 s and what the files take.
+        check("... while others wait for their answers", took is not None and float(took[1]) < 2.8, p.end)
+        p.run(game=newer, **env)
+        check("... the changed ones again, the cloud's copies kept first", p.tree(p.up) == newer and
+              sorted(p.backups().values()) == sorted(files.values()), p.out)
+        check("... still one call at a time", "two threads" not in p.calls(), p.calls())
+        if name == "phone":
+            most = re.search(r"REQUESTS AT ONCE (\d+)", p.out)
+            check("... two to four requests of the phone's at once", most is not None and 2 <= int(most[1]) <= 4, p.out)
+        if name == "fallback":
+            check("... the phone's stack failed, Steam's client did it", "trying Steam's HTTP client" in p.end, p.end)
+
+    p = Phone("at_once_hang").run(game=files, PHONE_HTTP="hang", FAKE_TLS="1", PHONE_SLOW="300", CLOUD_AT_ONCE="4")
+    took = re.search(r"stopped by the player in ([0-9.]+) s", p.end)
+    check("the phone's request does not come back: the player's stop ends the wait", took is not None and float(took[1]) < 5, p.end)
+    check("... no more files are begun, the batch is closed", p.calls().count("file ") <= 4 and "complete 2" in p.calls() and
+          p.tree(p.up) == {} and not (p.data / "steam_cloud.batch").exists(), p.calls())
+    p.run()
+    check("... all goes up at the next start", p.tree(p.up) == up, p.out)
+
+    p = Phone("at_once_refused").run(after="refuse_first", game=files, CLOUD_AT_ONCE="4")
+    check("one file refused: the seven others are up", len(p.tree(p.up)) == 7 and "complete 2" in p.calls(), p.out)
+    p = Phone("at_once_no_copy").run(game=files)
+    p.run(after="corrupt_second", game=newer, CLOUD_AT_ONCE="4", PHONE_HTTP="ok", FAKE_TLS="1")
+    check("one of the cloud's copies cannot be kept first: nothing goes up", p.tree(p.up) == up and "begin" not in p.calls(), p.out)
+
+
 def switches():
     p = Phone("download").run(game={"a.sav": "one"}, MACHLATOR_CLOUD_SAVES="download")
     check("'download' sends nothing", p.calls() == "" and "UPLOAD" not in p.out, p.out)
@@ -390,7 +432,7 @@ try:
     if not build():
         print("FAIL build")
         sys.exit(1)
-    for part in (ordinary, between_devices, names, careful, broken, switches, old_state, remote_storage):
+    for part in (ordinary, between_devices, names, careful, broken, at_once, switches, old_state, remote_storage):
         part()
 finally:
     shutil.rmtree(W, ignore_errors=True)

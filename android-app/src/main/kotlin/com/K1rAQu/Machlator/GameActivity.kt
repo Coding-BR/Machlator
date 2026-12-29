@@ -2457,8 +2457,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
             val why = failed ?: str(R.string.the_steam_client_is_not_downloaded)
             val st = SteamHost.status(this)
-            if (failed != null && autoRetries < 2 && st["state"] == "login_failed" &&
-                (st["detail"] == "timeout" || st["detail"] == "no_connection")) {
+            if (failed != null && autoRetries < 2 && SteamHost.unanswered(this)) {
                 autoRetries++
                 startNote("Steam: logon failed (${st["detail"]}); trying another server automatically ($autoRetries/2)")
                 stopSteamHostFully(5_000)
@@ -2526,7 +2525,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 return true
             }
             startNote("Steam Cloud: the Steam client did not come back in $s s: $why")
-            if (autoRetries < 2) {
+            if (autoRetries < 2 && SteamHost.unanswered(this)) {
                 // A CM that passed Valve's connection can still stall during logon; retry on another one before asking.
                 autoRetries++
                 startNote("Steam Cloud: retrying the Steam client automatically on another server ($autoRetries/2)")

@@ -1493,12 +1493,15 @@
     <string name="steam_cloud_sync">Синхронизация сохранений</string>
     <string name="steam_cloud_sync_note">Перед запуском через Steam более новые сохранения берутся из Steam Cloud, а после выхода изменённые выгружаются обратно. Если изменились и те и другие, Machlator спросит, какие оставить. Заменённая копия остаётся на телефоне. Выключено: сохранения не трогаются.</string>
     <string name="steam_cloud_which_saves_to_keep">Steam Cloud: какие сохранения оставить?</string>
+    <string name="steam_could_not_reach_a_server">Не удалось связаться с сервером Steam. Проверьте сеть и попробуйте ещё раз.</string>
     <string name="steam_did_not_answer_in_time">Steam не ответил вовремя. Попробуйте ещё раз через минуту.</string>
     <string name="steam_did_not_let_in">"Steam не пустил: "</string>
     <string name="steam_drm_free">Steam без DRM</string>
     <string name="steam_for_games">Steam для игр</string>
     <string name="steam_guard_code">Код Steam Guard</string>
     <string name="steam_host">"Хост Steam: "</string>
+    <string name="steam_host_running">Хост Steam работает</string>
+    <string name="steam_host_running_note">Клиент Steam от Valve вошёл в аккаунт для игр. Нажмите, чтобы открыть Machlator.</string>
     <string name="steam_is_waiting">Steam ждёт подтверждения</string>
     <string name="steam_named_no_content_server">Steam не назвал серверов с файлами</string>
     <string name="steam_persona_away">Нет на месте</string>
