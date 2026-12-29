@@ -1889,6 +1889,25 @@ bool ui_window_asked_size(const void* w, double* width, double* height) {
     return true;
 }
 
+// On Android the window keeps the screen's size. A game that asks for another size while it runs (NSWindow
+// setFrame:display:) is told on the next run loop tick that the window was resized, as AppKit would, so it reads the
+// screen's size back instead of keeping the size it asked for. Godot 3 takes its viewport and input size only from
+// windowDidResize: and otherwise stays at its project's test size (Luck be a Landlord: 600x600 in a 1920x1080 frame).
+// Only a request made after the window has its game content view counts: a saved size passed when the window is made
+// is still left without a notification (Unreal, Unity, Civ VI games).
+bool ui_window_frame_asked(const void* w, double width, double height) {
+    if (!w || width <= 0.0 || height <= 0.0) return false;
+    std::lock_guard lock(g_ui_mtx);
+    const auto it = g_ui_windows.find(w);
+    if (it == g_ui_windows.end() || !shown_at_screen_size_locked(it->second)) return false;
+    if (std::abs(width - view_w()) <= 0.5 && std::abs(height - view_h()) <= 0.5) return false;
+    UiWindow& ws = it->second;
+    ws.content_rect = NSRect{0.0, 0.0, width, height};
+    ws.has_rect = true;
+    ws.resize_told = false;
+    return true;
+}
+
 std::vector<void*> ui_views_at(void* view, double x, double y) {
     std::vector<void*> way, passed;
     if (!view) return way;
