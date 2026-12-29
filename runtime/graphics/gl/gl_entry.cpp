@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../../core/logger.hpp"
+#include "../../x86/guest.hpp"
 #ifdef __ANDROID__
 #include <cstdlib>
 
@@ -50,6 +51,7 @@ extern "C" __attribute__((visibility("hidden"))) void* g_gl_thunk_targets[];
 
 namespace machlator::gfx::gl {
 #include "gl_entries.inc"
+#include "gl_signatures.inc"
 }  // namespace machlator::gfx::gl
 
 extern "C" {
@@ -172,6 +174,8 @@ void init_egl() {
 #ifdef __ANDROID__
     hand_vulkan_to_zink();
 #endif
+    // Apple's GLSL compiler takes an #extension line after the first declaration, Mesa only with this option of its own.
+    setenv("allow_glsl_extension_directive_midshader", "true", 0);
     e.dpy = e.GetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, nullptr, nullptr);
     EGLint major = 0, minor = 0;
     if (!e.dpy || !e.Initialize(e.dpy, &major, &minor)) {
@@ -372,6 +376,41 @@ void mac_glShaderSource(GLuint shader, GLsizei count, const char* const* strings
     host(shader, 1, &text, nullptr);
 }
 
+// What a shader's or a program's state is asked with. One that failed is logged with its compiler's words: the host reports
+// none of them by itself when a program does not link. The game asks here, so nothing is waited for on its account.
+constexpr GLenum GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82;
+enum class Asked { kShader, kProgram, kEither };  // kEither: ARB_shader_objects
+template <Asked kWhat>
+void mac_glGetStatus(GLuint object, GLenum name, GLint* data) {
+    static const auto host = reinterpret_cast<void (*)(GLuint, GLenum, GLint*)>(
+        gl_proc(kWhat == Asked::kShader ? "glGetShaderiv" : kWhat == Asked::kProgram ? "glGetProgramiv" : "glGetObjectParameterivARB"));
+    static const auto words = reinterpret_cast<void (*)(GLuint, GLsizei, GLsizei*, char*)>(
+        gl_proc(kWhat == Asked::kShader ? "glGetShaderInfoLog" : kWhat == Asked::kProgram ? "glGetProgramInfoLog" : "glGetInfoLogARB"));
+    if (!data || !words || (name != GL_COMPILE_STATUS && name != GL_LINK_STATUS)) return host(object, name, data);
+    GLint state = -1;  // stays so when the host refuses the question
+    host(object, name, &state);
+    if (state != -1) *data = state;
+    if (state != 0) return;
+    static std::atomic<uint32_t> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) >= 24) return;
+    char text[1200] = {};
+    words(object, sizeof(text), nullptr, text);
+    MLR_LOGW(kTag, "OpenGL: %s %u %s: %s", name == GL_LINK_STATUS ? "program" : "shader", object,
+             name == GL_LINK_STATUS ? "does not link" : "does not compile", text[0] ? text : "(no reason given)");
+}
+
+enum class Made { kCompiled, kLinked, kCompiledArb, kLinkedArb };
+template <Made kWhat>
+void mac_glMake(GLuint object) {
+    static const auto host = reinterpret_cast<void (*)(GLuint)>(
+        gl_proc(kWhat == Made::kCompiled      ? "glCompileShader"
+                : kWhat == Made::kLinked      ? "glLinkProgram"
+                : kWhat == Made::kCompiledArb ? "glCompileShaderARB"
+                                              : "glLinkProgramARB"));
+    host(object);
+    settle();
+}
+
 GLuint mac_glCreateShaderProgramv(GLenum type, GLsizei count, const char* const* strings) {
     static const auto host =
         reinterpret_cast<GLuint (*)(GLenum, GLsizei, const char* const*)>(gl_proc("glCreateShaderProgramv"));
@@ -459,11 +498,8 @@ void* gl_proc(const char* name) {
 }
 }  // namespace
 
-void* resolve_gl_import(const std::string& lib_base, const std::string& sym) {
-    if (!(lib_base.empty() || lib_base == "OpenGL" || lib_base == "libGL.dylib")) return nullptr;
-    if (sym.size() < 4 || sym[0] != '_' || sym[1] != 'g' || sym[2] != 'l') return nullptr;
-    const GlEntry* entry = find_entry(std::string_view(sym).substr(1));
-    if (!entry) return nullptr;  // macOS does not export it
+namespace {
+void* resolve_for_arm64(const GlEntry* entry, const std::string& lib_base) {
     if (entry->bind == GlBind::kNone) {
         MLR_LOGW(kTag, "%s: not implemented (%s)", entry->name, lib_base.empty() ? "dlsym" : "import");
         return nullptr;
@@ -480,11 +516,31 @@ void* resolve_gl_import(const std::string& lib_base, const std::string& sym) {
     if (name == "glShaderSource") return reinterpret_cast<void*>(&mac_glShaderSource<false>);
     if (name == "glShaderSourceARB") return reinterpret_cast<void*>(&mac_glShaderSource<true>);
     if (name == "glCreateShaderProgramv") return reinterpret_cast<void*>(&mac_glCreateShaderProgramv);
+    if (name == "glCompileShader") return reinterpret_cast<void*>(&mac_glMake<Made::kCompiled>);
+    if (name == "glLinkProgram") return reinterpret_cast<void*>(&mac_glMake<Made::kLinked>);
+    if (name == "glCompileShaderARB") return reinterpret_cast<void*>(&mac_glMake<Made::kCompiledArb>);
+    if (name == "glLinkProgramARB") return reinterpret_cast<void*>(&mac_glMake<Made::kLinkedArb>);
+    if (name == "glGetShaderiv") return reinterpret_cast<void*>(&mac_glGetStatus<Asked::kShader>);
+    if (name == "glGetProgramiv") return reinterpret_cast<void*>(&mac_glGetStatus<Asked::kProgram>);
+    if (name == "glGetObjectParameterivARB") return reinterpret_cast<void*>(&mac_glGetStatus<Asked::kEither>);
     if (entry->bind == GlBind::kDirect) return host;
     std::lock_guard lock(g_resolve_mtx);
     if (!g_gl_thunk_targets[entry->index]) MLR_LOGI(kTag, "%s: bound through a calling-convention thunk", entry->name);
     g_gl_thunk_targets[entry->index] = host;
     return kGlThunks[entry->index];
+}
+}  // namespace
+
+void* resolve_gl_import(const std::string& lib_base, const std::string& sym) {
+    // "<...>": a library linked with -undefined dynamic_lookup names none (macho_mapper.cpp)
+    if (!(lib_base.empty() || lib_base[0] == '<' || lib_base == "OpenGL" || lib_base == "libGL.dylib")) return nullptr;
+    if (sym.size() < 4 || sym[0] != '_' || sym[1] != 'g' || sym[2] != 'l') return nullptr;
+    const GlEntry* entry = find_entry(std::string_view(sym).substr(1));
+    if (!entry) return nullptr;  // macOS does not export it
+    void* fn = resolve_for_arm64(entry, lib_base);
+    if (!fn || !x86::active()) return fn;
+    const GlSignature& how = kGlSignatures[entry - kGlEntries];
+    return x86::host_fn_noted(how.host ? gl_proc(entry->name) : fn, how.notation);
 }
 
 }  // namespace machlator::gfx::gl

@@ -385,7 +385,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             exe.info.hasArm64 -> StoreListing.ARM64
             else -> StoreListing.INTEL_ONLY
         }
-        val why = if (result != StoreListing.NOTHING) emptyList() else listOf(when {
+        val why = if (result == StoreListing.INTEL_ONLY && exe?.info?.hasX86_64 == false) listOf(StoreListing.REASON_32_BIT)
+        else if (result != StoreListing.NOTHING) emptyList() else listOf(when {
             exe != null -> "${exe.path} is not a program for the Mac"
             StoreListing.bundles(plan.files.map { it.path }, emptyList()).isEmpty() -> StoreListing.REASON_NO_APP
             else -> "no executable found in the .app"
@@ -410,18 +411,18 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         var bestRank = 0
         for (app in apps.take(MAX_BUNDLES)) {
             // An arm64 program is there already: only another one the store starts may be better than it.
-            if (bestRank >= 3 && app.lowercase() !in started) continue
+            if (bestRank >= 4 && app.lowercase() !in started) continue
             val e = executableOf(plan, app, byPath) ?: continue
             val wrapper = plan.wrapperOf(app)
             val rank = when {
                 !e.info.isMachO -> 1
-                !e.info.hasArm64 -> 2
-                wrapper == null -> 5
-                wrapper.translatesForArm -> 4
-                else -> 3
+                !e.info.hasArm64 -> if (e.info.hasX86_64) 3 else 2
+                wrapper == null -> 6
+                wrapper.translatesForArm -> 5
+                else -> 4
             }
             if (rank > bestRank) { best = e to wrapper; bestRank = rank }
-            if (rank == 5) break
+            if (rank == 6) break
         }
         return best
     }

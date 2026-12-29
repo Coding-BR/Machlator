@@ -1054,9 +1054,9 @@ MTLSizeAndAlign heap_tex_texel_size_and_align(const MlrMTLTextureDescriptor* d) 
 void* dev_new_opaque_obj(MlrMTLDevice*, objc::SEL) {
     static objc::ObjcClass* const s_cls = [] {
         objc::ObjcClass* c = objc::register_class("MLRMTLFence", objc::lookup_class("NSObject"), sizeof(objc::ObjcObject));
-        objc::register_method(c, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
-        objc::register_method(c, "label", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> void* { return nullptr; }));
-        objc::register_method(c, "device", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> void* { return g_default_device; }));
+        objc::register_method(c, "setLabel:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
+        objc::register_method(c, "label", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> void* { return nullptr; }));
+        objc::register_method(c, "device", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> void* { return g_default_device; }));
         return c;
     }();
     return objc::alloc_object(s_cls, sizeof(objc::ObjcObject));

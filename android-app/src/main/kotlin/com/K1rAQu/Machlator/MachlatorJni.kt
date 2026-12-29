@@ -8,6 +8,10 @@ object MachlatorJni {
         System.loadLibrary("machlator")
     }
 
+    /** The speed test of the page of Intel games (runtime/x86/speed_test.hpp). Only in its own process ([SpeedTestService]). */
+    @JvmStatic
+    external fun nativeSpeedTest(program: String, order: Int): String
+
     // --- The game's controller rumble (runtime/frameworks/core_haptics.cpp -> Rumble.kt) ---
 
     /** Called by the runtime's haptics mixer thread: each handle's motor 0..255 for durationMs, both 0 = stop. */
@@ -495,6 +499,10 @@ object MachlatorJni {
     /** The folder with Swift's libraries for macOS, for Mac programs written in Swift. Before the game starts. */
     @JvmStatic
     external fun nativeSetSwiftLibraries(dir: String)
+
+    /** The folder with the system's libraries that only games for Intel Macs use ([IntelGames.libraries]). Before the game starts. */
+    @JvmStatic
+    external fun nativeSetIntelLibraries(dir: String)
 
     // FSR 4 Lite: out (3): [0] MtlfxUpscaler.LITE_*, [1] / [2] its GPU / NPU time in µs (0 = not measured yet). Returns why it
     // cannot run, or what the NPU does.

@@ -570,8 +570,8 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
     };
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
 
     // --- NSAlert ---
     // A game's own error box (SDL_ShowMessageBox -> SDLMessageBoxPresenter, Civilization VI 1.4.6 right before its

@@ -19,6 +19,7 @@
 
 #include "../core/logger.hpp"
 #include "../darwin/darwin_abi.hpp"
+#include "../x86/guest.hpp"
 #include "steam_sem_compat.hpp"
 
 namespace machlator::frameworks {
@@ -870,7 +871,7 @@ bool register_steam_bridge(loader::SymbolResolver& resolver, loader::DyldRuntime
              "(SteamAppId %s, Steam host at %s)", g_lib_dir.c_str(), app ? app : "<not set>",
              std::getenv("Steam3Master") ? std::getenv("Steam3Master") : "<not set>");
     auto reg = [&](const char* lib, const char* name, auto fn) {
-        resolver.register_host_library_symbol(lib, name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol(lib, name, ::machlator::x86::host_fn(fn));
     };
     const char* sys = "libSystem.B.dylib";
     reg(sys, "_bootstrap_look_up", &bootstrap_look_up);

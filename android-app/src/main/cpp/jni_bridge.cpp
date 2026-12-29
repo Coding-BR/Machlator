@@ -41,6 +41,8 @@
 #include "media/game_recorder.hpp"
 #include "vfs/net_crypto.hpp"
 #include "vfs/net_vfs.hpp"
+#include "x86/guest.hpp"
+#include "x86/speed_test.hpp"
 
 #include <vector>
 
@@ -890,6 +892,12 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
     return static_cast<jint>(ret);
 }
 
+// The speed test of translated code (IntelGames.kt), in its own process: x86/speed_test.hpp.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSpeedTest(JNIEnv* env, jclass /*clazz*/, jstring program, jint order) {
+    return env->NewStringUTF(machlator::x86::speed_test(jstring_to_std(env, program), order).c_str());
+}
+
 // The game library's question "is there a profile for this bundle?": the profile's id for a CFBundleIdentifier, ""
 // when none is built in. Callable in the launcher process (nothing of the runtime is started).
 extern "C" JNIEXPORT jstring JNICALL
@@ -1160,6 +1168,11 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetNfruFile(JNIEnv* env, jclass /*c
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetSwiftLibraries(JNIEnv* env, jclass /*clazz*/, jstring dir) {
     machlator::game::set_swift_library_dir(jstring_to_std(env, dir));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetIntelLibraries(JNIEnv* env, jclass /*clazz*/, jstring dir) {
+    machlator::x86::set_library_dir(jstring_to_std(env, dir));
 }
 
 // FSR 4 Lite: out[0] = 0 not chosen, 1 runs on the GPU, 2 on the NPU, 3 being built (FSR 3.1 meanwhile), 4 cannot run

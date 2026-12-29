@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../x86/guest.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "cold_memory.hpp"
 #include "clone_tree.hpp"
@@ -65,6 +66,11 @@
 #include "darwin_libarchive.hpp"
 #include "thread_policy.hpp"
 #include "../vfs/net_vfs.hpp"
+#include "no_stop.hpp"
+
+#include <dlfcn.h>
+
+extern "C" int darwin_dladdr(const void* address, void* info);  // darwin_sysctl_env.cpp
 
 extern "C" {  // compiler-rt
 _Complex double __muldc3(double, double, double, double);
@@ -243,6 +249,58 @@ std::string caller_text(const void* caller) {
 }
 
 // A segment (`sect` null) or a section of an image in memory, found through its header.
+// The program's image an address is in (darwin_dladdr knows the host's libraries too, which have no Mach-O header).
+bool image_of_address(const void* address, Dl_info* image) {
+    if (!darwin_dladdr(address, image) || !image->dli_fbase) return false;
+    uint32_t magic = 0;
+    std::memcpy(&magic, image->dli_fbase, 4);
+    return magic == 0xfeedfacfu;
+}
+// keymgr's pointers: a number names each, and a thread holds one from the get to the set. The same thread may get it again.
+struct Keyed {
+    std::recursive_mutex mtx;
+    void* ptr = nullptr;
+    void* lock() {
+        mtx.lock();
+        return ptr;
+    }
+};
+Keyed& keyed(uint32_t key) {
+    static std::mutex s_mtx;
+    static auto& s_all = *new std::unordered_map<uint32_t, Keyed*>;
+    std::lock_guard lock(s_mtx);
+    Keyed*& k = s_all[key];
+    if (!k) k = new Keyed;
+    return *k;
+}
+hostent* ip_node_by_name(const char* name, int family, int, int* error) {
+    constexpr int kDarwinInet6 = 30;
+    const int af = family == kDarwinInet6 ? AF_INET6 : AF_INET;
+    hostent* const h = name ? ::gethostbyname2(name, af) : nullptr;
+    if (!h) {
+        if (error) *error = h_errno ? h_errno : HOST_NOT_FOUND;  // the numbers are the same on both systems
+        return nullptr;
+    }
+    size_t count = 0;
+    while (h->h_addr_list[count]) ++count;
+    const size_t length = static_cast<size_t>(h->h_length), text = std::strlen(h->h_name) + 1;
+    // one block: the structure, the ends of both lists, the addresses, the name
+    char* const block = static_cast<char*>(std::calloc(1, sizeof(hostent) + (count + 2) * sizeof(char*) + count * length + text));
+    if (!block) return nullptr;
+    auto* const out = reinterpret_cast<hostent*>(block);
+    auto** const list = reinterpret_cast<char**>(block + sizeof(hostent));
+    char* const addresses = reinterpret_cast<char*>(list + count + 2);
+    for (size_t i = 0; i < count; ++i) {
+        list[i] = addresses + i * length;
+        std::memcpy(list[i], h->h_addr_list[i], length);
+    }
+    out->h_name = static_cast<char*>(std::memcpy(addresses + count * length, h->h_name, text));
+    out->h_aliases = list + count + 1;
+    out->h_addrtype = family;
+    out->h_length = h->h_length;
+    out->h_addr_list = list;
+    return out;
+}
 uint8_t* mapped_part(const uint8_t* mh, const char* seg, const char* sect, unsigned long* size) {
     if (size) *size = 0;
     if (!mh || !seg) return nullptr;
@@ -655,6 +713,8 @@ struct ThreadSlot {
     // thread_abort / thread_abort_safely made on the thread, counted: a Mach semaphore wait it is in ends with
     // KERN_ABORTED (thread_abort_counter).
     std::atomic<uint32_t> aborts{0};
+    // an Intel program: its registers, in the processor's numbering
+    uint64_t intel[16] = {}, rip = 0;
 };
 constexpr int kMaxSlots = 1024;
 ThreadSlot g_slots[kMaxSlots];
@@ -686,7 +746,8 @@ ThreadSlot* slot_get(int32_t tid) {
 
 #if !defined(__aarch64__)
 // The PC bench (tests/test_swift): a thread parks, its registers are not read.
-void suspend_handler(int, siginfo_t*, void*) {
+void suspend_handler(int sig, siginfo_t* info, void*) {
+    if (stop_put_off(sig, info)) return;
     const int saved_errno = errno;
     ThreadSlot* s = slot_find(static_cast<int32_t>(syscall(SYS_gettid)));
     if (s) {
@@ -701,7 +762,8 @@ void suspend_handler(int, siginfo_t*, void*) {
     errno = saved_errno;
 }
 #else
-void suspend_handler(int, siginfo_t*, void* uc_raw) {
+void suspend_handler(int sig, siginfo_t* info, void* uc_raw) {
+    if (x86::not_now(sig, info) || stop_put_off(sig, info)) return;
     const int saved_errno = errno;
     ThreadSlot* s = slot_find(static_cast<int32_t>(syscall(SYS_gettid)));
     if (!s) {
@@ -716,6 +778,12 @@ void suspend_handler(int, siginfo_t*, void* uc_raw) {
     s->regs[31] = m.sp;
     s->regs[32] = m.pc;
     s->regs[33] = m.pstate;
+    if (x86::active()) {
+        if (!x86::program_state(uc, &s->rip, s->intel)) {
+            std::memset(s->intel, 0, sizeof s->intel);
+            s->rip = 0;
+        }
+    }
     s->have_fp = false;
     // The FP/SIMD record in the signal frame (struct fpsimd_context, magic 0x46508001).
     const auto* rec = reinterpret_cast<const uint8_t*>(m.__reserved);
@@ -987,7 +1055,33 @@ static_assert(sizeof(RecursiveLock) == 8, "os_unfair_recursive_lock is 8 bytes")
 }  // namespace
 
 namespace {
+// x86_THREAD_STATE64 (4), x86_THREAD_STATE (7: {flavor, count} in front), x86_FLOAT_STATE64 (5), x86_EXCEPTION_STATE64 (6)
+constexpr int kX86ThreadState64 = 4, kX86FloatState64 = 5, kX86ExceptionState64 = 6, kX86ThreadState = 7;
+constexpr uint32_t kX86State64Count = 42, kX86Float64Count = 131, kX86Exception64Count = 4;
+bool intel_flavor(int flavor) { return flavor >= kX86ThreadState64 && flavor <= kX86ThreadState; }
+int fill_intel_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count) {
+    const uint32_t need = flavor == kX86ThreadState64 ? kX86State64Count : flavor == kX86ThreadState ? kX86State64Count + 2
+                          : flavor == kX86FloatState64 ? kX86Float64Count : kX86Exception64Count;
+    if (*count < need) return kKernInvalidArgument;
+    std::memset(state, 0, need * 4);
+    *count = need;
+    if (flavor == kX86FloatState64 || flavor == kX86ExceptionState64) return kKernSuccess;
+    if (flavor == kX86ThreadState) {
+        state[0] = kX86ThreadState64;
+        state[1] = kX86State64Count;
+        state += 2;
+    }
+    uint64_t out[21] = {};  // rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp, r8 .. r15, rip, rflags, cs, fs, gs
+    static constexpr int kOrder[16] = {0, 3, 1, 2, 7, 6, 5, 4, 8, 9, 10, 11, 12, 13, 14, 15};
+    for (int i = 0; i < 16; ++i) out[i] = s.intel[kOrder[i]];
+    out[16] = s.rip;
+    out[17] = 0x202;
+    out[18] = 0x2b;
+    std::memcpy(state, out, sizeof out);
+    return kKernSuccess;
+}
 int fill_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count) {
+    if (x86::active()) return fill_intel_state(s, flavor, state, count);
     if (flavor == kArmThreadState64 || flavor == kArmThreadState) {
         uint32_t* out = state;
         if (flavor == kArmThreadState) {  // arm_unified_thread_state: {flavor, count} then the 64-bit state
@@ -1025,15 +1119,20 @@ int fill_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count
 int mach_thread_get_state(uint32_t port, int flavor, uint32_t* state, uint32_t* count) {
     if (!state || !count) return kKernInvalidArgument;
     const auto tid = static_cast<int32_t>(port);
-    if (flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64 &&
-        flavor != kArmExceptionState64) {
-        MLR_LOGW(kTag, "thread_get_state(flavor %d) from %s: not a flavor of arm64 (KERN_INVALID_ARGUMENT)", flavor,
+    if (x86::active() ? !intel_flavor(flavor)
+                      : flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64 &&
+                            flavor != kArmExceptionState64) {
+        MLR_LOGW(kTag, "thread_get_state(flavor %d) from %s: not a flavor of this processor (KERN_INVALID_ARGUMENT)", flavor,
                  caller_text(__builtin_return_address(0)).c_str());
         return kKernInvalidArgument;
     }
     if (tid == static_cast<int32_t>(gettid())) {
         // The calling thread's own state: what it is at this call (macOS gives the state at the kernel entry).
         ThreadSlot me;
+        if (x86::active()) {
+            x86::program_state(nullptr, &me.rip, me.intel);
+            return fill_state(me, flavor, state, count);
+        }
 #if defined(__aarch64__)
         __asm__ volatile(
             "stp x19, x20, [%0, #152]\n"
@@ -1077,7 +1176,7 @@ int mach_thread_get_state(uint32_t port, int flavor, uint32_t* state, uint32_t* 
 int mach_thread_set_state(uint32_t port, int flavor, const uint32_t* state, uint32_t count) {
     if (!state) return kKernInvalidArgument;
     const auto tid = static_cast<int32_t>(port);
-    if (flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64) {
+    if (x86::active() || (flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64)) {
         MLR_LOGW(kTag, "thread_set_state(flavor %d, count %u) from %s: not supported (KERN_INVALID_ARGUMENT)", flavor,
                  count, caller_text(__builtin_return_address(0)).c_str());
         return kKernInvalidArgument;
@@ -1936,8 +2035,9 @@ int uname_impl(char* out) {
     std::snprintf(out + 256, 256, "%s", h.nodename[0] ? h.nodename : "localhost");
     std::snprintf(out + 512, 256, "24.5.0");
     std::snprintf(out + 768, 256,
-                  "Darwin Kernel Version 24.5.0: Thu Apr 17 11:00:00 PDT 2025; root:xnu-11417.121.6~2/RELEASE_ARM64_T8132");
-    std::snprintf(out + 1024, 256, "arm64");
+                  "Darwin Kernel Version 24.5.0: Thu Apr 17 11:00:00 PDT 2025; root:xnu-11417.121.6~2/%s",
+                  x86::active() ? "RELEASE_X86_64" : "RELEASE_ARM64_T8132");
+    std::snprintf(out + 1024, 256, "%s", x86::active() ? "x86_64" : "arm64");
     return 0;
 }
 
@@ -3015,6 +3115,7 @@ bool in_fork_child() { return fork_in_place::in_child(); }
 void end_fork_child_on_exit(const char* what, int code) {
     if (!fork_in_place::in_child()) return;
     MLR_LOGI(kTag, "%s(%d) in the child's part of fork: the child ends without having started a program", what, code);
+    machlator::flush_log();  // a program that asks another one to show its error may end itself next
     fork_in_place::end_child(false);
 }
 
@@ -3023,7 +3124,9 @@ int fork_impl() {
     const int pid = g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
     MLR_LOGI(kTag, "fork() from %s: no second process here - the child's part of the caller runs first, in this thread, "
              "up to its exec or _exit; then fork returns %d in the parent", caller_text(__builtin_return_address(0)).c_str(), pid);
+    if (fork_in_place::state().tid.load(std::memory_order_relaxed) == 0) x86::keep_for_parent();
     const int r = fork_in_place::begin(pid);
+    if (r != 0 && r != fork_in_place::kNotPossible) x86::back_to_parent();
     if (r < 0) {
         if (r == fork_in_place::kNothingStarted) {
             MLR_LOGI(kTag, "fork(): no program was started, so there is no child: -1 (EAGAIN) in the parent");
@@ -3395,7 +3498,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     g_game_main = pthread_self();
     darwin_qos_note_main_thread();
     auto reg = [&](const char* lib, const char* name, auto fn) {
-        resolver.register_host_library_symbol(lib, name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol(lib, name, ::machlator::x86::host_fn(fn));
     };
     const char* sys = "libSystem.B.dylib";
 
@@ -3506,6 +3609,48 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         if (size) *size = 0;
         return sect ? mapped_part(mh, seg, sect, size) : nullptr;
     });
+    // _dyld_find_unwind_sections(address, &sections): the unwind tables of the image an address is in, and the keyed
+    // pointers of the process (keymgr): what an unwinder linked into the program itself finds its frames with. Without them
+    // the first C++ exception of such a program ended it (ScourgeBringer, 2026-12-29).
+    struct UnwindSections {
+        const void* header;
+        const void* dwarf;
+        uint64_t dwarf_size;
+        const void* compact;
+        uint64_t compact_size;
+    };
+    reg(sys, "__dyld_find_unwind_sections", +[](const void* address, UnwindSections* out) -> bool {
+        Dl_info image{};
+        if (!out || !image_of_address(address, &image)) return false;
+        const auto* header = static_cast<const uint8_t*>(image.dli_fbase);
+        unsigned long dwarf = 0, compact = 0;
+        UnwindSections found{};
+        found.header = header;
+        found.dwarf = mapped_part(header, "__TEXT", "__eh_frame", &dwarf);
+        found.compact = mapped_part(header, "__TEXT", "__unwind_info", &compact);
+        found.dwarf_size = dwarf;
+        found.compact_size = compact;
+        *out = found;
+        return true;
+    });
+    reg(sys, "__keymgr_get_and_lock_processwide_ptr", +[](uint32_t key) -> void* { return keyed(key).lock(); });
+    reg(sys, "__keymgr_get_and_lock_processwide_ptr_2", +[](uint32_t key, void** out) -> int {
+        void* const p = keyed(key).lock();
+        if (out) *out = p;
+        return 0;
+    });
+    reg(sys, "__keymgr_set_and_unlock_processwide_ptr", +[](uint32_t key, void* p) -> int {
+        keyed(key).ptr = p;
+        keyed(key).mtx.unlock();
+        return 0;
+    });
+    reg(sys, "__keymgr_unlock_processwide_ptr", +[](uint32_t key) -> int {
+        keyed(key).mtx.unlock();
+        return 0;
+    });
+    // getipnodebyname(name, family, flags, &error), an answer of its own that freehostent gives back
+    reg(sys, "_getipnodebyname", &ip_node_by_name);
+    reg(sys, "_freehostent", +[](hostent* h) { std::free(h); });
     // What a crash reporter in the game asks of the process (Assassin's Creed Shadows, 2026-12-18). Unresolved, each
     // returned 0 = KERN_SUCCESS with its outputs left unset. Refused instead: the reporter has nothing to inspect.
     reg(sys, "_pid_for_task", +[](uint32_t, int* pid) -> int {
@@ -3578,22 +3723,24 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         uint8_t* lo = nullptr;
         size_t size = 0;
         const pthread_t h = t ? guest_to_host(t) : pthread_self();
+        if (uintptr_t low = 0, high = 0; h && x86::program_stack(h, &low, &high)) return reinterpret_cast<void*>(high);
         return h && thread_stack(h, &lo, &size) ? lo + size : nullptr;
     });
     reg(sys, "_pthread_get_stacksize_np", +[](pthread_t t) -> size_t {
         uint8_t* lo = nullptr;
         size_t size = 0;
         const pthread_t h = t ? guest_to_host(t) : pthread_self();
+        if (uintptr_t low = 0, high = 0; h && x86::program_stack(h, &low, &high)) return high - low;
         return h && thread_stack(h, &lo, &size) ? size : 0;
     });
     reg(sys, "_pthread_attr_set_qos_class_np", &darwin_pthread_attr_set_qos_class_np);
     reg(sys, "_pthread_get_qos_class_np", &darwin_pthread_get_qos_class_np);
-    // The thread's scheduling: SCHED_OTHER (1) at the priority of its QoS class, as macOS reports it.
-    reg(sys, "_pthread_getschedparam", +[](pthread_t t, int* policy, int* param) -> int {
-        int qos = 0x15;
-        darwin_pthread_get_qos_class_np(t, &qos, nullptr);
+    // The thread's scheduling: SCHED_OTHER (1) at 31, the priority of every thread that was given none. A class of service
+    // does not change this answer on a Mac. Up to 0.6.60 the main thread had 47 here, the highest there is, and PopcornFX
+    // stopped at its own check of it (Legion TD 2, log of 2026-12-29).
+    reg(sys, "_pthread_getschedparam", +[](pthread_t, int* policy, int* param) -> int {
         if (policy) *policy = 1;
-        if (param) *param = qos == 0x21 ? 47 : qos == 0x19 ? 37 : qos == 0x11 ? 20 : qos == 0x09 ? 4 : 31;
+        if (param) *param = 31;
         return 0;
     });
 
@@ -3647,7 +3794,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     // qsort_b / bsearch_b: the comparison is a block (its function at +16 takes the block first).
     reg(sys, "_qsort_b", +[](void* base, size_t count, size_t width, void* block) {
         if (!base || width == 0 || !block || count < 2) return;
-        const auto compare = *reinterpret_cast<int (**)(void*, const void*, const void*)>(static_cast<uint8_t*>(block) + 16);
+        const auto compare = x86::callable(*reinterpret_cast<int (**)(void*, const void*, const void*)>(static_cast<uint8_t*>(block) + 16));
         auto* const bytes = static_cast<uint8_t*>(base);
         const std::vector<uint8_t> from(bytes, bytes + count * width);
         std::vector<size_t> at(count);
@@ -3659,7 +3806,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     });
     reg(sys, "_bsearch_b", +[](const void* key, const void* base, size_t count, size_t width, void* block) -> const void* {
         if (!base || !block) return nullptr;
-        const auto compare = *reinterpret_cast<int (**)(void*, const void*, const void*)>(static_cast<uint8_t*>(block) + 16);
+        const auto compare = x86::callable(*reinterpret_cast<int (**)(void*, const void*, const void*)>(static_cast<uint8_t*>(block) + 16));
         size_t lo = 0, hi = count;
         while (lo < hi) {
             const size_t mid = lo + (hi - lo) / 2;

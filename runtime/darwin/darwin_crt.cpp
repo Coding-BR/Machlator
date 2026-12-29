@@ -2,6 +2,7 @@
 #include "cold_memory.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_libsystem_ext.hpp"
+#include "darwin_sync.hpp"
 #include "darwin_tsd.hpp"
 #include "darwin_va.hpp"
 #include "freed_memory.hpp"
@@ -747,6 +748,20 @@ int mlr_vwprintf_stk(const wchar_t* raw_fmt, void* stk) {
     MLR_LOGI("MLR_STDIO", "wprintf: %ls", buf);
     return r;
 }
+int mlr_vfwprintf_stk(FILE* fp, const wchar_t* raw_fmt, void* stk) {
+    const DarwinFormat<wchar_t> fmt(raw_fmt);
+    va_list ap = make_stack_va(stk);
+    if (fp != stdout && fp != stderr) return std::vfwprintf(fp, fmt, ap);
+    wchar_t buf[1024] = {};
+    const int r = std::vswprintf(buf, std::size(buf), fmt ? fmt : L"", ap);
+    MLR_LOGI("MLR_STDIO", "fwprintf(%s): %ls", fp == stderr ? "stderr" : "stdout", buf);
+    return r;
+}
+int mlr_vswscanf_stk(const wchar_t* s, const wchar_t* raw_fmt, void* stk) {
+    const DarwinFormat<wchar_t> fmt(raw_fmt);
+    va_list ap = make_stack_va(stk);
+    return std::vswscanf(s, fmt, ap);
+}
 int mlr_vsprintf_chk_stk(char* dst, int /*flag*/, size_t dstlen, const char* raw_fmt, void* stk) {
     const DarwinFormat<char> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
@@ -799,6 +814,9 @@ int mlr_darwin_sprintf_chk(char*, int, size_t, const char*, ...);
 int mlr_darwin_snprintf_chk(char*, size_t, int, size_t, const char*, ...);
 int mlr_darwin_swprintf(wchar_t*, size_t, const wchar_t*, ...);
 int mlr_darwin_wprintf(const wchar_t*, ...);
+int mlr_darwin_fwprintf(FILE*, const wchar_t*, ...);
+int mlr_darwin_swprintf_l(wchar_t*, size_t, void*, const wchar_t*, ...);  // the locale is not looked at
+int mlr_darwin_swscanf(const wchar_t*, const wchar_t*, ...);
 int mlr_darwin_asprintf(char**, const char*, ...);
 int mlr_darwin_open(const char*, int, ...);
 int mlr_darwin_openat(int, const char*, int, ...);
@@ -858,6 +876,19 @@ __asm__(
     "mlr_darwin_swprintf:\n"
     "  mov x3, sp\n"
     "  b mlr_vswprintf_stk\n"
+    ".global mlr_darwin_swprintf_l\n"
+    "mlr_darwin_swprintf_l:\n"
+    "  mov x2, x3\n"
+    "  mov x3, sp\n"
+    "  b mlr_vswprintf_stk\n"
+    ".global mlr_darwin_fwprintf\n"
+    "mlr_darwin_fwprintf:\n"
+    "  mov x2, sp\n"
+    "  b mlr_vfwprintf_stk\n"
+    ".global mlr_darwin_swscanf\n"
+    "mlr_darwin_swscanf:\n"
+    "  mov x2, sp\n"
+    "  b mlr_vswscanf_stk\n"
     ".global mlr_darwin_asprintf\n"
     "mlr_darwin_asprintf:\n"
     "  mov x2, sp\n"
@@ -957,6 +988,15 @@ void darwin_assert_rtn(const char* func, const char* file, int line, const char*
 // (darwin_errno_fs.cpp). Until phase 1 a failing socket(), strtol(), fseek(), ... left the game reading a stale
 // value. ErrnoSync<fn, mode>::call clears bionic's errno, calls fn and, when the call failed by `mode` and set
 // errno, stores the translated value as the Darwin errno. Success leaves the Darwin errno alone, as Apple's libc does.
+int counted_usleep(useconds_t us) {
+    machlator::darwin::WaitNote note(machlator::darwin::WaitFor::kTime);
+    return usleep(us);
+}
+int counted_nanosleep(const timespec* want, timespec* left) {
+    machlator::darwin::WaitNote note(machlator::darwin::WaitFor::kTime);
+    return nanosleep(want, left);
+}
+
 enum class Fails {
     kMinusOne,  // -1 / EOF (int, long, ssize_t, off_t, time_t)
     kNull,      // nullptr
@@ -1722,7 +1762,7 @@ void register_darwin_symbols(
     fegetenv(&g_fe_dfl_env);
 
     auto reg = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("libSystem.B.dylib", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("libSystem.B.dylib", name, ::machlator::x86::host_fn(ptr));
     };
 
     // Runtime / TLS / ABI / Blocks
@@ -1965,10 +2005,14 @@ void register_darwin_symbols(
     reg("_vsscanf", &mlr_vsscanf_stk);
     reg("_vswprintf", &mlr_vswprintf_stk);
     reg("_swprintf", &mlr_darwin_swprintf);  // Civilization VI 1.4.6 (unresolved until 0.2.89)
+    reg("_swprintf_l", &mlr_darwin_swprintf_l);
+    reg("_fwprintf", &mlr_darwin_fwprintf);
+    reg("_swscanf", &mlr_darwin_swscanf);
     reg("_fileno", &darwin_fileno);
     reg("_perror", &darwin_perror);
     reg("_remove", errno_synced<static_cast<int (*)(const char*)>(&std::remove), Fails::kMinusOne>);
     reg("_setbuf", &std::setbuf);
+    reg("_setlinebuf", +[](FILE* f) -> int { return std::setvbuf(f, nullptr, _IOLBF, 0); });
     reg("_setvbuf", errno_synced<&std::setvbuf, Fails::kNonZero>);
     reg("___sprintf_chk", &mlr_darwin_sprintf_chk);
     reg("___vsprintf_chk", &mlr_vsprintf_chk_stk);
@@ -1990,6 +2034,7 @@ void register_darwin_symbols(
     reg("_perror", &darwin_perror);
     reg("_remove", errno_synced<static_cast<int (*)(const char*)>(&std::remove), Fails::kMinusOne>);
     reg("_setbuf", &std::setbuf);
+    reg("_setlinebuf", +[](FILE* f) -> int { return std::setvbuf(f, nullptr, _IOLBF, 0); });
     reg("_setvbuf", errno_synced<&std::setvbuf, Fails::kNonZero>);
     reg("___sprintf_chk", &darwin_sprintf_chk);
 #endif
@@ -2097,6 +2142,16 @@ void register_darwin_symbols(
     reg("_wcstombs_l", +[](char* d, const wchar_t* s, size_t n, void*) -> size_t { return std::wcstombs(d, s, n); });
     reg("_mbstowcs_l", +[](wchar_t* d, const char* s, size_t n, void*) -> size_t { return std::mbstowcs(d, s, n); });
     reg("_wmemset", &std::wmemset);
+    reg("_wmemmove", &std::wmemmove);
+    reg("_wcsncat", &std::wcsncat);
+    reg("_wcscasecmp", &::wcscasecmp);
+    reg("_wcsncasecmp", &::wcsncasecmp);
+    reg("_bcopy", +[](const void* from, void* to, size_t n) { std::memmove(to, from, n); });
+    reg("_getwc", errno_synced<&std::fgetwc, Fails::kMinusOne>);
+    reg("_fgetwc", errno_synced<&std::fgetwc, Fails::kMinusOne>);
+    reg("_ungetwc", errno_synced<&std::ungetwc, Fails::kMinusOne>);
+    reg("_putwc", errno_synced<&std::fputwc, Fails::kMinusOne>);
+    reg("_fputwc", errno_synced<&std::fputwc, Fails::kMinusOne>);
     reg("_wmemcpy", &std::wmemcpy);
     reg("_btowc", &std::btowc);
     reg("_ldiv", +[](long a, long b) -> std::ldiv_t { return std::ldiv(a, b); });
@@ -2185,8 +2240,8 @@ void register_darwin_symbols(
     reg("_getpwuid_r", &darwin_getpwuid_r);
     reg("_getlogin", &darwin_getlogin);
     reg("_sleep", &sleep);
-    reg("_usleep", errno_synced<&usleep, Fails::kMinusOne>);
-    reg("_nanosleep", errno_synced<&nanosleep, Fails::kMinusOne>);
+    reg("_usleep", errno_synced<&counted_usleep, Fails::kMinusOne>);
+    reg("_nanosleep", errno_synced<&counted_nanosleep, Fails::kMinusOne>);
     reg("_time", errno_synced<&std::time, Fails::kMinusOne>);
     reg("_gettimeofday", errno_synced<&gettimeofday, Fails::kMinusOne>);
     reg("_gmtime", errno_synced<&std::gmtime, Fails::kNull>);
@@ -2376,6 +2431,21 @@ void register_darwin_symbols(
     reg("_wcscmp", &std::wcscmp);
     reg("_wcsncmp", &std::wcsncmp);
     reg("_wcscpy", &std::wcscpy);
+    reg("_wcsdup", +[](const wchar_t* s) -> wchar_t* {
+        const size_t n = (std::wcslen(s) + 1) * sizeof(wchar_t);
+        void* const copy = std::malloc(n);
+        return copy ? static_cast<wchar_t*>(std::memcpy(copy, s, n)) : nullptr;
+    });
+    reg("_swab", +[](const void* from, void* to, ssize_t n) {
+        const auto* a = static_cast<const uint8_t*>(from);
+        auto* b = static_cast<uint8_t*>(to);
+        for (ssize_t i = 0; i + 1 < n; i += 2) {
+            const uint8_t first = a[i];
+            b[i] = a[i + 1];
+            b[i + 1] = first;
+        }
+    });
+    reg("_cabs", +[](double re, double im) -> double { return std::hypot(re, im); });
     reg("_wcsncpy", &std::wcsncpy);
     // Civilization VI 1.4.6 (Aspyr): unresolved up to 0.2.72. wchar_t is 32-bit on both sides, the structs and the
     // results are the same as Bionic's.
@@ -2806,6 +2876,12 @@ void register_darwin_symbols(
 
     // Signals & setjmp/longjmp
     reg("_sigprocmask", &darwin_sigprocmask);
+    reg("_sigsetmask", +[](int mask) -> int {
+        const uint32_t set = static_cast<uint32_t>(mask);
+        uint32_t old = 0;
+        darwin_sigprocmask(3 /* SIG_SETMASK */, &set, &old);
+        return static_cast<int>(old);
+    });
     reg("_sigsuspend", &darwin_sigsuspend);
     reg("_pthread_sigmask", &darwin_pthread_sigmask);
     reg("_sigaction", &darwin_sigaction);

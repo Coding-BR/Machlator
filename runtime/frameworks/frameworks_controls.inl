@@ -701,6 +701,28 @@ void ui_window_shown(const void* w) {
     }
     ui_dirty();
 }
+// A window that comes to the screen has its views drawn, which begins with -lockFocus. Programs that draw with OpenGL
+// into a view of their own attach their context there (Apple's sample did, and Divinity: Original Sin does); nothing else
+// is drawn by AppKit here, so only views whose class has a -lockFocus of its own are called.
+void ui_draw_locking_views(void* w) {
+    std::vector<void*> views;
+    {
+        std::lock_guard lock(g_ui_mtx);
+        if (const auto it = g_ui_windows.find(w); it != g_ui_windows.end() && it->second.content) views.push_back(it->second.content);
+    }
+    for (size_t i = 0; i < views.size() && i < 256; ++i) {
+        void* const v = views[i];
+        UiState s;
+        if (ui_snapshot(v, &s)) {
+            if (s.hidden) continue;
+            views.insert(views.end(), s.children.begin(), s.children.end());
+        }
+        if (!overrides(v, g_cls_nsview, "lockFocus")) continue;
+        fw_msg<void>(v, "lockFocus");
+        if (overrides(v, g_cls_nsview, "drawRect:")) fw_msg<void>(v, "drawRect:", fw_msg<NSRect>(v, "bounds"));
+        fw_msg<void>(v, "unlockFocus");
+    }
+}
 void ui_window_hidden(const void* w) {
     {
         std::lock_guard lock(g_ui_mtx);
@@ -2054,10 +2076,10 @@ void register_controls(loader::SymbolResolver& resolver) {
         c->superclass = super;
         if (c->isa && super->isa) c->isa->superclass = super->isa;
     };
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define ACM(cls, sel, ...) add_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define AM(cls, sel, ...) add_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define ACM(cls, sel, ...) add_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
 
     ObjcClass* view = g_cls_nsview;
     ObjcClass* win = g_cls_nswindow;
@@ -2212,7 +2234,7 @@ void register_controls(loader::SymbolResolver& resolver) {
     for (const char* sel : {"layout", "layoutSubtreeIfNeeded", "viewDidChangeBackingProperties", "viewDidMoveToWindow",
                             "viewDidMoveToSuperview", "updateConstraints", "updateLayer", "setNeedsDisplay", "display",
                             "displayIfNeeded", "removeAllToolTips", "invalidateIntrinsicContentSize", "viewWillDraw",
-                            "updateTrackingAreas", "removeConstraints"}) {
+                            "updateTrackingAreas", "removeConstraints", "lockFocus", "unlockFocus"}) {
         AM(view, sel, +[](ObjcObject*, SEL) {});
     }
     M(view, "addTrackingArea:", +[](ObjcObject* self, SEL, TrackingAreaObj* a) {
@@ -2350,6 +2372,15 @@ void register_controls(loader::SymbolResolver& resolver) {
         s_note_rect(out, r);
         return out;
     });
+    // A window made small and then given its size (Divinity: Original Sin makes it 100x100): that is the size it asked for.
+    // Intel programs only: the arm64 games keep what they were tested with.
+    if (x86::active()) {
+        static void* const s_old = find_imp(win, objc::register_selector("setFrame:display:"));
+        M(win, "setFrame:display:", +[](ObjcObject* w, SEL, NSRect r, bool display) {
+            if (s_old) call_imp(s_old, w, "setFrame:display:", r, display);
+            if (r.w > 0.0 && r.h > 0.0) s_note_rect(w, r);
+        });
+    }
     M(win, "setContentView:", +[](ObjcObject* w, SEL, void* v) {
         if (!w) return;
         if (g_old_win_set_content_view) call_imp(g_old_win_set_content_view, w, "setContentView:", v);
@@ -2411,7 +2442,10 @@ void register_controls(loader::SymbolResolver& resolver) {
         ui_dirty();
         return nv;
     });
-    static void (*const s_shown)(void*) = +[](void* w) { ui_window_shown(w); };
+    static void (*const s_shown)(void*) = +[](void* w) {
+        ui_window_shown(w);
+        ui_draw_locking_views(w);
+    };
     M(win, "makeKeyAndOrderFront:", +[](ObjcObject* w, SEL, void* sender) {
         if (g_old_win_make_key_front) call_imp(g_old_win_make_key_front, w, "makeKeyAndOrderFront:", sender);
         s_shown(w);
@@ -3736,12 +3770,12 @@ void register_controls(loader::SymbolResolver& resolver) {
         cls_or_new("AVCaptureSession", nsobj);
         cls_or_new("AVCaptureVideoDataOutput", nsobj);
     }
-    resolver.register_host_library_symbol("CoreGraphics", "_CGBitmapContextCreateImage", reinterpret_cast<void*>(+[](void*) -> void* { return nullptr; }));
-    resolver.register_host_library_symbol("CoreGraphics", "_CGImageRelease", reinterpret_cast<void*>(+[](void*) {}));
-    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationCreateWithURL", reinterpret_cast<void*>(+[](void*, void*, size_t, void*) -> void* { return nullptr; }));
-    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationAddImage", reinterpret_cast<void*>(+[](void*, void*, void*) {}));
-    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationFinalize", reinterpret_cast<void*>(+[](void*) -> bool { return false; }));
-    resolver.register_host_library_symbol("CoreVideo", "_CVPixelBufferPoolCreatePixelBuffer", reinterpret_cast<void*>(+[](void*, void*, void** out) -> int32_t {
+    resolver.register_host_library_symbol("CoreGraphics", "_CGBitmapContextCreateImage", ::machlator::x86::host_fn(+[](void*) -> void* { return nullptr; }));
+    resolver.register_host_library_symbol("CoreGraphics", "_CGImageRelease", ::machlator::x86::host_fn(+[](void*) {}));
+    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationCreateWithURL", ::machlator::x86::host_fn(+[](void*, void*, size_t, void*) -> void* { return nullptr; }));
+    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationAddImage", ::machlator::x86::host_fn(+[](void*, void*, void*) {}));
+    resolver.register_host_library_symbol("ImageIO", "_CGImageDestinationFinalize", ::machlator::x86::host_fn(+[](void*) -> bool { return false; }));
+    resolver.register_host_library_symbol("CoreVideo", "_CVPixelBufferPoolCreatePixelBuffer", ::machlator::x86::host_fn(+[](void*, void*, void** out) -> int32_t {
         if (out) *out = nullptr;
         return -6660;  // kCVReturnError
     }));
@@ -3773,10 +3807,10 @@ void register_controls(loader::SymbolResolver& resolver) {
             return objc::autorelease_object(t);
         });
     }
-    resolver.register_host_library_symbol("libSystem.B.dylib", "_strcasestr", reinterpret_cast<void*>(+[](const char* hay, const char* needle) -> char* {
+    resolver.register_host_library_symbol("libSystem.B.dylib", "_strcasestr", ::machlator::x86::host_fn(+[](const char* hay, const char* needle) -> char* {
         return const_cast<char*>(::strcasestr(hay, needle));
     }));
-    resolver.register_host_library_symbol("libSystem.B.dylib", "_backtrace_symbols_fd", reinterpret_cast<void*>(&mlr_backtrace_symbols_fd));
+    resolver.register_host_library_symbol("libSystem.B.dylib", "_backtrace_symbols_fd", ::machlator::x86::host_fn(&mlr_backtrace_symbols_fd));
 
 #undef M
 #undef CM

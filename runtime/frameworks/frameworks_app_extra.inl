@@ -14,7 +14,7 @@ namespace {
 template <typename... A>
 void invoke_block(void* blk, A... args) {
     void* fn = *reinterpret_cast<void**>(static_cast<uint8_t*>(blk) + 0x10);
-    reinterpret_cast<void (*)(void*, A...)>(fn)(blk, args...);
+    ::machlator::x86::callable(reinterpret_cast<void (*)(void*, A...)>(fn))(blk, args...);
 }
 // Runs `fn` once at the next turn of the main run loop, also of one that runs inside a block of the main queue.
 void on_main_run_loop(std::function<void()> fn) {
@@ -1113,7 +1113,7 @@ size_t surface_plane_field(const IoSurface* s, size_t plane) {
 void register_io_surface(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
     g_cls_iosurface = objc::register_class("IOSurface", nsobj, sizeof(IoSurface));
     auto reg = [&](const char* name, auto fn) {
-        resolver.register_host_library_symbol("IOSurface", name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol("IOSurface", name, ::machlator::x86::host_fn(fn));
     };
     reg("_IOSurfaceCreate", &io_surface_create);
     reg("_IOSurfaceGetWidth", &surface_field<&SurfacePlane::width>);
@@ -1380,8 +1380,8 @@ void register_app_extras(loader::SymbolResolver& resolver) {
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
     };
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
     // Settings of an object nothing on the phone shows: accepted, not kept.
     const auto accept = [&](ObjcClass* c, std::initializer_list<const char*> flags, std::initializer_list<const char*> objects) {
         for (const char* s : flags) M(c, s, +[](ObjcObject*, SEL, uint64_t) {});

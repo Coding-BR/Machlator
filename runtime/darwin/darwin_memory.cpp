@@ -23,10 +23,12 @@
 
 #include "../core/heap_census.hpp"
 #include "../core/logger.hpp"
+#include "../x86/guest.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "../loader/lazy_code.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
+#include "no_stop.hpp"
 #include "memory_names.hpp"
 
 #ifndef PR_SET_VMA
@@ -404,6 +406,8 @@ extern "C" bool darwin_is_jit_address(uintptr_t addr) {
 
 // pthread_jit_write_protect_np(enabled): 0 = this thread writes MAP_JIT memory, non-zero = it executes it.
 extern "C" void darwin_pthread_jit_write_protect_np(int enabled) {
+    const NoStop whole;
+    if (x86::active()) return;  // Intel Macs have no such protection
     const bool protect = enabled != 0;
     const uint64_t n = g_jit_switches.fetch_add(1, std::memory_order_relaxed);
     if (n < 4) {
@@ -497,6 +501,7 @@ static void log_mapping_count(uint32_t n) {
 }
 
 extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
+    const NoStop whole;
     if ((flags & kDarwinMapFixed) && in_art_low_range(addr, len)) {
         log_low_range_refused("mmap MAP_FIXED", addr, len);
         *darwin_errno_ptr() = kDarwinEINVAL;
@@ -513,7 +518,7 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
     // DefaultMemoryAllocator::VirtualAllocate); on a Mac that fails, WTF::OSAllocator::reserveUncommitted returns null
     // for an executable reservation and JavaScriptCore runs without its JIT. Here it succeeded, the JIT was switched
     // on, and the first jump into JIT code (vmEntryToJavaScript, libCoherentGTJS + 0x432bfc) died with SIGILL.
-    if ((prot & PROT_WRITE) && (prot & PROT_EXEC) && !(flags & kDarwinMapJit)) {
+    if ((prot & PROT_WRITE) && (prot & PROT_EXEC) && !(flags & kDarwinMapJit) && !x86::active()) {
         static std::atomic<uint32_t> s_wx_logged{0};
         if (s_wx_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
             MLR_LOGW(kTag, "mmap(addr=%p, len=%zu [0x%zx], prot=0x%x RWX, flags=0x%x without MAP_JIT) refused with "
@@ -525,6 +530,12 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
     }
     int lflags = mmap_flags_darwin_to_linux(flags, addr, len);
     int effective_prot = prot;
+    // An Intel program's code is memory to read here; the translator is told below where it is.
+    const bool intel = x86::active();
+    if (intel) {
+        if (prot & PROT_EXEC) effective_prot = (prot & ~PROT_EXEC) | PROT_READ;
+        flags &= ~kDarwinMapJit;
+    }
     const bool jit_rwx = (flags & kDarwinMapJit) && (prot & PROT_EXEC) && (prot & PROT_WRITE);
     if (jit_rwx) return jit_mmap(addr, len, prot, lflags, fd, offset, __builtin_return_address(0));
     // A file of a network game (runtime/vfs): the mapped range is fetched from the PC first, and the file stays in
@@ -553,8 +564,8 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
     }
     if (p == MAP_FAILED) {
         sync_darwin_errno_from_host();
-        MLR_LOGW(kTag, "mmap FAILED(addr=%p, len=%zu [0x%zx], prot=0x%x, flags=0x%x, fd=%d) errno=%d",
-                 addr, len, len, prot, flags, fd, errno);
+        MLR_LOGW(kTag, "mmap FAILED(addr=%p, len=%zu [0x%zx], prot=0x%x, flags=0x%x, fd=%d, offset=%lld) errno=%d",
+                 addr, len, len, prot, flags, fd, static_cast<long long>(offset), errno);
         if (const int err = errno; err == ENOMEM) {
             static std::atomic<uint32_t> s_no_memory{0};
             log_mapping_count(s_no_memory.fetch_add(1, std::memory_order_relaxed) + 1);
@@ -562,6 +573,9 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
         }
     } else {
         change.unmapped();
+        if (intel && ((prot & PROT_EXEC) || (lflags & MAP_FIXED))) {
+            x86::set_code(reinterpret_cast<uintptr_t>(p), reinterpret_cast<uintptr_t>(p) + len, prot);
+        }
         // A name for the memory statistics only; a kernel without anonymous VMA names refuses it and nothing changes.
         const bool jit = (flags & kDarwinMapJit) != 0;
         if (lflags & MAP_ANONYMOUS) ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, len, jit ? "mlr_jit" : kGuestVmaName);
@@ -589,6 +603,7 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
 }
 
 extern "C" int darwin_munmap(void* addr, size_t len) {
+    const NoStop whole;
     if (in_art_low_range(addr, len)) {
         log_low_range_refused("munmap", addr, len);
         *darwin_errno_ptr() = kDarwinEINVAL;
@@ -601,6 +616,7 @@ extern "C" int darwin_munmap(void* addr, size_t len) {
     if (len != 0 && (reinterpret_cast<uintptr_t>(addr) & (static_cast<uintptr_t>(getpagesize()) - 1)) == 0) {
         jit_region_remove(reinterpret_cast<uintptr_t>(addr), len);
     }
+    if (x86::active()) x86::code_gone(reinterpret_cast<uintptr_t>(addr), reinterpret_cast<uintptr_t>(addr) + len);
     int r = ::munmap(addr, len);
     if (r < 0) {
         sync_darwin_errno_from_host();
@@ -614,14 +630,20 @@ extern "C" int darwin_munmap(void* addr, size_t len) {
 // Memory the game got or gave back through Mach calls (mach_vm_allocate, mach_vm_deallocate): counted and named as its
 // own mappings, like mmap's.
 extern "C" void darwin_note_vm_allocate(void* p, size_t len, const void* caller) {
+    const NoStop whole;
     ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, len, kGuestVmaName);
     MapCaller by;
     by.pc[0] = reinterpret_cast<uintptr_t>(caller);
     note_guest_map(p, len, true, by);
 }
-extern "C" void darwin_note_vm_deallocate(void* p, size_t len) { note_guest_unmap(p, len); }
+extern "C" void darwin_note_vm_deallocate(void* p, size_t len) {
+    const NoStop whole;
+    if (x86::active()) x86::code_gone(reinterpret_cast<uintptr_t>(p), reinterpret_cast<uintptr_t>(p) + len);
+    note_guest_unmap(p, len);
+}
 
 extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
+    const NoStop whole;
     if (in_art_low_range(addr, len)) {
         log_low_range_refused("mprotect", addr, len);
         *darwin_errno_ptr() = kDarwinEINVAL;
@@ -629,15 +651,16 @@ extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
     }
     // macOS arm64 refuses write+execute here too unless the memory was mapped with MAP_JIT (xnu vm_map_protect).
     // Not enforced yet: logged (outside MAP_JIT memory), so a game that relies on it shows up.
-    if ((prot & PROT_WRITE) && (prot & PROT_EXEC) && !darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
+    const bool intel = x86::active();
+    if (!intel && (prot & PROT_WRITE) && (prot & PROT_EXEC) && !darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
         static std::atomic<uint32_t> s_wx_logged{0};
         if (s_wx_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
             MLR_LOGW(kTag, "mprotect(%p, len=0x%zx, prot=0x%x RWX) by caller=%p: macOS arm64 allows this only on "
                      "MAP_JIT memory; passed through", addr, len, prot, __builtin_return_address(0));
         }
     }
-    int eff_prot = prot;
-    const bool rwx = (prot & PROT_WRITE) && (prot & PROT_EXEC);
+    int eff_prot = intel && (prot & PROT_EXEC) ? (prot & ~PROT_EXEC) | PROT_READ : prot;
+    const bool rwx = !intel && (prot & PROT_WRITE) && (prot & PROT_EXEC);
     if (rwx && g_jit_toggle_mode.load(std::memory_order_relaxed) &&
         darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
         eff_prot = t_jit_write_protected ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
@@ -656,6 +679,7 @@ extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
         r = ::mprotect(addr, len, eff_prot);
     }
     if (r < 0) sync_darwin_errno_from_host();
+    if (r == 0 && intel) x86::set_code(reinterpret_cast<uintptr_t>(addr), reinterpret_cast<uintptr_t>(addr) + len, prot);
     if (r == 0 && rwx && darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
         // Track committed sub-range as active for toggle mode without unguarding surrounding PROT_NONE pages.
         jit_region_commit(reinterpret_cast<uintptr_t>(addr), len);
@@ -990,6 +1014,7 @@ extern "C" void* darwin_sbrk(int incr) {
     static std::mutex s_mtx;
     static char* s_base = nullptr;
     static size_t s_used = 0;
+    const NoStop whole;
     std::lock_guard lock(s_mtx);
     if (!s_base) {
         void* p = ::mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

@@ -515,7 +515,7 @@ object SteamStore {
     fun stateOf(g: SteamSession.Game): StoreListing.State {
         if (!g.hasMac) return StoreListing.State.NO_FILES
         val c = checkedOf(g)
-        return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), declaredArm(g), failures.containsKey(g.appId))
+        return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), declaredArm(g), failures.containsKey(g.appId), MachO.intelRuns)
     }
 
     /** The online services the game carries libraries of ([StoreListing.notes]); "" when none or not looked at. */

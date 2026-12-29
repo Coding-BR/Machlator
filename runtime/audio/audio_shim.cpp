@@ -1278,6 +1278,21 @@ int32_t aq_reset(void* aq) {
     return 0;
 }
 
+// The buffers stay queued: AudioQueueStart goes on where it was.
+int32_t aq_pause(void* aq) {
+    auto* q = static_cast<AudioQueueObj*>(aq);
+    if (!q) return -50;
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
+    {
+        std::lock_guard slock(g_aq_streams_mtx);
+        if (q->stream) AAudioStream_requestPause(q->stream);
+    }
+#endif
+    std::lock_guard lock(q->mtx);
+    q->started = false;
+    return 0;
+}
+
 int32_t aq_stop(void* aq, uint8_t /*immediate*/) {
     auto* q = static_cast<AudioQueueObj*>(aq);
     if (!q) return -50;
@@ -1595,7 +1610,7 @@ aaudio_data_callback_result_t av_aaudio_callback(
                     abl.mBuffers[c].mData = plane;
                 }
             }
-            const int32_t rc = src.block->invoke(src.block, &is_silence, &ts, chunk, &abl);
+            const int32_t rc = ::machlator::x86::callable(src.block->invoke)(src.block, &is_silence, &ts, chunk, &abl);
             ++pulls;
             if (rc != 0 || is_silence) continue;
             for (uint32_t c = 0; c < sch; ++c) {
@@ -2389,7 +2404,7 @@ void audio_shutdown_for_exit() {
 
 void register_audio_shims(loader::SymbolResolver& resolver) {
     auto reg_at = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("AudioToolbox", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("AudioToolbox", name, ::machlator::x86::host_fn(ptr));
     };
     reg_at("_NewAUGraph", &new_au_graph);
     reg_at("_DisposeAUGraph", &dispose_au_graph);
@@ -2449,6 +2464,25 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
         return 0;
     });
     reg_at("_AudioComponentInstanceDispose", &dispose_au_graph);
+    // The same by the Component Manager, which was the way before 10.6 (Torchlight II). A ComponentDescription begins with
+    // the type; the units' types are 'au..'.
+    const auto reg_old = [&](const char* name, auto ptr) {
+        resolver.register_host_library_symbol("CoreServices", name, ::machlator::x86::host_fn(ptr));
+    };
+    reg_old("_FindNextComponent", +[](void* prev, const uint32_t* wanted) -> void* {
+        const bool unit = wanted && (*wanted == 0 || *wanted >> 16 == 0x6175);
+        return prev || !unit ? nullptr : reinterpret_cast<void*>(1);
+    });
+    reg_old("_CountComponents", +[](const uint32_t* wanted) -> long {
+        return wanted && (*wanted == 0 || *wanted >> 16 == 0x6175) ? 1 : 0;
+    });
+    reg_old("_OpenAComponent", +[](void* component, void** out_unit) -> int32_t {
+        if (!component || !out_unit) return -50;
+        *out_unit = new_au_instance();
+        return 0;
+    });
+    reg_old("_OpenComponent", +[](void* component) -> void* { return component ? new_au_instance() : nullptr; });
+    reg_old("_CloseComponent", &dispose_au_graph);
     // The one component AudioComponentFindNext gives. Its version, 0xMMMMmmbb, is a plain 1.7.0.
     reg_at("_AudioComponentInstanceGetComponent", +[](void* unit) -> void* {
         return unit ? reinterpret_cast<void*>(1) : nullptr;
@@ -2470,6 +2504,7 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     reg_at("_AudioQueueEnqueueBufferWithParameters", &aq_enqueue_buffer_with_params);
     reg_at("_AudioQueueStart", &aq_start);
     reg_at("_AudioQueueStop", &aq_stop);
+    reg_at("_AudioQueuePause", &aq_pause);
     reg_at("_AudioQueueFlush", &aq_flush);
     reg_at("_AudioQueueReset", &aq_reset);
     reg_at("_AudioQueueDispose", &aq_dispose);
@@ -2485,7 +2520,7 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     });
 
     auto reg_ca = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("CoreAudio", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("CoreAudio", name, ::machlator::x86::host_fn(ptr));
     };
     reg_ca("_AudioObjectGetPropertyDataSize", &audio_object_get_size);
     reg_ca("_AudioObjectGetPropertyData", &audio_object_get_data);

@@ -211,9 +211,14 @@ int darwin_sig_to_host(int sig) {
 // SIGKILL on quit): what runs at its exit() runs now - the end of the player's log, the GPU's power settings, the app it
 // asked to start next.
 void before_own_sigkill(int host_signal) {
-    if (host_signal != SIGKILL) return;
-    darwin::run_process_end_hook();
-    machlator::flush_log();
+    if (host_signal == SIGKILL) darwin::run_process_end_hook();
+    if (host_signal != 0) machlator::flush_log();
+}
+// A program stops itself for a debugger to look at it, which nobody here will do, nor let it go on.
+bool stops_itself(int host_signal) {
+    if (host_signal != SIGSTOP && host_signal != SIGTSTP) return false;
+    MLR_LOGW(kTag, "The program stops itself (a debugger or a shell would let it go on): not done, it goes on");
+    return true;
 }
 
 int compat_kill(pid_t pid, int sig) {
@@ -226,7 +231,10 @@ int compat_kill(pid_t pid, int sig) {
         MLR_LOGW(kTag, "kill(pid %d, Darwin signal %d -> %d) from %s", pid, sig, hs,
                  caller_text(__builtin_return_address(0)).c_str());
     }
-    if (pid == ::getpid() || pid == 0) before_own_sigkill(hs);
+    if (pid == ::getpid() || pid == 0) {
+        before_own_sigkill(hs);
+        if (stops_itself(hs)) return 0;
+    }
     return ::kill(pid, hs) == 0 ? 0 : fail_with_host_errno();
 }
 int compat_raise(int sig) {
@@ -237,6 +245,7 @@ int compat_raise(int sig) {
         return -1;
     }
     before_own_sigkill(hs);
+    if (stops_itself(hs)) return 0;
     return ::raise(hs) == 0 ? 0 : fail_with_host_errno();
 }
 int compat_pthread_kill(pthread_t t, int sig) {
@@ -697,6 +706,16 @@ struct DarwinStackT {
     int ss_flags;
 };
 int compat_sigaltstack(const DarwinStackT* ss, DarwinStackT* old) {
+    if (::machlator::x86::active()) {  // the program's stack is its own matter: the kernel's belongs to the translator
+        uint64_t now[2] = {}, was[2] = {};
+        if (ss && !(ss->ss_flags & 4)) {
+            now[0] = reinterpret_cast<uint64_t>(ss->ss_sp);
+            now[1] = ss->ss_size;
+        }
+        const bool on = ::machlator::x86::signal_stack(ss ? now : nullptr, was);
+        if (old) *old = {reinterpret_cast<void*>(was[0]), was[1], on ? 1 : was[1] ? 0 : 4};
+        return 0;
+    }
     stack_t hn{}, ho{};
     if (ss) {
         hn.ss_sp = ss->ss_sp;
@@ -774,6 +793,35 @@ void uuid_text(const uint8_t* u, char* out, const char* digits) {
 }
 void compat_uuid_unparse(const uint8_t* u, char* out) { uuid_text(u, out, "0123456789ABCDEF"); }
 void compat_uuid_unparse_lower(const uint8_t* u, char* out) { uuid_text(u, out, "0123456789abcdef"); }
+void compat_uuid_clear(uint8_t* u) { std::memset(u, 0, 16); }
+void compat_uuid_copy(uint8_t* to, const uint8_t* from) { std::memmove(to, from, 16); }
+int compat_uuid_compare(const uint8_t* a, const uint8_t* b) {
+    const int r = std::memcmp(a, b, 16);
+    return r < 0 ? -1 : r > 0;
+}
+int compat_uuid_is_null(const uint8_t* u) {
+    static constexpr uint8_t kZero[16] = {};
+    return std::memcmp(u, kZero, 16) == 0;
+}
+int compat_uuid_parse(const char* text, uint8_t* out) {
+    uint8_t made[16];
+    int at = 0;
+    for (int i = 0; i < 36; ++i) {
+        const char c = text ? text[i] : '\0';
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return -1;
+            continue;
+        }
+        const int v = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
+        if (v < 0) return -1;
+        if (at & 1) made[at / 2] = static_cast<uint8_t>(made[at / 2] | v);
+        else made[at / 2] = static_cast<uint8_t>(v << 4);
+        ++at;
+    }
+    if (text[36] != '\0') return -1;
+    std::memcpy(out, made, 16);
+    return 0;
+}
 
 // vm_protect(task, address, size, set_maximum, protection): the protection bits are mprotect's. KERN_PROTECTION_FAILURE
 // (2) on a refusal. A change of the maximum only (set_maximum) has no counterpart here.
@@ -1705,7 +1753,7 @@ struct BlockLiteral {
 };
 template <typename... A>
 void call_block(void* blk, A... args) {
-    reinterpret_cast<void (*)(void*, A...)>(static_cast<BlockLiteral*>(blk)->invoke)(blk, args...);
+    x86::callable(reinterpret_cast<void (*)(void*, A...)>(static_cast<BlockLiteral*>(blk)->invoke))(blk, args...);
 }
 
 struct RlObserver : objc::ObjcObject {
@@ -2063,15 +2111,23 @@ struct CfTimerObj : objc::ObjcObject {
     void (*info_release)(const void*);
     void* ns_timer;  // not owned: the run loop keeps it while it is valid
     bool valid;
+    bool added;    // to a run loop
+    bool by_date;  // fires at fire_at rather than every `interval`: see cf_timer_schedule
 };
+void cf_timer_schedule(CfTimerObj* t);
+double cf_absolute_now();
 objc::ObjcClass* cf_timer_class() {
     static objc::ObjcClass* const s_cls = [] {
         objc::ObjcClass* c = objc::register_class("__NSCFTimer", objc::lookup_class("NSObject"), sizeof(CfTimerObj));
-        objc::register_method(c, "mlrTimerFired:", reinterpret_cast<objc::IMP>(+[](CfTimerObj* t, objc::SEL, void*) {
+        objc::register_method(c, "mlrTimerFired:", ::machlator::x86::host_fn(+[](CfTimerObj* t, objc::SEL, void*) {
             if (!t->valid) return;
             if (t->interval <= 0.0) {
                 t->valid = false;
                 t->ns_timer = nullptr;
+            } else if (t->by_date) {
+                t->ns_timer = nullptr;
+                t->fire_at = cf_absolute_now() + t->interval;
+                cf_timer_schedule(t);
             }
             if (t->callout) t->callout(t, t->info);
         }));
@@ -2079,7 +2135,6 @@ objc::ObjcClass* cf_timer_class() {
     }();
     return s_cls;
 }
-double cf_absolute_now();
 void* compat_cf_runloop_timer_create(void*, double fire_at, double interval, uint64_t, long, void (*callout)(void*, void*),
                                      const CfTimerContext* ctx) {
     auto* t = static_cast<CfTimerObj*>(objc::alloc_object(cf_timer_class(), sizeof(CfTimerObj)));
@@ -2090,6 +2145,10 @@ void* compat_cf_runloop_timer_create(void*, double fire_at, double interval, uin
     t->info_release = ctx ? ctx->release : nullptr;
     t->ns_timer = nullptr;
     t->valid = true;
+    t->added = false;
+    // WebKit's timer (Coherent UI, Legion TD 2): made with a first time and an interval centuries away, and set to its next
+    // time again and again.
+    t->by_date = interval > 1.0e9;
     objc::set_object_dtor(t, +[](objc::ObjcObject* o) {
         auto* self = static_cast<CfTimerObj*>(o);
         if (self->info_release && self->info) self->info_release(self->info);
@@ -2110,8 +2169,6 @@ void* compat_cf_runloop_timer_create_with_handler(void*, double fire_at, double 
 void compat_cf_runloop_add_timer(void* rl_raw, void* timer, void*) {
     auto* t = static_cast<CfTimerObj*>(timer);
     if (!t || objc::object_class(t) != cf_timer_class() || !t->valid || t->ns_timer) return;
-    const double left = t->fire_at - cf_absolute_now();
-    if (left > 1.0e9) return;  // 30 years and more: never
     const RunLoopObj* rl = as_run_loop(rl_raw);
     if (!rl || !rl->is_main) {
         static std::atomic<int> s_logged{0};
@@ -2120,7 +2177,13 @@ void compat_cf_runloop_add_timer(void* rl_raw, void* timer, void*) {
         }
         return;
     }
-    const bool repeats = t->interval > 0.0;
+    t->added = true;
+    cf_timer_schedule(t);
+}
+void cf_timer_schedule(CfTimerObj* t) {
+    const double left = t->fire_at - cf_absolute_now();
+    if (left > 1.0e9) return;  // 30 years and more: never
+    const bool repeats = t->interval > 0.0 && !t->by_date;
     t->ns_timer = msg(objc::lookup_class("NSTimer"), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
                       repeats ? t->interval : std::max(0.0, left), static_cast<void*>(t),
                       objc::register_selector("mlrTimerFired:"), static_cast<void*>(nullptr), repeats);
@@ -2130,6 +2193,33 @@ void compat_cf_runloop_timer_invalidate(void* timer) {
     if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return;
     t->valid = false;
     if (void* ns = std::exchange(t->ns_timer, nullptr)) msg<void>(ns, "invalidate");
+}
+void compat_cf_runloop_remove_timer(void*, void* timer, void*) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    if (!t || objc::object_class(t) != cf_timer_class()) return;
+    t->added = false;
+    if (void* ns = std::exchange(t->ns_timer, nullptr)) msg<void>(ns, "invalidate");
+}
+void compat_cf_runloop_timer_set_next(void* timer, double fire_at) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return;
+    t->fire_at = fire_at;
+    t->by_date = true;
+    if (!t->added) return;
+    if (void* ns = std::exchange(t->ns_timer, nullptr)) msg<void>(ns, "invalidate");
+    cf_timer_schedule(t);
+}
+double compat_cf_runloop_timer_get_next(void* timer) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    return t && objc::object_class(t) == cf_timer_class() ? t->fire_at : 0.0;
+}
+uint8_t compat_cf_runloop_timer_is_valid(void* timer) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    return t && objc::object_class(t) == cf_timer_class() && t->valid;
+}
+uint8_t compat_cf_runloop_contains_timer(void*, void* timer, void*) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    return t && objc::object_class(t) == cf_timer_class() && t->valid && t->added;
 }
 
 // NSRunLoop: the CFRunLoop objects are of class NSRunLoop (-getCFRunLoop answers self).
@@ -2654,7 +2744,12 @@ void* compat_cf_uuid_create(void*) {
     compat_uuid_generate(u->bytes);
     return u;
 }
+struct CaTransform3D {
+    static constexpr const char* kNotation = "{dddddddddddddddd}";
+    double m[16];
+};
 struct CfUuidBytes {
+    static constexpr const char* kNotation = "{LL}";
     uint8_t b[16];
 };
 void* cf_uuid_create_from_bytes(void*, CfUuidBytes bytes) {
@@ -3140,6 +3235,7 @@ struct IoIterator {
 };
 std::unordered_map<uint32_t, IoIterator> g_io_iterators;  // guarded by g_io_mtx
 uint32_t g_io_next_iterator = 0x6001;
+}  // namespace
 
 uint32_t io_make_iterator(std::vector<uint32_t> items) {
     std::lock_guard<std::mutex> lock(g_io_mtx);
@@ -3147,6 +3243,12 @@ uint32_t io_make_iterator(std::vector<uint32_t> items) {
     g_io_iterators[h] = IoIterator{std::move(items), 0};
     return h;
 }
+void io_iterator_put(uint32_t iterator, uint32_t service) {
+    std::lock_guard<std::mutex> lock(g_io_mtx);
+    if (auto found = g_io_iterators.find(iterator); found != g_io_iterators.end()) found->second.items.push_back(service);
+}
+
+namespace {
 void* io_make_dict(const std::vector<std::pair<const char*, void*>>& entries) {
     if (!g_cf_dict_create) return nullptr;
     std::vector<void*> keys;
@@ -3226,6 +3328,7 @@ int32_t compat_io_service_get_matching_services(uint32_t, void* matching, uint32
     const std::string bsd = value_of("IOBSDName");
     std::vector<uint32_t> items;
     if (name == "AppleARMIODevice") items.push_back(kIoGpuEntry);
+    if (hid_pad_service_matches(matching)) items.push_back(kHidPadService);
     bool mac_set = false;
     {
         std::lock_guard<std::mutex> lock(g_mac_mtx);
@@ -3251,6 +3354,10 @@ uint32_t compat_io_iterator_next(uint32_t it) {
     auto found = g_io_iterators.find(it);
     if (found == g_io_iterators.end() || found->second.pos >= found->second.items.size()) return 0;
     return found->second.items[found->second.pos++];
+}
+void compat_io_iterator_reset(uint32_t it) {
+    std::lock_guard<std::mutex> lock(g_io_mtx);
+    if (auto found = g_io_iterators.find(it); found != g_io_iterators.end()) found->second.pos = 0;
 }
 int32_t compat_io_object_release(uint32_t obj) {
     std::lock_guard<std::mutex> lock(g_io_mtx);
@@ -3975,8 +4082,8 @@ void register_compat_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcC
     (void)nsobj;
     if (objc::ObjcClass* img = objc::lookup_class("NSImage")) {
         // The image keeps no pixels here: nothing draws it.
-        objc::register_method(img, "addRepresentation:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*) {}));
-        objc::register_method(img, "removeRepresentation:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*) {}));
+        objc::register_method(img, "addRepresentation:", ::machlator::x86::host_fn(+[](void*, objc::SEL, void*) {}));
+        objc::register_method(img, "removeRepresentation:", ::machlator::x86::host_fn(+[](void*, objc::SEL, void*) {}));
     }
     if (objc::ObjcClass* cur = objc::lookup_class("NSCursor")) {
         // The system cursors UE4's FMacCursor loads at start: one shared object per kind (nothing is drawn).
@@ -3985,7 +4092,7 @@ void register_compat_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcC
                                 "disappearingItemCursor", "dragCopyCursor", "dragLinkCursor", "contextualMenuCursor",
                                 "IBeamCursorForVerticalLayout", "resizeLeftCursor", "resizeRightCursor",
                                 "resizeUpCursor", "resizeDownCursor"}) {
-            objc::register_class_method(cur, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+            objc::register_class_method(cur, sel, ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
                 static objc::ObjcObject* const s_cursor = objc::alloc_object(c, sizeof(objc::ObjcObject));
                 return s_cursor;
             }));
@@ -3994,8 +4101,8 @@ void register_compat_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcC
 
     if (objc::ObjcClass* app = objc::lookup_class("NSApplication")) {
         // The game is the only, frontmost application on the phone.
-        objc::register_method(app, "isActive", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
-        objc::register_method(app, "windowWithWindowNumber:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, int64_t n) -> void* {
+        objc::register_method(app, "isActive", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return true; }));
+        objc::register_method(app, "windowWithWindowNumber:", ::machlator::x86::host_fn(+[](void*, objc::SEL, int64_t n) -> void* {
             UE4_ONCE("windowWithWindowNumber", "-[NSApplication windowWithWindowNumber:] answers nil (window lookup by "
                      "number is not kept here)");
             (void)n;
@@ -4003,20 +4110,20 @@ void register_compat_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcC
         }));
     }
     if (objc::ObjcClass* win = objc::lookup_class("NSWindow")) {
-        objc::register_method(win, "setHasShadow:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, bool) {}));
-        objc::register_method(win, "hasShadow", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return false; }));
-        objc::register_method(win, "center", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) {}));
+        objc::register_method(win, "setHasShadow:", ::machlator::x86::host_fn(+[](void*, objc::SEL, bool) {}));
+        objc::register_method(win, "hasShadow", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return false; }));
+        objc::register_method(win, "center", ::machlator::x86::host_fn(+[](void*, objc::SEL) {}));
         // UE4 (FMacApplication) skips mouse events for a window that ignores them: the game window never does.
-        objc::register_method(win, "ignoresMouseEvents", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return false; }));
-        objc::register_method(win, "setIgnoresMouseEvents:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, bool) {}));
+        objc::register_method(win, "ignoresMouseEvents", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return false; }));
+        objc::register_method(win, "setIgnoresMouseEvents:", ::machlator::x86::host_fn(+[](void*, objc::SEL, bool) {}));
         // Class method: the window under a screen point. 0 = none (UE4 then asks its own windows by frame).
         objc::register_class_method(win, "windowNumberAtPoint:belowWindowWithWindowNumber:",
-                                    reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, double, double, int64_t) -> int64_t { return 0; }));
+                                    ::machlator::x86::host_fn(+[](void*, objc::SEL, double, double, int64_t) -> int64_t { return 0; }));
     }
     if (objc::ObjcClass* ev = objc::lookup_class("NSEvent")) {
         // Global monitors see events of other applications: there are none.
         objc::register_class_method(ev, "addGlobalMonitorForEventsMatchingMask:handler:",
-                                    reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, uint64_t, void*) -> void* {
+                                    ::machlator::x86::host_fn(+[](void*, objc::SEL, uint64_t, void*) -> void* {
                                         return reinterpret_cast<void*>(2);
                                     }));
     }
@@ -4051,7 +4158,7 @@ void compat_cf_runloop_perform_block(void* rl, void* mode, void* block) {
             int flags, reserved;
             void (*invoke)(void*);
         };
-        static_cast<Literal*>(o->block)->invoke(o->block);
+        x86::callable(static_cast<Literal*>(o->block)->invoke)(o->block);
         darwin_Block_release(o->block);
         if (o->mode) objc::release_object(static_cast<objc::ObjcObject*>(o->mode));
         objc::release_object(static_cast<objc::ObjcObject*>(o->source));
@@ -4069,9 +4176,15 @@ void rl_source_schedule_host(void* run_loop, void* source, void* mode, bool add)
 }
 void rl_source_signal_host(void* source) { compat_cf_runloop_source_signal(source); }
 
+namespace {
+#include "old_mac_api.inl"
+}
+
 // =====================================================================================================================
 void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) {
     g_dyld = &dyld;
+    old_mac::register_all(resolver);
+    old_mac::register_classes(resolver);
     // CoreCLR's globalization shim opens macOS's /usr/lib/libicucore.dylib; answer it from Android's system ICU
     // (libicuuc.so + libicui18n.so), as .NET for Android does. With no ICU the managed runtime stops at startup
     // ("Couldn't find a valid ICU package").
@@ -4097,7 +4210,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     g_cls_rl_observer = objc::register_class("__NSCFRunLoopObserver", nsobj, sizeof(RlObserver));
 
     auto reg = [&](const char* lib, const char* name, auto fn) {
-        resolver.register_host_library_symbol(lib, name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol(lib, name, ::machlator::x86::host_fn(fn));
     };
     const char* sys = "libSystem.B.dylib";
     register_curl_shims(resolver);
@@ -4493,6 +4606,27 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
         return url;
     });
+    // CFURLCreateAbsoluteURLWithBytes(allocator, bytes, length, encoding, baseURL, useCompatibilityMode).
+    reg("CoreFoundation", "_CFURLCreateAbsoluteURLWithBytes", +[](void*, const uint8_t* bytes, long length, uint32_t, void* base,
+                                                                  uint8_t) -> void* {
+        objc::ObjcClass* const url_cls = objc::lookup_class("NSURL");
+        if (!bytes || length < 0 || !url_cls) return nullptr;
+        void* const text = cf_make_string(std::string(reinterpret_cast<const char*>(bytes), static_cast<size_t>(length)));
+        void* url = base ? msg(url_cls, "URLWithString:relativeToURL:", text, base) : msg(url_cls, "URLWithString:", text);
+        if (url && base) url = msg(url, "absoluteURL");
+        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
+        return url;
+    });
+    // CFURLGetBytes(url, buffer, room): the length of the URL's text, which is copied when there is a buffer; -1: no room.
+    reg("CoreFoundation", "_CFURLGetBytes", +[](void* url, uint8_t* buffer, long room) -> long {
+        void* const text = url ? msg(url, "absoluteString") : nullptr;
+        const std::string s = text ? cf_string_utf8(text) : std::string();
+        const long n = static_cast<long>(s.size());
+        if (!buffer) return n;
+        if (n > room) return -1;
+        std::memcpy(buffer, s.data(), s.size());
+        return n;
+    });
     // CFURLCreateWithString(allocator, text, baseURL).
     reg("CoreFoundation", "_CFURLCreateWithString", +[](void*, void* text, void* base) -> void* {
         objc::ObjcClass* const url_cls = objc::lookup_class("NSURL");
@@ -4649,19 +4783,19 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             std::memcpy(&tag, ref, 4);
             std::memcpy(&type, ref + 4, 4);
         }
-        if (!path || tag != kFolderRefTag) {
-            log_once("FSRefMakePath", __builtin_return_address(0), "not an FSRef made by FSFindFolder: paramErr");
+        if (!path || (tag != kFolderRefTag && tag != old_mac::kPathRefTag)) {
+            log_once("FSRefMakePath", __builtin_return_address(0), "not an FSRef made by FSFindFolder or FSPathMakeRef: paramErr");
             return -50;  // paramErr
         }
-        const std::string p = folder_type_path(type);
+        const std::string p = tag == kFolderRefTag ? folder_type_path(type) : old_mac::path_of_ref(type);
         if (p.size() >= max) return -2110;  // pathTooLongErr
         std::memcpy(path, p.c_str(), p.size() + 1);
         return 0;
     });
-    reg("CoreGraphics", "_CGRectGetHeight", +[](double, double, double, double h) -> double { return h < 0 ? -h : h; });
-    reg("CoreGraphics", "_CGRectGetMaxY", +[](double, double y, double, double h) -> double { return h < 0 ? y : y + h; });
-    reg("CoreGraphics", "_CGRectGetMidX", +[](double x, double, double w, double) -> double { return x + w / 2; });
-    reg("CoreGraphics", "_CGRectGetMidY", +[](double, double y, double, double h) -> double { return y + h / 2; });
+    reg("CoreGraphics", "_CGRectGetHeight", +[](NSRectD r) -> double { return r.h < 0 ? -r.h : r.h; });
+    reg("CoreGraphics", "_CGRectGetMaxY", +[](NSRectD r) -> double { return r.h < 0 ? r.y : r.y + r.h; });
+    reg("CoreGraphics", "_CGRectGetMidX", +[](NSRectD r) -> double { return r.x + r.w / 2; });
+    reg("CoreGraphics", "_CGRectGetMidY", +[](NSRectD r) -> double { return r.y + r.h / 2; });
     // IL2CPP's GameAssembly.dylib (imports no runtime source named before 0.1.89; each with its macOS meaning).
     reg(sys, "_strlcpy", +[](char* dst, const char* src, size_t n) -> size_t { return strlcpy(dst, src, n); });
     reg(sys, "_scalbn", +[](double x, int e) -> double { return std::scalbn(x, e); });
@@ -4825,7 +4959,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return nullptr;
     });
     reg("CoreGraphics", "_CGBitmapContextGetData", +[](void*) -> void* { return nullptr; });
-    reg("CoreGraphics", "_CGContextDrawImage", +[](void*, double, double, double, double, void*) {});
+    reg("CoreGraphics", "_CGContextDrawImage", +[](void*, NSRectD, void*) {});
     reg("CoreGraphics", "_CGContextRelease", +[](void*) {});
     reg("CoreGraphics", "_CGDataProviderCreateWithCFData", +[](void*) -> void* {
         UE4_ONCE("CGDataProviderCreateWithCFData", "data providers are not available: NULL");
@@ -4836,7 +4970,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         UE4_ONCE("CGImageCreate", "images cannot be made from bytes here: NULL");
         return nullptr;
     });
-    reg("CoreGraphics", "_CGImageCreateWithImageInRect", +[](void*, double, double, double, double) -> void* {
+    reg("CoreGraphics", "_CGImageCreateWithImageInRect", +[](void*, NSRectD) -> void* {
         UE4_ONCE("CGImageCreateWithImageInRect", "sub-images are not available here: NULL");
         return nullptr;
     });
@@ -5190,8 +5324,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         info[0] = cpus;                                           // max_cpus
         info[1] = cpus;                                           // avail_cpus
         info[2] = static_cast<int32_t>(std::min<uint64_t>(mem, 0x7FFFFFFFu));  // memory_size (32 bits; max_mem below)
-        info[3] = 0x0100000C;                                     // cpu_type: CPU_TYPE_ARM64
-        info[4] = 2;                                              // cpu_subtype: ARM64E-less "ARM64_V8"
+        info[3] = x86::active() ? 7 : 0x0100000C;                                     // cpu_type: CPU_TYPE_ARM64
+        info[4] = x86::active() ? 4 : 2;                                              // cpu_subtype: ARM64E-less "ARM64_V8"
         info[6] = cpus;                                           // physical_cpu
         info[7] = cpus;                                           // physical_cpu_max
         info[8] = cpus;                                           // logical_cpu
@@ -5228,6 +5362,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "__Exit", &compat_exit_now);
     reg(sys, "_flock", &compat_flock);
     reg(sys, "_mkstemp", &compat_mkstemp);
+    static int s_mb_cur_max = 4;  // UTF-8; the variable behind MB_CUR_MAX in programs built with an old SDK
+    reg(sys, "___mb_cur_max", &s_mb_cur_max);
     reg(sys, "_getrusage", &compat_getrusage);
     reg(sys, "_getprogname", &compat_getprogname);
     reg(sys, "_kill", &compat_kill);
@@ -5267,6 +5403,14 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_backtrace", &compat_backtrace);
     reg(sys, "_backtrace_from_fp", &compat_backtrace_from_fp);
     reg(sys, "_uuid_generate", &compat_uuid_generate);
+    // By the clock on a Mac (version 1): what counts is that no two are the same, and the network address stays out of it.
+    reg(sys, "_uuid_generate_time", &compat_uuid_generate);
+    reg(sys, "_uuid_generate_random", &compat_uuid_generate);
+    reg(sys, "_uuid_clear", &compat_uuid_clear);
+    reg(sys, "_uuid_copy", &compat_uuid_copy);
+    reg(sys, "_uuid_compare", &compat_uuid_compare);
+    reg(sys, "_uuid_is_null", &compat_uuid_is_null);
+    reg(sys, "_uuid_parse", &compat_uuid_parse);
     reg(sys, "_uuid_unparse", &compat_uuid_unparse);
     reg(sys, "_uuid_unparse_upper", &compat_uuid_unparse);
     reg(sys, "_uuid_unparse_lower", &compat_uuid_unparse_lower);
@@ -5584,6 +5728,20 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFRunLoopTimerCreate", &compat_cf_runloop_timer_create);
     reg(cf, "_CFRunLoopAddTimer", &compat_cf_runloop_add_timer);
     reg(cf, "_CFRunLoopTimerInvalidate", &compat_cf_runloop_timer_invalidate);
+    reg(cf, "_CFRunLoopRemoveTimer", &compat_cf_runloop_remove_timer);
+    reg(cf, "_CFRunLoopTimerSetNextFireDate", &compat_cf_runloop_timer_set_next);
+    reg(cf, "_CFRunLoopTimerGetNextFireDate", &compat_cf_runloop_timer_get_next);
+    reg(cf, "_CFRunLoopTimerIsValid", &compat_cf_runloop_timer_is_valid);
+    reg(cf, "_CFRunLoopContainsTimer", &compat_cf_runloop_contains_timer);
+    static const double s_since_1970 = kCfAbsoluteEpochOffset, s_since_1904 = 3061152000.0;
+    reg(cf, "_kCFAbsoluteTimeIntervalSince1970", &s_since_1970);
+    reg(cf, "_kCFAbsoluteTimeIntervalSince1904", &s_since_1904);
+    // Every language name is taken as it comes; one locale, the phone's, answers for all.
+    reg(cf, "_CFLocaleCreateCanonicalLanguageIdentifierFromString", +[](void*, void* name) -> void* {
+        if (name) objc::retain_object(static_cast<objc::ObjcObject*>(name));
+        return name;
+    });
+    reg(cf, "_CFLocaleCreate", +[](void*, void*) -> void* { return compat_cf_locale_copy_current(); });
     reg(cf, "_CFBundleGetMainBundle", &compat_cf_bundle_get_main);
     reg(cf, "_CFBundleGetValueForInfoDictionaryKey", &compat_cf_bundle_get_info_value);
     reg(cf, "_CFBundleCopyResourceURL", &compat_cf_bundle_copy_resource_url);
@@ -5653,8 +5811,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
 
     // --- Geometry -----------------------------------------------------------------------------------------------------
     struct Affine { double a, b, c, d, tx, ty; };
-    struct Transform3D { double m[16]; };  // CATransform3D: rows of 4, vectors are rows (v' = v * M)
-    struct RectD { double x, y, w, h; };
+    using Transform3D = CaTransform3D;  // CATransform3D: rows of 4, vectors are rows (v' = v * M)
+    using RectD = NSRectD;
     const char* geo = "CoreGraphics";
     reg(geo, "_CGAffineTransformMakeScale", +[](double sx, double sy) -> Affine { return {sx, 0, 0, sy, 0, 0}; });
     reg(geo, "_CGAffineTransformMakeTranslation", +[](double tx, double ty) -> Affine { return {1, 0, 0, 1, tx, ty}; });
@@ -5662,17 +5820,19 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return {std::cos(t), std::sin(t), -std::sin(t), std::cos(t), 0, 0};
     });
     // The rectangle made smaller by dx, dy on each side; one with no size left is CGRectNull.
-    reg(geo, "_CGRectInset", +[](double x, double y, double w, double h, double dx, double dy) -> RectD {
+    reg(geo, "_CGRectInset", +[](RectD from, double dx, double dy) -> RectD {
+        auto [x, y, w, h] = from;
         if (w < 0) { x += w; w = -w; }
         if (h < 0) { y += h; h = -h; }
         const RectD r{x + dx, y + dy, w - 2 * dx, h - 2 * dy};
         return r.w < 0 || r.h < 0 ? RectD{HUGE_VAL, HUGE_VAL, 0, 0} : r;
     });
     reg(geo, "_CGSizeEqualToSize", +[](double aw, double ah, double bw, double bh) -> bool { return aw == bw && ah == bh; });
-    reg(geo, "_CGRectGetMinX", +[](double x, double, double w, double) -> double { return w < 0 ? x + w : x; });
-    reg(geo, "_CGRectGetMinY", +[](double, double y, double, double h) -> double { return h < 0 ? y + h : y; });
-    reg(geo, "_CGRectGetWidth", +[](double, double, double w, double) -> double { return w < 0 ? -w : w; });
-    reg(geo, "_CGRectContainsPoint", +[](double x, double y, double w, double h, double px, double py) -> bool {
+    reg(geo, "_CGRectGetMinX", +[](RectD r) -> double { return r.w < 0 ? r.x + r.w : r.x; });
+    reg(geo, "_CGRectGetMinY", +[](RectD r) -> double { return r.h < 0 ? r.y + r.h : r.y; });
+    reg(geo, "_CGRectGetWidth", +[](RectD r) -> double { return r.w < 0 ? -r.w : r.w; });
+    reg(geo, "_CGRectContainsPoint", +[](RectD r, double px, double py) -> bool {
+        auto [x, y, w, h] = r;
         if (w < 0) { x += w; w = -w; }
         if (h < 0) { y += h; h = -h; }
         return px >= x && px < x + w && py >= y && py < y + h;
@@ -5699,7 +5859,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         }
         return r;
     });
-    reg(geo, "_CGPathCreateWithEllipseInRect", +[](double, double, double, double, const void*) -> void* { return nullptr; });
+    reg(geo, "_CGPathCreateWithEllipseInRect", +[](RectD, const void*) -> void* { return nullptr; });
     reg(geo, "_CGPathRelease", +[](void*) {});
     reg(geo, "_CGDataProviderCreateWithData", +[](void*, const void*, size_t, void*) -> void* {
         UE4_ONCE("CGDataProviderCreateWithData", "data providers are not available: NULL");
@@ -5796,7 +5956,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
                 }
                 if (block) {
                     using Invoke = void (*)(void*, void*);
-                    reinterpret_cast<Invoke>(*reinterpret_cast<void**>(static_cast<uint8_t*>(block) + 16))(block, s_path);
+                    x86::callable(reinterpret_cast<Invoke>(*reinterpret_cast<void**>(static_cast<uint8_t*>(block) + 16)))(block, s_path);
                     darwin_Block_release(block);
                 }
                 objc::release_object(mon);
@@ -5916,7 +6076,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cg, "_CGRectInfinite", s_rect_infinite);
     reg(cg, "_CGPointZero", s_point_zero);
     reg(cg, "_CGSizeZero", s_point_zero);  // two zeros as well, and constant
-    reg(cg, "_CGRectIsNull", +[](double x, double y, double, double) -> bool { return x == HUGE_VAL || y == HUGE_VAL; });
+    reg(cg, "_CGRectIsNull", +[](RectD r) -> bool { return r.x == HUGE_VAL || r.y == HUGE_VAL; });
 
     // --- CoreVideo --------------------------------------------------------------------------------------------------
     const char* cv = "CoreVideo";
@@ -6011,13 +6171,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (notifier) *notifier = 0;
         return 0;
     });
-    reg(io, "_IONotificationPortGetRunLoopSource", &compat_io_null1);
-    // Devices neither come nor go here: the notification is accepted, its iterator holds nothing. The iterator was left
-    // unwritten before, and the callers (SDL's HID device watch, libusb) walk it.
-    reg(io, "_IOServiceAddMatchingNotification", +[](void*, const char*, void*, void*, void*, uint32_t* it) -> int32_t {
-        if (it) *it = io_make_iterator({});
-        return 0;
-    });
+    // IONotificationPort* and IOServiceAddMatchingNotification: iokit_hid.cpp, whose pad is the one device that comes.
     reg(io, "_IONotificationPortGetMachPort", +[](void*) -> uint32_t { return 0; });  // MACH_PORT_NULL
     reg(io, "_IODispatchCalloutFromMessage", +[](void*, void*, void*) {});
     reg(io, "_IOIteratorIsValid", +[](uint32_t) -> int32_t { return 1; });
@@ -6037,7 +6191,19 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(io, "_IOBSDNameMatching", &compat_io_bsd_name_matching);
     reg(io, "_IORegistryEntryCreateCFProperty", &compat_io_registry_create_property);
     reg(io, "_IOServiceGetMatchingServices", &compat_io_service_get_matching_services);
+    reg(io, "_IOServiceGetMatchingService", +[](uint32_t port, void* matching) -> uint32_t {
+        uint32_t it = 0;
+        return compat_io_service_get_matching_services(port, matching, &it) == 0 && it ? compat_io_iterator_next(it) : 0;
+    });
+    // The old way to a HID device, through a plug-in's table of functions: none here, so that the caller takes another.
+    reg(io, "_IOCreatePlugInInterfaceForService", +[](uint32_t, void*, void*, void** plugin, int32_t* score) -> int32_t {
+        if (plugin) *plugin = nullptr;
+        if (score) *score = 0;
+        UE4_ONCE("IOCreatePlugInInterfaceForService", "refused (kIOReturnUnsupported)");
+        return static_cast<int32_t>(0xE00002C7);
+    });
     reg(io, "_IOIteratorNext", &compat_io_iterator_next);
+    reg(io, "_IOIteratorReset", &compat_io_iterator_reset);
     reg(io, "_IOObjectRelease", &compat_io_object_release);
     reg(io, "_IOObjectRetain", &io_object_retain);
     reg(io, "_IOObjectGetClass", &io_object_get_class);
@@ -6451,12 +6617,12 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     if (!g_cls_runloop) g_cls_runloop = objc::register_class("NSRunLoop", nsobj);
     g_main_rl = new_run_loop(true);
     set_main_run_loop_extra_tick(&main_loop_extra_tick);
-    objc::register_class_method(g_cls_runloop, "currentRunLoop", reinterpret_cast<objc::IMP>(&nsrl_current));
-    objc::register_class_method(g_cls_runloop, "mainRunLoop", reinterpret_cast<objc::IMP>(&nsrl_main));
-    objc::register_method(g_cls_runloop, "getCFRunLoop", reinterpret_cast<objc::IMP>(&nsrl_get_cf));
-    objc::register_method(g_cls_runloop, "runMode:beforeDate:", reinterpret_cast<objc::IMP>(&nsrl_run_mode_before_date));
-    objc::register_method(g_cls_runloop, "run", reinterpret_cast<objc::IMP>(&nsrl_run));
-    objc::register_method(g_cls_runloop, "currentMode", reinterpret_cast<objc::IMP>(&nsrl_current_mode));
+    objc::register_class_method(g_cls_runloop, "currentRunLoop", ::machlator::x86::host_fn(&nsrl_current));
+    objc::register_class_method(g_cls_runloop, "mainRunLoop", ::machlator::x86::host_fn(&nsrl_main));
+    objc::register_method(g_cls_runloop, "getCFRunLoop", ::machlator::x86::host_fn(&nsrl_get_cf));
+    objc::register_method(g_cls_runloop, "runMode:beforeDate:", ::machlator::x86::host_fn(&nsrl_run_mode_before_date));
+    objc::register_method(g_cls_runloop, "run", ::machlator::x86::host_fn(&nsrl_run));
+    objc::register_method(g_cls_runloop, "currentMode", ::machlator::x86::host_fn(&nsrl_current_mode));
 
     g_cls_nsthread = objc::lookup_class("NSThread");
     if (!g_cls_nsthread) {
@@ -6465,40 +6631,40 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         resolver.register_host_symbol("_OBJC_METACLASS_$_NSThread", g_cls_nsthread->isa);
     }
     register_compat_appkit_extras(resolver, nsobj);
-    objc::register_class_method(g_cls_nsthread, "currentThread", reinterpret_cast<objc::IMP>(&nsthread_current));
-    objc::register_class_method(g_cls_nsthread, "mainThread", reinterpret_cast<objc::IMP>(&nsthread_main_thread));
-    objc::register_class_method(g_cls_nsthread, "isMainThread", reinterpret_cast<objc::IMP>(&nsthread_cls_is_main));
+    objc::register_class_method(g_cls_nsthread, "currentThread", ::machlator::x86::host_fn(&nsthread_current));
+    objc::register_class_method(g_cls_nsthread, "mainThread", ::machlator::x86::host_fn(&nsthread_main_thread));
+    objc::register_class_method(g_cls_nsthread, "isMainThread", ::machlator::x86::host_fn(&nsthread_cls_is_main));
     objc::register_class_method(g_cls_nsthread, "detachNewThreadSelector:toTarget:withObject:",
-                                reinterpret_cast<objc::IMP>(&nsthread_detach_new));
-    objc::register_class_method(g_cls_nsthread, "sleepForTimeInterval:", reinterpret_cast<objc::IMP>(&nsthread_sleep));
-    objc::register_method(g_cls_nsthread, "init", reinterpret_cast<objc::IMP>(&nsthread_init));
+                                ::machlator::x86::host_fn(&nsthread_detach_new));
+    objc::register_class_method(g_cls_nsthread, "sleepForTimeInterval:", ::machlator::x86::host_fn(&nsthread_sleep));
+    objc::register_method(g_cls_nsthread, "init", ::machlator::x86::host_fn(&nsthread_init));
     objc::register_method(g_cls_nsthread, "initWithTarget:selector:object:",
-                          reinterpret_cast<objc::IMP>(&nsthread_init_target));
-    objc::register_method(g_cls_nsthread, "setStackSize:", reinterpret_cast<objc::IMP>(&nsthread_set_stack_size));
-    objc::register_method(g_cls_nsthread, "stackSize", reinterpret_cast<objc::IMP>(&nsthread_stack_size));
-    objc::register_method(g_cls_nsthread, "setName:", reinterpret_cast<objc::IMP>(&nsthread_set_name));
-    objc::register_method(g_cls_nsthread, "name", reinterpret_cast<objc::IMP>(&nsthread_name));
-    objc::register_method(g_cls_nsthread, "start", reinterpret_cast<objc::IMP>(&nsthread_start));
-    objc::register_method(g_cls_nsthread, "main", reinterpret_cast<objc::IMP>(&nsthread_main));
-    objc::register_method(g_cls_nsthread, "cancel", reinterpret_cast<objc::IMP>(&nsthread_cancel));
-    objc::register_method(g_cls_nsthread, "isCancelled", reinterpret_cast<objc::IMP>(&nsthread_is_cancelled));
-    objc::register_method(g_cls_nsthread, "isFinished", reinterpret_cast<objc::IMP>(&nsthread_is_finished));
-    objc::register_method(g_cls_nsthread, "isExecuting", reinterpret_cast<objc::IMP>(&nsthread_is_executing));
-    objc::register_method(g_cls_nsthread, "isMainThread", reinterpret_cast<objc::IMP>(&nsthread_is_main));
-    objc::register_method(g_cls_nsthread, "threadDictionary", reinterpret_cast<objc::IMP>(&nsthread_thread_dictionary));
+                          ::machlator::x86::host_fn(&nsthread_init_target));
+    objc::register_method(g_cls_nsthread, "setStackSize:", ::machlator::x86::host_fn(&nsthread_set_stack_size));
+    objc::register_method(g_cls_nsthread, "stackSize", ::machlator::x86::host_fn(&nsthread_stack_size));
+    objc::register_method(g_cls_nsthread, "setName:", ::machlator::x86::host_fn(&nsthread_set_name));
+    objc::register_method(g_cls_nsthread, "name", ::machlator::x86::host_fn(&nsthread_name));
+    objc::register_method(g_cls_nsthread, "start", ::machlator::x86::host_fn(&nsthread_start));
+    objc::register_method(g_cls_nsthread, "main", ::machlator::x86::host_fn(&nsthread_main));
+    objc::register_method(g_cls_nsthread, "cancel", ::machlator::x86::host_fn(&nsthread_cancel));
+    objc::register_method(g_cls_nsthread, "isCancelled", ::machlator::x86::host_fn(&nsthread_is_cancelled));
+    objc::register_method(g_cls_nsthread, "isFinished", ::machlator::x86::host_fn(&nsthread_is_finished));
+    objc::register_method(g_cls_nsthread, "isExecuting", ::machlator::x86::host_fn(&nsthread_is_executing));
+    objc::register_method(g_cls_nsthread, "isMainThread", ::machlator::x86::host_fn(&nsthread_is_main));
+    objc::register_method(g_cls_nsthread, "threadDictionary", ::machlator::x86::host_fn(&nsthread_thread_dictionary));
 
     if (objc::ObjcClass* bundle = objc::lookup_class("NSBundle")) {
         objc::register_method(bundle, "objectForInfoDictionaryKey:",
-                              reinterpret_cast<objc::IMP>(&nsbundle_object_for_info_key));
-        objc::register_method(bundle, "infoDictionary", reinterpret_cast<objc::IMP>(&nsbundle_info_dictionary));
+                              ::machlator::x86::host_fn(&nsbundle_object_for_info_key));
+        objc::register_method(bundle, "infoDictionary", ::machlator::x86::host_fn(&nsbundle_info_dictionary));
         // The Info.plist with the bundle's InfoPlist.strings applied; the plist's own values (the development
         // language's) stand in for it. RE Village reads it at start (0x10815ece8); until 0.2.17 it got nil.
-        objc::register_method(bundle, "localizedInfoDictionary", reinterpret_cast<objc::IMP>(&nsbundle_info_dictionary));
-        objc::register_method(bundle, "pathForResource:ofType:",reinterpret_cast<objc::IMP>(&nsbundle_path_for_resource));
+        objc::register_method(bundle, "localizedInfoDictionary", ::machlator::x86::host_fn(&nsbundle_info_dictionary));
+        objc::register_method(bundle, "pathForResource:ofType:",::machlator::x86::host_fn(&nsbundle_path_for_resource));
         objc::register_method(bundle, "pathForResource:ofType:inDirectory:",
-                              reinterpret_cast<objc::IMP>(&nsbundle_path_for_resource_dir));
+                              ::machlator::x86::host_fn(&nsbundle_path_for_resource_dir));
         objc::register_method(bundle, "URLForResource:withExtension:",
-                              reinterpret_cast<objc::IMP>(&nsbundle_url_for_resource));
+                              ::machlator::x86::host_fn(&nsbundle_url_for_resource));
     }
 
     // The libSystem calls with macOS behaviour (darwin_libsystem_ext.cpp): they replace the fallbacks above of the same

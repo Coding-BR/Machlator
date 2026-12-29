@@ -1152,8 +1152,8 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
         resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + name, c->isa);
         return c;
     };
-#define M(cls, sel, ...) objc::register_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
-#define CM(cls, sel, ...) objc::register_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
 
     // --- NSHTTPURLResponse ---
     g_cls_http_response = cls_or_new("NSHTTPURLResponse", nsobj);
@@ -1258,7 +1258,7 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
     g_cls_keychain = objc::register_class("MlrSecKeychain", nsobj);
     g_cls_kc_search = objc::register_class("MlrSecKeychainSearch", nsobj);
     auto reg = [&](const char* name, auto fn) {
-        resolver.register_host_library_symbol("Security", name, reinterpret_cast<void*>(fn));
+        resolver.register_host_library_symbol("Security", name, ::machlator::x86::host_fn(fn));
     };
     reg("_SecCertificateCreateWithData", &sec_certificate_create_with_data);
     reg("_SecCertificateCopyData", &sec_certificate_copy_data);

@@ -708,7 +708,7 @@ const char* cg_transfer_name(CgTransfer t) {
 void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     // CoreFoundation
     auto reg_cf = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("CoreFoundation", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("CoreFoundation", name, ::machlator::x86::host_fn(ptr));
     };
     reg_cf("_CFRetain", &cf_retain);
     reg_cf("_CFGetRetainCount", +[](const void* obj) -> long {
@@ -866,7 +866,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
 
     // Foundation string constants & geometry helpers
     auto reg_fd = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("Foundation", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("Foundation", name, ::machlator::x86::host_fn(ptr));
     };
     for (const char* s : {
              "_NSBundleDidLoadNotification", "_NSBundleResourceRequestLowDiskSpaceNotification",
@@ -894,21 +894,24 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_fd("_NSZeroSize", g_ns_rect_zero);
     reg_fd("_NSZeroPoint", g_ns_rect_zero);
     reg_fd("_NSEqualSizes", +[](double w1, double h1, double w2, double h2) -> bool { return w1 == w2 && h1 == h2; });
-    reg_fd("_NSIsEmptyRect", +[](double, double, double w, double h) -> bool { return w <= 0 || h <= 0; });
-    reg_fd("_NSPointInRect", +[](double px, double py, double rx, double ry, double rw, double rh) -> bool {
-        return px >= rx && px < rx + rw && py >= ry && py < ry + rh;  // the far edges belong to the next rectangle
+    // a rectangle is a structure here: an Intel program gives it in memory, not in registers
+    struct Rect { double x, y, w, h; };
+    reg_fd("_NSIsEmptyRect", +[](Rect r) -> bool { return r.w <= 0 || r.h <= 0; });
+    reg_fd("_NSPointInRect", +[](double px, double py, Rect r) -> bool {
+        return px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h;  // the far edges belong to the next rectangle
     });
     // NSMouseInRect(point, rect, flipped): x in [minX, maxX); y in [minY, maxY) when flipped, else (minY, maxY].
     // SDL2's Cocoa_WindowListener mouseDown: drops a click outside the content view's frame with it: unresolved
     // until 0.2.85, every click in Civilization VI was dropped (hover worked: mouseMoved: does not ask).
-    reg_fd("_NSMouseInRect", +[](double px, double py, double rx, double ry, double rw, double rh, bool flipped) -> bool {
+    reg_fd("_NSMouseInRect", +[](double px, double py, Rect r, bool flipped) -> bool {
+        const auto [rx, ry, rw, rh] = r;
         if (rw <= 0 || rh <= 0 || px < rx || px >= rx + rw) return false;
         return flipped ? (py >= ry && py < ry + rh) : (py > ry && py <= ry + rh);
     });
 
     // AppKit constants
     auto reg_ak = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("AppKit", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("AppKit", name, ::machlator::x86::host_fn(ptr));
     };
     for (const char* s : {
              "_NSApplicationDidChangeScreenParametersNotification", "_NSApplicationDidResignActiveNotification",
@@ -942,11 +945,11 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
              "_NSTextInputContextKeyboardSelectionDidChangeNotification"}) {
         reg_ak(s, new void*(framework_string_constant(s + 1)));
     }
-    reg_ak("_NSRectFill", +[](double, double, double, double) {});
+    reg_ak("_NSRectFill", +[](Rect) {});
 
     // CoreGraphics remaining constants/funcs
     auto reg_cg = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("CoreGraphics", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("CoreGraphics", name, ::machlator::x86::host_fn(ptr));
     };
     static void* g_cg_color_black_ptr = g_cg_color_black;
     reg_cg("_kCGColorBlack", &g_cg_color_black_ptr);
@@ -1013,22 +1016,19 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
 
     // IOKit remaining funcs
     auto reg_io = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("IOKit", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("IOKit", name, ::machlator::x86::host_fn(ptr));
     };
     reg_io("_IOServiceGetMatchingService", +[](uint32_t, void*) -> uint32_t { return 0; });
     reg_io("_IORegistryEntryIDMatching", +[](uint64_t) -> void* { return nullptr; });
     reg_io("_IORegistryEntryCreateCFProperty", +[](uint32_t, void*, void*, uint32_t) -> void* { return nullptr; });
     reg_io("_IORegistryEntrySearchCFProperty", +[](uint32_t, const char*, void*, void*, uint32_t) -> void* { return nullptr; });
-    reg_io("_IONotificationPortCreate", +[](uint32_t) -> void* { return reinterpret_cast<void*>(1); });
-    reg_io("_IONotificationPortDestroy", +[](void*) {});
-    reg_io("_IONotificationPortSetDispatchQueue", +[](void*, void*) {});
     reg_io("_IOServiceAddInterestNotification", +[](void*, uint32_t, const char*, void*, void*, uint32_t*) -> int { return 0; });
     reg_io("_IODisplayCreateInfoDictionary", +[](uint32_t, uint32_t) -> void* { return nullptr; });
     reg_io("_IODisplayGetFloatParameter", +[](uint32_t, uint32_t, void*, float*) -> int { return -1; });
 
     // libcurl (offline-safe)
     auto reg_curl = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("libcurl.4.dylib", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("libcurl.4.dylib", name, ::machlator::x86::host_fn(ptr));
     };
     reg_curl("_curl_global_init_mem", +[](long, void*, void*, void*, void*, void*) -> int { return 0; });
     reg_curl("_curl_global_cleanup", +[]() {});
@@ -1056,26 +1056,26 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     // host name ("machlator"), encoded UTF-8 (kCFStringEncodingUTF8). RE Village, DREDGE, Road Redemption, Disco
     // Elysium ask it at start (a +1 string the caller releases).
     resolver.register_host_library_symbol("SystemConfiguration", "_SCDynamicStoreCopyComputerName",
-                                          reinterpret_cast<void*>(+[](void*, uint32_t* encoding) -> void* {
+                                          ::machlator::x86::host_fn(+[](void*, uint32_t* encoding) -> void* {
                                               if (encoding) *encoding = 0x08000100u;
                                               return cf_make_string("Machlator");
                                           }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityCreateWithAddress",
-                                          reinterpret_cast<void*>(+[](void*, const void*) -> void* { return reachability_object(); }));
+                                          ::machlator::x86::host_fn(+[](void*, const void*) -> void* { return reachability_object(); }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityCreateWithName",
-                                          reinterpret_cast<void*>(+[](void*, const char*) -> void* { return reachability_object(); }));
+                                          ::machlator::x86::host_fn(+[](void*, const char*) -> void* { return reachability_object(); }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityGetFlags",
-                                          reinterpret_cast<void*>(+[](void*, uint32_t* flags) -> bool { if (flags) *flags = has_route() ? 2u : 0u; return true; }));
+                                          ::machlator::x86::host_fn(+[](void*, uint32_t* flags) -> bool { if (flags) *flags = has_route() ? 2u : 0u; return true; }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilitySetCallback",
-                                          reinterpret_cast<void*>(+[](void*, void*, void*) -> bool { return false; }));
+                                          ::machlator::x86::host_fn(+[](void*, void*, void*) -> bool { return false; }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityScheduleWithRunLoop",
-                                          reinterpret_cast<void*>(+[](void*, void*, void*) -> bool { return false; }));
+                                          ::machlator::x86::host_fn(+[](void*, void*, void*) -> bool { return false; }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityUnscheduleFromRunLoop",
-                                          reinterpret_cast<void*>(+[](void*, void*, void*) -> bool { return true; }));
+                                          ::machlator::x86::host_fn(+[](void*, void*, void*) -> bool { return true; }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilitySetDispatchQueue",
-                                          reinterpret_cast<void*>(+[](void*, void*) -> bool { return false; }));
+                                          ::machlator::x86::host_fn(+[](void*, void*) -> bool { return false; }));
 
-    resolver.register_host_symbol("_CCRandomGenerateBytes", reinterpret_cast<void*>(+[](void* bytes, size_t count) -> int32_t {
+    resolver.register_host_symbol("_CCRandomGenerateBytes", ::machlator::x86::host_fn(+[](void* bytes, size_t count) -> int32_t {
         if (!bytes && count > 0) return -4300;
         auto* out = static_cast<uint8_t*>(bytes);
         size_t got = 0;
@@ -1094,7 +1094,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         }
         return 0;
     }));
-    resolver.register_host_symbol("_CCCrypt", reinterpret_cast<void*>(
+    resolver.register_host_symbol("_CCCrypt", ::machlator::x86::host_fn(
         +[](uint32_t, uint32_t, uint32_t, const void*, size_t, const void*, const void*, size_t, void*, size_t, size_t* moved) -> int32_t {
             if (moved) *moved = 0;
             return -4304;  // kCCUnimplemented
@@ -1104,29 +1104,29 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     // CCCryptorCreateWithMode has 12 arguments: the last four (tweakLength, numRounds, options, cryptorRef) are on the
     // stack, packed by their size on Darwin (cryptorRef at sp+16) and in 8-byte slots here: the out pointer is not
     // written (it would be read from the wrong place); the caller is told to give up.
-    resolver.register_host_symbol("_CCCryptorCreateWithMode", reinterpret_cast<void*>(
+    resolver.register_host_symbol("_CCCryptorCreateWithMode", ::machlator::x86::host_fn(
         +[](uint32_t, uint32_t, uint32_t, uint32_t, const void*, const void*, size_t, const void*) -> int32_t {
             return -4304;
         }));
-    resolver.register_host_symbol("_CCCryptorCreate", reinterpret_cast<void*>(
+    resolver.register_host_symbol("_CCCryptorCreate", ::machlator::x86::host_fn(
         +[](uint32_t, uint32_t, uint32_t, const void*, size_t, const void*, void** cryptor) -> int32_t {
             if (cryptor) *cryptor = nullptr;
             return -4304;
         }));
-    resolver.register_host_symbol("_CCCryptorUpdate", reinterpret_cast<void*>(
+    resolver.register_host_symbol("_CCCryptorUpdate", ::machlator::x86::host_fn(
         +[](void*, const void*, size_t, void*, size_t, size_t* moved) -> int32_t {
             if (moved) *moved = 0;
             return -4301;  // kCCParamError: no cryptor
         }));
-    resolver.register_host_symbol("_CCCryptorFinal", reinterpret_cast<void*>(
+    resolver.register_host_symbol("_CCCryptorFinal", ::machlator::x86::host_fn(
         +[](void*, void*, size_t, size_t* moved) -> int32_t {
             if (moved) *moved = 0;
             return -4301;
         }));
-    resolver.register_host_symbol("_CCCryptorRelease", reinterpret_cast<void*>(+[](void*) -> int32_t { return 0; }));
+    resolver.register_host_symbol("_CCCryptorRelease", ::machlator::x86::host_fn(+[](void*) -> int32_t { return 0; }));
 
     auto reg_sec = [&](const char* name, auto ptr) {
-        resolver.register_host_library_symbol("Security", name, reinterpret_cast<void*>(ptr));
+        resolver.register_host_library_symbol("Security", name, ::machlator::x86::host_fn(ptr));
     };
     static void* g_sec_kSecAttrLabel = make_cf_const("labl");
     static void* g_sec_kSecClass = make_cf_const("class");
@@ -1157,12 +1157,12 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_sec("_SecTrustSetAnchorCertificatesOnly", +[](const void*, uint8_t) -> int32_t { return 0; });
     reg_sec("_SecTrustCopyPublicKey", +[](const void*) -> void* { return nullptr; });
     reg_sec("_SecTrustEvaluate", +[](const void*, uint32_t* res) -> int32_t { if (res) *res = 5u; return 0; });
-    resolver.register_host_symbol("_DNSServiceRegister", reinterpret_cast<void*>(
+    resolver.register_host_symbol("_DNSServiceRegister", ::machlator::x86::host_fn(
         +[](void** sd, uint32_t, uint32_t, const char*, const char*, const char*, const char*, uint16_t, uint16_t, const void*, void*, void*) -> int32_t {
             if (sd) *sd = nullptr;
             return -65563;
         }));
-    resolver.register_host_symbol("_DNSServiceRefDeallocate", reinterpret_cast<void*>(+[](void*) {}));
+    resolver.register_host_symbol("_DNSServiceRefDeallocate", ::machlator::x86::host_fn(+[](void*) {}));
 
     // QuartzCore & Metal constants
     // Strings with the text macOS gives them ("linear", "resizeAspect").
@@ -1179,24 +1179,24 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     // Seconds on the mach_absolute_time clock (CLOCK_MONOTONIC here). Was a constant 0.0: any frame pacing
     // or delta-time logic built on it saw time standing still.
     resolver.register_host_library_symbol("QuartzCore", "_CACurrentMediaTime",
-                                          reinterpret_cast<void*>(+[]() -> double {
+                                          ::machlator::x86::host_fn(+[]() -> double {
                                               timespec ts{};
                                               clock_gettime(CLOCK_MONOTONIC, &ts);
                                               return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
                                           }));
     resolver.register_host_library_symbol("QuartzCore", "_CAFrameRateRangeMake",
-                                          reinterpret_cast<void*>(+[](float min, float max, float pref) {
+                                          ::machlator::x86::host_fn(+[](float min, float max, float pref) {
                                               struct Range { float a, b, c; };
                                               return Range{min, max, pref};
                                           }));
 
     // libbz2
     resolver.register_host_library_symbol("libbz2.1.0.dylib", "_BZ2_bzDecompressInit",
-                                          reinterpret_cast<void*>(+[](void*, int, int) -> int { return -5 /* BZ_MEM_ERROR */; }));
+                                          ::machlator::x86::host_fn(+[](void*, int, int) -> int { return -5 /* BZ_MEM_ERROR */; }));
     resolver.register_host_library_symbol("libbz2.1.0.dylib", "_BZ2_bzDecompress",
-                                          reinterpret_cast<void*>(+[](void*) -> int { return -5; }));
+                                          ::machlator::x86::host_fn(+[](void*) -> int { return -5; }));
     resolver.register_host_library_symbol("libbz2.1.0.dylib", "_BZ2_bzDecompressEnd",
-                                          reinterpret_cast<void*>(+[](void*) -> int { return 0; }));
+                                          ::machlator::x86::host_fn(+[](void*) -> int { return 0; }));
 }
 
 void* framework_string_constant(const char* name) {
