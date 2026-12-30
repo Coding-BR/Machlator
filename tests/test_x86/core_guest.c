@@ -257,6 +257,31 @@ static void faults(void)
     CHECK(fault_seen, 0x10 + 11);
 }
 
+
+/* ---- indirect calls: a pointer that stays the same, one that alternates, and many ---- */
+static u64 ic_a(u64 x) { return x * 3 + 1; }
+static u64 ic_b(u64 x) { return x ^ 0x55; }
+static u64 ic_c(u64 x) { return x - 7; }
+/* volatile: keep the compiler from devirtualising the calls (it otherwise
+   turns a constant function pointer into a direct call, and the time is gone) */
+static u64 (*volatile ic_tbl[3])(u64) = { ic_a, ic_b, ic_c };
+__attribute__((noinline)) static u64 ic_mono(u64 n) { u64 (*f)(u64) = ic_tbl[0]; u64 s = 0; for (u64 i = 0; i < n; i++) { s += f(i); f = ic_tbl[0]; } return s; }
+__attribute__((noinline)) static u64 ic_two(u64 n, int alt) { u64 (*f)(u64) = alt ? ic_tbl[1] : ic_tbl[0]; u64 s = 0; for (u64 i = 0; i < n; i++) { s += f(i); f = (f == ic_tbl[0]) ? ic_tbl[1] : ic_tbl[0]; } return s; }
+__attribute__((noinline)) static u64 ic_three(u64 n) { u64 s = 0; for (u64 i = 0; i < n; i++) s += ic_tbl[i % 3](i); return s; }
+static u64 ic_sum(u64 n)
+{
+    u64 v = 0, t = H->now();
+    v += ic_mono(n);
+    H->speed("an indirect call, one target", H->now() - t, n);
+    t = H->now();
+    v += ic_two(n, 1);
+    H->speed("an indirect call, two targets", H->now() - t, n);
+    t = H->now();
+    v += ic_three(n);
+    H->speed("an indirect call, three targets", H->now() - t, n);
+    return v;
+}
+
 static void speeds(void)
 {
     u64 t = H->now();
@@ -276,6 +301,7 @@ static void speeds(void)
     t = H->now();
     fib(27);
     H->speed("a guest call", H->now() - t, 832040);
+    k += (int)ic_sum(1000000);
     static volatile int sink; sink = k;
 }
 
