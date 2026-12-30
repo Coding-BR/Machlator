@@ -1249,7 +1249,8 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
             if (mesh_fallback::active()) mesh_fallback::pass_ended_locked(enc);
             if (__builtin_expect(trail::g_on, 0)) trail::pass_ended_locked(enc);
             const bool left_more = enc->shadow3d_n != 0 || enc->resolve_n != 0 || enc->cpu_fill_n != 0 || enc->vis_buf;
-            shadow3d::store(enc->cmd_buf->cmd, enc->shadow3d, enc->shadow3d_n);
+            // Only with something to store: taking the handle ends the pass that was just left open (CmdHandle).
+            if (enc->shadow3d_n != 0) shadow3d::store(enc->cmd_buf->cmd, enc->shadow3d, enc->shadow3d_n);
             enc->shadow3d_n = 0;
             for (uint32_t i = 0; i < enc->resolve_n; ++i) msaa_resolve::store(enc->cmd_buf, enc->resolves[i]);
             enc->resolve_n = 0;

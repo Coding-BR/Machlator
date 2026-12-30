@@ -269,6 +269,7 @@ void mtl_texture_dtor(objc::ObjcObject* obj) {
     heap_use::gone(t);
     stage0::resource_gone(t);
     if (t->storage) frame_probe::watch_remove(t);
+    tex_drop_heap(t);
     if ((t->own_mask & kTexOwnTbufBacking) && t->tbuf_backing) {
         // A texture buffer's reference on its backing MTLBuffer. Released before g_release_mtx is taken below: the
         // buffer's own dtor (mtl_buffer_dtor) takes it, and it defers the memory behind a RetireTicket of its own, so
@@ -2628,6 +2629,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
     if (fmt) audit_format_use(fmt, 8u | 1u, "newTextureView");
     if (t) {
         *v = *t;
+        tex_hold_heap(v);
         v->mtl_pixel_format = fmt ? fmt : t->mtl_pixel_format;
         v->texture_type = type ? type : t->texture_type;
         v->pending_acquire_sem = VK_NULL_HANDLE;  // owned by the parent swapchain texture
@@ -2839,6 +2841,7 @@ MlrMTLTexture* heap_twin_of(MlrMTLTexture* live, const MlrMTLTextureDescriptor* 
     } else {
         t = static_cast<MlrMTLTexture*>(objc::alloc_object(g_cls_texture, sizeof(MlrMTLTexture)));
         *t = *live;
+        tex_hold_heap(t);
         t->own_mask = 0;
         t->cpu_shadow = nullptr;  // that one's
         t->cpu_shadow_bpp = 0;
