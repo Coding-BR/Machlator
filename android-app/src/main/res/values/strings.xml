@@ -1411,6 +1411,7 @@
     <string name="saves_exported">"Saves exported: "</string>
     <string name="saves_import_failed">Import failed: %1$s</string>
     <string name="saves_imported">"Saves imported: "</string>
+    <string name="saves_import_running">A save import is already running</string>
     <string name="saves_memory_in_games_that_keep">Saves memory in games that keep textures in their own memory pools (Metal placement heaps): such a texture is put inside the pool, where the game placed it, as on a Mac, instead of getting extra memory next to the pool. Up to about half a gigabyte less in Assassin\'s Creed Shadows. These textures lose the GPU\'s compression, so the game may run a little slower. If you see squares of garbage or wrong textures, turn it off. The log line \"Placement heap textures in heap memory\" shows how much it saved.</string>
     <string name="saves_none_to_export">This game has no saves yet</string>
     <string name="saves_not_imported">Not imported: %1$s</string>

@@ -1375,6 +1375,7 @@
     <string name="saves_exported">"Partidas exportadas: "</string>
     <string name="saves_import_failed">Error al importar: %1$s</string>
     <string name="saves_imported">"Partidas importadas: "</string>
+    <string name="saves_import_running">Ya hay una importación de partidas en curso</string>
     <string name="saves_memory_in_games_that_keep">Ahorra memoria en juegos que guardan las texturas en sus propios grupos de memoria (placement heaps de Metal): la textura se coloca dentro del grupo, donde el juego la situó, como en un Mac, en lugar de recibir memoria adicional junto al grupo. Hasta medio gigabyte menos, aproximadamente, en Assassin\'s Creed Shadows. Estas texturas pierden la compresión de la GPU, así que el juego puede ir un poco más lento. Si ve cuadrados de basura o texturas incorrectas, apáguelo. La línea \"Placement heap textures in heap memory\" del registro muestra cuánto se ahorró.</string>
     <string name="saves_none_to_export">Este juego aún no tiene partidas guardadas</string>
     <string name="saves_not_imported">No importado: %1$s</string>

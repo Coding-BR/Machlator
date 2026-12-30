@@ -1412,6 +1412,7 @@
     <string name="saves_exported">"Сохранения выгружены: "</string>
     <string name="saves_import_failed">Импорт не удался: %1$s</string>
     <string name="saves_imported">"Сохранения импортированы: "</string>
+    <string name="saves_import_running">Импорт сохранений уже идёт</string>
     <string name="saves_memory_in_games_that_keep">Экономит память в играх, которые держат текстуры в собственных пулах памяти (Metal placement heaps): такая текстура кладётся внутрь пула, туда, куда её поставила игра, как на Mac, а не получает отдельную память рядом с пулом. В Assassin\'s Creed Shadows это до полугигабайта. Эти текстуры теряют сжатие GPU, поэтому игра может работать чуть медленнее. Если видны квадраты мусора или неправильные текстуры, выключите. Сколько сэкономлено, видно в логе в строке \"Placement heap textures in heap memory\".</string>
     <string name="saves_none_to_export">У этой игры пока нет сохранений</string>
     <string name="saves_not_imported">Не импортировано: %1$s</string>

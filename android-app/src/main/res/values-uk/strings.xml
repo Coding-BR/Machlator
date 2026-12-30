@@ -1389,6 +1389,7 @@
     <string name="saves_and_settings_stay_files_you">Збереження та налаштування залишаться. Файли, які ви додали всередину самої гри, наприклад моди, не перенесуться.</string>
     <string name="saves_exported">"Збереження вивантажено: "</string>
     <string name="saves_imported">"Збереження імпортовано: "</string>
+    <string name="saves_import_running">Імпорт збережень уже триває</string>
     <string name="saves_memory_in_games_that_keep">Заощаджує пам\'ять в іграх, які тримають текстури у власних пулах пам\'яті (Metal placement heaps): така текстура кладеться всередину пулу, туди, куди її поставила гра, як на Mac, а не отримує окрему пам\'ять поруч із пулом. В Assassin\'s Creed Shadows це до пів гігабайта. Ці текстури втрачають стиснення GPU, тому гра може працювати трохи повільніше. Якщо видно квадрати сміття або неправильні текстури, вимкніть. Скільки заощаджено, видно в лозі в рядку \"Placement heap textures in heap memory\".</string>
     <string name="saves_note">Експорт та імпорт</string>
     <string name="saving">зберігаю</string>
