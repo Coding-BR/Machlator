@@ -100,7 +100,8 @@ extern "C" void darwin_qos_note_main_thread();
 //   In the machine context: x0 @16, x19..x28 @168.., fp @248, lr @256, sp @264, pc @272, cpsr @280, v8..v15 (their
 //   low halves d8..d15) @416 + 16 * (n - 8).
 // getcontext keeps what a call keeps (x19-x28, fp, lr, sp, d8-d15) and makes the saved x0 zero, so setcontext returns a
-// second time from getcontext with 0. makecontext puts up to 8 int arguments in w0-w7 through _ctx_start, which calls
+// second time from getcontext with 0. swapcontext saves the same into oucp (a resume of it is swapcontext returning 0)
+// and resumes ucp. makecontext puts up to 8 int arguments in w0-w7 through _ctx_start, which calls
 // the function with x19 = the context and x20 = the function; when it returns, uc_link is resumed or, when there is
 // none, the process exits with status 0.
 extern "C" void* mlr_ctx_fill(void* ucp);
@@ -141,6 +142,47 @@ __asm__(
     "    mov x0, #0\n"
     "    ret\n"
     ".size mlr_darwin_getcontext, .-mlr_darwin_getcontext\n"
+    "\n"
+    // swapcontext(oucp, ucp): the saved frame is the caller's, so a resume of oucp is this call returning 0. Then
+    // ucp is taken as in setcontext (a tail call: its error is this call's error).
+    ".globl mlr_darwin_swapcontext\n"
+    ".type mlr_darwin_swapcontext, %function\n"
+    ".p2align 2\n"
+    "mlr_darwin_swapcontext:\n"
+    "    cbz x0, .Lmlr_swapcontext_invalid\n"
+    "    cbz x1, .Lmlr_swapcontext_invalid\n"
+    "    stp x29, x30, [sp, #-32]!\n"
+    "    mov x29, sp\n"
+    "    ldr x2, [x0, #32]\n"  // uc_link is the caller's setting, not a part of the current context
+    "    stp x1, x2, [sp, #16]\n"
+    "    bl mlr_ctx_fill\n"  // x0 = oucp's &__mcontext_data; x19-x28, d8-d15 are kept by the C code
+    "    ldp x1, x2, [sp, #16]\n"
+    "    ldp x29, x30, [sp], #32\n"
+    "    str x2, [x0, #-32]\n"  // uc_link at ucp+32, with x0 = ucp+64
+    "    mov x11, sp\n"
+    "    stp x29, x30, [x0, #248]\n"
+    "    str x11, [x0, #264]\n"
+    "    str x30, [x0, #272]\n"
+    "    stp x19, x20, [x0, #168]\n"
+    "    stp x21, x22, [x0, #184]\n"
+    "    stp x23, x24, [x0, #200]\n"
+    "    stp x25, x26, [x0, #216]\n"
+    "    stp x27, x28, [x0, #232]\n"
+    "    str xzr, [x0, #16]\n"
+    "    str d8, [x0, #416]\n"
+    "    str d9, [x0, #432]\n"
+    "    str d10, [x0, #448]\n"
+    "    str d11, [x0, #464]\n"
+    "    str d12, [x0, #480]\n"
+    "    str d13, [x0, #496]\n"
+    "    str d14, [x0, #512]\n"
+    "    str d15, [x0, #528]\n"
+    "    mov x0, x1\n"
+    "    b mlr_darwin_setcontext\n"
+    ".Lmlr_swapcontext_invalid:\n"
+    "    mov x0, xzr\n"  // setcontext(nullptr) gives EINVAL without touching a context
+    "    b mlr_darwin_setcontext\n"
+    ".size mlr_darwin_swapcontext, .-mlr_darwin_swapcontext\n"
     "\n"
     ".globl mlr_ctx_restore\n"
     ".type mlr_ctx_restore, %function\n"
@@ -1491,7 +1533,9 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
     constexpr int kNoSpace = 3, kInvalidAddress = 1;
     if (!address || size == 0) return kKernInvalidArgument;
     const uint64_t pg = static_cast<uint64_t>(getpagesize());
-    const size_t len = static_cast<size_t>((size + (src & (pg - 1)) + pg - 1) & ~(pg - 1));
+    const uint64_t src_off = src & (pg - 1);
+    if (size > UINT64_MAX - src_off - (pg - 1)) return kKernInvalidArgument;
+    const size_t len = static_cast<size_t>((size + src_off + pg - 1) & ~(pg - 1));
     const uintptr_t src_page = static_cast<uintptr_t>(src & ~(pg - 1));
     void* want = (flags & kAnywhere) ? nullptr : reinterpret_cast<void*>(*address);
     if (want && reinterpret_cast<uintptr_t>(want) < (uintptr_t{1} << 32)) return kNoSpace;  // ART's heap lives there
@@ -3821,6 +3865,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     // Contexts
     reg(sys, "_getcontext", &mlr_darwin_getcontext);
     reg(sys, "_setcontext", &mlr_darwin_setcontext);
+    reg(sys, "_swapcontext", &mlr_darwin_swapcontext);
     reg(sys, "_makecontext", &mlr_darwin_makecontext);
 
     // Mach threads

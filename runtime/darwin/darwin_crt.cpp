@@ -10,6 +10,7 @@
 #include "fork_in_place.hpp"
 #include "guest_locale.hpp"
 #include "guest_pthread.hpp"
+#include "long_double_math.hpp"
 #include "sd_reads.hpp"
 #include "thread_policy.hpp"
 
@@ -2423,6 +2424,7 @@ void register_darwin_symbols(
     reg("_timezone", &timezone);
 
     // Math
+    register_long_double_math(reg);  // an arm64 Mac program's long double is its double
     reg("___sincos_stret", &darwin_sincos_stret);
     reg("___sincosf_stret", &darwin_sincosf_stret);
     reg("___exp10", &darwin_exp10);
