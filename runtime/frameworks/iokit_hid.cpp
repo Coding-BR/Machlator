@@ -508,6 +508,7 @@ struct Watch {
 struct NotificationPort {
     void* source = nullptr;
     std::vector<Watch> watches;  // for devices that come; what goes away is not watched, the pad stays
+    bool destroyed = false;
 };
 
 // The device's service among those the dictionary asks for.
@@ -525,6 +526,10 @@ void port_perform(void* info) {
         }
     }
     for (const Watch& w : due) {
+        {
+            std::lock_guard lock(g_mtx);
+            if (port->destroyed) break;
+        }
         MLR_LOGI(kTag, "IOServiceAddMatchingNotification: the program hears of the virtual pad's service");
         objc::AutoreleasePoolScope pool;
         w.cb(w.refcon, w.iterator);
@@ -559,6 +564,7 @@ void port_destroy(void* p) {
     std::lock_guard lock(g_mtx);
     NotificationPort* const port = as_port_locked(p);
     if (!port) return;
+    port->destroyed = true;
     for (Watch& w : port->watches) release(w.matching);
     port->watches.clear();
     g_ports.erase(std::find(g_ports.begin(), g_ports.end(), port));

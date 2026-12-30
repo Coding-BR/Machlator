@@ -69,10 +69,14 @@
 #include "../graphics/gl/gl_video_texture.hpp"
 #include "../loader/lazy_code.hpp"
 #include "carbon_keylayout.hpp"
+#include "cf_runloop_timer.hpp"
 #include "code_signature.hpp"
 #include "curl_shims.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "frameworks_core.hpp"
+#include "old_mac_display_mode.hpp"
+#include "old_mac_window_level.hpp"
+#include "runloop_observer_registry.hpp"
 #include "steam_input.hpp"
 #include "steam_bridge.hpp"
 #include "vsync_pacer.hpp"
@@ -1855,6 +1859,8 @@ struct RlObserver : objc::ObjcObject {
     }
 };
 objc::ObjcClass* g_cls_rl_observer = nullptr;
+// Never destroyed: threads may still run their loops while the process exits.
+auto& g_rl_observer_registry = *new RunLoopObserverRegistry<RlObserver, RunLoopObj>;
 constexpr uint64_t kActivityBeforeWaiting = 1ULL << 5;
 constexpr uint64_t kActivityAfterWaiting = 1ULL << 6;
 
@@ -1882,8 +1888,9 @@ void perform_activity(RunLoopObj* rl, uint64_t activity, const std::string& mode
                 std::atomic<bool>& firing;
                 ~Done() { firing = false; }
             } done{o->firing};
-            if (!o->repeats) o->valid = false;
             call_block(o->block, static_cast<void*>(o), static_cast<unsigned long>(activity));
+            const size_t invalid_refs = o->repeats ? 0 : g_rl_observer_registry.invalidate(o);
+            for (size_t i = 0; i < invalid_refs; ++i) objc::release_object(o);  // outside every list lock
         }
         objc::release_object(o);
     }
@@ -1911,36 +1918,22 @@ void compat_cf_runloop_add_observer(void* rl_raw, void* obs_raw, void* mode_obj)
     if (!rl || !obs_raw || objc::object_class(obs_raw) != g_cls_rl_observer) return;
     auto* o = static_cast<RlObserver*>(obs_raw);
     const std::string mode = mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode;
-    {
-        std::lock_guard lock(rl->mtx);
-        for (auto& [eo, em] : rl->observers) {
-            if (eo == o && em == mode) return;
-        }
-        objc::retain_object(o);
-        rl->observers.emplace_back(o, mode);
-    }
+    g_rl_observer_registry.add(rl, o, mode,
+                               +[](RlObserver* observer) { objc::retain_object(observer); },
+                               +[](RlObserver* observer) { objc::release_object(observer); });
 }
 void compat_cf_runloop_remove_observer(void* rl_raw, void* obs_raw, void* mode_obj) {
     RunLoopObj* rl = as_run_loop(rl_raw);
     if (!rl || !obs_raw || objc::object_class(obs_raw) != g_cls_rl_observer) return;
     auto* o = static_cast<RlObserver*>(obs_raw);
     const std::string mode = mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode;
-    bool removed = false;
-    {
-        std::lock_guard lock(rl->mtx);
-        for (auto it = rl->observers.begin(); it != rl->observers.end(); ++it) {
-            if (it->first == o && it->second == mode) {
-                rl->observers.erase(it);
-                removed = true;
-                break;
-            }
-        }
-    }
-    if (removed) objc::release_object(o);
+    if (g_rl_observer_registry.remove(rl, o, mode)) objc::release_object(o);
 }
 void compat_cf_runloop_observer_invalidate(void* obs_raw) {
     if (obs_raw && objc::object_class(obs_raw) == g_cls_rl_observer) {
-        static_cast<RlObserver*>(obs_raw)->valid = false;
+        auto* o = static_cast<RlObserver*>(obs_raw);
+        const size_t refs = g_rl_observer_registry.invalidate(o);
+        for (size_t i = 0; i < refs; ++i) objc::release_object(o);  // outside every list lock
     }
 }
 
@@ -2198,9 +2191,15 @@ struct CfTimerObj : objc::ObjcObject {
     void (*info_release)(const void*);
     void* ns_timer;  // not owned: the run loop keeps it while it is valid
     bool valid;
-    bool added;    // to a run loop
-    bool by_date;  // fires at fire_at rather than every `interval`: see cf_timer_schedule
+    bool added;           // to a run loop
+    bool by_date;         // fires at fire_at rather than every `interval`: see cf_timer_schedule
+    bool first_firing;    // an ordinary repeating timer has not fired yet
+    bool first_one_shot;  // that first firing is a one-shot NSTimer
 };
+void* cf_timer_make(CfTimerObj* t, double ti, bool repeats) {
+    return msg(objc::lookup_class("NSTimer"), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
+               ti, static_cast<void*>(t), objc::register_selector("mlrTimerFired:"), static_cast<void*>(nullptr), repeats);
+}
 void cf_timer_schedule(CfTimerObj* t);
 double cf_absolute_now();
 objc::ObjcClass* cf_timer_class() {
@@ -2215,6 +2214,15 @@ objc::ObjcClass* cf_timer_class() {
                 t->ns_timer = nullptr;
                 t->fire_at = cf_absolute_now() + t->interval;
                 cf_timer_schedule(t);
+            } else {
+                const double now = cf_absolute_now();
+                if (t->first_one_shot) {
+                    t->first_one_shot = false;
+                    t->ns_timer = nullptr;  // the one-shot NSTimer that brought this firing is spent
+                    t->ns_timer = cf_timer_make(t, t->interval, true);  // before the callout: it may end it
+                }
+                t->first_firing = false;
+                t->fire_at = cf_timer_next_fire(t->fire_at, t->interval, now);
             }
             if (t->callout) t->callout(t, t->info);
         }));
@@ -2236,6 +2244,8 @@ void* compat_cf_runloop_timer_create(void*, double fire_at, double interval, uin
     // WebKit's timer (Coherent UI, Legion TD 2): made with a first time and an interval centuries away, and set to its next
     // time again and again.
     t->by_date = interval > 1.0e9;
+    t->first_firing = true;
+    t->first_one_shot = false;
     objc::set_object_dtor(t, +[](objc::ObjcObject* o) {
         auto* self = static_cast<CfTimerObj*>(o);
         if (self->info_release && self->info) self->info_release(self->info);
@@ -2268,12 +2278,13 @@ void compat_cf_runloop_add_timer(void* rl_raw, void* timer, void*) {
     cf_timer_schedule(t);
 }
 void cf_timer_schedule(CfTimerObj* t) {
-    const double left = t->fire_at - cf_absolute_now();
+    const double now = cf_absolute_now();
+    const double left = t->fire_at - now;
     if (left > 1.0e9) return;  // 30 years and more: never
     const bool repeats = t->interval > 0.0 && !t->by_date;
-    t->ns_timer = msg(objc::lookup_class("NSTimer"), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
-                      repeats ? t->interval : std::max(0.0, left), static_cast<void*>(t),
-                      objc::register_selector("mlrTimerFired:"), static_cast<void*>(nullptr), repeats);
+    t->first_one_shot = repeats && t->first_firing && !cf_timer_first_is_interval(t->fire_at, t->interval, now);
+    const bool host_repeats = repeats && !t->first_one_shot;
+    t->ns_timer = cf_timer_make(t, host_repeats ? t->interval : std::max(0.0, left), host_repeats);
 }
 void compat_cf_runloop_timer_invalidate(void* timer) {
     auto* t = static_cast<CfTimerObj*>(timer);

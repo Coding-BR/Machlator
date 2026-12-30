@@ -4091,9 +4091,14 @@ bool refl_class_addIvar(ObjcClass* cls, const char* name, size_t size, uint8_t a
             if (s == c) return false;  // a subclass already has the old size
         }
     }
+    if (size > UINT32_MAX) return false;  // as objc4: an ivar's size and the instance size are 32-bit
     const uint8_t log2_align = std::min<uint8_t>(alignment, 20);
     const size_t align = size_t{1} << log2_align;
+    if (c->instance_size > SIZE_MAX - (align - 1)) return false;
     const size_t offset = (c->instance_size + align - 1) & ~(align - 1);
+    if (size > SIZE_MAX - offset) return false;
+    const size_t end = offset + size;
+    if (end > SIZE_MAX - (sizeof(void*) - 1)) return false;
     ObjcIvar iv;
     iv.name = strdup(name);
     iv.type = types ? strdup(types) : nullptr;
@@ -4101,7 +4106,7 @@ bool refl_class_addIvar(ObjcClass* cls, const char* name, size_t size, uint8_t a
     iv.size = size;
     iv.alignment = log2_align;
     c->ivars.push_back(iv);
-    c->instance_size = (offset + size + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
+    c->instance_size = (end + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
     const size_t new_size = c->instance_size;
     MLR_LOGI(kTag, "class_addIvar(%s, %s, size %zu, align 2^%u, \"%s\") -> %p offset %zu (instance size %zu), caller=%p",
              c->name ? c->name : "?", name, size, log2_align, types ? types : "", static_cast<void*>(inside), offset,

@@ -63,6 +63,7 @@
 #include "av_objects.hpp"
 #include "host_net.hpp"
 #include "host_net_util.hpp"
+#include "local_event_monitors.hpp"
 #include "newest_input.hpp"
 #include "pad_tap_logic.hpp"
 #include "responder_logic.hpp"
@@ -952,57 +953,33 @@ void* input_next_event(uint64_t mask, bool dequeue) {
 // handler returns the event to dispatch (possibly another one) or nil to swallow it. UE4's FMacApplication installs
 // one for NSEventMaskAny (HandleNSEvent: copies the event into its deferred queue, swallows key events) and reads
 // no other input path: up to 0.1.35 the handler was dropped and touch / keyboard input never reached Lies of P.
-struct LocalEventMonitor {
-    uint64_t mask;
-    void* block;   // Block_copy'd NSEvent* (^)(NSEvent*)
-    void* handle;  // the opaque object returned to the caller (for -removeMonitor:)
-};
-std::mutex g_monitor_mtx;
-std::vector<LocalEventMonitor> g_local_monitors;
+// Never destroyed: a static destruction would release blocks whose guest dispose helpers may no longer be runnable.
+LocalEventMonitorList& g_local_monitors = *new LocalEventMonitorList;
 
 void* add_local_event_monitor(uint64_t mask, void* handler) {
     if (!handler) return nullptr;
     static objc::ObjcClass* const s_cls = objc::lookup_class("NSObject");
-    LocalEventMonitor m{mask, darwin_Block_copy(handler), objc::alloc_object(s_cls, sizeof(objc::ObjcObject))};
-    {
-        std::lock_guard lock(g_monitor_mtx);
-        g_local_monitors.push_back(m);
-    }
+    void* block = darwin_Block_copy(handler);
+    void* handle = objc::alloc_object(s_cls, sizeof(objc::ObjcObject));
+    g_local_monitors.add(mask, block, handle, darwin_Block_release);
     MLR_LOGI(kTag, "NSEvent local monitor added: mask 0x%llx handler %p -> %p", static_cast<unsigned long long>(mask),
-             handler, m.handle);
-    return m.handle;
+             handler, handle);
+    return handle;
 }
 
 void remove_event_monitor(void* handle) {
-    void* blk = nullptr;
-    {
-        std::lock_guard lock(g_monitor_mtx);
-        for (auto it = g_local_monitors.begin(); it != g_local_monitors.end(); ++it) {
-            if (it->handle == handle) {
-                blk = it->block;
-                g_local_monitors.erase(it);
-                break;
-            }
-        }
-    }
-    if (blk) darwin_Block_release(blk);
-    MLR_LOGI(kTag, "NSEvent monitor %p removed%s", handle, blk ? "" : " (not a local monitor)");
+    const bool removed = g_local_monitors.remove(handle);
+    MLR_LOGI(kTag, "NSEvent monitor %p removed%s", handle, removed ? "" : " (not a local monitor)");
 }
 
 // Runs the local monitors over `ev`; nullptr when one swallowed it. Main thread (the event pump).
 void* apply_local_monitors(void* ev) {
-    std::vector<LocalEventMonitor> mons;
-    {
-        std::lock_guard lock(g_monitor_mtx);
-        if (g_local_monitors.empty()) return ev;
-        mons = g_local_monitors;
-    }
-    for (const LocalEventMonitor& m : mons) {
-        if (!ev) return nullptr;
+    g_local_monitors.for_each_active([&](const LocalEventMonitorList::Entry& m) {
+        if (!ev) return false;
         uint64_t type = 0;
         if (static_cast<objc::ObjcObject*>(ev)->isa == g_cls_nsevent) {
             type = static_cast<NSEventObj*>(ev)->type;
-            if (type < 64 && !(m.mask & (1ull << type))) continue;
+            if (type < 64 && !(m.mask & (1ull << type))) return true;
         }
         auto fn = reinterpret_cast<void* (*)(void*, void*)>(
             *reinterpret_cast<void**>(static_cast<uint8_t*>(m.block) + 0x10));
@@ -1014,7 +991,8 @@ void* apply_local_monitors(void* ev) {
             MLR_LOGI(kInputTag, "Input path: %s taken by the game's local event monitor (handler %p)",
                      event_selector(type), m.block);
         }
-    }
+        return ev != nullptr;
+    });
     return ev;
 }
 

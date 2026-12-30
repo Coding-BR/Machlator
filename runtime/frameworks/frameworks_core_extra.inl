@@ -4698,7 +4698,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 slot = v;
             }
             note_view_controller(self, old, v);
-            if (old && old != v) objc::release_object(static_cast<ObjcObject*>(old));
+            if (old) objc::release_object(static_cast<ObjcObject*>(old));
         });
         M(vc, "isViewLoaded", +[](ObjcObject* self, SEL) -> bool {
             std::lock_guard l(s_vc_mtx);
@@ -4753,7 +4753,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 old = slot;
                 slot = vc;
             }
-            if (old && old != vc) objc::release_object(static_cast<ObjcObject*>(old));
+            if (old) objc::release_object(static_cast<ObjcObject*>(old));
             if (!vc) return;
             void* v = fw_msg(vc, "view");
             fw_msg<void>(w, "setContentView:", v);
