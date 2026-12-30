@@ -10,6 +10,8 @@ Four bench_four(Four, float);
 double bench_many(int, double, long, float, short, double, long, long, double, char, unsigned short, double, double, double, double,
                   double, float, long);
 long bench_call_back(long (*)(long, void*), long, void*);
+typedef struct { unsigned char state[128]; long off; } Position;
+long bench_position(Position, void*, void*);
 
 typedef __builtin_va_list va_list;
 int vsnprintf(char*, size_t, const char*, va_list);
@@ -152,6 +154,107 @@ static void back(void)
 
 static __thread int t_number = 5;
 static __thread char t_text[40];
+static Position move_to(void* self, Position to, unsigned which)
+{
+    Position r = to;
+    r.off += *(long*)self + which;
+    r.state[127]++;
+    return r;
+}
+static void position(void)
+{
+    Position at;
+    long more = 1000;
+    memset(&at, 0, sizeof at);
+    at.state[0] = 3;
+    at.state[127] = 4;
+    at.off = 50000;
+    check(bench_position(at, (void*)move_to, &more) == 50000 + 1000 + 8 + 3 + 5, "a stream's position there and back, by value");
+}
+
+int pthread_mutexattr_init(void*);
+int pthread_mutexattr_settype(void*, int);
+int pthread_mutex_init(pthread_mutex_t*, const void*);
+int pthread_mutex_trylock(pthread_mutex_t*);
+int pthread_mutex_destroy(pthread_mutex_t*);
+int pthread_rwlock_rdlock(void*);
+int pthread_rwlock_trywrlock(void*);
+int pthread_rwlock_unlock(void*);
+/* Locks at addresses that are a multiple of 4 only, at every place there is in 16 bytes. */
+static void locks_anywhere(void)
+{
+    static __attribute__((aligned(16))) char room[512];
+    int good = 1;
+    for (int at = 4; at < 16; at += 4) {
+        memset(room, 0, sizeof room);
+        pthread_mutex_t* made = (pthread_mutex_t*)(room + at);
+        pthread_mutex_t* fixed = (pthread_mutex_t*)(room + 80 + at);
+        char* rw = room + 160 + at;   /* 200 bytes */
+        pthread_cond_t* cond = (pthread_cond_t*)(room + 400 + at);
+        long attr[2];
+        pthread_mutexattr_init(attr);
+        pthread_mutexattr_settype(attr, 2);
+        pthread_mutex_init(made, attr);
+        fixed->sig = 0x32AAABA7;
+        *(long*)rw = 0x2DA8B3B4;
+        cond->sig = 0x3CB0B1BB;
+        good &= !pthread_mutex_lock(made) && !pthread_mutex_lock(made) && !pthread_mutex_unlock(made) && !pthread_mutex_unlock(made);
+        good &= !pthread_mutex_lock(fixed) && pthread_mutex_trylock(fixed) == 16 && !pthread_mutex_unlock(fixed);
+        good &= !pthread_rwlock_rdlock(rw) && pthread_rwlock_trywrlock(rw) == 16 && !pthread_rwlock_unlock(rw);
+        good &= !pthread_cond_broadcast(cond);
+        good &= !pthread_mutex_destroy(made) && !pthread_mutex_destroy(fixed);
+    }
+    check(good, "locks at addresses that are no multiple of 8");
+}
+
+// Named semaphores: sem_open takes the mode and the value behind the named arguments.
+typedef struct { long sec, nsec; } Time;
+int* sem_open(const char*, int, ...);
+int sem_close(int*);
+int sem_unlink(const char*);
+int sem_post(int*);
+int sem_wait(int*);
+int sem_trywait(int*);
+int gettimeofday(struct { long sec; int usec; }*, void*);
+int pthread_cond_timedwait(pthread_cond_t*, pthread_mutex_t*, const Time*);
+static int* g_sem;
+static void* posts(void* arg)
+{
+    usleep(20000);
+    sem_post(g_sem);
+    return arg;
+}
+static void named_semaphores(void)
+{
+    int* const s = sem_open("/bench_semaphore", 0x202, 0644, 2);
+    check(s && s != (int*)-1, "sem_open with a value");
+    if (!s || s == (int*)-1) return;
+    check(sem_open("/bench_semaphore", 0) == s, "the same semaphore by its name");
+    check(!sem_wait(s) && !sem_wait(s) && sem_trywait(s) == -1 && *__error() == 35, "the value it was made with");
+    void* t = 0;
+    g_sem = s;
+    pthread_create(&t, 0, posts, 0);
+    check(!sem_wait(s) && sem_trywait(s) == -1, "a wait that another thread ends");
+    pthread_join(t, 0);
+    check(!sem_close(s) && !sem_close(s) && !sem_unlink("/bench_semaphore"), "sem_close, sem_unlink");
+    check(sem_open("/bench_semaphore", 0) == (int*)-1 && *__error() == 2, "no such semaphore any more");
+}
+// A time whose nanoseconds pass a second: Darwin waits for it.
+static void late_nanoseconds(void)
+{
+    pthread_mutex_t lock = {0x32AAABA7};
+    pthread_cond_t cond = {0x3CB0B1BB};
+    struct { long sec; int usec; } now = {0, 0}, then = {0, 0};
+    gettimeofday((void*)&now, 0);
+    const Time until = {now.sec - 1, 1000000000l + now.usec * 1000l + 30000000l};
+    pthread_mutex_lock(&lock);
+    const int r = pthread_cond_timedwait(&cond, &lock, &until);
+    pthread_mutex_unlock(&lock);
+    gettimeofday((void*)&then, 0);
+    const long us = (then.sec - now.sec) * 1000000 + then.usec - now.usec;
+    check(r == 60 && us >= 25000, "a timed wait with more nanoseconds than a second has");
+}
+
 static pthread_mutex_t g_lock = {0x32AAABA7};
 static pthread_cond_t g_cond = {0x3CB0B1BB};
 static int g_turn;
@@ -347,6 +450,59 @@ static void* keeper(void* arg)
     keep_registers(&g_stop, &g_ready);
     return 0;
 }
+// Registers that change all the time, each value also written to memory: what a stop gives has to be the newest one, not
+// what the registers were when the program last called a function. rdi = the place to leave, rsi = where r12 is written.
+// One loop that is a block of its own; one of several blocks with a call, a jump through a register and a function of the
+// system in it.
+void count_in_one_block(volatile int* stop, volatile long* now);
+void count_in_many(volatile int* stop, volatile long* now);
+__asm__(".text\n_count_in_one_block:\n"
+        " pushq %r12\n pushq %r13\n xorl %r12d, %r12d\n"
+        "1: incq %r12\n leaq 0x1000(%r12), %r13\n movq %r12, (%rsi)\n cmpl $0, (%rdi)\n je 1b\n"
+        " popq %r13\n popq %r12\n retq\n"
+        "_count_in_many:\n"
+        " pushq %rbp\n pushq %r12\n pushq %r13\n pushq %r14\n pushq %r15\n movq %rdi, %r14\n movq %rsi, %r15\n"
+        " xorl %r12d, %r12d\n movl $0x1000, %r13d\n"
+        "1: incq %r12\n leaq 0x1000(%r12), %r13\n movq %r12, (%r15)\n testl $1, %r12d\n je 2f\n call 4f\n jmp 3f\n"
+        "2: testl $62, %r12d\n jne 3f\n movl %r12d, %edi\n call _abs\n"
+        "3: leaq 5f(%rip), %rax\n jmpq *%rax\n"
+        "4: pushq %rbp\n movq %rsp, %rbp\n popq %rbp\n retq\n"
+        "5: cmpl $0, (%r14)\n je 1b\n"
+        " popq %r15\n popq %r14\n popq %r13\n popq %r12\n popq %rbp\n retq\n");
+static volatile long g_now[2];
+static void* counter(void* arg)
+{
+    ((long)arg ? count_in_many : count_in_one_block)(&g_stop, &g_now[(long)arg]);
+    return 0;
+}
+static void newest_registers(int n_stops)
+{
+    void *t[2], *r;
+    g_stop = 0;
+    for (long k = 0; k < 2; k++) pthread_create(&t[k], 0, counter, (void*)k);
+    while (!g_now[0] || !g_now[1]) usleep(100);
+    int fine[2] = {0, 0};
+    for (int i = 0; i < n_stops; i++) {
+        for (int k = 0; k < 2; k++) {
+            uint64_t s[21];
+            uint32_t n = 42;
+            const uint32_t at = pthread_mach_thread_np(t[k]);
+            thread_suspend(at);
+            const long now = g_now[k];
+            const int ok = thread_get_state(at, 4, (uint32_t*)s, &n) == 0 && (s[12] == (uint64_t)now || s[12] == (uint64_t)now + 1) &&
+                           (s[13] == s[12] + 0x1000 || s[13] == s[12] + 0xfff);
+            fine[k] += ok;
+            if (!ok && i - fine[k] < 2) printf("%d: r12 %lx, r13 %lx, written %lx, rip %lx\n", k, (long)s[12], (long)s[13], now, (long)s[16]);
+            thread_resume(at);
+        }
+        usleep(50);
+    }
+    g_stop = 1;
+    for (int k = 0; k < 2; k++) pthread_join(t[k], &r);
+    check(fine[0] == n_stops, "the newest registers of a thread stopped in a loop of one block");
+    check(fine[1] == n_stops, "the newest registers of a thread stopped in a loop of many blocks");
+    if (fine[0] + fine[1] != 2 * n_stops) printf("%d and %d of %d\n", fine[0], fine[1], n_stops);
+}
 // n functions of their own in new memory, each called once
 static int new_code(int n)
 {
@@ -532,13 +688,18 @@ int main(int argc, char** argv, char** envp, char** apple)
     values();
     formats();
     back();
+    position();
+    locks_anywhere();
     threads();
+    named_semaphores();
+    late_nanoseconds();
     blocks();
     jumps();
     memory();
     every_address();
     child();
     stops(argc > 1 ? atoi(argv[1]) : 400);
+    newest_registers(argc > 1 ? atoi(argv[1]) : 400);
     system_();
     signals();
     g_ends = 1;

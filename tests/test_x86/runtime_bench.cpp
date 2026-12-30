@@ -16,6 +16,7 @@
 
 #include "audio/audio_shim.hpp"
 #include "core/logger.hpp"
+#include "darwin/darwin_abi.hpp"
 #include "darwin/darwin_crt.hpp"
 #include "darwin/libcxx_bridge.hpp"
 #include "frameworks/darwin_compat_shims.hpp"
@@ -23,6 +24,7 @@
 #include "frameworks/frameworks_ext.hpp"
 #include "frameworks/host_net.hpp"
 #include "graphics/gl/gl_api.hpp"
+#include "graphics/gl/gl_frame_shot.hpp"
 #include "loader/dyld_compat.hpp"
 #include "objc/objc_runtime.hpp"
 #include "x86/guest.hpp"
@@ -48,6 +50,19 @@ double bench_many(int a, double b, long c, float d, short e, double f, long g, l
 {
     return a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p + q + r;
 }
+// As libc++ moves a stream: its position, 136 bytes, goes by value to a function of the program and comes back the same way.
+struct BenchPosition {
+    static constexpr const char* kNotation = "{LLLLLLLLLLLLLLLLL}";
+    unsigned char state[128];
+    long off;
+};
+long bench_position(BenchPosition at, void* fn, void* self)
+{
+    using Move = BenchPosition (*)(void*, BenchPosition, unsigned);
+    BenchPosition r = x86::callable(reinterpret_cast<Move>(fn))(self, at, 8);
+    return r.off + r.state[0] + r.state[127];
+}
+
 long bench_call_back(long (*fn)(long, void*), long n, void* arg)
 {
     long sum = 0;
@@ -238,6 +253,9 @@ void* run_program(void* p) {
         run->ret = 5;
         return nullptr;
     }
+    for (const auto& s : img->parsed.segments) {
+        if (s.segname == "__PAGEZERO" && x86::active()) darwin::allow_low_memory(s.vmsize);
+    }
     objc::register_macho_objc_metadata(*img);
     darwin_set_program_args(run->argc, run->argv);
     g_dyld->run_all_initializers();
@@ -297,6 +315,10 @@ int bench(int argc, char** argv) {
     if (std::getenv("BENCH_LOG")) {  // everything the runtime says
         machlator::set_log_sink([](machlator::LogLevel, const char* tag, const char* text) { std::fprintf(stderr, "[%s] %s\n", tag, text); });
     }
+    if (const char* store = std::getenv("BENCH_STORE")) x86::set_store_dir(store);  // where translated code is kept
+    if (std::getenv("BENCH_SLIDE")) {  // the program does not get the address it would like
+        ::mmap(reinterpret_cast<void*>(0x100000000), 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    }
     if (is_intel(argv[1]) && !x86::begin(x86::Guest::kIntel)) return 6;
     static loader::SymbolResolver resolver;
     static loader::DyldRuntime dyld(resolver);
@@ -333,15 +355,26 @@ int bench(int argc, char** argv) {
     frameworks::register_darwin_compat_shims(resolver, dyld);
     frameworks::register_host_net_shims(resolver);
     gfx::gl::register_opengl_framework(resolver, nullptr);  // over bench_gl.cpp
+    if (const char* shots = std::getenv("BENCH_SHOT")) gfx::gl::watch_for_frame_shot(shots);  // the folder to put machlator_probe in
     x86::register_intel_symbols(resolver);
     resolver.register_host_symbol("_bench_big", x86::host_fn(&bench_big));
     resolver.register_host_symbol("_bench_mixed", x86::host_fn(&bench_mixed));
+    resolver.register_host_symbol("_bench_position", x86::host_fn(&bench_position));
     resolver.register_host_symbol("_bench_four", x86::host_fn(&bench_four));
     resolver.register_host_symbol("_bench_many", x86::host_fn(&bench_many));
     resolver.register_host_symbol("_bench_call_back", x86::host_fn(&bench_call_back));
+    resolver.register_host_symbol("_bench_pad_present", x86::host_fn(+[] { frameworks::set_gamepad_present(true); }));
+    resolver.register_host_symbol("_bench_pad_press", x86::host_fn(+[] {
+        frameworks::VirtualGamepadState st;
+        st.buttons = 1;
+        frameworks::set_virtual_gamepad_state(st);
+        frameworks::hid_gamepad_feed(st);
+    }));
     resolver.set_unresolved_handler(&unresolved);
     darwin::init_darwin_sys_context(&dyld, program);
-    dyld.set_image_mapped_hook([](loader::LoadedImage& img) { objc::register_macho_objc_metadata(img); });
+    dyld.set_image_mapped_hook([](loader::LoadedImage& img) {
+        objc::register_macho_objc_metadata(img);
+    });
     dyld.set_before_initializers_hook([] { objc::run_pending_loads(); });
     if (const char* swift = std::getenv("BENCH_SWIFT")) dyld.set_system_library_dir("/usr/lib/swift/", swift);
     if (const char* libraries = std::getenv("BENCH_LIBRARIES")) x86::set_library_dir(libraries);

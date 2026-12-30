@@ -1709,7 +1709,7 @@ static void abi_callback_dispatch(unsigned slot, const uint64_t *x, const uint64
     (void)gs_out;
 
     OcerzGuestCall call;
-    memset(&call, 0, sizeof call);
+    memset(&call, 0, offsetof(OcerzGuestCall, stack));
     uint64_t owned[OCERZ_ABI_MAX_ARGS];
     int nowned = 0;
 

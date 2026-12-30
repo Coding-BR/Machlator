@@ -927,7 +927,10 @@ LoadedImage::~LoadedImage() {
                      "its export names)", parsed.path.c_str(), span_size / 1024);
             return;
         }
-        if (x86::active()) x86::code_gone(span_start, span_start + span_size);
+        if (x86::active()) {
+            x86::image_gone(span_start, span_start + span_size);
+            x86::code_gone(span_start, span_start + span_size);
+        }
         munmap(reinterpret_cast<void*>(span_start), span_size);
     }
 }
@@ -1157,6 +1160,7 @@ std::unique_ptr<LoadedImage> map_macho_image(
 
     // Loaded: images are never unmapped while the game runs, the span goes with the DyldRuntime.
     img->keep_span_mapped = false;
+    if (x86::active()) x86::add_image(img->span_start, img->span_start + img->span_size, img->base);
 
     const ImageMemoryStats& m = img->memory;
     MLR_LOGI(kTag, "Mapped %s at 0x%llx (slide=0x%llx, span=%zu, file %zu KiB %s, %s; __LINKEDIT %zu KiB, %zu KiB of "

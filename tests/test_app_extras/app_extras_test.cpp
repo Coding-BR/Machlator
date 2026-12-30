@@ -103,9 +103,13 @@ static std::vector<game::ImageHook>& image_hooks() {
 static std::vector<std::pair<uintptr_t, uintptr_t>> g_fault_ranges;
 namespace game {
 void register_launch_args_hook(LaunchArgsHook hook) { launch_hooks().push_back(hook); }
-void register_image_hook(ImageHook hook) { image_hooks().push_back(hook); }
+void register_image_hook(ImageHook hook, HookFor) { image_hooks().push_back(hook); }
 }  // namespace game
 namespace darwin {
+namespace detail {
+std::atomic<void (*)() noexcept> g_before_sleep{nullptr};
+std::atomic<bool> g_count_waits{false};
+}
 void add_guest_fault_range(uintptr_t start, uintptr_t end) { g_fault_ranges.emplace_back(start, end); }
 void set_dlsym_hook(const std::string& image, DlsymHookFn fn) { g_dlsym_hooks.emplace_back(image, fn); }
 std::string remap_darwin_path(const char* p) { return p ? p : ""; }
@@ -1722,6 +1726,38 @@ static int form_id_of_kind(const char* kind) {
     const size_t id = at == std::string::npos ? at : g_form.rfind("{\"id\":", at);
     return id == std::string::npos ? -1 : std::atoi(g_form.c_str() + id + 6);
 }
+// SDL's window, asked for at another size than the screen's: SDL hears inside -setFrame:display: that it is the screen all
+// the same. Another program's window hears nothing, nor does one that asks for the screen's size, and one that never stops
+// asking is answered eight times.
+static int g_sdl_resizes = 0;
+static Rect g_sdl_size{};
+static void test_sdl_window() {
+    ObjcClass* listener = game_class("Test_WindowListener", "NSObject");
+    objc::register_method(listener, "windowDidResize:", reinterpret_cast<IMP>(+[](void*, SEL, void* note) {
+        ++g_sdl_resizes;
+        void* const w = msg(note, "object");  // the method called straight: see the top of this file
+        const SEL frame = objc::register_selector("frame");
+        g_sdl_size = reinterpret_cast<Rect (*)(void*, SEL)>(mlr_objc_lookup_imp(w, frame))(w, frame);
+    }));
+    game_class("SDLTestWindow", "NSWindow");
+    game_class("OtherTestWindow", "NSWindow");
+    const Rect screen{0.0, 0.0, 2560.0, 1440.0};
+    void* delegate = msg(msg(cls("Test_WindowListener"), "alloc"), "init");
+    void* sdl = msg(msg(cls("SDLTestWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", screen, uint64_t{3}, uint64_t{2}, false);
+    void* other = msg(msg(cls("OtherTestWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", screen, uint64_t{3}, uint64_t{2}, false);
+    msg<void>(sdl, "setDelegate:", delegate);
+    msg<void>(other, "setDelegate:", delegate);
+    msg<void>(other, "setFrame:display:", Rect{100.0, 100.0, 800.0, 600.0}, true);
+    msg<void>(sdl, "setFrame:display:", screen, true);
+    CHECK(g_sdl_resizes == 0);
+    msg<void>(sdl, "setFrame:display:", Rect{100.0, 100.0, 800.0, 600.0}, true);
+    CHECK(g_sdl_resizes == 1);
+    CHECK(g_sdl_size.w == 2560.0 && g_sdl_size.h == 1440.0);
+    for (int i = 0; i < 40; ++i) msg<void>(sdl, "setFrame:display:", Rect{100.0, 100.0, 800.0, 600.0}, true);
+    CHECK(g_sdl_resizes >= 8 && g_sdl_resizes <= 16);  // 16: the ten seconds ended in between
+    msg<void>(sdl, "setMouseConfinementRect:", Rect{0.0, 0.0, 10.0, 10.0});
+}
+
 static void test_forms() {
     fw::set_ui_form_sink(+[](const char* json) {
         g_form = json;
@@ -3226,6 +3262,48 @@ static void test_sound_nodes() {
     CHECK(!graph.has(effect) && !graph.has(mixer));
 }
 
+// The functions of CoreFoundation and Foundation that programs of older Macs call.
+static void test_older_core_functions() {
+    const char* cf = "CoreFoundation";
+    struct Range {
+        long at, length;
+    };
+    // Data that changes.
+    void* d = sym<void* (*)(void*, long)>(cf, "_CFDataCreateMutable")(nullptr, 0);
+    const auto length = sym<long (*)(const void*)>(cf, "_CFDataGetLength");
+    const auto bytes = sym<const uint8_t* (*)(const void*)>(cf, "_CFDataGetBytePtr");
+    const auto now = [&] { return std::string(reinterpret_cast<const char*>(bytes(d)), static_cast<size_t>(length(d))); };
+    sym<void (*)(void*, const uint8_t*, long)>(cf, "_CFDataAppendBytes")(d, reinterpret_cast<const uint8_t*>("abcdef"), 6);
+    sym<void (*)(void*, Range, const uint8_t*, long)>(cf, "_CFDataReplaceBytes")(d, Range{1, 2}, reinterpret_cast<const uint8_t*>("XYZ"), 3);
+    CHECK_TEXT(now(), "aXYZdef");
+    sym<void (*)(void*, Range)>(cf, "_CFDataDeleteBytes")(d, Range{0, 1});
+    CHECK_TEXT(now(), "XYZdef");
+    sym<void (*)(void*, long)>(cf, "_CFDataSetLength")(d, 2);
+    CHECK_TEXT(now(), "XY");
+    sym<void (*)(void*, long)>(cf, "_CFDataIncreaseLength")(d, 2);
+    CHECK(length(d) == 4 && now() == std::string("XY\0\0", 4));
+
+    // A file on this machine, named the long way.
+    void* url = msg(cls("NSURL"), "URLWithString:", str("file://localhost/Library/A%20B"));
+    CHECK_TEXT(text(msg(url, "path")), "/Library/A B");
+    CHECK_TEXT(text(msg(msg(cls("NSURL"), "URLWithString:", str("file:///Library")), "path")), "/Library");
+    CHECK_TEXT(text(msg(msg(cls("NSURL"), "URLWithString:", str("http://localhost/x")), "host")), "localhost");
+
+    // The only program that runs is this one.
+    void* self = msg(cls("NSRunningApplication"), "currentApplication");
+    void* id = msg(self, "bundleIdentifier");
+    CHECK_TEXT(text(id), text(msg(msg(cls("NSBundle"), "mainBundle"), "bundleIdentifier")));
+    CHECK(msg<uint64_t>(msg(cls("NSRunningApplication"), "runningApplicationsWithBundleIdentifier:", id), "count") == 1);
+    CHECK(msg<uint64_t>(msg(cls("NSRunningApplication"), "runningApplicationsWithBundleIdentifier:", str("some.other")), "count") == 0);
+
+    // No main nib, no menu; what the program sets is kept.
+    void* app = msg(cls("NSApplication"), "sharedApplication");
+    CHECK(msg(app, "mainMenu") == nullptr);
+    void* help = msg(cls("NSMenu"), "new");
+    msg<void>(app, "setHelpMenu:", help);
+    CHECK(msg(app, "helpMenu") == help);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -3281,6 +3359,8 @@ int main(int argc, char** argv) {
     test_own_containers();
     test_arc_program(std::string(argv[1]) + "/..");
     test_steered_rumble();
+    test_sdl_window();
+    test_older_core_functions();
     g_log.clear();
     test_forms();
     test_file_handles(std::string(argv[1]) + "/..");

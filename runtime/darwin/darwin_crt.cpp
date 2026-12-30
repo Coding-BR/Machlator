@@ -1,4 +1,5 @@
 #include "darwin_crt.hpp"
+#include "charset.hpp"
 #include "cold_memory.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_libsystem_ext.hpp"
@@ -6,6 +7,7 @@
 #include "darwin_tsd.hpp"
 #include "darwin_va.hpp"
 #include "freed_memory.hpp"
+#include "fork_in_place.hpp"
 #include "guest_locale.hpp"
 #include "guest_pthread.hpp"
 #include "sd_reads.hpp"
@@ -31,6 +33,7 @@
 #include <cinttypes>
 #include <cstdlib>
 #include <cwchar>
+#include <cwctype>
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
@@ -182,6 +185,7 @@ void guest_exit(int code) {
     }
     handled.store(true);
     std::fflush(nullptr);
+    x86::save_translations();
     run_process_end_hook();
     machlator::flush_log();
     ::_exit(code);
@@ -231,6 +235,8 @@ int darwin_truncate(const char*, off_t);
 char* darwin_realpath(const char*, char*);
 int darwin_fcntl(int, int, ...);
 void* darwin_opendir(const char*);
+int darwin_glob(const char* pattern, int flags, int (*on_error)(const char*, int), void* out);  // darwin_glob.cpp
+void darwin_globfree(void* out);
 void* darwin_fdopendir(int);
 DarwinDirent* darwin_readdir(void*);
 int darwin_readdir_r(void*, DarwinDirent*, DarwinDirent**);
@@ -532,11 +538,45 @@ constexpr uint32_t kGameLogMaxLines = 12000;
 struct GameLogFile {
     std::string name;     // file name, for the line prefix
     std::string pending;  // the text after the last newline
-    uint32_t lines = 0;   // copied from this file (each file at most kGameLogMaxLinesPerFile)
+    uint32_t lines = 0;   // copied from this file, at most `most`
+    uint32_t most = 0;
+    bool page = false;    // a web page: its tags are left out
 };
 // Civilization VI writes a dozen logs at once (Database, Modding, Lua, Net, ...): a chatty one must not use up the
 // whole budget before the one that explains a failure.
 constexpr uint32_t kGameLogMaxLinesPerFile = 1500;
+constexpr uint32_t kGameLogMaxLinesPerPage = 6000;  // the only log of its game, with a call stack under each message
+
+// `line` without the tags of a web page; <p class="error"> leaves "[error]". Other names in < > stay: a call stack of Mono has
+// methods like <Start>c__Iterator0.
+std::string without_tags(std::string_view line) {
+    std::string out;
+    out.reserve(line.size());
+    for (size_t i = 0; i < line.size(); ++i) {
+        const size_t end = line[i] == '<' ? line.find('>', i) : std::string_view::npos;
+        std::string_view tag = end == std::string_view::npos ? std::string_view{} : line.substr(i + 1, end - i - 1);
+        const std::string_view whole = tag;
+        if (tag.starts_with('/')) tag.remove_prefix(1);
+        tag = tag.substr(0, tag.find_first_of(" /"));
+        bool known = tag.starts_with('!');
+        for (const char* t : {"p", "span", "a", "pre", "div", "br", "b", "html", "head", "body", "title", "meta", "link", "script"}) {
+            known = known || tag == t;
+        }
+        if (!known) {
+            out += line[i];
+            continue;
+        }
+        if (!out.empty() && out.back() != ' ') out += ' ';
+        constexpr std::string_view kKind = "p class=\"";
+        if (whole.starts_with(kKind)) {
+            const std::string_view kind = whole.substr(kKind.size());
+            out.append("[").append(kind.substr(0, kind.find('"'))).append("] ");
+        }
+        i = end;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
 std::atomic<int> g_game_log_count{0};  // open mirrored files: writes to other FILEs skip the lock while 0
 std::mutex g_game_log_mtx;
 std::unordered_map<FILE*, GameLogFile> g_game_logs;
@@ -544,12 +584,13 @@ uint32_t g_game_log_lines = 0;  // under g_game_log_mtx
 
 void game_log_emit_locked(GameLogFile& g, std::string_view line) {
     while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.remove_suffix(1);
+    std::string text;
+    if (g.page) line = text = without_tags(line);
     if (line.empty()) return;
-    if (g.lines == kGameLogMaxLinesPerFile) {
-        MLR_LOGI(kGameLogTag, "%s: %u lines copied; the rest of this file is not copied", g.name.c_str(),
-                 kGameLogMaxLinesPerFile);
+    if (g.lines == g.most) {
+        MLR_LOGI(kGameLogTag, "%s: %u lines copied; the rest of this file is not copied", g.name.c_str(), g.most);
     }
-    if (g.lines++ >= kGameLogMaxLinesPerFile) return;
+    if (g.lines++ >= g.most) return;
     if (g_game_log_lines == kGameLogMaxLines) {
         MLR_LOGI(kGameLogTag, "%s: %u lines copied; the rest of the game's log is not copied", g.name.c_str(),
                  kGameLogMaxLines);
@@ -757,6 +798,11 @@ int mlr_vfwprintf_stk(FILE* fp, const wchar_t* raw_fmt, void* stk) {
     MLR_LOGI("MLR_STDIO", "fwprintf(%s): %ls", fp == stderr ? "stderr" : "stdout", buf);
     return r;
 }
+int mlr_vdprintf_stk(int fd, const char* raw_fmt, void* stk) {
+    const DarwinFormat<char> fmt(raw_fmt);
+    va_list ap = make_stack_va(stk);
+    return ::vdprintf(fd, fmt, ap);
+}
 int mlr_vswscanf_stk(const wchar_t* s, const wchar_t* raw_fmt, void* stk) {
     const DarwinFormat<wchar_t> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
@@ -804,6 +850,7 @@ int mlr_vasprintf_stk(char** out, const char* raw_fmt, void* stk) {
 
 int mlr_darwin_printf(const char*, ...);
 int mlr_darwin_fprintf(FILE*, const char*, ...);
+int mlr_darwin_dprintf(int, const char*, ...);
 int mlr_darwin_sprintf(char*, const char*, ...);
 int mlr_darwin_snprintf(char*, size_t, const char*, ...);
 int mlr_darwin_snprintf_l(char*, size_t, void*, const char*, ...);  // the locale is not looked at
@@ -839,6 +886,10 @@ __asm__(
     "mlr_darwin_fprintf:\n"
     "  mov x2, sp\n"
     "  b mlr_vfprintf_stk\n"
+    ".global mlr_darwin_dprintf\n"
+    "mlr_darwin_dprintf:\n"
+    "  mov x2, sp\n"
+    "  b mlr_vdprintf_stk\n"
     ".global mlr_darwin_sprintf\n"
     "mlr_darwin_sprintf:\n"
     "  mov x2, sp\n"
@@ -1111,8 +1162,20 @@ int close_unless_fork_child(int fd) {
     [[clang::musttail]] return darwin_close(fd);
 }
 int dup2_unless_fork_child(int from, int to) {
-    if (in_fork_child()) return to;
+    if (in_fork_child()) {
+        fork_in_place::note_dup2(from, to);
+        return to;
+    }
     [[clang::musttail]] return darwin_dup2(from, to);
+}
+// .NET's child gives every signal its default action back before exec: here those are the game's own handlers.
+int sigaction_unless_fork_child(int sig, const void* act, void* old) {
+    return darwin_sigaction(sig, act && in_fork_child() ? nullptr : act, old);
+}
+void* signal_unless_fork_child(int sig, void* handler) {
+    if (!in_fork_child()) return darwin_signal(sig, handler);
+    uint64_t old[4] = {};  // Darwin's struct sigaction: the handler comes first
+    return darwin_sigaction(sig, nullptr, old) == 0 ? reinterpret_cast<void*>(old[0]) : reinterpret_cast<void*>(-1);
 }
 // A read the child's part would wait in: only the parent's part could write the bytes, and it runs after the child's.
 // Mono's child waits this way for "the parent has noted my pid" and goes on to exec whatever the read returns.
@@ -1405,16 +1468,55 @@ bool is_utf8_mac(const char* name) {
 }
 bool is_plain_utf8(const char* name) { return name && (strcasecmp(name, "UTF-8") == 0 || strcasecmp(name, "UTF8") == 0); }
 
-// A descriptor with UTF-8-MAC on one side. inner: Bionic's descriptor for the other side (null when that is UTF-8 too).
-struct MacIconv {
-    bool from_mac = false;     // true: UTF-8-MAC -> X (compose); false: X -> UTF-8-MAC (decompose)
-    iconv_t inner = nullptr;   // from_mac: UTF-8 -> X; else X -> UTF-8
+// One conversion: by Bionic where it knows both code sets, else by our own (charset.hpp). A name with a suffix
+// ("//TRANSLIT", "//IGNORE") goes to ours, which does with it what a Mac does.
+struct Codec {
+    iconv_t host = nullptr;
+    std::unique_ptr<charset::Converter> own;
+
+    Codec() = default;
+    Codec(const Codec&) = delete;
+    Codec& operator=(const Codec&) = delete;
+    ~Codec() { if (host) ::iconv_close(host); }
+    explicit operator bool() const { return host || own; }
+    bool open(const char* to, const char* from) {
+        if (std::strstr(to, "//") || std::strstr(from, "//")) own = charset::Converter::open(to, from);
+        if (own) return true;
+        host = ::iconv_open(to, from);
+        if (host != reinterpret_cast<iconv_t>(-1)) return true;
+        host = nullptr;
+        const int err = errno;
+        own = charset::Converter::open(to, from);
+        errno = err;
+        return own != nullptr;
+    }
+    size_t convert(char** in, size_t* inleft, char** out, size_t* outleft) {
+        return own ? own->convert(in, inleft, out, outleft) : ::iconv(host, in, inleft, out, outleft);
+    }
 };
-std::mutex g_mac_iconv_mtx;
-std::unordered_set<void*> g_mac_iconv;
-MacIconv* find_mac_iconv(void* cd) {
-    std::lock_guard lock(g_mac_iconv_mtx);
-    return g_mac_iconv.count(cd) ? static_cast<MacIconv*>(cd) : nullptr;
+
+// What iconv_open gives a program. mac: UTF-8-MAC stands on one side, and codec is the other side against UTF-8 (empty
+// when that is UTF-8 too).
+struct GuestIconv {
+    bool mac = false;
+    bool from_mac = false;  // true: UTF-8-MAC -> X (compose); false: X -> UTF-8-MAC (decompose)
+    bool transliterate = false;
+    bool discard = false;
+    std::string to, from;   // the names codec was opened with
+    Codec codec;
+};
+std::mutex g_iconv_mtx;
+std::unordered_map<void*, std::unique_ptr<GuestIconv>> g_iconv;
+GuestIconv* find_iconv(void* cd) {
+    std::lock_guard lock(g_iconv_mtx);
+    const auto it = g_iconv.find(cd);
+    return it != g_iconv.end() ? it->second.get() : nullptr;
+}
+void* keep_iconv(std::unique_ptr<GuestIconv> made) {
+    void* const cd = made.get();
+    std::lock_guard lock(g_iconv_mtx);
+    g_iconv.emplace(cd, std::move(made));
+    return cd;
 }
 
 // Length of the complete UTF-8 character at s (n bytes left): 0 = cut short (EINVAL), -1 = invalid (EILSEQ).
@@ -1437,8 +1539,8 @@ int utf8_char_len(const unsigned char* s, size_t n, int32_t* cp) {
     return len;
 }
 
-// Writes bytes through Bionic's descriptor (or as they are) only if all of them fit: a piece is never half written.
-bool emit_piece(iconv_t inner, std::string_view bytes, char** out, size_t* outleft) {
+// Writes bytes through the other side's conversion (or as they are) only if all of them fit: a piece is never half written.
+bool emit_piece(Codec* inner, std::string_view bytes, char** out, size_t* outleft) {
     std::string conv;
     if (inner) {
         conv.resize(bytes.size() * 4 + 16);
@@ -1446,7 +1548,7 @@ bool emit_piece(iconv_t inner, std::string_view bytes, char** out, size_t* outle
         size_t il = bytes.size();
         char* op = conv.data();
         size_t ol = conv.size();
-        if (::iconv(inner, &ip, &il, &op, &ol) == static_cast<size_t>(-1)) return false;  // errno from Bionic
+        if (inner->convert(&ip, &il, &op, &ol) == static_cast<size_t>(-1)) return false;  // errno from it
         conv.resize(conv.size() - ol);
         bytes = conv;
     }
@@ -1462,10 +1564,10 @@ bool emit_piece(iconv_t inner, std::string_view bytes, char** out, size_t* outle
 
 // UTF-8 in, normalized and written piece by piece: a piece runs up to the next character the normalizer starts afresh
 // at, so the input pointer always stops where the output does (E2BIG, a cut-short character, an invalid byte).
-size_t mac_convert_utf8(const MacIconv& m, char** in, size_t* inleft, char** out, size_t* outleft) {
+size_t mac_convert_utf8(GuestIconv& m, char** in, size_t* inleft, char** out, size_t* outleft) {
     const Icu& u = icu();
     const void* norm = m.from_mac ? u.nfc : u.nfd;
-    iconv_t sink = m.from_mac ? m.inner : nullptr;
+    Codec* const sink = m.from_mac && m.codec ? &m.codec : nullptr;
     const auto* s = reinterpret_cast<const unsigned char*>(*in);
     const size_t n = *inleft;
     size_t pos = 0;
@@ -1495,19 +1597,18 @@ size_t mac_convert_utf8(const MacIconv& m, char** in, size_t* inleft, char** out
     return 0;
 }
 
-size_t mac_iconv(MacIconv& m, char** in, size_t* inleft, char** out, size_t* outleft) {
-    if (!in || !*in) {  // reset / flush: only Bionic's side has a state
-        if (m.inner) return ::iconv(m.inner, in, inleft, out, outleft);
-        return 0;
+size_t mac_iconv(GuestIconv& m, char** in, size_t* inleft, char** out, size_t* outleft) {
+    if (!in || !*in) {  // reset / flush: only the other side has a state
+        return m.codec ? m.codec.convert(in, inleft, out, outleft) : 0;
     }
-    if (m.from_mac || !m.inner) return mac_convert_utf8(m, in, inleft, out, outleft);
-    // X -> UTF-8-MAC: X to UTF-8 through Bionic as a whole, then decomposed; all of it or (E2BIG) none of it.
+    if (m.from_mac || !m.codec) return mac_convert_utf8(m, in, inleft, out, outleft);
+    // X -> UTF-8-MAC: X to UTF-8 as a whole, then decomposed; all of it or (E2BIG) none of it.
     std::string utf8(*inleft * 4 + 16, '\0');
     char* ip = *in;
     size_t il = *inleft;
     char* op = utf8.data();
     size_t ol = utf8.size();
-    const size_t r = ::iconv(m.inner, &ip, &il, &op, &ol);
+    const size_t r = m.codec.convert(&ip, &il, &op, &ol);
     if (r == static_cast<size_t>(-1) && errno != EINVAL) return r;  // EILSEQ: nothing written
     utf8.resize(utf8.size() - ol);
     std::string nfd;
@@ -1525,71 +1626,53 @@ size_t mac_iconv(MacIconv& m, char** in, size_t* inleft, char** out, size_t* out
     return r;
 }
 
-// iconv: Bionic's (UTF-8 / 16 / 32, UCS-2 / 4, ASCII, Latin-1) plus UTF-8-MAC above; iconv_t is an opaque pointer in
-// both. A code set Bionic does not know is logged with its pair; errno values (EILSEQ 84 -> 92) are translated.
+// iconv: Bionic's (UTF-8 / 16 / 32, ASCII), UTF-8-MAC above and the sets of charset.hpp. A code set none of them knows is
+// logged with its pair; errno values (EILSEQ 84 -> 92) are translated.
 void* darwin_iconv_open(const char* guest_to, const char* guest_from) {
-    const std::string to_name = host_charset_name(guest_to), from_name = host_charset_name(guest_from);
-    const char* to = to_name.c_str();
-    const char* from = from_name.c_str();
-    const bool to_mac = is_utf8_mac(to), from_mac = is_utf8_mac(from);
-    if (to_mac || from_mac) {
-        auto* m = new MacIconv();
-        m->from_mac = from_mac;
-        const char* other = from_mac ? to : from;
-        if (!is_plain_utf8(other) && !is_utf8_mac(other)) {
-            m->inner = from_mac ? ::iconv_open(other ? other : "", "UTF-8") : ::iconv_open("UTF-8", other ? other : "");
-            if (m->inner == reinterpret_cast<iconv_t>(-1)) {
-                const int err = errno;
-                MLR_LOGW(kTag, "iconv_open(to '%s', from '%s') failed (errno %d): Bionic does not convert '%s'",
-                         to ? to : "", from ? from : "", err, other ? other : "");
-                delete m;
-                errno = err;
-                sync_darwin_errno_from_host();
-                return reinterpret_cast<void*>(-1);
-            }
-        }
-        if (to_mac && from_mac) m->from_mac = true;  // UTF-8-MAC -> UTF-8-MAC: composed, as Apple's libiconv does
-        {
-            std::lock_guard lock(g_mac_iconv_mtx);
-            g_mac_iconv.insert(m);
-        }
-        static std::atomic<uint32_t> s_logged{0};
-        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
-            MLR_LOGI(kTag, "iconv_open(to '%s', from '%s'): %s with Android's ICU%s", to ? to : "", from ? from : "",
-                     m->from_mac ? "composed (NFC)" : "decomposed (NFD)", icu().ok() ? "" : " (missing: unnormalized)");
-        }
-        return m;
-    }
-    iconv_t cd = ::iconv_open(to ? to : "", from ? from : "");
-    if (cd == reinterpret_cast<iconv_t>(-1)) {
+    const std::string to = host_charset_name(guest_to), from = host_charset_name(guest_from);
+    auto made = std::make_unique<GuestIconv>();
+    const bool to_mac = is_utf8_mac(to.c_str()), from_mac = is_utf8_mac(from.c_str());
+    made->mac = to_mac || from_mac;
+    made->from_mac = from_mac;  // UTF-8-MAC -> UTF-8-MAC: composed, as Apple's libiconv does
+    made->to = to_mac || (from_mac && is_plain_utf8(to.c_str())) ? "UTF-8" : to;
+    made->from = from_mac || (to_mac && is_plain_utf8(from.c_str())) ? "UTF-8" : from;
+    const bool same = made->mac && made->to == made->from;  // UTF-8 on both sides: nothing but the normal form changes
+    if (!same && !made->codec.open(made->to.c_str(), made->from.c_str())) {
         const int err = errno;
         static std::atomic<uint32_t> s_logged{0};
         if (s_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-            MLR_LOGW(kTag, "iconv_open(to '%s', from '%s') failed (errno %d): not a code set Bionic converts",
-                     to ? to : "", from ? from : "", err);
+            MLR_LOGW(kTag, "iconv_open(to '%s', from '%s') failed (errno %d): a code set that is not converted here",
+                     to.c_str(), from.c_str(), err);
         }
         errno = err;
         sync_darwin_errno_from_host();
+        return reinterpret_cast<void*>(-1);
     }
-    return cd;
-}
-// Descriptors asked (iconvctl ICONV_SET_DISCARD_ILSEQ) to skip invalid input instead of stopping at it.
-std::mutex g_iconv_discard_mtx;
-std::unordered_set<void*> g_iconv_discard;
-bool iconv_discards(void* cd) {
-    std::lock_guard lock(g_iconv_discard_mtx);
-    return g_iconv_discard.count(cd) != 0;
+    if (made->codec.own) {
+        made->transliterate = made->codec.own->transliterate;
+        made->discard = made->codec.own->discard;
+    }
+    static std::atomic<uint32_t> s_logged{0};
+    if ((made->mac || made->codec.own) && s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+        MLR_LOGI(kTag, "iconv_open(to '%s', from '%s'): %s%s", to.c_str(), from.c_str(),
+                 !made->mac ? "with the runtime's own tables" : from_mac ? "composed (NFC) with Android's ICU" : "decomposed (NFD) with Android's ICU",
+                 made->mac && !icu().ok() ? " (missing: unnormalized)" : "");
+    }
+    return keep_iconv(std::move(made));
 }
 
+// A descriptor that is none (iconv_open failed and the program went on) is refused; nothing is written.
 size_t darwin_iconv(void* cd, char** in, size_t* inleft, char** out, size_t* outleft) {
-    MacIconv* m = find_mac_iconv(cd);
-    auto once = [&] {
-        return m ? mac_iconv(*m, in, inleft, out, outleft) : ::iconv(static_cast<iconv_t>(cd), in, inleft, out, outleft);
-    };
+    GuestIconv* const g = find_iconv(cd);
+    if (!g) {
+        errno = EBADF;
+        sync_darwin_errno_from_host();
+        return static_cast<size_t>(-1);
+    }
+    const auto once = [&] { return g->mac ? mac_iconv(*g, in, inleft, out, outleft) : g->codec.convert(in, inleft, out, outleft); };
     size_t r = once();
-    // Discarding: an invalid byte is dropped and the conversion goes on, as Apple's libiconv does; the call then
-    // succeeds unless something else stops it.
-    if (r == static_cast<size_t>(-1) && errno == EILSEQ && in && *in && inleft && *inleft > 0 && iconv_discards(cd)) {
+    // Discarding beside UTF-8-MAC: an invalid byte is dropped and the conversion goes on (our own converter does it itself).
+    if (g->mac && g->discard && r == static_cast<size_t>(-1) && errno == EILSEQ && in && *in && inleft) {
         size_t dropped = 0;
         while (r == static_cast<size_t>(-1) && errno == EILSEQ && *inleft > 0 && dropped < (1u << 20)) {
             ++*in;
@@ -1603,49 +1686,50 @@ size_t darwin_iconv(void* cd, char** in, size_t* inleft, char** out, size_t* out
 }
 
 // iconvctl(cd, request, argument) of GNU / Apple libiconv, which Bionic does not have. Requests: 0 ICONV_TRIVIALP,
-// 1/2 GET/SET_TRANSLITERATE, 3/4 GET/SET_DISCARD_ILSEQ. Transliteration is not available here: asking for it fails.
+// 1/2 GET/SET_TRANSLITERATE, 3/4 GET/SET_DISCARD_ILSEQ. Bionic can do neither: a descriptor asked for one is ours then.
 int darwin_iconvctl(void* cd, int request, int* arg) {
-    if (!arg) { errno = EINVAL; sync_darwin_errno_from_host(); return -1; }
+    GuestIconv* const g = find_iconv(cd);
+    if (!g || !arg || request < 0 || request > 4) {
+        static std::atomic<uint32_t> s_logged{0};
+        if (g && arg && s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGW(kTag, "iconvctl request %d not known -> EINVAL", request);
+        }
+        errno = g ? EINVAL : EBADF;
+        sync_darwin_errno_from_host();
+        return -1;
+    }
     switch (request) {
         case 0: *arg = 0; return 0;
-        case 1: *arg = 0; return 0;
-        case 2:
-            if (*arg == 0) return 0;
-            MLR_LOGW(kTag, "iconvctl(SET_TRANSLITERATE, 1): transliteration is not available here -> EINVAL");
-            errno = EINVAL;
-            sync_darwin_errno_from_host();
-            return -1;
-        case 3: *arg = iconv_discards(cd) ? 1 : 0; return 0;
-        case 4: {
-            std::lock_guard lock(g_iconv_discard_mtx);
-            if (*arg) g_iconv_discard.insert(cd);
-            else g_iconv_discard.erase(cd);
-            return 0;
-        }
-        default:
-            MLR_LOGW(kTag, "iconvctl request %d not known -> EINVAL", request);
-            errno = EINVAL;
-            sync_darwin_errno_from_host();
-            return -1;
+        case 1: *arg = g->transliterate; return 0;
+        case 3: *arg = g->discard; return 0;
+        default: (request == 2 ? g->transliterate : g->discard) = *arg != 0; break;
     }
+    if (g->codec.host && (g->transliterate || g->discard)) {
+        if ((g->codec.own = charset::Converter::open(g->to.c_str(), g->from.c_str()))) {
+            ::iconv_close(g->codec.host);
+            g->codec.host = nullptr;
+        }
+    }
+    if (g->codec.own) {
+        g->codec.own->transliterate = g->transliterate;
+        g->codec.own->discard = g->discard;
+    }
+    return 0;
 }
 int darwin_iconv_close(void* cd) {
+    std::unique_ptr<GuestIconv> closed;
     {
-        std::lock_guard lock(g_iconv_discard_mtx);
-        g_iconv_discard.erase(cd);
-    }
-    if (MacIconv* m = find_mac_iconv(cd)) {
-        {
-            std::lock_guard lock(g_mac_iconv_mtx);
-            g_mac_iconv.erase(cd);
+        std::lock_guard lock(g_iconv_mtx);
+        const auto it = g_iconv.find(cd);
+        if (it != g_iconv.end()) {
+            closed = std::move(it->second);
+            g_iconv.erase(it);
         }
-        if (m->inner) ::iconv_close(m->inner);
-        delete m;
-        return 0;
     }
-    const int r = ::iconv_close(static_cast<iconv_t>(cd));
-    if (r != 0) sync_darwin_errno_from_host();
-    return r;
+    if (closed) return 0;
+    errno = EBADF;
+    sync_darwin_errno_from_host();
+    return -1;
 }
 
 // zlib: Android's libz.so (a public NDK library). z_stream, uLong and z_off_t are the same in both LP64 systems, and no
@@ -1687,10 +1771,13 @@ extern "C" void darwin_note_opened_file(FILE* f, const char* host_path, const ch
     // Also a Logs folder of the game's own under Application Support (Civilization VI 1.4.6:
     // ".../Firaxis Games/Sid Meier's Civilization VI/Logs/Net.log", Lua.log, ...), which is in the app's private
     // storage where the player cannot read it.
-    // And files there that are logs by their name: *.log, and eON's own (eon.txt: what it finds wrong with the OpenGL).
+    // And files there that are logs by their name: *.log, eON's own (eon.txt: what it finds wrong with the OpenGL), and the
+    // journal of Amplitude's games, a web page ("Temporary Files/Diagnostics (2026'12'29 @2225'51'').html", ENDLESS Legend):
+    // their exceptions are in it alone, not in Unity's log.
     const size_t slash = p.rfind('/');
     const std::string name = slash == std::string::npos ? p : p.substr(slash + 1);
-    const bool by_name = name == "eon.txt" || (name.size() > 4 && name.compare(name.size() - 4, 4, ".log") == 0);
+    const bool page = name.starts_with("Diagnostics") && name.ends_with(".html");
+    const bool by_name = page || name == "eon.txt" || (name.size() > 4 && name.compare(name.size() - 4, 4, ".log") == 0);
     if (p.find("/Library/Logs/") == std::string::npos &&
         (p.find("/Application Support/") == std::string::npos || (!by_name && p.find("/Logs/") == std::string::npos))) {
         return;
@@ -1700,6 +1787,8 @@ extern "C" void darwin_note_opened_file(FILE* f, const char* host_path, const ch
     it->second.name = name;
     it->second.pending.clear();
     it->second.lines = 0;
+    it->second.most = page ? kGameLogMaxLinesPerPage : kGameLogMaxLinesPerFile;
+    it->second.page = page;
     if (added) g_game_log_count.fetch_add(1, std::memory_order_release);
     MLR_LOGI(kGameLogTag, "%s: the game's own log; its lines follow with this tag (up to %u in a run)",
              it->second.name.c_str(), kGameLogMaxLines);
@@ -1833,6 +1922,7 @@ void register_darwin_symbols(
 #if defined(__aarch64__)
     reg("_open", &mlr_darwin_open);
     reg("_openat", &mlr_darwin_openat);
+    reg("_creat", +[](const char* path, uint32_t mode) -> int { return darwin_open(path, 0x1 | 0x200 | 0x400, mode); });  // O_WRONLY | O_CREAT | O_TRUNC
     reg("_open_dprotected_np", &mlr_darwin_open_dprotected);
 #else
     reg("_open", &darwin_open);
@@ -1957,6 +2047,7 @@ void register_darwin_symbols(
     reg("_fopen", &darwin_fopen);
     reg("_freopen", errno_synced<&std::freopen, Fails::kNull>);
     reg("_fdopen", &darwin_fdopen);
+    reg("_tmpfile", errno_synced<&std::tmpfile, Fails::kNull>);
     reg("_fdopen$DARWIN_EXTSN", &darwin_fdopen);
     reg("_flockfile", &::flockfile);
     reg("_funlockfile", &::funlockfile);
@@ -1991,6 +2082,8 @@ void register_darwin_symbols(
     reg("_vwprintf", &mlr_vwprintf_stk);
     reg("_fprintf", &mlr_darwin_fprintf);
     reg("_vfprintf", &mlr_vfprintf_stk);
+    reg("_dprintf", &mlr_darwin_dprintf);
+    reg("_vdprintf", &mlr_vdprintf_stk);
     reg("_sprintf", &mlr_darwin_sprintf);
     reg("_vsprintf", &mlr_vsprintf_stk);
     reg("_snprintf", &mlr_darwin_snprintf);
@@ -2008,6 +2101,7 @@ void register_darwin_symbols(
     reg("_swprintf_l", &mlr_darwin_swprintf_l);
     reg("_fwprintf", &mlr_darwin_fwprintf);
     reg("_swscanf", &mlr_darwin_swscanf);
+    reg("_vswscanf", &mlr_vswscanf_stk);
     reg("_fileno", &darwin_fileno);
     reg("_perror", &darwin_perror);
     reg("_remove", errno_synced<static_cast<int (*)(const char*)>(&std::remove), Fails::kMinusOne>);
@@ -2156,6 +2250,47 @@ void register_darwin_symbols(
     reg("_btowc", &std::btowc);
     reg("_ldiv", +[](long a, long b) -> std::ldiv_t { return std::ldiv(a, b); });
     reg("_fnmatch", &fnmatch);
+    reg("_glob", &darwin_glob);
+    reg("_glob$INODE64", &darwin_glob);
+    reg("_globfree", &darwin_globfree);
+    reg("_arc4random_uniform", &arc4random_uniform);
+    reg("_wcscoll", &std::wcscoll);
+    // Classes of wide characters as functions (.NET's runtime calls them; most programs have them inlined).
+    reg("_iswalnum", +[](int c) -> int { return std::iswalnum(static_cast<wint_t>(c)); });
+    reg("_iswalpha", +[](int c) -> int { return std::iswalpha(static_cast<wint_t>(c)); });
+    reg("_iswcntrl", +[](int c) -> int { return std::iswcntrl(static_cast<wint_t>(c)); });
+    reg("_iswdigit", +[](int c) -> int { return std::iswdigit(static_cast<wint_t>(c)); });
+    reg("_iswgraph", +[](int c) -> int { return std::iswgraph(static_cast<wint_t>(c)); });
+    reg("_iswlower", +[](int c) -> int { return std::iswlower(static_cast<wint_t>(c)); });
+    reg("_iswprint", +[](int c) -> int { return std::iswprint(static_cast<wint_t>(c)); });
+    reg("_iswpunct", +[](int c) -> int { return std::iswpunct(static_cast<wint_t>(c)); });
+    reg("_iswspace", +[](int c) -> int { return std::iswspace(static_cast<wint_t>(c)); });
+    reg("_iswupper", +[](int c) -> int { return std::iswupper(static_cast<wint_t>(c)); });
+    reg("_iswxdigit", +[](int c) -> int { return std::iswxdigit(static_cast<wint_t>(c)); });
+    reg("_towlower", +[](int c) -> int { return static_cast<int>(std::towlower(static_cast<wint_t>(c))); });
+    reg("_towupper", +[](int c) -> int { return static_cast<int>(std::towupper(static_cast<wint_t>(c))); });
+    // The generators of 48 bits: the same numbers as on a Mac.
+    reg("_srand48", &srand48);
+    reg("_drand48", &drand48);
+    reg("_lrand48", &lrand48);
+    reg("_mrand48", &mrand48);
+    reg("_erand48", +[](unsigned short* x) -> double { return erand48(x); });
+    reg("_nrand48", +[](unsigned short* x) -> long { return nrand48(x); });
+    reg("_jrand48", +[](unsigned short* x) -> long { return jrand48(x); });
+    reg("_hstrerror", &hstrerror);
+    reg("_ttyname", +[](int) -> char* {  // no terminal here
+        *darwin_errno_ptr() = 25;        // ENOTTY
+        return nullptr;
+    });
+    reg("_tempnam", +[](const char* dir, const char* prefix) -> char* {
+        const std::string folder = remap_darwin_path(dir && *dir ? dir : "/tmp");
+        std::string path = folder + (folder.empty() || folder.back() != '/' ? "/" : "") + (prefix ? prefix : "tmp.") + "XXXXXX";
+        const int fd = ::mkstemp(path.data());
+        if (fd < 0) return nullptr;
+        ::close(fd);
+        ::unlink(path.c_str());
+        return ::strdup(path.c_str());
+    });
     init_guest_locale();
     reg("_setlocale", errno_synced<&guest_setlocale, Fails::kNull>);
     reg("_newlocale", errno_synced<&guest_newlocale, Fails::kNull>);
@@ -2219,6 +2354,16 @@ void register_darwin_symbols(
         return guest_cxa_atexit([](void* f) { reinterpret_cast<void (*)()>(f)(); }, reinterpret_cast<void*>(func), nullptr);
     });
     reg("_popen", +[](const char* cmd, const char*) -> FILE* {
+        const std::vector<std::string> words = cmd ? shell_words(cmd) : std::vector<std::string>();
+        if (const auto text = words.empty() ? std::nullopt : darwin::mac_tool_output(words[0], words)) {
+            int ends[2];
+            if (::pipe2(ends, O_CLOEXEC) == 0) {  // a line or two: they fit into the pipe
+                const bool told = ::write(ends[1], text->data(), text->size()) == static_cast<ssize_t>(text->size());
+                ::close(ends[1]);
+                if (FILE* const f = told ? ::fdopen(ends[0], "r") : nullptr) return f;
+                ::close(ends[0]);
+            }
+        }
         if (cmd && (std::strstr(cmd, "SPDisplaysDataType") || std::strstr(cmd, "system_profiler"))) {
             static const char kResp[] = "      Chipset Model: Apple M2 Max\n";
             return ::fmemopen(const_cast<char*>(kResp), sizeof(kResp) - 1, "r");
@@ -2243,6 +2388,24 @@ void register_darwin_symbols(
     reg("_usleep", errno_synced<&counted_usleep, Fails::kMinusOne>);
     reg("_nanosleep", errno_synced<&counted_nanosleep, Fails::kMinusOne>);
     reg("_time", errno_synced<&std::time, Fails::kMinusOne>);
+    // ftime(struct timeb*): seconds, milliseconds, and the time zone (minutes west of Greenwich, summer time). Dying Light
+    // takes the local time of every file through it; unresolved, it asked localtime about whatever the stack held.
+    reg("_ftime", +[](void* out) -> int {
+        struct Timeb {
+            int64_t time;
+            uint16_t millitm;
+            int16_t timezone, dstflag;
+        };
+        timespec ts{};
+        ::clock_gettime(CLOCK_REALTIME, &ts);
+        struct tm local {};
+        const time_t now = ts.tv_sec;
+        ::localtime_r(&now, &local);
+        const bool summer = local.tm_isdst > 0;
+        const auto west = static_cast<int16_t>(-(local.tm_gmtoff - (summer ? 3600 : 0)) / 60);
+        *static_cast<Timeb*>(out) = {ts.tv_sec, static_cast<uint16_t>(ts.tv_nsec / 1000000), west, static_cast<int16_t>(summer)};
+        return 0;
+    });
     reg("_gettimeofday", errno_synced<&gettimeofday, Fails::kMinusOne>);
     reg("_gmtime", errno_synced<&std::gmtime, Fails::kNull>);
     reg("_gmtime_r", errno_synced<&gmtime_r, Fails::kNull>);
@@ -2410,6 +2573,7 @@ void register_darwin_symbols(
     reg("_bsearch", &std::bsearch);
     reg("_rand_r", &rand_r);
     reg("_random", &random);
+    reg("_srandom", &srandom);
     reg("_srand", &std::srand);
     reg("_srandomdev", +[]() { uint32_t s = arc4random(); srandom(s); });
     reg("_putchar", &std::putchar);
@@ -2777,6 +2941,7 @@ void register_darwin_symbols(
                  path ? path : "(null)", flags);
         return 0;
     });
+    reg("_fchflags", +[](int, uint32_t) -> int { return 0; });
     // system(): no shell is run for the game. 127 = "the shell could not be executed", as system(3) answers then. The one
     // command taken is `open ...` (Launch Services' tool), the way a game starts another app: its words go to the
     // spawn path (darwin::spawn_program), split as sh splits plain words and quotes.
@@ -2884,8 +3049,8 @@ void register_darwin_symbols(
     });
     reg("_sigsuspend", &darwin_sigsuspend);
     reg("_pthread_sigmask", &darwin_pthread_sigmask);
-    reg("_sigaction", &darwin_sigaction);
-    reg("_signal", &darwin_signal);
+    reg("_sigaction", &sigaction_unless_fork_child);
+    reg("_signal", &signal_unless_fork_child);
     // macOS saves the signal mask in setjmp (not in _setjmp). Left out: two system calls for each pair, and a game that
     // leaves a signal handler with longjmp has not been seen.
     reg("_setjmp", &darwin_setjmp);

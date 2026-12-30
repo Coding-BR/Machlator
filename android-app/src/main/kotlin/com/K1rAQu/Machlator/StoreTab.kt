@@ -854,8 +854,12 @@ class StoreTab(
 
     /** Reads the game's file lists, looks at its executable, then asks before anything is downloaded. */
     private fun askInstall(game: SteamSession.Game, into: File?, branch: String = SteamStore.branchOf(activity, game.appId)) {
-        val parent = into ?: StoreJob.installedParent(activity, "steam", game.appId.toString()) ?: DmgInstallUi.defaultInstallDir(activity)
+        val folderGame = FolderGames.ofSteam(game.appId)
+        // One that belongs to another game goes beside it.
+        val parent = into ?: StoreJob.installedParent(activity, "steam", game.appId.toString())
+            ?: folderGame?.let { StoreJob.installedParent(activity, "steam", it.baseSteamId.toString()) } ?: DmgInstallUi.defaultInstallDir(activity)
         if (preparing.isNotEmpty() || !folderUsable(parent)) return
+        if (SteamStore.mustBeAdded(game)) { askToAdd(game) { askInstall(game, into, branch) }; return }
         // The network first (its question, if any), then the preparation window: never two windows at once.
         StoreNet.gate(activity, game.name, go = {
             // The branch can be changed whatever the look at this one says: another may be the one that runs here.
@@ -864,7 +868,7 @@ class StoreTab(
                 SteamStore.prepare(activity, game, parent, prep, branch) { p, why ->
                     done(p != null, why) {
                         confirmInstall(game.name, p!!.plan, p.exe, p.wrapper, p.room, p.free, p.remaining,
-                            str(R.string.a_game_protected_by_steam_s),
+                            if (folderGame != null) folderGameNote(folderGame, p.plan.dest) else str(R.string.a_game_protected_by_steam_s),
                             start = { SteamStore.start(activity, p) }, another = { askInstall(game, it, branch) }, more = another)
                     }
                 }
@@ -875,6 +879,29 @@ class StoreTab(
             renderRows()
         })
     }
+
+    /** A free game that is not on the account yet: added to it only when the player says so here. */
+    private fun askToAdd(game: SteamSession.Game, then: () -> Unit) {
+        AlertDialog.Builder(activity).setTitle(game.name)
+            .setMessage(str(R.string.free_game_to_account, game.name))
+            .setNegativeButton(str(R.string.cancel), null)
+            .setPositiveButton(str(R.string.free_game_add)) { _, _ ->
+                SteamStore.addFree(activity, game) { why ->
+                    activity.runOnUiThread {
+                        if (activity.isDestroyed) return@runOnUiThread
+                        if (why == null) then()
+                        else AlertDialog.Builder(activity).setTitle(game.name).setMessage(str(R.string.free_game_not_added, game.name, why))
+                            .setPositiveButton(str(android.R.string.ok), null).show()
+                    }
+                }
+            }
+            .show()
+    }
+
+    /** What a game without an .app needs beside its own files. */
+    private fun folderGameNote(g: FolderGames.Game, dest: File): String =
+        str(R.string.folder_game_dotnet, g.name) + if (File(dest, g.baseApp).normalize().isDirectory) "" else
+            "\n\n" + str(R.string.folder_game_needs, g.name, g.baseName, dest.parent ?: "")
 
     /** Which branch of the game is downloaded; null when it has only the public one. Another one: what it takes is read anew ([pick]). */
     private fun branchRow(game: SteamSession.Game, now: String, pick: (String) -> Unit): View? {

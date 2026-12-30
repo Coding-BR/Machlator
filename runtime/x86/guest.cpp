@@ -45,7 +45,7 @@ constexpr const char* kTag = "MLR_X86";
     X(ocerz_this_cpu) X(ocerz_notation_of_types) X(ocerz_jit_arena) X(ocerz_guest_frame) X(ocerz_guest_leave)         \
     X(ocerz_guest_in_signal) X(ocerz_guest_alt_stack) X(ocerz_guest_to_alt_stack) X(ocerz_guest_reset) X(ocerz_registers_read) X(ocerz_registers_write)                    \
     X(ocerz_guest_land) X(ocerz_vm_call_sentinel) X(ocerz_host_setjmp) X(ocerz_host_longjmp) X(ocerz_host_nothing)    \
-    X(ocerz_host_fenv)                                                                                                \
+    X(ocerz_host_fenv) X(ocerz_mlr_store) X(ocerz_mlr_image) X(ocerz_mlr_store_flush) X(ocerz_mlr_store_report)       \
     X(ocerz_host_msgsend) X(ocerz_host_msgsend_stret) X(ocerz_host_msgsend_fpret) X(ocerz_host_msgsend_super2)        \
     X(ocerz_host_msgsend_super2_stret) X(ocerz_host_msgsend_super) X(ocerz_host_msgsend_super_stret)                  \
     X(ocerz_host_msgsend_fixup) X(ocerz_host_msgsend_stret_fixup) X(ocerz_host_msgsend_super2_fixup)
@@ -276,6 +276,7 @@ const Variadic kVariadic[] = {
     {"_vprintf", "i(pp)", Varargs::kPrintf, 0, true},
     {"_vwprintf", "i(pp)", Varargs::kWidePrintf, 0, true},
     {"_vfprintf", "i(ppp)", Varargs::kPrintf, 1, true},
+    {"_vdprintf", "i(ipp)", Varargs::kPrintf, 1, true},
     {"_vsprintf", "i(ppp)", Varargs::kPrintf, 1, true},
     {"_vasprintf", "i(ppp)", Varargs::kPrintf, 1, true},
     {"_vsnprintf", "i(pLpp)", Varargs::kPrintf, 2, true},
@@ -283,6 +284,7 @@ const Variadic kVariadic[] = {
     {"_vswprintf", "i(pLpp)", Varargs::kWidePrintf, 2, true},
     {"_vfscanf", "i(ppp)", Varargs::kScanf, 1, true},
     {"_vsscanf", "i(ppp)", Varargs::kScanf, 1, true},
+    {"_vswscanf", "i(ppp)", Varargs::kWords, 0, true},
     {"_vsyslog", "v(ipp)", Varargs::kPrintf, 1, true},
     {"___vsprintf_chk", "i(piLpp)", Varargs::kPrintf, 3, true},
     {"___vsnprintf_chk", "i(pLiLpp)", Varargs::kPrintf, 4, true},
@@ -478,6 +480,13 @@ void methods_changed()
     if (active()) g_lib.ocerz_method_cache_flush();
 }
 
+namespace {
+std::string g_store_dir;
+// Of the phone's storage: a large game's code came to some hundred MiB, and it is only there to save time.
+constexpr unsigned kStoreMaxMiB = 512, kStoreLeaveFreeMiB = 1024;
+}  // namespace
+void set_store_dir(const std::string& dir) { g_store_dir = dir; }
+
 bool begin(Guest guest)
 {
     std::lock_guard lock(g_pending_mtx);
@@ -497,6 +506,9 @@ bool begin(Guest guest)
     // 0: loads and stores are ordered from the program's second thread on; 1: not at all, locked instructions stay
     // atomic; 2: from the start
     const char* const order = std::getenv("MACHLATOR_X86_ORDER");
+    const char* const store = std::getenv("MACHLATOR_X86_STORE");
+    const bool keep = !g_store_dir.empty() && !(store && std::strcmp(store, "0") == 0);
+    if (keep) g_lib.ocerz_mlr_store(g_store_dir.c_str(), kStoreMaxMiB, kStoreLeaveFreeMiB);
     if (!g_lib.ocerz_mlr_start(order ? std::atoi(order) : 0)) {
         MLR_LOGE(kTag, "the translator of Intel programs did not start");
         return false;
@@ -516,8 +528,9 @@ bool begin(Guest guest)
     start_exceptions(frames);
     // .NET writes the code it makes through a second mapping of the same pages, which nothing here can watch.
     setenv("DOTNET_EnableWriteXorExecute", "0", 0);
-    MLR_LOGI(kTag, "an Intel program: its code is translated (memory order %s, %llu MiB for the translations)",
-             order ? order : "0", static_cast<unsigned long long>((frames.hi - frames.lo) >> 20));
+    MLR_LOGI(kTag, "an Intel program: its code is translated (memory order %s, %llu MiB for the translations, %s)",
+             order ? order : "0", static_cast<unsigned long long>((frames.hi - frames.lo) >> 20),
+             keep ? "kept for the next start" : "not kept");
     return true;
 }
 
@@ -605,6 +618,29 @@ void set_code(uintptr_t lo, uintptr_t hi, int prot)
 {
     if (active()) g_lib.ocerz_mem_set_guest(lo, hi, prot);
 }
+void add_image(uintptr_t lo, uintptr_t hi, uintptr_t header)
+{
+    if (!active() || header < lo || header + 32 > hi) return;
+    // The header with its load commands names the file: its UUID, its segments, the libraries it asks for. Two files that
+    // still have it in common only share a place in the store; the code itself is compared byte by byte.
+    uint32_t commands = 0;
+    std::memcpy(&commands, reinterpret_cast<const void*>(header + 20), sizeof commands);
+    const size_t size = std::min<size_t>(32 + size_t{commands}, hi - header);
+    uint64_t id = 0xcbf29ce484222325ull ^ (hi - lo) ^ ((header - lo) << 32);
+    for (size_t i = 0; i < size; ++i) id = (id ^ reinterpret_cast<const uint8_t*>(header)[i]) * 0x100000001b3ull;
+    g_lib.ocerz_mlr_image(lo, hi, id ? id : 1);
+}
+void image_gone(uintptr_t lo, uintptr_t hi)
+{
+    if (active()) g_lib.ocerz_mlr_image(lo, hi, 0);
+}
+void save_translations()
+{
+    if (!active()) return;
+    g_lib.ocerz_mlr_store_flush();
+    g_lib.ocerz_mlr_store_report();
+}
+
 bool is_program_code(uintptr_t at) { return active() && g_lib.ocerz_guest_page(at) != 0; }
 
 bool fault(int sig, void* siginfo, void* ucontext)
@@ -613,7 +649,19 @@ bool fault(int sig, void* siginfo, void* ucontext)
 }
 bool program_state(void* ucontext, uint64_t* rip, uint64_t gpr[16])
 {
-    return active() && g_lib.ocerz_guest_state(ucontext, rip, gpr) == 1;
+    return program_place(ucontext, rip, gpr) != 0;
+}
+int program_place(void* ucontext, uint64_t* rip, uint64_t gpr[16])
+{
+    return active() ? g_lib.ocerz_guest_state(ucontext, rip, gpr) : 0;
+}
+void translated_code(uintptr_t* lo, uintptr_t* hi)
+{
+    uint64_t from = 0, to = 0;
+    uint32_t frame = 0;
+    if (active()) g_lib.ocerz_jit_arena(&from, &to, &frame);
+    *lo = from;
+    *hi = to;
 }
 bool not_now(int sig, const void* siginfo)
 {

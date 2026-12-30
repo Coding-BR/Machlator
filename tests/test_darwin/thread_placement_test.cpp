@@ -255,6 +255,37 @@ static void roles() {
     CHECK(r[5] == Role::kFrame && r[0] == Role::kFrame && r[4] == Role::kFree);
 }
 
+// An engine that names no thread (Dying Light, log of 2026-12-30): all of them carry the first one's name.
+static void unnamed_roles() {
+    std::vector<ThreadInfo> ts;
+    const double share[] = {0.18, 0.94, 0.93, 0.83, 0.48, 0.47, 0.46, 0.44, 0.43, 0.02};
+    for (int i = 0; i < 10; ++i) {
+        ts.push_back(thread(17507 + i, "MachlatorGame", share[i]));
+        ts.back().unnamed = true;
+        ts.back().commits = i >= 4 && i < 9;  // five encode in parallel
+    }
+    ts[0].main = ts[0].presents = true;
+    std::vector<Role> r = assign_roles(ts);
+    for (int i = 0; i < 4; ++i) CHECK(r[static_cast<size_t>(i)] == Role::kFrame);
+    for (int i = 4; i < 10; ++i) CHECK(r[static_cast<size_t>(i)] == Role::kFree);
+    // One of the three does less for a while and stays; one that never was one needs more than that.
+    for (int i = 0; i < 4; ++i) ts[static_cast<size_t>(i)].before = Role::kFrame;
+    ts[3].share = 0.55, ts[4].share = 0.55;
+    r = assign_roles(ts);
+    CHECK(r[3] == Role::kFrame && r[4] == Role::kFree);
+    ts[3].share = 0.45;
+    CHECK(assign_roles(ts)[3] == Role::kFree);
+    // Workers the game has named are a pool, however busy.
+    for (ThreadInfo& t : ts) t.unnamed = false;
+    ts[1].before = Role::kFree;
+    CHECK(assign_roles(ts)[1] == Role::kFree);
+    // Busy with work no frame waits for.
+    ts[1].unnamed = ts[2].unnamed = true;
+    ts[1].low_class = true, ts[2].compiles = true;
+    r = assign_roles(ts);
+    CHECK(r[1] == Role::kBackground && r[2] == Role::kBackground);
+}
+
 static void compiler_roles() {
     std::vector<ThreadInfo> ts;
     for (int i = 0; i < 6; ++i) ts.push_back(thread(18885 + i, "MachlatorGame", 0.1));
@@ -262,6 +293,7 @@ static void compiler_roles() {
     ts[1].presents = ts[1].commits = true;
     ts[2].compiles = ts[3].compiles = true, ts[2].share = ts[3].share = 0.98;
     ts[0].compiles = true;  // the main thread stays what it is, whatever it compiles
+    for (ThreadInfo& t : ts) t.unnamed = true;
     const std::vector<Role> r = assign_roles(ts);
     CHECK(r[0] == Role::kFrame && r[1] == Role::kFrame);
     CHECK(r[2] == Role::kBackground && r[3] == Role::kBackground);
@@ -474,6 +506,7 @@ int main() {
     compile_threads();
     game_compilers();
     roles();
+    unnamed_roles();
     compiler_roles();
     boost();
     std::printf("thread_placement_test: %d checks, %d failed\n", g_checks, g_failed);

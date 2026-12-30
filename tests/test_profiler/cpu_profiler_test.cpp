@@ -12,6 +12,8 @@
 
 #include <pthread.h>
 #include <signal.h>
+#include <ucontext.h>
+#include <unistd.h>
 
 #include "../../runtime/core/logger.hpp"
 #include "../../runtime/game/cpu_profiler.hpp"
@@ -81,7 +83,72 @@ static double share(const std::string& line, const std::string& name) {
     return 0;
 }
 
-int main() {
+// --- An Intel program, made up: translated() stands for the code of its function render, called by its function frame ----
+NOINLINE void translated() {
+    uint64_t x = g_sink;
+    for (int i = 0; i < 3000000; ++i) x = x * 6364136223846793005ull + 1442695040888963407ull;
+    keep(x);
+    burn_one_quarter();  // a function of the system
+    asm volatile("" ::: "memory");
+}
+constexpr uintptr_t kProgram = 0x7100000000;
+static pid_t g_intel_tid = 0;
+static uint64_t g_program_stack[4];
+static prof::Translated g_code;
+static int program_place(void* context, uint64_t* rip, uint64_t gpr[16]) {
+    if (gettid() != g_intel_tid) return 0;
+#if defined(__aarch64__)
+    const auto pc = static_cast<uintptr_t>(static_cast<ucontext_t*>(context)->uc_mcontext.pc);
+#else
+    const auto pc = static_cast<uintptr_t>(static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP]);
+#endif
+    gpr[4] = reinterpret_cast<uintptr_t>(g_program_stack);
+    gpr[5] = reinterpret_cast<uintptr_t>(g_program_stack + 1);
+    const bool own = pc >= g_code.lo && pc < g_code.hi;
+    *rip = kProgram + (own ? 0x110 : 0x123);
+    return own ? 1 : 2;
+}
+static int intel() {
+    prof::set_manual_reports(true);
+    g_program_stack[1] = 0;
+    g_program_stack[2] = kProgram + 0x300;  // the call is the last thing in frame: the address after it is the next function's
+    g_code.lo = reinterpret_cast<uintptr_t>(&translated);
+    g_code.hi = g_code.lo + 64;
+    while (*reinterpret_cast<const unsigned char*>(g_code.hi) != 0xc3) ++g_code.hi;  // its ret
+    ++g_code.hi;
+    g_code.place = &program_place;
+    prof::set_translated(g_code);
+    prof::add_image({"Game", kProgram, 0x1000, {0x100, 0x200, 0x300}, {{0x100, "_render"}, {0x200, "_frame"}}});
+    check(prof::start(SIGRTMIN + 8, ~uintptr_t{0}), "started");
+    std::atomic<bool> quit{false};
+    std::thread program([&] {
+        g_intel_tid = gettid();
+        pthread_setname_np(pthread_self(), "program");
+        while (!quit) translated();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    (void)prof::report(1.0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+    std::string own;
+    for (const std::string& l : prof::report(3.0)) {
+        std::printf("  %s\n", l.c_str());
+        if (l.find(", program (tid") != std::string::npos && l.find("time of its own") != std::string::npos) own = l;
+    }
+    const double render = share(own, "Game+0x100 render"), system = share(own, "burn_one_quarter");
+    std::printf("  own time: %.1f %% and %.1f %%\n", render, system);
+    check(render > 68 && render < 82 && system > 18 && system < 32, "the program's function and the system's");
+    check(own.find("Game+0x100 render (from Game+0x200 frame)") != std::string::npos, "who calls the program's");
+    size_t at = own.find("burn_one_quarter");
+    check(at != std::string::npos && own.compare(own.find('(', at), 24, "(from Game+0x100 render)") == 0, "who calls the system's");
+    quit = true;
+    program.join();
+    std::printf(g_failed ? "%d FAILED\n" : "all passed\n", g_failed);
+    std::fflush(stdout);
+    std::_Exit(g_failed ? 1 : 0);
+}
+
+int main(int argc, char**) {
+    if (argc > 1) return intel();
     prof::set_manual_reports(true);
     check(prof::start(SIGRTMIN + 8, ~uintptr_t{0}), "started");
     std::atomic<bool> quit{false};

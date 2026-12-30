@@ -8,7 +8,9 @@
 // or an opaque fd where the driver has no dma-bufs) or reads the frame back into it (gl_frames.hpp), and the acquire and
 // present give the frame the window's pacing, overlay and statistics.
 
+#include <fcntl.h>
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -28,7 +30,9 @@
 #include "../../darwin/darwin_sync.hpp"
 #include "../../objc/objc_runtime.hpp"
 #include "../metal/metal_api.hpp"
+#include "../metal/metal_runtime_program.hpp"
 #include "gl_api.hpp"
+#include "gl_frame_shot.hpp"
 #include "gl_frames.hpp"
 #include "gl_host.hpp"
 #include "gl_selftest.hpp"
@@ -118,6 +122,10 @@ struct Presenter {
     GLuint textures[3] = {};
     GLuint framebuffers[3] = {};
     EGLContext made_in = nullptr;  // the context the framebuffers belong to
+    VkSemaphore drawn[3] = {};     // by image: OpenGL is done with it (frame_drawn)
+    bool waits_here = false;       // the driver cannot say so to the queue: this thread waits for the frame
+    int last_fd = -1;              // the last frame's end, for the GPU time
+    int64_t last_began_ns = 0, last_done_ns = 0;
     bool failed = false;  // logged once, not tried again until the drawable changes
 };
 
@@ -573,6 +581,12 @@ void set_view(Context* c, void* view) {
 
 // --- present ----------------------------------------------------------------------------------------------------------
 
+int64_t mono_ns() {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return int64_t{t.tv_sec} * 1'000'000'000 + t.tv_nsec;
+}
+
 template <typename F>
 F vkd(const char* name) {
     return reinterpret_cast<F>(metal::vk_direct_function(name));
@@ -601,9 +615,58 @@ void destroy_swapchain(Context* c) {
     p.count = 0;
 }
 
+// A semaphore that is signaled when the GPU has done the frame just drawn into the image `idx`. VK_NULL_HANDLE: the caller
+// waits for it itself.
+VkSemaphore frame_drawn(Presenter& p, uint32_t idx) {
+    if (p.waits_here) return VK_NULL_HANDLE;
+    const int64_t now = mono_ns();
+    const int fd = gpu_done_fence(egl());
+    if (fd < 0) return VK_NULL_HANDLE;
+    if (!p.drawn[idx]) {
+        VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (vkCreateSemaphore(g_vk->device(), &ci, nullptr, &p.drawn[idx]) != VK_SUCCESS) p.drawn[idx] = VK_NULL_HANDLE;
+    }
+    const int watched = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    // The image's last present is done (the fence of its acquire), and with it the wait for this semaphore.
+    if (!p.drawn[idx] || !g_vk->import_ready_fd(p.drawn[idx], fd)) {
+        ::close(fd);
+        if (watched >= 0) ::close(watched);
+        p.waits_here = true;
+        MLR_LOGW(kTag, "The driver takes no fence of OpenGL's: each frame is waited for");
+        return VK_NULL_HANDLE;
+    }
+    if (p.last_fd >= 0) ::close(p.last_fd);
+    p.last_fd = watched;
+    p.last_began_ns = now;
+    return p.drawn[idx];
+}
+
+// The GPU time of the frame before, which is done by now.
+void count_last_frame(Presenter& p) {
+    if (p.last_fd < 0) return;
+    const int64_t done = ready_since_ns(p.last_fd);
+    ::close(std::exchange(p.last_fd, -1));
+    const int64_t busy = done - std::max(p.last_began_ns, p.last_done_ns);
+    if (done > 0) p.last_done_ns = done;
+    if (done > 0 && busy > 0) metal::note_opengl_gpu_time(static_cast<uint64_t>(busy), /*waited_for=*/true);
+}
+
 void destroy_presenter(Context* c) {
-    destroy_swapchain(c);
     Presenter& p = c->present;
+    if (p.drawn[0] || p.drawn[1] || p.drawn[2]) {  // the last waits for them may still be on the queue
+        VkResult r;
+        {
+            std::lock_guard qlock(g_vk->queue_mutex());
+            r = vkQueueSubmit(g_vk->graphics_queue(), 0, nullptr, p.fence);
+        }
+        if (r == VK_SUCCESS) r = vkWaitForFences(g_vk->device(), 1, &p.fence, VK_TRUE, 2'000'000'000);
+        for (VkSemaphore& s : p.drawn) {
+            if (s && r != VK_TIMEOUT) vkDestroySemaphore(g_vk->device(), s, nullptr);
+            s = VK_NULL_HANDLE;
+        }
+    }
+    if (p.last_fd >= 0) ::close(p.last_fd);
+    destroy_swapchain(c);
     if (p.surface) vkd<PFN_vkDestroySurfaceKHR>("vkDestroySurfaceKHR")(g_vk->instance(), p.surface, nullptr);
     if (p.fence) vkDestroyFence(g_vk->device(), p.fence, nullptr);
     p = Presenter{};
@@ -750,6 +813,8 @@ bool make_presenter(Context* c, void* view, uint32_t w, uint32_t h, uint32_t ser
         return fail("no surface on the view's layer");
     }
     p.serial = serial;
+    const char* const wait = std::getenv("MACHLATOR_GL_WAIT");  // Debug, Runtime switches
+    p.waits_here = !e->CreateSync || (wait && std::strcmp(wait, "1") == 0);
     bool ready = false;
     if (g_vk->dma_buf_export() && e->dma_buf) {
         p.way = FrameWay::kDmaBuf;
@@ -787,21 +852,25 @@ bool make_presenter(Context* c, void* view, uint32_t w, uint32_t h, uint32_t ser
         }
         MLR_LOGI(kTag, "OpenGL self-test %s: %s", t.ok ? "passed" : "FAILED", t.text.c_str());
     }
-    MLR_LOGI(kTag, "Context %p: frames go to a %u-image swapchain %ux%u on the layer %p of view %p, %s",
+    MLR_LOGI(kTag, "Context %p: frames go to a %u-image swapchain %ux%u on the layer %p of view %p, %s; %s",
              static_cast<void*>(c), p.count, w, h, layer, view,
              p.way == FrameWay::kDmaBuf     ? "through dma-bufs"
              : p.way == FrameWay::kMemoryFd ? "through shared memory (the driver has no dma-bufs)"
-                                            : "read back by the CPU (slower: the driver shares no memory with OpenGL)");
+                                            : "read back by the CPU (slower: the driver shares no memory with OpenGL)",
+             p.waits_here || p.way == FrameWay::kReadBack ? "each is waited for" : "the GPU says when each is done");
     return true;
+}
+
+std::atomic<bool> g_frame_seen{false};
+bool frame_look_due(uint32_t n) {
+    return !g_frame_seen.load(std::memory_order_relaxed) && (n == 30 || n == 150 || n == 600 || (n != 0 && n % 1800 == 0));
 }
 
 // What the game drew and what the shown image holds, at a few frames: a black screen whose frames come regularly is
 // either the game's drawing or the way to the screen, and nothing else in the log tells which (The Witcher, log
 // 2026-12-19 172656). Over once a picture was seen. Framebuffer 0 is bound for reading; the frame is finished.
 void log_frame_look(const Egl* e, Context* c, uint32_t n, const LinearImage& shown, uint32_t w, uint32_t h) {
-    static std::atomic<bool> s_seen{false};
-    if (s_seen.load(std::memory_order_relaxed) || !can_read_back(e)) return;
-    if (n != 30 && n != 150 && n != 600 && (n == 0 || n % 1800 != 0)) return;
+    if (!frame_look_due(n) || !can_read_back(e)) return;
     std::vector<uint8_t> frame(size_t{w} * h * 4);
     LinearImage copy;
     copy.pixels = frame.data();
@@ -819,7 +888,7 @@ void log_frame_look(const Egl* e, Context* c, uint32_t n, const LinearImage& sho
     MLR_LOGI(kTag, "Context %p: frame %u as the game drew it: %u.%u %% lit, mean color %u %u %u %u | in the image that is "
              "shown: %s%s", static_cast<void*>(c), n, drawn.lit / 10, drawn.lit % 10, drawn.mean[0], drawn.mean[1],
              drawn.mean[2], drawn.mean[3], arrived, dark ? " -- LOST on the way" : "");
-    if (drawn.lit > 0 && !dark) s_seen.store(true, std::memory_order_relaxed);
+    if (drawn.lit > 0 && !dark) g_frame_seen.store(true, std::memory_order_relaxed);
 }
 
 // Framebuffer 0 into the next swapchain image, then the present. On the thread that has `c` current.
@@ -839,6 +908,7 @@ void present(Context* c) {
         serial = c->drawable_serial;
     }
     if (c->bound_surface != pbuffer) make_current(c);
+    frame_shot_boundary(width, height);
     Presenter& p = c->present;
     if (p.serial != serial) destroy_presenter(c);
     if (!make_presenter(c, view, width, height, serial)) {
@@ -856,8 +926,14 @@ void present(Context* c) {
         return;
     }
     // The image is free once the copy of the frame it held before is done.
-    vkWaitForFences(dev, 1, &p.fence, VK_TRUE, UINT64_MAX);
+    if (vkWaitForFences(dev, 1, &p.fence, VK_TRUE, 5'000'000'000) == VK_TIMEOUT) {
+        MLR_LOGW(kTag, "Context %p: the frame before is not done after 5 s%s", static_cast<void*>(c),
+                 p.waits_here ? "" : "; from here on each frame is waited for");
+        p.waits_here = true;
+        vkWaitForFences(dev, 1, &p.fence, VK_TRUE, UINT64_MAX);
+    }
     vkResetFences(dev, 1, &p.fence);
+    count_last_frame(p);
 
     // The blit sees only the pixel ownership and scissor tests and sRGB encoding (and rasterizer discard): the game's
     // state of those, its framebuffer bindings and framebuffer 0's read buffer are put back after it.
@@ -885,10 +961,21 @@ void present(Context* c) {
         if (scissor) e->Enable(GL_SCISSOR_TEST);
         e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw_fb));
     }
-    // The image is complete before the present reads it.
-    if (p.way != FrameWay::kReadBack) e->Finish();
     static std::atomic<uint32_t> s_frames{0};
     const uint32_t n = s_frames.fetch_add(1, std::memory_order_relaxed);
+    // The image is complete before the present reads it. The GPU waits for that, not this thread: the game goes on with its
+    // next frame while this one is drawn. (Waiting here, the two worked in turns: 7 - 18 ms of each frame of the first
+    // Intel games on a phone.) At most one frame is on its way: the acquire's fence above comes after it.
+    VkSemaphore drawn = VK_NULL_HANDLE;
+    if (p.way != FrameWay::kReadBack) {
+        if (!frame_look_due(n)) drawn = frame_drawn(p, idx);
+        if (!drawn) {
+            const int64_t from = mono_ns();
+            e->Finish();
+            p.last_done_ns = mono_ns();
+            metal::note_opengl_gpu_time(static_cast<uint64_t>(p.last_done_ns - from), /*waited_for=*/false);
+        }
+    }
     log_frame_look(e, c, n, p.linear[idx], width, height);
     e->ReadBuffer(static_cast<GLenum>(read_buffer));
     e->BindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(read_fb));
@@ -897,6 +984,8 @@ void present(Context* c) {
     pi.swapchainCount = 1;
     pi.pSwapchains = &p.swapchain;
     pi.pImageIndices = &idx;
+    pi.waitSemaphoreCount = drawn ? 1 : 0;
+    pi.pWaitSemaphores = &drawn;
     const VkResult pr = vkd<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(g_vk->graphics_queue(), &pi);
     if (n < 3 || pr < 0) {
         MLR_LOGI(kTag, "Context %p: frame %u presented (image %u, VkResult %d)", static_cast<void*>(c), n, idx,
@@ -1383,6 +1472,9 @@ void settle() noexcept {
     const Context* const c = t_current;
     if (c && t_mine.context && !c->shown.load(std::memory_order_relaxed)) work_off(egl());
 }
+
+void* current_context() noexcept { return t_current; }
+bool make_context_current(void* context) { return make_current(static_cast<Context*>(context)) == kCGLNoError; }
 
 void before_sleep() noexcept {
     const Context* const c = t_current;

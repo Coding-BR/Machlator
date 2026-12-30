@@ -654,6 +654,24 @@ unsigned int d_random_device_call(void* /*self*/) {
 }
 void d_random_device_dtor(void* /*self*/) {}
 
+// The numbers behind std::random_shuffle: one generator for the program, seeded by nothing, as in Apple's library (there
+// the object also holds a lock while it lives). An object of one byte with a destructor: it is returned in memory.
+struct RandomShuffleSource {
+    char none = 0;
+    RandomShuffleSource() = default;
+    RandomShuffleSource(const RandomShuffleSource&) {}
+    ~RandomShuffleSource() {}
+};
+RandomShuffleSource d_rs_get() { return {}; }
+unsigned int d_rs_next(void* /*self*/) {
+    static std::mutex s_mtx;
+    static std::mt19937 s_numbers;
+    std::lock_guard lock(s_mtx);
+    return static_cast<unsigned int>(s_numbers());
+}
+void d_rs_copy(void* /*self*/, const void* /*from*/) {}
+void d_rs_dtor(void* /*self*/) {}
+
 // --- Function-local statics of the game (__cxa_guard_acquire / release / abort) ---
 // The game's code tests byte 0 of the 64-bit Itanium guard itself (load-acquire, bit 0 = initialized) and calls
 // __cxa_guard_acquire only while that bit is clear. The other bytes belong to whoever implements the calls: here byte 1
@@ -2468,6 +2486,10 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__113random_deviceC1ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE", &ThisReturning<&d_random_device_ctor>::call);
     reg("__ZNSt3__113random_deviceclEv", &d_random_device_call);
     reg("__ZNSt3__113random_deviceD1Ev", &ThisReturning<&d_random_device_dtor>::call);
+    reg("__ZNSt3__18__rs_getEv", &d_rs_get);
+    reg("__ZNSt3__112__rs_defaultclEv", &d_rs_next);
+    reg("__ZNSt3__112__rs_defaultC1ERKS0_", &ThisReturning<&d_rs_copy>::call);
+    reg("__ZNSt3__112__rs_defaultD1Ev", &ThisReturning<&d_rs_dtor>::call);
 
     reg("__ZNSt3__115recursive_mutexC1Ev", &ThisReturning<&d_rmutex_ctor>::call);
     reg("__ZNSt3__115recursive_mutexD1Ev", &ThisReturning<&d_rmutex_dtor>::call);
@@ -2546,6 +2568,37 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
         ti("__ZTIPc", typeid(char*));
         ti("__ZTIPKv", typeid(const void*));
         ti("__ZTIPv", typeid(void*));
+        // Borderlands 2 throws a wchar_t* (Unreal Engine 3's own errors), so the other pointers are here as well.
+        ti("__ZTIPKw", typeid(const wchar_t*));
+        ti("__ZTIPw", typeid(wchar_t*));
+        ti("__ZTIPKh", typeid(const unsigned char*));
+        ti("__ZTIPh", typeid(unsigned char*));
+        ti("__ZTIPKa", typeid(const signed char*));
+        ti("__ZTIPa", typeid(signed char*));
+        ti("__ZTIPKb", typeid(const bool*));
+        ti("__ZTIPb", typeid(bool*));
+        ti("__ZTIPKs", typeid(const short*));
+        ti("__ZTIPs", typeid(short*));
+        ti("__ZTIPKt", typeid(const unsigned short*));
+        ti("__ZTIPt", typeid(unsigned short*));
+        ti("__ZTIPKi", typeid(const int*));
+        ti("__ZTIPi", typeid(int*));
+        ti("__ZTIPKj", typeid(const unsigned int*));
+        ti("__ZTIPj", typeid(unsigned int*));
+        ti("__ZTIPKl", typeid(const long*));
+        ti("__ZTIPl", typeid(long*));
+        ti("__ZTIPKm", typeid(const unsigned long*));
+        ti("__ZTIPm", typeid(unsigned long*));
+        ti("__ZTIPKx", typeid(const long long*));
+        ti("__ZTIPx", typeid(long long*));
+        ti("__ZTIPKy", typeid(const unsigned long long*));
+        ti("__ZTIPy", typeid(unsigned long long*));
+        ti("__ZTIPKf", typeid(const float*));
+        ti("__ZTIPf", typeid(float*));
+        ti("__ZTIPKd", typeid(const double*));
+        ti("__ZTIPd", typeid(double*));
+        ti("__ZTIDi", typeid(char32_t));
+        ti("__ZTIDs", typeid(char16_t));
     }
 
     // GOG game services (libGalaxy.dylib, libGameServicesGOG.dylib): see the block above this function.

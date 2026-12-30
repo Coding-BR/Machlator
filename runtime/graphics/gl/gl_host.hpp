@@ -115,6 +115,8 @@ constexpr GLenum GL_DEDICATED_MEMORY_OBJECT_EXT = 0x9581;
 constexpr GLint GL_LINEAR_TILING_EXT = 0x9585;
 constexpr GLenum GL_HANDLE_TYPE_OPAQUE_FD_EXT = 0x9586;
 
+constexpr EGLenum EGL_SYNC_NATIVE_FENCE_ANDROID = 0x3144;
+
 struct Egl {
     EGLDisplay dpy = nullptr;
     bool surfaceless = false;   // EGL_KHR_surfaceless_context: a context current without a drawable
@@ -137,6 +139,10 @@ struct Egl {
     EGLBoolean (*ReleaseThread)() = nullptr;
     EGLImage (*CreateImage)(EGLDisplay, EGLContext, EGLenum, void*, const intptr_t*) = nullptr;
     EGLBoolean (*DestroyImage)(EGLDisplay, EGLImage) = nullptr;
+    // EGL_KHR_fence_sync and EGL_ANDROID_native_fence_sync; nullptr, all three, without them.
+    void* (*CreateSync)(EGLDisplay, EGLenum, const EGLint*) = nullptr;
+    EGLBoolean (*DestroySync)(EGLDisplay, void*) = nullptr;
+    EGLint (*DupNativeFenceFD)(EGLDisplay, void*) = nullptr;
 
     // GL, through GetProcAddress (the dispatch's entry points, valid in any context).
     void (*GetIntegerv)(GLenum, GLint*) = nullptr;

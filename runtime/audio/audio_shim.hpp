@@ -41,6 +41,11 @@ bool legacy_spatial_output();
 // start, in-game panel live; JNI nativeSetAudioGain).
 void set_output_gain_percent(int percent);
 
+// An output for sound the runtime makes itself (openal.cpp), through the same path as a program's output unit: `render`
+// adds to left-right pairs of floats that are zero, on the sound thread. It plays until the program ends.
+void* host_output_open(uint32_t rate, void (*render)(void* user, float* out, uint32_t frames), void* user);
+void register_openal(loader::SymbolResolver& resolver);  // openal.cpp
+
 // A profile that applies the mode above to its game (cp2077: the Wwise sink's spatial gate) says what it did; `text` is a
 // literal, shown in the audio lines of the log.
 void note_output_mode(const char* text);

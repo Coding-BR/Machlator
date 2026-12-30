@@ -2521,6 +2521,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         if (t.rfind("file://", 0) == 0) {  // kept as the path it names
             if (void* plain = fw_msg(str, "stringByRemovingPercentEncoding")) t = cf_string_utf8(plain);
             t = t.substr(7);
+            if (t.rfind("localhost/", 0) == 0) t.erase(0, 9);  // the old way to write it: file://localhost/Users/...
         }
         auto* u = static_cast<CFStringObj*>(objc::alloc_object(c ? c : g_cls_nsurl, sizeof(CFStringObj)));
         new (&u->utf8) std::string(t);
@@ -5608,6 +5609,8 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     reg_cf("_CFBooleanGetValue", &cf_boolean_get_value);
     reg_cf("_CFEqual", &cf_equal);
     reg_cf("_CFStringCreateWithFormat", &compat_fw_cf_str_with_format);
+    // CFStringAppendFormat(string, formatOptions, format, ...): the arguments lie as those of -appendFormat: do.
+    reg_cf("_CFStringAppendFormat", &compat_fw_mstr_append_format);
     // NSLog that formats its arguments (the core's prints the format string only): UE4 writes its whole log through
     // NSLog(@"[UE4] %s", ...), and the engine module's observer reads the fatal-error text from those lines.
     resolver.register_host_library_symbol("Foundation", "_NSLog", ::machlator::x86::host_fn(&compat_fw_nslog));

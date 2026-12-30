@@ -86,6 +86,7 @@ std::atomic<int> g_boost_level{0};
 std::atomic<bool> g_clamp_ok{false};  // sched_setattr may be called in this process (probe_clock_floor)
 std::atomic<int64_t> g_target_ns{0};
 std::vector<int> g_app_tids;  // sorted; written once in start()
+std::string g_start_name;     // of the thread the game is started on: what a thread it never names is called
 std::atomic<bool> g_app_tids_ready{false};
 
 std::mutex g_mtx;
@@ -351,6 +352,7 @@ private:
             t.app = is_app_thread(tid);
             t.before = s.role;
             t.compiles = is_compile_thread(tid);
+            t.unnamed = s.name == g_start_name;
             t.frame_name = s.name.rfind("GameThread", 0) == 0;
             for (const std::string& p : prefixes) t.frame_name |= s.name.rfind(p, 0) == 0;
             for (const auto& c : g_commit_tids) t.commits |= c.load(std::memory_order_relaxed) == tid;
@@ -717,6 +719,7 @@ void start() {
     }
     const int self = gettid();
     g_main_tid.store(self, std::memory_order_relaxed);
+    g_start_name = thread_name(self);
     for (int tid : list_threads()) {
         if (tid != self && thread_name(tid).rfind("mlr-", 0) != 0) g_app_tids.push_back(tid);
     }

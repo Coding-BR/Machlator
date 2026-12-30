@@ -22,6 +22,10 @@ void probe_opengl();
 // context: a game that never draws with OpenGL pays at most for loading libEGL.
 void register_opengl_framework(loader::SymbolResolver& resolver, vk::VkContext* vk_ctx);
 
+// The calling thread's context as the game sees it (a CGLContextObj), and CGLSetCurrentContext without its error code.
+void* current_context() noexcept;
+bool make_context_current(void* context);
+
 // For darwin::set_before_sleep: a thread about to sleep hands over what it asked of an OpenGL context that other threads
 // use or may be about to use.
 void before_sleep() noexcept;

@@ -31,7 +31,7 @@ void on_image_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
     if (has_class_of_godot(img)) objc::add_dealloc_root("MDLibrary");
 }
 
-game::ImageHookRegistration g_registration(&on_image_mapped);
+game::ImageHookRegistration g_registration(&on_image_mapped, game::HookFor::kAnyProcessor);
 
 }  // namespace
 }  // namespace machlator::engines::godot

@@ -1331,6 +1331,22 @@ std::atomic<uint64_t> g_display_resize_pending{0};
 
 std::atomic<bool> g_shown_resize_pending{false};
 
+// SDL keeps a copy of its window's size: what it asked for with -setFrame:display:, unless AppKit tells it another one inside
+// that call. It keeps the mouse within that size and turns the mouse's y over with it. The window stays the screen here and
+// nobody said so: Terraria and tModLoader asked for 800 x 600, drew that stretched over the screen, and their own cursor was
+// somewhere else than the pointer. A game that asks again each time it is told gets eight answers in ten seconds, no more.
+// Other windows (Unreal, Unity, Civ VI) read -frame and are told nothing, as before.
+void tell_sdl_window_size(objc::ObjcObject* w, const NSRect& asked) {
+    if (!w || std::strncmp(objc_class_name(w), "SDL", 3) != 0) return;
+    if (asked.w == static_cast<double>(g_display.width) && asked.h == static_cast<double>(g_display.height)) return;
+    static std::atomic<int64_t> s_window{0};  // the ten seconds, and the answers given in them
+    static std::atomic<int> s_told{0};
+    const auto now = static_cast<int64_t>(event_timestamp() / 10.0);
+    if (s_window.exchange(now, std::memory_order_relaxed) != now) s_told.store(0, std::memory_order_relaxed);
+    if (s_told.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+    send_window_event(w, "windowDidResize:", "NSWindowDidResizeNotification");
+}
+
 // A game that does not follow keeps drawing the old shape, which the screen then shows with its edges cut off or stretched
 // (gfx::metal::set_screen_fill). It also goes on counting the pointer in the old size, so with the new one the cursor ran
 // ahead of the finger. After kFollowSeconds the screen it is told of is the old one again; the picture stays as it is.
@@ -5382,6 +5398,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsapp, "delegate", ::machlator::x86::host_fn(&nsapp_delegate));
     objc::register_method(g_cls_nsapp, "setActivationPolicy:", ::machlator::x86::host_fn(&nsapp_setActivationPolicy));
     objc::register_method(g_cls_nsapp, "activateIgnoringOtherApps:", ::machlator::x86::host_fn(&nsapp_activateIgnoringOtherApps));
+    // The game is the only, frontmost application on the phone.
+    objc::register_method(g_cls_nsapp, "isActive", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return true; }));
+    objc::register_method(g_cls_nsapp, "isRunning", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return g_in_nsapp_run; }));
     objc::register_method(g_cls_nsapp, "finishLaunching", ::machlator::x86::host_fn(&nsapp_finishLaunching));
     objc::register_method(g_cls_nsapp, "run", ::machlator::x86::host_fn(&nsapp_run));
     objc::register_method(g_cls_nsapp, "terminate:", ::machlator::x86::host_fn(&nsapp_terminate));
@@ -5417,10 +5436,18 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         // The menu bar does not exist on Android: the menu is kept and handed back, never shown (Palworld, UE5).
         static void* s_main_menu = nullptr;
         static void* s_windows_menu = nullptr;
+        static void* s_help_menu = nullptr;
         objc::register_method(g_cls_nsapp, "setMainMenu:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void* m) { s_main_menu = m; }));
-        objc::register_method(g_cls_nsapp, "mainMenu", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return s_main_menu; }));
+        // A program with a main nib has its menu from there. The nib's own menu is not read: it is the one Xcode puts into
+        // every new program, as far as the first items go (Rise of the Tomb Raider walks through it as it starts).
+        objc::register_method(g_cls_nsapp, "mainMenu", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
+            if (!s_main_menu) s_main_menu = menu_of_the_main_nib();
+            return s_main_menu;
+        }));
         objc::register_method(g_cls_nsapp, "setWindowsMenu:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void* m) { s_windows_menu = m; }));
         objc::register_method(g_cls_nsapp, "windowsMenu", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return s_windows_menu; }));
+        objc::register_method(g_cls_nsapp, "setHelpMenu:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void* m) { s_help_menu = m; }));
+        objc::register_method(g_cls_nsapp, "helpMenu", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return s_help_menu; }));
         // There is no Dock whose picture of the program could change.
         objc::register_method(g_cls_nsapp, "setApplicationIconImage:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*) {}));
         // Palworld (UE5, 0.1.58 log 150915): the Window menu entries and the Services menu have no menu bar to live in.
@@ -5788,6 +5815,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                          "screen %ux%u", static_cast<void*>(w), r.x, r.y, r.w, r.h,
                          g_display.width, g_display.height);
             }
+            tell_sdl_window_size(w, r);
             // Godot 3 sizes its viewport and input from windowDidResize:, and otherwise keeps the size it asked for (a
             // 600x600 corner of the 1920x1080 frame): it is told on the next run loop tick that the window is still the
             // screen's. Not the other engines: Unreal and Unity read -frame, and would take the news for a wish of the
@@ -5797,6 +5825,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 wake_main_run_loop();
             }
         }));
+        // Where the mouse may go: the whole screen, always (SDL 2.0.18 and later, at each change of its window).
+        objc::register_method(g_cls_nswindow, "setMouseConfinementRect:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect) {}));
+        objc::register_method(g_cls_nswindow, "mouseConfinementRect", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> NSRect { return {}; }));
         objc::register_method(g_cls_nswindow, "setFrame:display:animate:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect, bool, bool) {}));
         objc::register_method(g_cls_nswindow, "standardWindowButton:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, uint64_t) -> void* { return nullptr; }));
         // A window is opaque until the game says otherwise. SDL 3 takes one that answers NO for a transparent window, and

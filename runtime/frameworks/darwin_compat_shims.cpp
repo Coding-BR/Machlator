@@ -66,6 +66,7 @@
 #include "../darwin/freed_memory.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "../darwin/darwin_swift_support.hpp"
+#include "../graphics/gl/gl_video_texture.hpp"
 #include "../loader/lazy_code.hpp"
 #include "carbon_keylayout.hpp"
 #include "code_signature.hpp"
@@ -965,6 +966,34 @@ const void* compat_dyld_get_image_header(uint32_t idx) {
     if (!g_dyld || idx >= g_dyld->image_count()) return nullptr;
     return g_dyld->image_header(dyld_public_to_internal(idx));
 }
+// The load command of a segment of a mapped file, or with `sect` the entry of its section.
+const void* part_of_file(const uint8_t* mh, const char* seg, const char* sect) {
+    uint32_t magic = 0, ncmds = 0;
+    if (mh) std::memcpy(&magic, mh, 4);
+    if (magic != 0xfeedfacfu) return nullptr;
+    std::memcpy(&ncmds, mh + 16, 4);
+    auto is = [](const uint8_t* name, const char* wanted) {
+        return std::strncmp(reinterpret_cast<const char*>(name), wanted, 16) == 0;
+    };
+    const uint8_t* p = mh + 32;
+    for (uint32_t i = 0; i < ncmds; ++i) {
+        uint32_t cmd = 0, size = 0;
+        std::memcpy(&cmd, p, 4);
+        std::memcpy(&size, p + 4, 4);
+        if (cmd == 0x19) {  // LC_SEGMENT_64: section_64 entries of 80 bytes follow the 72-byte command
+            if (!sect && is(p + 8, seg)) return p;
+            uint32_t nsects = 0;
+            std::memcpy(&nsects, p + 64, 4);
+            for (uint32_t s = 0; sect && s < nsects; ++s) {
+                const uint8_t* sc = p + 72 + 80 * s;
+                if (is(sc, sect) && is(sc + 16, seg)) return sc;
+            }
+        }
+        if (size == 0) break;
+        p += size;
+    }
+    return nullptr;
+}
 const char* compat_dyld_get_image_name(uint32_t idx) {
     if (!g_dyld || idx >= g_dyld->image_count()) return nullptr;
     return g_dyld->image_name(dyld_public_to_internal(idx));
@@ -1174,6 +1203,39 @@ int compat_task_info(uint32_t, int flavor, uint32_t* info, uint32_t* count) {
         int32_t tt[4] = {static_cast<int32_t>(ru.ru_utime.tv_sec), static_cast<int32_t>(ru.ru_utime.tv_usec),
                          static_cast<int32_t>(ru.ru_stime.tv_sec), static_cast<int32_t>(ru.ru_stime.tv_usec)};
         put(tt, sizeof(tt), 4);
+        return kKernSuccess;
+    }
+    if (flavor == 17 && g_dyld && g_dyld->find_loaded("libclrjit.dylib")) {  // TASK_DYLD_INFO
+        // Where dyld's list of loaded images is. Only for .NET, where MonoMod looks for the JIT's library in it (without it no
+        // mod can be laid over the program: tModLoader); a crash reporter would go on to dyld's own fields, which are not here.
+        struct Image {
+            const void* header;
+            const char* path;
+            uintptr_t modified;
+        };
+        struct Images {
+            uint32_t version, count;
+            const Image* list;
+            uint64_t rest[46];
+        };
+        static std::mutex s_mtx;
+        static Images s_images{};
+        std::lock_guard<std::mutex> lock(s_mtx);
+        if (const uint32_t n = compat_dyld_image_count(); n != s_images.count) {
+            auto* list = new Image[n];  // never given back: an earlier reader may still go through the older one
+            for (uint32_t i = 0; i < n; ++i) list[i] = {compat_dyld_get_image_header(i), compat_dyld_get_image_name(i), 0};
+            s_images.version = 1;
+            s_images.list = list;
+            s_images.count = n;
+        }
+#pragma pack(push, 4)
+        struct {
+            uint64_t address, size;
+            int32_t format;
+        } di{reinterpret_cast<uint64_t>(&s_images), sizeof(s_images), 1 /* 64-bit */};
+#pragma pack(pop)
+        static_assert(sizeof(di) == 20);
+        put(&di, sizeof(di), 5);
         return kKernSuccess;
     }
     MLR_LOGW(kTag, "task_info(flavor %d) from %s: not supported (KERN_INVALID_ARGUMENT)", flavor,
@@ -1404,7 +1466,20 @@ int compat_vm_region_recurse_64(uint32_t t, uint64_t* addr, uint64_t* size, uint
         uint64_t object_id_full;
     };
     static_assert(sizeof(SubmapInfo64) == 76);
-    constexpr uint32_t kShortCount = 12;  // the oldest record's words, up to share_mode
+    // vm_region_submap_short_info_data_64_t: what a caller gets whose count is below that of the longer record's first form.
+    struct __attribute__((packed)) ShortInfo64 {
+        int32_t protection, max_protection;
+        uint32_t inheritance;
+        uint64_t offset;
+        uint32_t user_tag, ref_count;
+        uint16_t shadow_depth;
+        uint8_t external_pager, share_mode;
+        int32_t is_submap, behavior;
+        uint32_t object_id;
+        uint16_t user_wired_count, pad;
+    };
+    static_assert(sizeof(ShortInfo64) == 48);
+    constexpr uint32_t kShortCount = sizeof(ShortInfo64) / 4, kLongCount = 16;
     if (!addr || !size || !info || !count || *count < kShortCount) return kKernInvalidArgument;
     struct {
         int32_t protection, max_protection;
@@ -1422,6 +1497,18 @@ int compat_vm_region_recurse_64(uint32_t t, uint64_t* addr, uint64_t* size, uint
     out.ref_count = 1;
     out.share_mode = basic.shared ? 4 : 2;  // SM_TRUESHARED : SM_PRIVATE
     if (depth) *depth = 0;
+    if (*count < kLongCount) {
+        ShortInfo64 s{};
+        s.protection = out.protection;
+        s.max_protection = out.max_protection;
+        s.inheritance = out.inheritance;
+        s.offset = out.offset;
+        s.ref_count = out.ref_count;
+        s.share_mode = out.share_mode;
+        std::memcpy(info, &s, sizeof(s));
+        *count = kShortCount;
+        return kKernSuccess;
+    }
     const uint32_t n = std::min<uint32_t>(*count, sizeof(out) / 4);
     std::memcpy(info, &out, n * 4);
     *count = n;
@@ -2834,6 +2921,10 @@ std::string user_search_dir(uint64_t dir) {
         case 13: return home + "/Library/Caches";                  // NSCachesDirectory
         case 14: return home + "/Library/Application Support";     // NSApplicationSupportDirectory
         case 15: return home + "/Downloads";                       // NSDownloadsDirectory
+        case 17: return home + "/Movies";                          // NSMoviesDirectory
+        case 18: return home + "/Music";                           // NSMusicDirectory
+        case 19: return home + "/Pictures";                        // NSPicturesDirectory
+        case 21: return home + "/Public";                          // NSSharedPublicDirectory
         case 99: return home + "/Library/Caches/TemporaryItems";  // NSItemReplacementDirectory
         default:
             MLR_LOGW(kTag, "NSSearchPathForDirectoriesInDomains(%llu): not mapped, answers HOME",
@@ -2852,6 +2943,12 @@ std::string folder_type_path(uint32_t type) {
         case 0x646f6373: return user_search_dir(9);                  // 'docs'
         case 0x6465736b: return user_search_dir(12);                 // 'desk'
         case 0x70726566: return home_dir() + "/Library/Preferences";  // 'pref'
+        case 0x73646174: return home_dir() + "/Shared";              // 'sdat': what all users of a Mac share (/Users/Shared)
+        case 0x6375736c:                                             // 'cusr'
+        case 0x75737273: return home_dir();                          // 'usrs'
+        case 0x6c6f6773: return home_dir() + "/Library/Logs";        // 'logs'
+        case 0x74656d70:                                             // 'temp'
+        case 0x666c6e74: return home_dir() + "/Library/Caches/TemporaryItems";  // 'flnt'
         default: return {};
     }
 }
@@ -3644,6 +3741,14 @@ int32_t sec_code_copy_self(uint32_t, void** out) {
     *out = c;
     return 0;
 }
+// The code on the disk that a running one came from: the same object here.
+int32_t sec_code_copy_static(void* code, uint32_t, void** out) {
+    if (out) *out = nullptr;
+    if (!sec_is_code(code) || !out) return kErrSecCSObjectRequired;
+    objc::retain_object(static_cast<objc::ObjcObject*>(code));
+    *out = code;
+    return 0;
+}
 int32_t sec_copy_requirement(void* code, uint32_t, void** out) {
     if (out) *out = nullptr;
     if (!sec_is_code(code) || !out) return kErrSecCSObjectRequired;
@@ -4116,8 +4221,6 @@ void register_compat_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcC
     }
 
     if (objc::ObjcClass* app = objc::lookup_class("NSApplication")) {
-        // The game is the only, frontmost application on the phone.
-        objc::register_method(app, "isActive", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return true; }));
         objc::register_method(app, "windowWithWindowNumber:", ::machlator::x86::host_fn(+[](void*, objc::SEL, int64_t n) -> void* {
             UE4_ONCE("windowWithWindowNumber", "-[NSApplication windowWithWindowNumber:] answers nil (window lookup by "
                      "number is not kept here)");
@@ -4195,6 +4298,7 @@ void rl_source_signal_host(void* source) { compat_cf_runloop_source_signal(sourc
 namespace {
 #include "old_mac_api.inl"
 }
+#include "core_foundation_more.inl"
 
 // =====================================================================================================================
 void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) {
@@ -4510,6 +4614,24 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (v) objc::retain_object(static_cast<objc::ObjcObject*>(v));  // "Copy": the caller releases
         return v;
     });
+    // The same store under its longer name (key, application, user, host).
+    reg("CoreFoundation", "_CFPreferencesCopyValue", +[](void* key, void*, void*, void*) -> void* {
+        void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
+        void* v = (ud && key) ? msg(ud, "objectForKey:", key) : nullptr;
+        if (v) objc::retain_object(static_cast<objc::ObjcObject*>(v));  // "Copy": the caller releases
+        return v;
+    });
+    reg("CoreFoundation", "_CFPreferencesSetValue", +[](void* key, void* value, void*, void*, void*) {
+        void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
+        if (ud && key) msg<void>(ud, "setObject:forKey:", value, key);
+    });
+    reg("CoreFoundation", "_CFPreferencesSynchronize", +[](void*, void*, void*) -> uint8_t { return 1; });
+    reg_str("CoreFoundation", "_kCFPreferencesAnyHost", "kCFPreferencesAnyHost");
+    reg_str("CoreFoundation", "_kCFPreferencesCurrentHost", "kCFPreferencesCurrentHost");
+    reg_str("CoreFoundation", "_kCFPreferencesAnyUser", "kCFPreferencesAnyUser");
+    reg_str("CoreFoundation", "_kCFPreferencesCurrentUser", "kCFPreferencesCurrentUser");
+    reg_str("CoreFoundation", "_kCFPreferencesAnyApplication", "kCFPreferencesAnyApplication");
+    reg_str("CoreFoundation", "_kCFPreferencesCurrentApplication", "kCFPreferencesCurrentApplication");
     reg("CoreFoundation", "_CFPreferencesSetAppValue", +[](void* key, void* value, void*) {
         void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
         if (!ud || !key) return;
@@ -5108,6 +5230,21 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             return CMTime{t.value * m, t.timescale, 1, 0};
         });
         reg("CoreMedia", "_CMTimeRangeMake", +[](CMTime start, CMTime duration) -> CMTimeRange { return CMTimeRange{start, duration}; });
+        static const auto range_end = [](const CMTimeRange& r) -> CMTime {
+            const CMTime &a = r.start, &b = r.duration;
+            if (rank(a) != 2 || rank(b) != 2) return rank(a) != 2 ? a : b;
+            if (a.timescale == b.timescale) return CMTime{a.value + b.value, a.timescale, 1, 0};
+            const int32_t ts = std::max(a.timescale, b.timescale);
+            const double s = static_cast<double>(a.value) / a.timescale + static_cast<double>(b.value) / b.timescale;
+            return CMTime{static_cast<int64_t>(std::llround(s * ts)), ts, 1, 0};
+        };
+        reg("CoreMedia", "_CMTimeRangeGetEnd", +[](CMTimeRange r) -> CMTime { return range_end(r); });
+        reg("CoreMedia", "_CMTimeRangeContainsTime", +[](CMTimeRange r, CMTime t) -> unsigned char {
+            const CMTime end = range_end(r);
+            if (rank(r.start) != 2 || rank(end) != 2 || rank(t) != 2) return 0;
+            const double at = static_cast<double>(t.value) / t.timescale;
+            return at >= static_cast<double>(r.start.value) / r.start.timescale && at < static_cast<double>(end.value) / end.timescale;
+        });
         reg("CoreMedia", "_CMTimeSubtract", +[](CMTime a, CMTime b) -> CMTime {
             if (rank(a) != 2 || rank(b) != 2) return rank(a) != 2 ? a : CMTime{0, 0, 0, 0};
             if (a.timescale == b.timescale) return CMTime{a.value - b.value, a.timescale, 1, 0};
@@ -5534,30 +5671,32 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return g_dyld->image_vmaddr_slide(dyld_public_to_internal(idx));
     });
     reg(sys, "_getsectbynamefromheader_64", +[](const uint8_t* mh, const char* seg, const char* sect) -> const void* {
-        if (!mh || !seg || !sect) return nullptr;
-        uint32_t magic = 0, ncmds = 0;
-        std::memcpy(&magic, mh, 4);
-        std::memcpy(&ncmds, mh + 16, 4);
-        if (magic != 0xfeedfacfu) return nullptr;
-        const uint8_t* p = mh + 32;
-        for (uint32_t i = 0; i < ncmds; ++i) {
-            uint32_t cmd = 0, size = 0;
-            std::memcpy(&cmd, p, 4);
-            std::memcpy(&size, p + 4, 4);
-            if (cmd == 0x19) {  // LC_SEGMENT_64: section_64 entries of 80 bytes follow the 72-byte command
-                uint32_t nsects = 0;
-                std::memcpy(&nsects, p + 64, 4);
-                for (uint32_t s = 0; s < nsects; ++s) {
-                    const uint8_t* sc = p + 72 + 80 * s;
-                    if (std::strncmp(reinterpret_cast<const char*>(sc), sect, 16) == 0 &&
-                        std::strncmp(reinterpret_cast<const char*>(sc + 16), seg, 16) == 0) {
-                        return sc;
-                    }
-                }
-            }
-            if (size == 0) break;
-            p += size;
-        }
+        return seg && sect ? part_of_file(mh, seg, sect) : nullptr;
+    });
+    // The same in the program itself. What they give is a piece of its load commands, whose addresses are those of the file:
+    // the caller adds the slide. Rise of the Tomb Raider looks for the code of its memory functions in an initializer
+    // (log of 2026-12-30: SIGSEGV at 0x18, vmaddr of the segment it was not given).
+    reg(sys, "_getsegbyname", +[](const char* seg) -> const void* {
+        return seg ? part_of_file(static_cast<const uint8_t*>(compat_dyld_get_image_header(0)), seg, nullptr) : nullptr;
+    });
+    reg(sys, "_getsectbyname", +[](const char* seg, const char* sect) -> const void* {
+        return seg && sect ? part_of_file(static_cast<const uint8_t*>(compat_dyld_get_image_header(0)), seg, sect) : nullptr;
+    });
+    // The section's address in the file and its size; null and 0 without one.
+    static constexpr auto section_data = +[](const uint8_t* mh, const char* seg, const char* sect, uint64_t* size) -> char* {
+        const auto* s = static_cast<const uint8_t*>(seg && sect ? part_of_file(mh, seg, sect) : nullptr);
+        uint64_t at[2] = {0, 0};  // section_64: addr, size
+        if (s) std::memcpy(at, s + 32, sizeof(at));
+        if (size) *size = at[1];
+        return reinterpret_cast<char*>(at[0]);
+    };
+    reg(sys, "_getsectdata", +[](const char* seg, const char* sect, uint64_t* size) -> char* {
+        return section_data(static_cast<const uint8_t*>(compat_dyld_get_image_header(0)), seg, sect, size);
+    });
+    reg(sys, "_getsectdatafromheader_64", section_data);
+    // The 32-bit form of it: a program of 64 bits that calls it is given nothing by macOS either.
+    reg(sys, "_getsectdatafromheader", +[](const void*, const char*, const char*, uint32_t* size) -> char* {
+        if (size) *size = 0;
         return nullptr;
     });
     // Mach
@@ -5615,14 +5754,38 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_vm_protect", &compat_vm_protect);
     reg(sys, "_mach_vm_protect", &compat_vm_protect);
     reg(sys, "_mach_vm_map", &compat_mach_vm_map);
+    reg(sys, "_vm_map", &compat_mach_vm_map);  // the same function in a 64-bit program
+    // vm_purgable_control(task, address, control, *state): memory the system may empty while it is VOLATILE. None is
+    // emptied here, so the state before is always NONVOLATILE (0).
+    static auto purgable = +[](uint32_t, uint64_t, int, int* state) -> int {
+        if (state) *state = 0;
+        return kKernSuccess;
+    };
+    reg(sys, "_vm_purgable_control", purgable);
+    reg(sys, "_mach_vm_purgable_control", purgable);
     reg(sys, "_mach_vm_region", &compat_mach_vm_region);
     reg(sys, "_vm_region_64", &compat_mach_vm_region);
     reg(sys, "_vm_region_recurse_64", &compat_vm_region_recurse_64);
+    reg(sys, "_mach_vm_region_recurse", &compat_vm_region_recurse_64);
     reg(sys, "_mach_make_memory_entry_64", &compat_mach_make_memory_entry_64);
     reg(sys, "_mach_vm_read_overwrite", &compat_mach_vm_read_overwrite);
     // malloc zones
     reg(sys, "_malloc_create_zone", &compat_malloc_create_zone);
     reg(sys, "_malloc_default_zone", &compat_malloc_default_zone);
+    // A program that brings its own zone keeps it and calls it by itself; malloc stays the phone's.
+    for (const char* name : {"_malloc_zone_register", "_malloc_zone_unregister"}) reg(sys, name, +[](void*) {});
+    reg(sys, "_malloc_default_purgeable_zone", &compat_malloc_default_zone);
+    reg(sys, "__dyld_present", +[]() -> uint8_t { return 1; });
+    // The machine's own number: the same on every start, made from nothing of the phone.
+    reg(sys, "_gethostuuid", +[](uint8_t* id, const timespec*) -> int {
+        static const uint8_t kId[16] = {0x4d, 0x4c, 0x52, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+        if (id) std::memcpy(id, kId, sizeof(kId));
+        return 0;
+    });
+    reg(sys, "_exchangedata", +[](const char*, const char*, uint32_t) -> int {  // the caller renames the files then
+        set_errno_darwin(45);  // ENOTSUP
+        return -1;
+    });
     reg(sys, "_malloc_destroy_zone", &compat_malloc_destroy_zone);
     reg(sys, "_malloc_size", &compat_malloc_size);
     reg(sys, "_malloc_zone_check", &compat_malloc_zone_check);
@@ -5830,6 +5993,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     using Transform3D = CaTransform3D;  // CATransform3D: rows of 4, vectors are rows (v' = v * M)
     using RectD = NSRectD;
     const char* geo = "CoreGraphics";
+    static const Affine s_identity{1, 0, 0, 1, 0, 0};
+    reg(geo, "_CGAffineTransformIdentity", &s_identity);
     reg(geo, "_CGAffineTransformMakeScale", +[](double sx, double sy) -> Affine { return {sx, 0, 0, sy, 0, 0}; });
     reg(geo, "_CGAffineTransformMakeTranslation", +[](double tx, double ty) -> Affine { return {1, 0, 0, 1, tx, ty}; });
     reg(geo, "_CGAffineTransformMakeRotation", +[](double t) -> Affine {
@@ -5889,6 +6054,12 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("IOKit", "_IOHIDCheckAccess", +[](uint32_t) -> uint32_t { return 0; });
     reg("IOKit", "_IOHIDRequestAccess", +[](uint32_t) -> bool { return true; });
     reg("AppKit", "_NSBeep", +[]() {});
+    // Who is logged in: the player at the screen (sessionHasGraphicAccess | sessionHasTTY).
+    reg("Security", "_SessionGetInfo", +[](uint32_t, uint32_t* id, uint32_t* attributes) -> int32_t {
+        if (id) *id = 100000;
+        if (attributes) *attributes = 0x10 | 0x20;
+        return 0;
+    });
     reg("Security", "_SSLSetError", +[](void*, int32_t) -> int32_t { return 0; });
 
     // --- Video decoding by VideoToolbox (video_toolbox.cpp) ------------------------------------------------------------
@@ -6112,21 +6283,17 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cv, "_CVMetalTextureCacheCreateTextureFromImage", &av::metal_texture_from_image);
     reg(cv, "_CVMetalTextureCacheFlush", &av::metal_texture_cache_flush);
     reg(cv, "_CVMetalTextureGetTexture", &av::metal_texture_of);
-    // The same for OpenGL, not here: kCVReturnUnsupported and no texture. Unresolved, the 0 of both calls meant success
-    // and the results were never written. Unity's player links to them.
-    reg(cv, "_CVOpenGLTextureCacheCreate", +[](void*, void*, void*, void*, void*, void** cache) -> int32_t {
-        UE4_ONCE("CVOpenGLTextureCacheCreate", "not available (kCVReturnUnsupported)");
-        if (cache) *cache = nullptr;
-        return -6663;
-    });
-    reg(cv, "_CVOpenGLTextureCacheCreateTextureFromImage", +[](void*, void*, void*, void*, void** texture) -> int32_t {
-        if (texture) *texture = nullptr;
-        return -6663;
-    });
-    reg(cv, "_CVOpenGLTextureCacheFlush", +[](void*, uint64_t) {});
-    reg(cv, "_CVOpenGLTextureCacheRelease", +[](void*) {});
-    reg(cv, "_CVOpenGLTextureGetName", +[](void*) -> uint32_t { return 0; });
-    reg(cv, "_CVOpenGLTextureGetTarget", +[](void*) -> uint32_t { return 0; });
+    // The same for OpenGL (Unity's player): refused up to 0.6.63, and a movie in an OpenGL game had sound and no picture
+    // (Legion TD 2).
+    reg(cv, "_CVOpenGLTextureCacheCreate", &av::gl_texture_cache_create);
+    reg(cv, "_CVOpenGLTextureCacheCreateTextureFromImage", &av::gl_texture_from_image);
+    reg(cv, "_CVOpenGLTextureCacheFlush", &av::metal_texture_cache_flush);
+    reg(cv, "_CVOpenGLTextureCacheRelease", &compat_cv_release);
+    reg(cv, "_CVOpenGLTextureRelease", &compat_cv_release);
+    reg(cv, "_CVOpenGLTextureGetName", &av::gl_texture_name);
+    reg(cv, "_CVOpenGLTextureGetTarget", +[](void* texture) -> uint32_t { return av::gl_texture_name(texture) ? gfx::gl::kVideoTextureTarget : 0; });
+    reg(cv, "_CVOpenGLTextureIsFlipped", +[](void*) -> uint8_t { return 1; });
+    reg(cv, "_CVOpenGLTextureGetCleanTexCoords", &av::gl_texture_corners);
     // Pixel buffers of AVPlayerItemVideoOutput (frameworks/av_media): NV12 (plane 0 luma, plane 1 CbCr) or BGRA (not
     // planar), as the output was asked for. Anything else (no other source of pixel buffers here) reads as an empty one.
     static auto view = +[](const void* pb) -> av::PixelBufferView {
@@ -6353,6 +6520,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sec, "_SecCodeCheckValidity", &sec_code_check);
     reg(sec, "_SecCodeCheckValidityWithErrors", &sec_code_check_with_errors);
     reg(sec, "_SecCodeCopySelf", &sec_code_copy_self);
+    reg(sec, "_SecCodeCopyStaticCode", &sec_code_copy_static);
     // A program that is not signed for the sandbox has no entitlements: no task object, nothing to copy.
     reg(sec, "_SecTaskCreateFromSelf", +[](const void*) -> void* { return nullptr; });
     reg(sec, "_SecTaskCopyValueForEntitlement", +[](const void*, const void*, void** error) -> void* {
@@ -6689,6 +6857,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     darwin::register_swift_support(resolver, &dyld, app_executable_name());
     register_core_haptics(resolver);
 
+    cf_more::register_all(resolver);
     MLR_LOGI(kTag, "Darwin compatibility shims registered: libSystem / Mach / malloc zones, CFRunLoop + NSThread (main thread tid "
              "%d), CoreVideo display link, IOKit, Carbon, CoreMedia, Security, Steam API (%s)",
              static_cast<int>(gettid()), g_steam_drm_free ? "offline, DRM-free" : "offline");

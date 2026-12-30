@@ -286,8 +286,9 @@ def build_aarchx(out: Path, version_name: str) -> None:
         obj.parent.mkdir(parents=True, exist_ok=True)
         run([str(CLANGXX), TARGET, *base, "-Wno-unused-command-line-argument", "-c", str(elf), "-o", str(obj)])
         objs.append(obj)
-    link_and_strip(objs, ["-nostdlib++", "-ldl", "-llog", "-lm", "-Wl,--no-undefined", "-Wl,-z,max-page-size=16384"],
-                   "libocerz.so", version_name, out)
+    # The build id: translated code kept on the phone (src/tcache.c) is only used by the build that made it
+    link_and_strip(objs, ["-nostdlib++", "-ldl", "-llog", "-lm", "-Wl,--no-undefined", "-Wl,-z,max-page-size=16384",
+                          "-Wl,--build-id=sha1"], "libocerz.so", version_name, out)
 
 
 def build_lsfg(out: Path, version_name: str) -> None:

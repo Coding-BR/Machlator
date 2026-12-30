@@ -19,7 +19,9 @@
 // or some seconds have gone by, and the child's part is then simply the program going on.
 //
 // What the child's part did to the process meanwhile is not undone (a real child would have had its own copy): the
-// caller keeps the calls that matter away from the process while in_child() holds (chdir, close, dup2, setsid).
+// caller keeps the calls that matter away from the process while in_child() holds (chdir, close, dup2, setsid,
+// sigaction). What the child put in the place of its descriptors 0 - 2 is remembered in `fds`: a program the runtime
+// answers for itself writes there.
 // The child's part must not wait for the parent either: the parent's part runs after it. Mono's process_create has the
 // child read() a byte the parent writes once it has noted the pid; Valheim's start hung there for good with the first
 // version of this (0.3.71 log 20261213_190138). A read that would block is therefore end of file (darwin_crt.cpp).
@@ -48,6 +50,7 @@ struct State {
     int child_pid = 0;
     int result = 0;             // what begin() returns the second time
     int64_t began_ns = 0;
+    int fds[3] = {-1, -1, -1};  // the descriptor the child's part made its standard input / output / error; -1: none
 };
 
 inline State& state() {
@@ -105,6 +108,7 @@ inline constexpr int kNothingStarted = -2;
     s.kept.resize(s.size);
     s.child_pid = child_pid;
     s.began_ns = now_ns();
+    for (int& fd : s.fds) fd = -1;
     // After the second return nothing of this frame but what the prologue saved is used: the result is the state's.
     if (setjmp(s.back) != 0) return state().result;
     memcpy(s.kept.data(), reinterpret_cast<const void*>(s.lo), s.size);
@@ -123,6 +127,13 @@ inline bool in_child() {
         return false;
     }
     return true;
+}
+
+// dup2(from, to) of the child's part.
+inline void note_dup2(int from, int to) {
+    State& s = state();
+    if (to < 0 || to > 2) return;
+    s.fds[to] = from >= 0 && from <= 2 && s.fds[from] >= 0 ? s.fds[from] : from;
 }
 
 [[gnu::noinline, noreturn]] inline void restore_and_return() {

@@ -1478,7 +1478,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 std::lock_guard init_lock(g_init_mtx);
                 const VkCommandBuffer ic = init_cmd_locked();
                 if (ic == VK_NULL_HANDLE) {  // logged by init_begin_locked
-                    g_init_staging.push_back(staging);
+                    init_staging_add_locked(staging);
                     return;
                 }
                 bcn::record(ic, pipe, job);
@@ -1486,10 +1486,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 init_image_upload_locked(t->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, t->vk_img.mip_levels,
                                          t->vk_img.array_layers, layout_now(t->vk_img), tex_home_layout(t),
                                          staging.buffer, bic, /*sole=*/false, done);  // the decode reads and writes it
-                g_init_staging.push_back(staging);
+                init_staging_add_locked(staging);
                 set_layout(t->vk_img, tex_home_layout(t));
             }
             for (auto& b : done) staging_recycle(b);
+            send_uploads_if_many();
             bcn::note("replaceRegion", bk, job, in_bytes, out_bytes,
                       bcn::g_stat_replace.fetch_add(1, std::memory_order_relaxed) + 1);
             return;
@@ -1507,9 +1508,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                               std::min(img_stride, bpr * (col_blocks - 1) + std::min(bpr, packed_bpr));
         if (copy_bytes == 0) return;
 
+        // A small one goes into a buffer with others (init_small_upload_locked), further down under the batch's lock.
+        const bool small = copy_bytes <= kInitSmallBytes && blk.bytes != 0 && kInitShareAlign % blk.bytes == 0;
         vk::VkAllocatedBuffer staging{};
-        if (!staging_acquire(copy_bytes, staging)) return;
-        std::memcpy(staging.mapped, bytes, static_cast<size_t>(copy_bytes));
+        if (!small) {
+            if (!staging_acquire(copy_bytes, staging)) return;
+            std::memcpy(staging.mapped, bytes, static_cast<size_t>(copy_bytes));
+        }
         timed.bytes = copy_bytes;
 
         VkBufferImageCopy bic{};
@@ -1551,13 +1556,16 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             // was set after the lock with a plain store.
             SharedOrExclusive rec_lock(legacy_recording_lock(), kExReplaceRegion);
             std::lock_guard init_lock(g_init_mtx);
+            VkBuffer src = staging.buffer;
+            if (small && !init_small_upload_locked(bytes, copy_bytes, src, bic.bufferOffset)) return;
             init_image_upload_locked(t->vk_img.image, bar_aspect, t->vk_img.mip_levels,
                                      t->vk_img.array_layers, layout_now(t->vk_img), tex_home_layout(t),
-                                     staging.buffer, bic, /*sole=*/true, done);
-            g_init_staging.push_back(staging);
+                                     src, bic, /*sole=*/!small, done);
+            if (!small) init_staging_add_locked(staging);
             set_layout(t->vk_img, tex_home_layout(t));
         }
         for (auto& b : done) staging_recycle(b);
+        send_uploads_if_many();
 
         uint64_t uc = g_upload_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (uc <= 5) {

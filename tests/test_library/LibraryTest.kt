@@ -3,7 +3,9 @@
 //
 // Arguments: <folder with generated plists> then one "<expectation name>=<path to the .app>" per game that exists.
 
+import com.K1rAQu.Machlator.FolderGames
 import com.K1rAQu.Machlator.Icns
+import com.K1rAQu.Machlator.LaunchScript
 import com.K1rAQu.Machlator.MacBundles
 import com.K1rAQu.Machlator.MachO
 import com.K1rAQu.Machlator.Plist
@@ -308,6 +310,76 @@ private fun testSwiftUiProgram(tmp: File) {
     tmp.deleteRecursively()
 }
 
+/** A program of [size] bytes of code, made of [fill]. */
+private fun programOf(f: java.io.File, size: Int, fill: (Int) -> Byte) {
+    val b = java.nio.ByteBuffer.allocate(4096 + size).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    b.putInt(0xFEEDFACF.toInt()).putInt(MachO.CPU_ARM64).putInt(0).putInt(2).putInt(2).putInt(152 + 24).putInt(0).putInt(0)
+    b.putInt(0x19).putInt(152).put("__TEXT".toByteArray().copyOf(16)).putLong(0x100000000L).putLong(4096L + size).putLong(0).putLong(4096L + size)
+    b.putInt(5).putInt(5).putInt(1).putInt(0)
+    b.put("__text".toByteArray().copyOf(16)).put("__TEXT".toByteArray().copyOf(16)).putLong(0x100001000L).putLong(size.toLong()).putInt(4096)
+    b.position(32 + 152)
+    b.putInt(0x80000028.toInt()).putInt(24).putLong(4096).putLong(0)
+    for (i in 0 until size) b.put(4096 + i, fill(i))
+    f.writeBytes(b.array())
+}
+
+private fun testEncryptedProgram(tmp: java.io.File) {
+    println("-- a program whose code is encrypted")
+    tmp.mkdirs()
+    val random = java.util.Random(7)
+    val f = java.io.File(tmp, "program")
+    programOf(f, 3 shl 20) { random.nextInt(256).toByte() }
+    check("a program of noise is encrypted", MachO.isEncrypted(f))
+    programOf(f, 3 shl 20) { (it % 97 + if (it % 5 == 0) random.nextInt(60) else 0).toByte() }
+    check("ordinary code is not", !MachO.isEncrypted(f))
+    programOf(f, 3 shl 20) { if (it < 70000) (it % 97).toByte() else random.nextInt(256).toByte() }
+    check("a program that begins with plain code opens the rest itself", !MachO.isEncrypted(f))
+}
+
+// A game that comes as a folder without an .app (tModLoader): .NET is put beside it and an .app that starts it.
+private fun testFolderGame(tmp: File) {
+    println("-- a game without an .app (synthetic folder)")
+    tmp.deleteRecursively()
+    val dir = File(tmp, "Games/tModLoader")
+    val g = FolderGames.ofSteam(1281930)!!
+    fun put(path: String, text: String) = File(dir, path).apply { parentFile.mkdirs() }.writeText(text)
+    val config = { v: String -> "{\n  \"runtimeOptions\": {\n    \"tfm\": \"net8.0\",\n    \"framework\": {\n      \"name\": \"Microsoft.NETCore.App\",\n      \"version\": \"$v\"\n    },\n    \"configProperties\": {}\n  }\n}\n" }
+    put("tModLoader.dll", "MZ")
+    check("not without its other files", FolderGames.inFolder(dir) == null)
+    put("tModLoader.runtimeconfig.json", config("8.0.0"))
+    put("LaunchUtils/ScriptCaller.sh", "#!/usr/bin/env bash\n")
+    check("told by its files", FolderGames.inFolder(dir) === g)
+    check("told by a store's list, in any case", FolderGames.among(listOf("a", "TMODLOADER.dll", "tmodloader.runtimeconfig.json", "LaunchUtils/scriptcaller.sh")) === g)
+    check("another game is not", FolderGames.among(listOf("Terraria.app/Contents/Info.plist")) == null)
+    eq("the version of .NET", FolderGames.dotnetVersion(config("8.0.11")), "8.0.11")
+    eq("a version that is a path is none", FolderGames.dotnetVersion(config("../8.0")), null)
+    var asked = ArrayList<String>()
+    fun prepare(names: (String) -> List<String>) = FolderGames.prepare(dir, g, { url -> asked += url; ByteArray(0).inputStream() },
+        { _, each -> for (n in names(asked.last().substringAfter("/Runtime/").substringBefore('/'))) each(n, thinArm64(MachO.MH_EXECUTE).inputStream()) }) {}
+    val whole = { v: String -> listOf("./dotnet", "./host/fxr/$v/libhostfxr.dylib", "./shared/Microsoft.NETCore.App/$v/libcoreclr.dylib") }
+    check("a name that leads out of the archive is refused", runCatching { prepare { listOf("../../evil") } }.isFailure && !File(tmp, "Games/evil").exists())
+    check("an archive without the runtime is refused", runCatching { prepare { listOf("./LICENSE.txt") } }.isFailure)
+    asked = ArrayList()
+    prepare(whole)
+    eq("asked of Microsoft", asked.toList(), listOf("https://builds.dotnet.microsoft.com/dotnet/Runtime/8.0.0/dotnet-runtime-8.0.0-osx-arm64.tar.gz"))
+    val b = MacBundles.scan(File(tmp, "Games")).singleOrNull()
+    eq("one game is found", b?.name, "tModLoader")
+    eq("by its own id", b?.bundleId, "net.tmodloader.tModLoader")
+    // Read as on the phone, where a path has no drive letter.
+    val script = LaunchScript.parse(File(b!!.appDir, "Contents/MacOS/launch.sh").readText(), "/sdcard/Games/tModLoader/tModLoader.app/Contents/MacOS/launch.sh")
+    eq("it starts .NET", script.executable, "/sdcard/Games/tModLoader/dotnet_arm64/dotnet")
+    eq("with the game", script.args, listOf("tModLoader.dll", "-steam"))
+    eq("in its folder", script.workDir, "/sdcard/Games/tModLoader")
+    eq("with its libraries", script.env, linkedMapOf("DYLD_LIBRARY_PATH" to "/sdcard/Games/tModLoader/Libraries/Native/OSX", "DOTNET_ROLL_FORWARD" to "Disable"))
+    eq("every word of the script is understood", script.notes, emptyList<String>())
+    prepare(whole)
+    eq("nothing is fetched twice", asked.size, 1)
+    put("tModLoader.runtimeconfig.json", config("8.0.22"))
+    prepare(whole)
+    check("another version takes its place", asked.size == 2 && FolderGames.hasDotnet(dir, "8.0.22") && !FolderGames.hasDotnet(dir, "8.0.0"))
+    tmp.deleteRecursively()
+}
+
 private fun testIcns() {
     println("-- icns")
     check("not an icns", Icns.bestPng("hello, this is not an icon".toByteArray()) == null)
@@ -365,6 +437,8 @@ fun main(args: Array<String>) {
     testGameGuide(File(generated, "gameguide"))
     testStubLauncher(File(generated, "stub"))
     testSwiftUiProgram(File(generated, "swiftui"))
+    testFolderGame(File(generated, "folder_game"))
+    testEncryptedProgram(File(generated, "encrypted"))
     var games = 0
     for (arg in args.drop(1)) {
         val (key, path) = arg.split("=", limit = 2)

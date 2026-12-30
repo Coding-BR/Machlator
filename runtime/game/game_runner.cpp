@@ -78,6 +78,7 @@
 #include "../frameworks/host_net.hpp"
 #include "../frameworks/steam_cloud.hpp"
 #include "../graphics/gl/gl_api.hpp"
+#include "../graphics/gl/gl_frame_shot.hpp"
 #include "../graphics/metal/metal_api.hpp"
 #include "../graphics/metal/metal_runtime_program.hpp"
 #include "../graphics/metal/metal_runtime_particles.hpp"
@@ -2539,7 +2540,7 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     // A game that draws with Vulkan through MoltenVK: its calls go straight to this device (mvk_direct.hpp), so it is made
     // with what the game expects. robustBufferAccess: such games ask for it, and Apple's GPUs never fault on a bad read.
     // Also for a run that only compiles: its pipelines are for this very device.
-    if (const std::string mvk = gfx::mvk::find_in_bundle(paths.exe_path, paths.bundle_dir); !mvk.empty()) {
+    if (const std::string mvk = gfx::mvk::find_in_bundle(paths.exe_path, paths.bundle_dir, g_library_path); !mvk.empty()) {
         if ((cfg.ab_flags & RunnerConfig::kExpGameMoltenVk) != 0) {
             MLR_LOGW(kTag, "Vulkan functions of the game's own found in %s; Debug switch: the game draws through them, that is "
                      "through Metal", mvk.c_str());
@@ -2842,6 +2843,13 @@ void simulate_8gb_phone(gfx::vk::VkContext& vk_ctx) {
              static_cast<unsigned long long>(darwin_reported_memory_override() >> 20));
 }
 
+// Only a main program has a __PAGEZERO. An Intel one with a small one may have memory at low addresses.
+void allow_low_memory_of(const loader::LoadedImage& img) {
+    for (const auto& s : img.parsed.segments) {
+        if (s.segname == "__PAGEZERO") darwin::allow_low_memory(s.vmsize);
+    }
+}
+
 // Loads the game executable and applies everything that works on its image: the CPU compatibility patches, the
 // profile's verified patches, ObjC metadata, then the profile's config variables and state logs. Null when it cannot
 // be loaded.
@@ -2858,18 +2866,27 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
     }
     boot::phase(boot::Phase::kImagesLoaded);
     frameworks::report_discord_stub_unknown(dyld.resolver());
-    apply_cpu_compat_patches(main_img);
-    gfx::mvk::patch_image(*main_img);
-    run_image_hooks(*main_img, cfg);
+    // These read and change arm64 code. In an Intel program they take x86-64 bytes for such instructions, and they give the
+    // pages the right to run: a function of the program called straight from a library of ours then ran as arm64 code instead
+    // of faulting into the translator (Torchlight II, SIGILL in its std::streambuf, log of 2026-12-29).
+    const bool arm64 = !x86::active();
+    if (arm64) {
+        apply_cpu_compat_patches(main_img);
+        gfx::mvk::patch_image(*main_img);
+    }
+    run_image_hooks(*main_img, cfg);  // for an Intel program only the hooks that leave code alone
     profile_image(cfg, *main_img);
+    if (!arm64) allow_low_memory_of(*main_img);
     GameImage gi;
     gi.image = main_img;
     gi.cfg = &cfg;
     gi.markers = &m;
     gi.ray_tracing = vk_ctx.supports_ray_query();
-    if (profile) profile->patch_image(gi);
-    strengthen_acquire_loads(main_img);
-    guard_uncached_atomics(main_img);
+    if (arm64) {
+        if (profile) profile->patch_image(gi);
+        strengthen_acquire_loads(main_img);
+        guard_uncached_atomics(main_img);
+    }
     objc::register_macho_objc_metadata(*main_img);
     run_classes_hooks(*main_img);
     if (profile) profile->image_ready(gi);
@@ -3078,6 +3095,7 @@ int run_game(const RunnerConfig& cfg) {
     if (!vfs::mount_net_game(paths.bundle_dir)) return 1;
     if (profile) profile->prepare(cfg);
     const MarkerSettings markers = read_marker_settings(cfg.game_root, log_dir);
+    gfx::gl::watch_for_frame_shot(log_dir);
     apply_marker_switches(markers);
     // A game that bundles Microsoft's PlayFab Party (crossplay) is kept offline: its PartyInitialize crashed the runtime.
     darwin::install_offline_playfab_party();
@@ -3122,6 +3140,7 @@ int run_game(const RunnerConfig& cfg) {
 
     // Known before the first symbol is registered and the first image is loaded: all of that is made for one kind.
     const bool intel = probe_program(other_first ? first.path : paths.exe_path) == ProgramKind::kX86_64;
+    x86::set_store_dir(cfg.data_dir + "/translated_code");  // GameSetup.translatedCodeDir: the launcher deletes it
     if (!x86::begin(intel ? x86::Guest::kIntel : x86::Guest::kArm64)) {
         MLR_LOGE(kTag, "'%s' is an Intel program, and what translates those does not start here", paths.exe_path.c_str());
         return 1;
@@ -3180,11 +3199,14 @@ int run_game(const RunnerConfig& cfg) {
     // is all in UnityPlayer.dylib, whose 87 TPIDRRO_EL0 reads stayed unpatched and the first one ended Disco Elysium
     // right after LC_MAIN, 0.1.87 log). Before the image's initializers, as for the executable.
     dyld.set_image_mapped_hook([cfg](loader::LoadedImage& img) {  // a copy: a library may load after run_game returned
-        if (!x86::active()) {  // all of these read and change arm64 code
+        const bool arm64 = !x86::active();
+        if (arm64) {  // these read and change arm64 code
             apply_cpu_compat_patches(&img);
             gfx::mvk::patch_image(img);
-            run_image_hooks(img, cfg);
-            profile_image(cfg, img);
+        }
+        run_image_hooks(img, cfg);
+        profile_image(cfg, img);
+        if (arm64) {
             strengthen_acquire_loads(&img);
             guard_uncached_atomics(&img);
         }
@@ -3252,7 +3274,15 @@ int run_game(const RunnerConfig& cfg) {
     install_crash_handlers(cfg.alarm_seconds);
     start_stall_sampler(cfg.perf_diagnostics);
     // SIGRTMIN + 7: the stall sampler; + 9, + 10: darwin_libsystem_ext.cpp.
-    if (cfg.ab_flags & RunnerConfig::kExpCpuProfile) cpu_profiler::start(SIGRTMIN + 8, g_va_mask);
+    if (cfg.ab_flags & RunnerConfig::kExpCpuProfile) {
+        if (x86::active()) {
+            cpu_profiler::Translated t;
+            x86::translated_code(&t.lo, &t.hi);
+            t.place = &x86::program_place;
+            cpu_profiler::set_translated(t);
+        }
+        cpu_profiler::start(SIGRTMIN + 8, g_va_mask);
+    }
 
     darwin::set_exec_handler(&exec_prepare, &exec_commit);
     darwin::set_spawn_handler(&spawn_prepare);
@@ -3307,6 +3337,7 @@ int run_game(const RunnerConfig& cfg) {
     (void)world.release();
     gfx::metal::shutdown_flush();  // pipeline cache + log
     gfx::vk::restore_gpu_power();
+    x86::save_translations();
     std::fflush(stdout);
     std::fflush(stderr);
     // A game whose main() returned (one that calls exit() comes by on_process_end): its changed saves go to Steam Cloud,

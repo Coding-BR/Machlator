@@ -156,6 +156,9 @@ void methods_changed();
 
 // ---- starting (game_runner.cpp) ------------------------------------------------------------------------------------
 
+// The folder where translated code is kept for the game's next start (runtime/third_party/aarchx/src/mlr_store.c), before
+// begin(). MACHLATOR_X86_STORE=0: nothing is kept.
+void set_store_dir(const std::string& dir);
 // Says what the program is. For an Intel one the translator is loaded; false when it is not in this build.
 bool begin(Guest guest);
 
@@ -174,6 +177,11 @@ void add_libraries(loader::DyldRuntime& dyld);
 // code of the program: the pages [lo, hi) with the rights it asked for (PROT_*); never executable for the processor
 void set_code(std::uintptr_t lo, std::uintptr_t hi, int prot);
 inline void code_gone(std::uintptr_t lo, std::uintptr_t hi) { set_code(lo, hi, 0); }
+// A file of the program is mapped at [lo, hi), its header at `header`: what is translated of it is kept for the next run.
+void add_image(std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t header);
+void image_gone(std::uintptr_t lo, std::uintptr_t hi);
+// Before the process ends: what is not in storage yet is written (it is by itself, two seconds after it was made).
+void save_translations();
 bool is_program_code(std::uintptr_t at);
 
 // SIGSEGV and SIGBUS: true when the thread may go on
@@ -199,6 +207,9 @@ bool to_signal_stack();
 void left_by_jump();
 // what the program was doing in this context; false when the thread runs none of it
 bool program_state(void* ucontext, std::uint64_t* rip, std::uint64_t gpr[16]);
+// The same, and which of the two it is: 1 in its own code, 2 in a function it called (rip: where that one returns to), 0.
+int program_place(void* ucontext, std::uint64_t* rip, std::uint64_t gpr[16]);
+void translated_code(std::uintptr_t* lo, std::uintptr_t* hi);
 // In a signal handler that stops the thread or runs one of the program's: true when the thread holds a lock of the
 // translator, which whoever sent the signal may need. The handler returns then, and the signal comes again.
 bool not_now(int sig, const void* siginfo);

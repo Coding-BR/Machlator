@@ -29,7 +29,8 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
         if (itself) RuntimeSwitch(name, "0", str(why) + " " + hint, onByDefault = true) else RuntimeSwitch(name, value, hint)
 
     private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = (if (!setup.game.intelOnly) emptyList() else listOf(
-        str(R.string.intel_games) to listOf(RuntimeSwitch("MACHLATOR_X86_ORDER", "1", str(R.string.switch_x86_order))),
+        str(R.string.intel_games) to listOf(RuntimeSwitch("MACHLATOR_X86_ORDER", "1", str(R.string.switch_x86_order)),
+            RuntimeSwitch("MACHLATOR_X86_STORE", "0", str(R.string.switch_x86_store))),
     )) + listOf(
         str(R.string.shaders) to listOf(
             RuntimeSwitch("MACHLATOR_SHADER_AUDIT", "1", str(R.string.the_shader_translator_s_warnings_in)),
@@ -134,6 +135,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch(RuntimeVars.PAD_XINPUT_ORDER, if (padAsOnWindows) "0" else "1",
                 str(if (padAsOnWindows) R.string.switch_pad_xinput_order_own else R.string.switch_pad_xinput_order), onByDefault = padAsOnWindows)),
         "OpenGL" to listOf(
+            RuntimeSwitch("MACHLATOR_GL_WAIT", "1", str(R.string.switch_gl_wait), onByDefault = true),
             RuntimeSwitch("MACHLATOR_GL_ERRORS", "0", str(R.string.on_by_default_opengl_errors_go), onByDefault = true),
             RuntimeSwitch("ZINK_DEBUG", "noshobj,nobgc", str(R.string.opengl_games_the_driver_builds_a)),
             RuntimeSwitch("MACHLATOR_GL_PROBE", "1", str(R.string.a_few_seconds_after_the_start))),

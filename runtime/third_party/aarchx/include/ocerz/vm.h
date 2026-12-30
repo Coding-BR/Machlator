@@ -94,12 +94,14 @@ uint64_t ocerz_vm_call_sentinel(void);
 typedef struct OcerzGuestCall {
     uint64_t gpr[6];
     uint64_t xmm[8];
-    uint64_t stack[16];
     int nstack;
     uint64_t rax;
     uint64_t xmm0;
     uint64_t rdx;
     uint64_t xmm1;
+    /* Machlator: last, so that a call clears only what stands before it, and 32 of them: std::fpos, which every move of a
+     * C++ stream gives by value, takes 17. */
+    uint64_t stack[32];
 } OcerzGuestCall;
 
 OcerzCPU *ocerz_vm_current_cpu(void);

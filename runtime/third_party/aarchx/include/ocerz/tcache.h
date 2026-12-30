@@ -111,4 +111,13 @@ int ocerz_tcache_side_dir(const char *sub, int make, char *out, size_t n);
 
 int ocerz_tcache_warm_has(uint64_t key);
 
+/* Machlator (src/mlr_store.c): the store lies in dir, holds max_mb at most and leaves min_free_mb of the storage free;
+ * the OCERZ_TCACHE_* variables, for tests, go before these. Called before anything else here. */
+void ocerz_tcache_configure(const char *dir, unsigned max_mb, unsigned min_free_mb);
+/* opens the store and starts its writer; not left to the first block, which is made with the JIT's lock held */
+void ocerz_tcache_start(void);
+uint64_t ocerz_tcache_bytes(void);     /* in the store now */
+uint64_t ocerz_tcache_dropped(void);   /* records not written: the storage was slower than the JIT */
+extern int ocerz_tcache_order;         /* ocerz_mlr_start's memory_order: the code differs with it */
+
 #endif

@@ -389,13 +389,17 @@ static inline int os_unfair_lock_trylock(os_unfair_lock *l) { return pthread_mut
 #define COMPRESSION_LZ4 0x100
 #define COMPRESSION_LZ4_RAW 0x101
 static inline size_t compression_decode_scratch_buffer_size(int alg) { (void)alg; return 0; }
-static inline size_t compression_encode_scratch_buffer_size(int alg) { (void)alg; return 0; }
+/* Machlator: src/mlr_store.c has them (they answered 0 here, and every record was kept unpacked) */
+size_t ocerz_lz4_pack_scratch(void);
+size_t ocerz_lz4_pack(uint8_t *to, size_t room, const uint8_t *from, size_t n, void *scratch);
+size_t ocerz_lz4_unpack(uint8_t *to, size_t room, const uint8_t *from, size_t n);
+static inline size_t compression_encode_scratch_buffer_size(int alg) { (void)alg; return ocerz_lz4_pack_scratch(); }
 static inline size_t compression_encode_buffer(uint8_t *dst, size_t dstlen, const uint8_t *src,
                                                size_t srclen, void *scratch, int alg)
-{ (void)dst; (void)dstlen; (void)src; (void)srclen; (void)scratch; (void)alg; return 0; }
+{ (void)alg; return ocerz_lz4_pack(dst, dstlen, src, srclen, scratch); }
 static inline size_t compression_decode_buffer(uint8_t *dst, size_t dstlen, const uint8_t *src,
                                                size_t srclen, void *scratch, int alg)
-{ (void)dst; (void)dstlen; (void)src; (void)srclen; (void)scratch; (void)alg; return 0; }
+{ (void)scratch; (void)alg; return ocerz_lz4_unpack(dst, dstlen, src, srclen); }
 
 /* ---- MINCORE -------------------------------------------------------------- */
 #ifndef MINCORE_INCORE

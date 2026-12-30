@@ -436,6 +436,65 @@ object MachO {
         false
     }
 
+    /**
+     * Whether the code of [file] that runs here is encrypted, so that nothing here can run it: a copy protection whose key is
+     * given to the program from outside (Metro 2033 Redux from Steam: it crashed at its first instruction). Such bytes look
+     * like noise, 7.5 bits of each 8 and more; the code of 67 programs and libraries of games has 6.8 at the most. Read
+     * where the program begins and in the middle, both must be so: a program that opens itself begins with plain code.
+     */
+    fun isEncrypted(file: File): Boolean = try {
+        RandomAccessFile(file, "r").use { f ->
+            val at = sliceThatRuns(f) ?: return false
+            f.seek(at)
+            val h = ByteArray(32).also { f.readFully(it) }
+            fun le(b: ByteArray, o: Int) = Integer.reverseBytes(be32(b, o))
+            val size = le(h, 20)
+            if (le(h, 0) != 0xFEEDFACF.toInt() || size !in 8..MAX_COMMANDS) return false
+            val c = ByteArray(size).also { f.readFully(it) }
+            var entry = -1L
+            var text = -1L
+            var textSize = 0L
+            var o = 0
+            while (o + 8 <= size) {
+                val len = le(c, o + 4)
+                if (len < 8 || len > size - o) return false
+                when (le(c, o)) {
+                    LC_MAIN -> if (len >= 24) entry = le(c, o + 8).toLong() and 0xFFFFFFFFL
+                    LC_SEGMENT_64 -> if (len >= 72) for (i in 0 until le(c, o + 64)) {
+                        val s = o + 72 + i * 80
+                        if (s + 80 > o + len) break
+                        if (String(c, s, 16, Charsets.ISO_8859_1).trimEnd('\u0000') != "__text") continue
+                        textSize = (le(c, s + 40).toLong() and 0xFFFFFFFFL) or (le(c, s + 44).toLong() shl 32)
+                        text = le(c, s + 48).toLong() and 0xFFFFFFFFL
+                    }
+                }
+                o += len
+            }
+            if (text < 0 || textSize < (1L shl 20) || entry !in text until text + textSize) return false
+            noise(f, at + minOf(entry, text + textSize - NOISE_SAMPLE)) && noise(f, at + text + textSize / 2)
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    private const val LC_SEGMENT_64 = 0x19
+    private const val LC_MAIN = 0x80000028.toInt()
+    private const val NOISE_SAMPLE = 1 shl 16
+
+    private fun noise(f: RandomAccessFile, at: Long): Boolean {
+        val b = ByteArray(NOISE_SAMPLE)
+        f.seek(at)
+        f.readFully(b)
+        val count = IntArray(256)
+        for (v in b) count[v.toInt() and 0xFF]++
+        var bits = 0.0
+        for (n in count) if (n != 0) {
+            val p = n.toDouble() / b.size
+            bits -= p * (Math.log(p) / Math.log(2.0))
+        }
+        return bits > 7.2
+    }
+
     /** Whether [what] stands in the [bytes] bytes of [f] from [at]. */
     private fun holds(f: RandomAccessFile, at: Long, bytes: Long, what: ByteArray): Boolean {
         val b = ByteArray(1 shl 18)
@@ -740,6 +799,9 @@ object MacBundles {
                 "исполняемый файл${if (script != null) " $shownExe (его запускает ${script.name})" else ""} собран только под ${arch.describe()}: нужна сборка для Apple Silicon (arm64)",
                 "виконуваний файл${if (script != null) " $shownExe (його запускає ${script.name})" else ""} зібрано лише під ${arch.describe()}: потрібна збірка для Apple Silicon (arm64)")
             wrapper != null && !wrapper.translatesForArm -> Triple(WrapperCheck.problemText(wrapper), null, null)
+            MachO.isEncrypted(exe) -> Triple("$shownExe is encrypted: this game's copy protection keeps its code closed, so it cannot be started here",
+                "код программы $shownExe зашифрован: так устроена защита этой игры от копирования, поэтому запустить её здесь нельзя",
+                "код програми $shownExe зашифровано: так влаштований захист цієї гри від копіювання, тому запустити її тут не можна")
             isSwiftUiProgram(app, exe) -> Triple("this is a Mac program with a window made by SwiftUI, not a game: SwiftUI is a part of macOS that Machlator does not have, so there is nothing to show. If it starts or installs a game, add that game's own .app",
                 "это программа для Mac с окном на SwiftUI, а не игра: SwiftUI — часть macOS, которой в Machlator нет, поэтому показать её окно нельзя. Если она запускает или устанавливает игру, добавьте .app самой игры",
                 "це програма для Mac з вікном на SwiftUI, а не гра: SwiftUI — частина macOS, якої в Machlator немає, тому показати її вікно неможливо. Якщо вона запускає або встановлює гру, додайте .app самої гри")

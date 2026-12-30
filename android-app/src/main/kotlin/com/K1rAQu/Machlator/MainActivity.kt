@@ -310,6 +310,7 @@ class MainActivity : Activity(), TurnedScreen {
         override fun rebuild() = page.refresh()
         override fun compileNow() = launchGame(psoWarmupOnly = true)
         override fun clearCache() = clearCacheDialog()
+        override fun deleteTranslatedCode() = deleteTranslatedCodeDialog()
         override fun installDriver() = Components.pickDriver(this@MainActivity, REQ_PICK_DRIVER)
         override fun deleteDriver(d: DriverStore.Driver) = Components.confirmDeleteDriver(this@MainActivity, d) {
             chooseDriver(applicationContext, game.id, if (DriverStore.find(applicationContext, d.id) == null) DriverStore.SYSTEM_ID else d.id)
@@ -841,6 +842,35 @@ class MainActivity : Activity(), TurnedScreen {
                 page.update()
             }
         }.start()
+    }
+
+    /** An Intel game's code translated in earlier runs (user, 2026-12-30). */
+    private fun deleteTranslatedCodeDialog() {
+        if (GameRemoval.gameRunning(this)) {
+            Toast.makeText(this, str(R.string.a_game_is_running_close_it), Toast.LENGTH_LONG).show()
+            return
+        }
+        val bytes = setup.translatedCodeBytes
+        if (bytes == 0L) {
+            Toast.makeText(this, str(R.string.translated_code_none), Toast.LENGTH_LONG).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(str(R.string.translated_code_ask))
+            .setMessage(str(R.string.translated_code_note, sizeText(bytes)))
+            .setPositiveButton(str(R.string.delete)) { _, _ ->
+                Thread {
+                    val ok = GameRemoval.deleteTree(setup.translatedCodeDir()) == 0
+                    runOnUiThread {
+                        Toast.makeText(this, str(if (ok) R.string.translated_code_deleted else R.string.some_cache_files_could_not_be),
+                            Toast.LENGTH_SHORT).show()
+                        setup.lookAgain()
+                        page.update()
+                    }
+                }.start()
+            }
+            .setNegativeButton(str(R.string.cancel), null)
+            .show()
     }
 
     // ---------------------------------------------------------------- activity results

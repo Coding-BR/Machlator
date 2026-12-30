@@ -1,5 +1,6 @@
 #include "game_profile.hpp"
 #include "engine_module.hpp"
+#include "../x86/guest.hpp"
 
 #include <atomic>
 
@@ -45,18 +46,25 @@ std::vector<EngineModule*>& engines() {
     static std::vector<EngineModule*> list;
     return list;
 }
-std::vector<ImageHook>& image_hooks() {
-    static std::vector<ImageHook> list;
+struct RegisteredHook {
+    ImageHook hook;
+    HookFor what;
+};
+std::vector<RegisteredHook>& image_hooks() {
+    static std::vector<RegisteredHook> list;
     return list;
 }
 }  // namespace
 
-void register_image_hook(ImageHook hook) {
-    if (hook) image_hooks().push_back(hook);
+void register_image_hook(ImageHook hook, HookFor what) {
+    if (hook) image_hooks().push_back({hook, what});
 }
 
 void run_image_hooks(loader::LoadedImage& img, const RunnerConfig& cfg) {
-    for (ImageHook h : image_hooks()) h(img, cfg);
+    const bool intel = x86::active();
+    for (const RegisteredHook& h : image_hooks()) {
+        if (!intel || h.what == HookFor::kAnyProcessor) h.hook(img, cfg);
+    }
 }
 
 namespace {

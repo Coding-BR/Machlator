@@ -178,6 +178,54 @@ static double host_sse(int n)
     return sum;
 }
 
+/* The packer of the store's records (mlr_store.c): what it packs comes out the same, and damaged data is refused without a
+ * byte written outside. */
+size_t ocerz_lz4_pack_scratch(void);
+size_t ocerz_lz4_pack(uint8_t *to, size_t room, const uint8_t *from, size_t n, void *scratch);
+size_t ocerz_lz4_unpack(uint8_t *to, size_t room, const uint8_t *from, size_t n);
+
+static void packer(void)
+{
+    enum { MOST = 200000, EDGE = 64 };
+    uint8_t *in = malloc(MOST), *packed = malloc(MOST + EDGE), *out = malloc(MOST + EDGE);
+    void *scratch = malloc(ocerz_lz4_pack_scratch());
+    unsigned seed = 1;
+#define RND() (seed = seed * 1103515245u + 12345u, seed >> 16)
+    u64 wrong = 0, smaller = 0, outside = 0, refused = 0;
+    for (int round = 0; round < 1200; round++) {
+        size_t n = round < 80 ? (size_t)round : round % 100 == 0 ? MOST : RND() % 5000;
+        const int kind = round % 6;
+        for (size_t i = 0; i < n; i++)
+            in[i] = kind == 0 ? 0 : kind == 1 ? (uint8_t)RND() : kind == 2 ? (uint8_t)(i % 3) :
+                    kind == 3 ? (i > 40 && i / 16 % 4 ? in[i - 1 - i / 16 * 7 % 40] : (uint8_t)RND()) :
+                    kind == 4 ? (uint8_t)(i / 300) : (uint8_t)"translated code of a program "[i % 29];
+        if (kind == 5 && n > 100) in[n / 2] ^= 1;
+        memset(packed, 0xa5, MOST + EDGE);
+        const size_t room = round % 7 == 3 ? n / 3 : n;
+        size_t z = ocerz_lz4_pack(packed, room, in, n, scratch);
+        if (z > room) wrong++;
+        for (int i = 0; i < EDGE; i++) outside += packed[room + i] != 0xa5;
+        if (!z) { refused += kind != 1 && n > 200 && room == n; continue; }
+        if (z < n / 2) smaller++;
+        memset(out, 0x5a, n + EDGE);
+        if (ocerz_lz4_unpack(out, n, packed, z) != n || memcmp(in, out, n)) wrong++;
+        for (int bad = 0; bad < 6; bad++) {
+            const size_t at = RND() % z;
+            const uint8_t was = packed[at];
+            packed[at] = (uint8_t)RND();
+            const size_t r = ocerz_lz4_unpack(out, n, packed, bad & 1 ? z : RND() % (z + 1));
+            if (r > n) wrong++;
+            packed[at] = was;
+        }
+        for (int i = 0; i < EDGE; i++) outside += out[n + i] != 0x5a;
+    }
+    check(wrong == 0, "packed and unpacked again", wrong, 0);
+    check(refused == 0, "what repeats is packed", refused, 0);
+    check(outside == 0, "the packer stays in its buffers", outside, 0);
+    check(smaller > 500, "what repeats gets smaller", smaller, 500);
+    free(in); free(packed); free(out); free(scratch);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 4096);
@@ -267,6 +315,7 @@ int main(int argc, char **argv)
     int (*entry)(const Host *, u64) = (int (*)(const Host *, u64))ocerz_guest_callable(eh->e_entry, "i(pL)");
     static const char *const names[] = { "calls", "variadics", "callbacks", "jumps", "own code", "threads", "messages", "sums", "faults", "speeds" };
     const int only = argc > 2 ? atoi(argv[2]) : -1;
+    packer();
     for (u64 i = 0; i < 10; i++) {
         if (only >= 0 && (u64)only != i) continue;
         printf("%s\n", names[i]);

@@ -130,10 +130,17 @@ int ocerz_jit_ras_wraps(void);
 
 int ocerz_jit_guest_gprs_at(const struct OcerzVM *vm, const void *host_pc,
                             const uint64_t *host_x, const OcerzCPU *cpu, uint64_t out[16]);
+/* Machlator: the same for a thread stopped anywhere in translated code, and where the guest was. 0: not in it. */
+int ocerz_jit_stop_state(const struct OcerzVM *vm, const void *host_pc, const uint64_t *host_x, const OcerzCPU *cpu,
+                         uint64_t *rip, uint64_t gpr[16]);
 void ocerz_jit_fault_recover_regs(const struct OcerzVM *vm, const void *host_pc,
                                   const uint64_t *host_x, OcerzCPU *cpu);
 
 void ocerz_jit_fault_recover_flags(const struct OcerzVM *vm,
                                    const void *host_pc, OcerzCPU *cpu);
+
+/* Machlator: what became of the blocks of the program's images: loaded from the store, put into it, found there but not
+ * usable any more, and made of something no record can name. */
+void ocerz_jit_store_counts(unsigned long long n[4]);
 
 #endif

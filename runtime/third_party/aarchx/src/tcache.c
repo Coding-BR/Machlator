@@ -163,6 +163,12 @@
 #else
 #include <elf.h>
 #include <stdatomic.h>
+#include <sys/auxv.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#ifndef AT_HWCAP2
+#define AT_HWCAP2 26
+#endif
 #endif
 #include <pthread.h>
 #include <stdio.h>
@@ -183,11 +189,15 @@ extern char **environ;
 #define TC_IDX_MAGIC 0x32494354u
 #define TC_DAT_MAGIC 0x32444354u
 #define TC_ZREC_MAGIC 0x315a4354u
+#if defined(__APPLE__)
 #define TC_SLOTS (1ull << 22)
+#else
+#define TC_SLOTS (1ull << 21)   /* Machlator: one game's code, and the index is read and kept in memory whole */
+#endif
 #define TC_PROBE 64
 #define TC_BUF_BYTES (256u << 10)
 #define TC_OUT_BYTES (512u << 10)
-#define TC_QMAX 4
+#define TC_QMAX 8
 #define TC_REC_MAX (256u << 10)
 #define TC_LOC_OFF_BITS 40
 
@@ -244,6 +254,19 @@ static struct { uint8_t *p; size_t n; } g_q[TC_QMAX];
 static int g_qn, g_busy, g_writer, g_nspare;
 static uint8_t *g_spare[TC_QMAX];
 static pthread_t g_writer_tid;
+/* Machlator (ocerz_tcache_configure) */
+static char g_set_dir[960];
+static unsigned g_set_max_mb, g_set_min_free_mb;
+static int g_fresh;                       /* the buffer has records its writer has not been told of; under g_lock */
+static uint64_t g_dropped;
+int ocerz_tcache_order;
+
+void ocerz_tcache_configure(const char *dir, unsigned max_mb, unsigned min_free_mb)
+{
+    snprintf(g_set_dir, sizeof g_set_dir, "%s", dir ? dir : "");
+    g_set_max_mb = max_mb;
+    g_set_min_free_mb = min_free_mb;
+}
 
 int ocerz_tcache_mode(void)
 {
@@ -467,6 +490,11 @@ static uint64_t fingerprint(void)
         size_t n = self_build_id(id, sizeof id);
         if (n)
             h = fnv(h, id, n);
+        else
+            return 0;   /* Machlator: nothing says which build this is, and another one's code must not be run */
+        /* the instructions the code may use, and how it keeps memory in order */
+        uint64_t cpu[3] = { getauxval(AT_HWCAP), getauxval(AT_HWCAP2), (uint64_t)ocerz_tcache_order };
+        h = fnv(h, cpu, sizeof cpu);
     }
 #endif
     uint64_t v[4] = { (uint64_t)ocerz_mode, ocerz_low_base, ocerz_top_base, ocerz_guest_base };
@@ -613,7 +641,8 @@ static void *prune_other_dirs(void *arg)
         nk++;
     }
     closedir(d);
-    uint64_t budget = free_bytes() < g_floor_bytes ? 0 : 2ull << 30;
+    /* Machlator: a store of another build is of no use on a phone, however new it is */
+    uint64_t budget = free_bytes() < g_floor_bytes || g_set_dir[0] ? 0 : 2ull << 30;
     while (nk > 0 && total > budget) {
         int oldest = 0;
         for (int i = 1; i < nk; i++)
@@ -650,7 +679,13 @@ static int open_index(void)
             unlink(tmp);
             return 0;
         }
+#if defined(__APPLE__)
         if (link(tmp, path) == 0) {
+#else
+        /* Android allows an app no hard links: moved into place, and never over an index another process made */
+        if (link(tmp, path) == 0 || syscall(__NR_renameat2, AT_FDCWD, tmp, AT_FDCWD, path, 1 /* RENAME_NOREPLACE */) == 0 ||
+            (access(path, F_OK) != 0 && rename(tmp, path) == 0)) {
+#endif
             fd = t;
         } else {
             close(t);
@@ -730,6 +765,10 @@ static int store_dir_name(char *out, size_t n, uint64_t fp)
     const char *dir = getenv("OCERZ_TCACHE_DIR");
     const char *home = getenv("HOME");
     int k;
+    if (!fp)
+        return 0;
+    if (!dir || !dir[0])
+        dir = g_set_dir;
     if (dir && dir[0])
         k = snprintf(out, n, "%s/tc-%016llx", dir, (unsigned long long)fp);
     else if (home && home[0])
@@ -753,7 +792,7 @@ int ocerz_tcache_native(void)
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("OCERZ_TCACHE_NATIVE");
-        on = v && atoi(v) > 0;
+        on = v ? atoi(v) > 0 : g_set_dir[0] != 0;
     }
     return on;
 }
@@ -790,9 +829,9 @@ static int open_store(void)
     if (g_log < 0)
         g_log = getenv("OCERZ_TCACHE_LOG") ? 1 : 0;
     const char *mx = getenv("OCERZ_TCACHE_MAX_MB");
-    g_cap_bytes = (uint64_t)(mx && atoi(mx) > 0 ? atoi(mx) : 4096) << 20;
+    g_cap_bytes = (uint64_t)(mx && atoi(mx) > 0 ? atoi(mx) : g_set_max_mb ? (int)g_set_max_mb : 4096) << 20;
     const char *mf = getenv("OCERZ_TCACHE_MIN_FREE_MB");
-    g_floor_bytes = (mf && *mf ? strtoull(mf, NULL, 10) : 10240) << 20;
+    g_floor_bytes = (mf && *mf ? strtoull(mf, NULL, 10) : g_set_dir[0] ? g_set_min_free_mb : 10240) << 20;
     g_fp = fingerprint();
     if (!store_dir_name(g_dir, sizeof g_dir, g_fp))
         return 0;
@@ -1456,13 +1495,57 @@ static void store_buffer(const uint8_t *raw_buf, size_t n)
     write_stored(g_obuf, o);
 }
 
+#if !defined(__APPLE__)
+/*
+ * Machlator: a game on a phone is ended without a word, and up to 256 KB of records were lost with it each time. What
+ * has waited for two seconds is written though the buffer is not full. And a line for the log, seldom and seldomer.
+ */
+extern void ocerz_mlr_store_report(void);
+static void hand_off_locked(void);
+
+/* g_qlock is held, before and after, and there is nothing in the queue. */
+static void writer_idle(void)
+{
+    static time_t report_at, report_step = 30;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    if (!report_at)
+        report_at = until.tv_sec + report_step;
+    until.tv_sec += __atomic_load_n(&g_fresh, __ATOMIC_RELAXED) ? 2 : report_step;
+    if (pthread_cond_timedwait(&g_qwork, &g_qlock, &until) != ETIMEDOUT)
+        return;
+    pthread_mutex_unlock(&g_qlock);
+    pthread_mutex_lock(&g_lock);
+    pthread_mutex_lock(&g_qlock);
+    int waiting = g_qn;
+    pthread_mutex_unlock(&g_qlock);
+    if (!waiting)
+        hand_off_locked();   /* of an empty queue it does not wait for this thread */
+    pthread_mutex_unlock(&g_lock);
+    if (time(NULL) >= report_at) {
+        ocerz_mlr_store_report();
+        report_step *= 2;
+        report_at = time(NULL) + report_step;
+    }
+    pthread_mutex_lock(&g_qlock);
+}
+#endif
+
 static void *writer_main(void *arg)
 {
     (void)arg;
+#if !defined(__APPLE__)
+    pthread_setname_np("x86-store");
+    setpriority(PRIO_PROCESS, (id_t)syscall(__NR_gettid), 10);
+#endif
     pthread_mutex_lock(&g_qlock);
     for (;;) {
         while (!g_qn)
+#if defined(__APPLE__)
             pthread_cond_wait(&g_qwork, &g_qlock);
+#else
+            writer_idle();
+#endif
         uint8_t *b = g_q[0].p;
         size_t n = g_q[0].n;
         g_busy = 1;
@@ -1491,11 +1574,8 @@ static uint8_t *take_buffer(void)
     return b ? b : (uint8_t *)malloc(TC_BUF_BYTES);
 }
 
-static void hand_off_locked(void)
+static void start_writer(void)   /* g_qlock is held */
 {
-    if (!g_buf || !g_buf_n)
-        return;
-    pthread_mutex_lock(&g_qlock);
     if (!g_writer) {
         pthread_attr_t at;
         pthread_attr_init(&at);
@@ -1503,6 +1583,15 @@ static void hand_off_locked(void)
         g_writer = pthread_create(&g_writer_tid, &at, writer_main, NULL) == 0;
         pthread_attr_destroy(&at);
     }
+}
+
+static void hand_off_locked(void)
+{
+    if (!g_buf || !g_buf_n)
+        return;
+    __atomic_store_n(&g_fresh, 0, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_qlock);
+    start_writer();
     if (!g_writer) {
         pthread_mutex_unlock(&g_qlock);
         store_buffer(g_buf, g_buf_n);
@@ -1532,6 +1621,8 @@ static int profile_path(char *out, size_t n, const char *leaf)
 {
     const char *dir = getenv("OCERZ_TCACHE_DIR");
     const char *home = getenv("HOME");
+    if (!dir || !dir[0])
+        dir = g_set_dir;
     if (dir && dir[0])
         snprintf(out, n, "%s/profiles%s%s", dir, leaf ? "/" : "", leaf ? leaf : "");
     else if (home && home[0])
@@ -2141,35 +2232,84 @@ static void flush_atexit(void)
     ocerz_tcache_flush();
 }
 
+/* the scratch space of the packer; under g_lock */
+static int packer_ready(void)
+{
+    if (g_zbuf)
+        return 1;
+    size_t zs = compression_encode_scratch_buffer_size(COMPRESSION_LZ4_RAW);
+    g_zbuf = (uint8_t *)malloc(TC_REC_MAX);
+    g_obuf = (uint8_t *)malloc(TC_OUT_BYTES);
+    g_zscratch = (uint8_t *)malloc(zs ? zs : 1);
+    if (!g_zbuf || !g_obuf || !g_zscratch) {
+        free(g_zbuf);
+        g_zbuf = NULL;
+        return 0;
+    }
+    atexit(flush_atexit);
+    return 1;
+}
+
+void ocerz_tcache_start(void)
+{
+    int m = ocerz_tcache_mode();
+    if (!ocerz_tcache_native() || (m != OCERZ_TC_ON && m != OCERZ_TC_VERIFY))
+        return;
+    pthread_mutex_lock(&g_lock);
+    if (open_store() && packer_ready()) {
+        pthread_mutex_lock(&g_qlock);
+        start_writer();
+        pthread_mutex_unlock(&g_qlock);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+uint64_t ocerz_tcache_bytes(void) { return g_hdr ? __atomic_load_n(&g_hdr->bytes, __ATOMIC_RELAXED) : 0; }
+uint64_t ocerz_tcache_dropped(void) { return __atomic_load_n(&g_dropped, __ATOMIC_RELAXED); }
+
 void ocerz_tcache_put(const OcerzTcRecHead *rec)
 {
     if (!rec || rec->size > TC_REC_MAX || rec->size % 8 || rec->size < sizeof *rec)
         return;
     pthread_mutex_lock(&g_lock);
     if (!open_store() || g_full) {
+        if (g_full)
+            __atomic_add_fetch(&g_dropped, 1, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&g_lock);
         return;
     }
-    if (!g_zbuf) {
-        size_t zs = compression_encode_scratch_buffer_size(COMPRESSION_LZ4_RAW);
-        g_zbuf = (uint8_t *)malloc(TC_REC_MAX);
-        g_obuf = (uint8_t *)malloc(TC_OUT_BYTES);
-        g_zscratch = (uint8_t *)malloc(zs ? zs : 1);
-        if (!g_zbuf || !g_obuf || !g_zscratch) {
-            free(g_zbuf);
-            g_zbuf = NULL;
+    if (!packer_ready()) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    if (g_buf && g_buf_n + rec->size > TC_BUF_BYTES) {
+#if !defined(__APPLE__)
+        /* Machlator: this runs with the JIT's lock held. While the storage is busy (an update being installed) the game
+         * goes on, and the block is translated once more in the next run. */
+        pthread_mutex_lock(&g_qlock);
+        int full = g_writer && g_qn == TC_QMAX;
+        pthread_mutex_unlock(&g_qlock);
+        if (full) {
+            __atomic_add_fetch(&g_dropped, 1, __ATOMIC_RELAXED);
             pthread_mutex_unlock(&g_lock);
             return;
         }
-        atexit(flush_atexit);
-    }
-    if (g_buf && g_buf_n + rec->size > TC_BUF_BYTES)
+#endif
         hand_off_locked();
+    }
     if (!g_buf)
         g_buf = take_buffer();
     if (g_buf) {
         memcpy(g_buf + g_buf_n, rec, rec->size);
         g_buf_n += rec->size;
+#if !defined(__APPLE__)
+        if (!g_fresh) {
+            __atomic_store_n(&g_fresh, 1, __ATOMIC_RELAXED);
+            pthread_mutex_lock(&g_qlock);
+            pthread_cond_signal(&g_qwork);   /* it waits two seconds from here on */
+            pthread_mutex_unlock(&g_qlock);
+        }
+#endif
     }
     pthread_mutex_unlock(&g_lock);
 }

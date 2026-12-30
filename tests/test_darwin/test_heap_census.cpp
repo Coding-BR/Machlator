@@ -37,6 +37,7 @@ __attribute__((noinline)) void* leaks_zeroed(size_t n) {
 }
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // the first line written would make a buffer, one time in 64 a block of the sample
     void* const early = std::malloc(200000);  // made before the start: its free finds nothing
     CHECK(!hc::on() && hc::total().blocks == 0);
     CHECK(hc::start() && hc::on() && hc::start());

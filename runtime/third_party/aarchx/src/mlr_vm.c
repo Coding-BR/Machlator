@@ -474,7 +474,7 @@ int ocerz_vm_call_abi(OcerzVM *vm, uint64_t func, OcerzGuestCall *call, uint64_t
 uint64_t ocerz_vm_call(OcerzVM *vm, uint64_t func, const uint64_t *args, int nargs, uint64_t stack_top)
 {
     OcerzGuestCall call;
-    memset(&call, 0, sizeof call);
+    memset(&call, 0, offsetof(OcerzGuestCall, stack));
     for (int i = 0; i < nargs && i < 6; i++)
         call.gpr[i] = args[i];
     ocerz_vm_call_abi(vm, func, &call, stack_top);
@@ -919,11 +919,10 @@ int ocerz_guest_state(void *ctx, uint64_t *rip, uint64_t gpr[16])
     const void *hpc = mc ? (const void *)(uintptr_t)ocerz_leaf_site(ocerz_uc_pc(mc), ocerz_uc_lr(mc)) : NULL;
     if (hpc)
         hpc = ocerz_jit_arm_site(vm, hpc);
-    if (hpc && ocerz_jit_pc_in_arena(vm, hpc) && ocerz_jit_fault_rip(vm, hpc, rip) &&
-        ocerz_jit_guest_gprs_at(vm, hpc, ocerz_uc_xs(mc), cpu, gpr))
+    if (hpc && ocerz_jit_stop_state(vm, hpc, ocerz_uc_xs(mc), cpu, rip, gpr))
         return 1;
     /* inside a host function: the registers a function keeps, and the place it returns to */
     memcpy(gpr, cpu->gpr, sizeof cpu->gpr);
     *rip = ocerz_addr_readable(cpu->gpr[OCERZ_RSP]) ? ocerz_ld(cpu->gpr[OCERZ_RSP], 8) : cpu->rip;
-    return 1;
+    return 2;
 }

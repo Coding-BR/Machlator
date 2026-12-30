@@ -155,6 +155,12 @@
     <string name="delete_the_nfru_network">要删除 NFRU 网络吗？</string>
     <string name="download_the_nfru_network">要下载 NFRU 网络吗？</string>
     <string name="downloading_the_nfru_network">正在下载 NFRU 网络</string>
+    <string name="fetching_dotnet">正在从 Microsoft 下载 .NET</string>
+    <string name="folder_game_dotnet">%1$s 依赖 Microsoft 的 .NET：还会从 Microsoft 下载约 30 MB。</string>
+    <string name="folder_game_needs">没有 %2$s，%1$s 无法启动：请将 %2$s 安装到同一文件夹（%3$s）。</string>
+    <string name="free_game_add">添加到账户</string>
+    <string name="free_game_not_added">Steam 未能将 %1$s 添加到您的账户：%2$s</string>
+    <string name="free_game_to_account">%1$s 在 Steam 上免费，但您的账户中还没有它。Machlator 会像 Steam 的“安装”按钮那样将其添加到账户，然后下载。</string>
     <string name="intel_can_be_tried">可以尝试此类游戏：设置 → Intel Mac 游戏。</string>
     <string name="intel_games">Intel Mac 游戏</string>
     <string name="intel_note">仅为 Intel Mac 制作：代码在运行时翻译。此功能为实验性。</string>
@@ -195,6 +201,7 @@
     <string name="switch_limit_at_present">由 nxnative 打包的游戏：帧率上限在画面呈现时执行，让帧间隔更均匀。“0” = 沿用以前的做法，在游戏请求下一帧时执行。</string>
     <string name="switch_factory_objects">由 nxnative 打包的游戏：运行时为游戏读取的文件、文本和着色器描述在使用后即被释放。“0” = 它们会一直留在内存中，直到游戏结束。</string>
     <string name="switch_fetch_readers">默认开启，仅适用于 Turnip：有些游戏的着色器会读取正在绘制的画面（Sniper Elite 4、Paralives、Saleblazers），此时只有读取画面的绘制才会等待之前的绘制完成。不勾选时，该渲染通道中的所有绘制都会等待，与 0.6.51 及更早版本一样，速度较慢。如果光照、天空或物体看起来不对，可取消勾选并进行对比。对其他游戏无影响。</string>
+    <string name="switch_gl_wait">默认开启，适用于 OpenGL 游戏：图形芯片还在绘制当前画面时，游戏就开始准备下一帧。不勾选时，每帧结束都会等待芯片完成，与 0.6.62 及更早版本一样，速度较慢。如果画面闪烁或出现上一帧的残留，可取消勾选。</string>
     <string name="switch_mesh_shaders">默认开启：游戏用网格着色器绘制的内容（某些游戏中的草、树叶、地面）会交给图形驱动自带的网格着色器处理，前提是驱动支持 VK_EXT_mesh_shader。“0” = 改用计算着色器实现，与不支持网格着色器的驱动上的做法相同（参见 MACHLATOR_MESH_FALLBACK）。</string>
     <string name="switch_mesh_fallback">默认开启：如果图形驱动没有网格着色器（VK_EXT_mesh_shader），或 MACHLATOR_MESH_SHADERS 为“0”，游戏用网格着色器绘制的内容会在渲染通道之前由计算着色器实现。“0” = 这些绘制会被略去，与 0.6.10 及更早版本相同。</string>
     <string name="switch_metal4_scaler">由 nxnative 打包、且设置中要求使用 MetalFX 的游戏：画面由 MetalFX 放大。“0” = 游戏找不到 MetalFX，会用自己的方式放大画面。</string>
@@ -225,6 +232,12 @@
     <string name="switch_on_with_turnip_830">使用 Turnip 驱动且设备为 Adreno 830 时，此游戏会自动开启，且仅限该芯片。取消勾选即可对比。</string>
     <string name="switch_helper_tex_off">使用 Turnip 驱动时，此项会针对此游戏自动关闭，以提升速度。如果游戏因图形芯片错误而退出，请勾选它。</string>
     <string name="switch_x86_order">游戏翻译代码的内存访问不保持顺序。更快，但游戏可能崩溃或卡死。</string>
+    <string name="switch_x86_store">每次启动都重新翻译游戏代码，不保存。用于判断错误是否由已保存的翻译引起。</string>
+    <string name="translated_code_ask">要删除已翻译的代码吗？</string>
+    <string name="translated_code_delete">删除已翻译的代码</string>
+    <string name="translated_code_deleted">已翻译的代码已删除</string>
+    <string name="translated_code_none">尚未保存任何内容。游戏首次运行时翻译的代码会保存下来，之后启动更快。</string>
+    <string name="translated_code_note">游戏的 Intel 代码，在之前运行时翻译并保存，使启动更快：%1$s。删除后，下次启动时会重新翻译。存档和设置会保留。</string>
     <string name="switch_zone_blocks">游戏的大型内存块会像以前一样，从 Android 逐个获取。仅在游戏更新后开始崩溃时才开启：关闭此项时，长时间游玩的游戏可能会耗尽系统允许的内存映射名额（达到上限后游戏会结束）。</string>
     <string name="switch_bc_small">在 Mali 上默认开启：光照贴图、法线贴图和天空图像（BC4、BC5 和 BC6H）以图形芯片可直接读取的小体积格式保存。关闭后会将其解包，占用 2 到 8 倍的内存，与 0.6.40 及之前版本相同。如果这类表面显示异常，请尝试关闭。对 Adreno 没有影响。</string>
     <string name="switch_bc_decode">面向 Adreno 手机的画面测试：游戏纹理会像在 Mali 上那样转换为 Mali 可读取的格式，用于在这部手机上查看它们在 Mali 上是否显示正常。加载时间会更长。在 Mali 上始终如此。</string>
@@ -1288,6 +1301,7 @@
     <string name="presses">按键动作</string>
     <string name="presses_per_second">每秒按键次数</string>
     <string name="probe">探测</string>
+    <string name="problem_encrypted">%1$s 已加密：该游戏的防拷贝保护使其代码保持锁定，因此无法在此启动</string>
     <string name="problem_executable_missing">找不到可执行文件 %1$s</string>
     <string name="problem_no_executable">Info.plist 未指定可执行文件（CFBundleExecutable）</string>
     <string name="problem_not_arm64">可执行文件%1$s 仅有 %2$s 版本：需要 Apple Silicon（arm64）构建版本</string>

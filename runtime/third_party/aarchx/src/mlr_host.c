@@ -17,6 +17,7 @@
 #include "ocerz/mem.h"
 #include "ocerz/mlr.h"
 #include "ocerz/mode.h"
+#include "ocerz/tcache.h"
 #include "ocerz/vm.h"
 #include "ocerz/x87.h"
 
@@ -744,7 +745,7 @@ static void any_call(unsigned slot, const uint64_t *x, const uint64_t *v, const 
     if (!cpu)
         return;
     OcerzGuestCall call;
-    memset(&call, 0, sizeof call);
+    memset(&call, 0, offsetof(OcerzGuestCall, stack));
     memcpy(call.gpr, x, sizeof call.gpr);
     memcpy(call.xmm, v, sizeof call.xmm);
     /* each of these calls came through a fault: one made often wants a signature where the host calls it */
@@ -818,7 +819,7 @@ uint64_t ocerz_guest_call(uint64_t fn, const uint64_t *args, int n)
     if (!cpu)
         return 0;
     OcerzGuestCall call;
-    memset(&call, 0, sizeof call);
+    memset(&call, 0, offsetof(OcerzGuestCall, stack));
     for (int i = 0; i < n && i < 6; i++)
         call.gpr[i] = args[i];
     ocerz_vm_call_abi(cpu->vm, fn, &call, (cpu->gpr[OCERZ_RSP] - 128) & ~0xfull);
@@ -873,6 +874,7 @@ struct OcerzVM *ocerz_mlr_start(int memory_order)
     }
     if (memory_order == 1)
         ocerz_order_not_kept();
+    ocerz_tcache_order = memory_order;
     vm.tso_mode = memory_order == 2 ? OCERZ_TSO_ORDERED : OCERZ_TSO_ADAPTIVE;
     vm.jit_plain_mem = vm.tso_mode != OCERZ_TSO_ORDERED;
     vm.jit_ordered_required = vm.tso_mode == OCERZ_TSO_ORDERED;
@@ -881,6 +883,7 @@ struct OcerzVM *ocerz_mlr_start(int memory_order)
         ocerz_mlr_logf("no memory for translated code");
         return NULL;
     }
+    ocerz_tcache_start();
     made = 1;
     return &vm;
 }

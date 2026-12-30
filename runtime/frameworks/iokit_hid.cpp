@@ -251,6 +251,7 @@ struct ManagerObj : objc::ObjcObject {
     void* report_ctx = nullptr;
     bool open = false;
     bool announced = false;  // the matching callback has been given the device
+    bool sdl = false;        // SDL's: scheduled in its own mode of the run loop
     Scheduled sched;
     std::deque<ValueObj*> values;  // +1 each
     std::deque<Report> reports;
@@ -300,7 +301,7 @@ std::atomic<bool (*)(const void*)> g_pad_from_start{nullptr};
 std::atomic<void (*)(const void*)> g_values_taken{nullptr};
 // For the log: what became of the values since the last line about it. Under g_mtx.
 struct ValueCounts {
-    uint32_t queued = 0, taken = 0, lost = 0, to_callbacks = 0;
+    uint32_t queued = 0, taken = 0, lost = 0, to_callbacks = 0, to_device = 0, reports = 0;
     int64_t line_ns = 0;
 } g_counts;
 int64_t steady_ns() {
@@ -762,7 +763,10 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
                 push_capped(m->values, new_value(e, nv.v[i], ts), kPendingCap);
                 ++g_counts.to_callbacks;
             }
-            if (d->value_cb) push_capped(d->values, new_value(e, nv.v[i], ts), kPendingCap);
+            if (d->value_cb) {
+                push_capped(d->values, new_value(e, nv.v[i], ts), kPendingCap);
+                ++g_counts.to_device;
+            }
             for (QueueObj* q : g_queues) {
                 if (!q->started || std::find(q->elements.begin(), q->elements.end(), e) == q->elements.end()) continue;
                 push_capped(q->values, new_value(e, nv.v[i], ts), static_cast<size_t>(std::max<long>(q->depth, 1)));
@@ -775,7 +779,10 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
                 if ((m->report_cb || m->report_ts_cb) && m->announced && m->open) push_capped(m->reports, d->report, kPendingCap);
                 if ((m->value_cb || m->report_cb || m->report_ts_cb) && m->announced && m->open) to_signal.push_back(&m->sched);
             }
-            if (d->report_cb || d->report_ts_cb) push_capped(d->reports, d->report, kPendingCap);
+            if (d->report_cb || d->report_ts_cb) {
+                push_capped(d->reports, d->report, kPendingCap);
+                ++g_counts.reports;
+            }
             if (d->value_cb || d->report_cb || d->report_ts_cb) to_signal.push_back(&d->sched);
         }
         // Every half minute of use, and first after five seconds of it: does the game take what it is offered?
@@ -784,8 +791,9 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
             if (g_counts.line_ns == 0) g_counts.line_ns = now + 5'000'000'000LL;
             if (now >= g_counts.line_ns) {
                 MLR_LOGI(kTag, "Virtual pad so far: %u values put into %zu queue(s) of the game, %u of them taken by it, %u "
-                         "pushed out by newer ones; %u to value callbacks", g_counts.queued, g_queues.size(), g_counts.taken,
-                         g_counts.lost, g_counts.to_callbacks);
+                         "pushed out by newer ones; %u to value callbacks of managers, %u of the device; %u input reports",
+                         g_counts.queued, g_queues.size(), g_counts.taken, g_counts.lost, g_counts.to_callbacks,
+                         g_counts.to_device, g_counts.reports);
                 g_counts.line_ns = now + 30'000'000'000LL;
             }
         }
@@ -897,11 +905,46 @@ void manager_register_report_ts(void* mp, ReportTsCallback cb, void* ctx) {
         m->report_ctx = ctx;
     }
 }
+void attach_from_start_locked(ManagerObj* m) {
+    device_locked();
+    g_attached = true;
+    MLR_LOGI(kTag, "Virtual pad attached as a HID game pad from the start: %s (VID 0x%04X PID 0x%04X), %zu manager(s)%s",
+             kProductName, kVendorId, kProductId, g_managers.size(), order_note_locked());
+    for (ManagerObj* other : g_managers) {
+        if (other != m) kick_manager_locked(other);
+    }
+    tell_ports_locked();
+}
+
+// SDL's look for controllers: a manager in the run loop's mode "SDLJoystick", which it runs once before SDL_Init returns. A
+// game may count the controllers then and never again: Don't Starve Together opens those it finds at its start and has no
+// code for one that comes later, so a pad that appeared with the first press was never read (0.6.63). A player who has a
+// controller has it from the beginning on a Mac too. Not where SDL reads controllers through GameController as well
+// (2.0.14 and later ask it about each HID device with supportsHIDDevice:): the pad would be there twice.
+void sdl_pad_from_start_locked(ManagerObj* m) {
+    if (!m->sdl || !m->open || g_attached || !g_pad_present.load(std::memory_order_acquire)) return;
+    if (read_elsewhere_locked() || !manager_wants_pads(m)) return;
+    attach_from_start_locked(m);
+}
+
+// The same for every program for Intel processors that has no better rule of its own (g_pad_from_start): those are games from
+// before GameController, and Gear Up, for one, gives its players their devices while it starts. A Mac with a controller has
+// it there from the beginning, and so does the phone when the player has one or the one on the screen.
+void intel_pad_from_start_locked(ManagerObj* m) {
+    if (!x86::active() || m->sdl || !m->open || g_attached || !g_pad_present.load(std::memory_order_acquire)) return;
+    if (g_pad_from_start.load(std::memory_order_acquire) || objc::selector_known("supportsHIDDevice:")) return;
+    if (read_elsewhere_locked() || !manager_wants_pads(m)) return;
+    attach_from_start_locked(m);
+}
+
 void manager_schedule(void* mp, void* rl, void* mode) {
     ManagerObj* m = as_manager(mp);
     if (!m) return;
+    const bool sdl = mode && cf_string_utf8(mode) == "SDLJoystick" && !objc::selector_known("supportsHIDDevice:");
     std::lock_guard lock(g_mtx);
     schedule(m->sched, m, &manager_perform, rl, mode, true);
+    m->sdl = m->sdl || sdl;
+    sdl_pad_from_start_locked(m);
     kick_manager_locked(m);
 }
 void manager_unschedule(void* mp, void* rl, void* mode) {
@@ -922,16 +965,9 @@ int32_t manager_open(void* mp, uint32_t) {
     now = now && from_start(__builtin_return_address(0));
     std::lock_guard lock(g_mtx);
     m->open = true;
-    if (now && !g_attached && manager_wants_pads(m)) {
-        device_locked();
-        g_attached = true;
-        MLR_LOGI(kTag, "Virtual pad attached as a HID game pad from the start: %s (VID 0x%04X PID 0x%04X), %zu manager(s)%s",
-                 kProductName, kVendorId, kProductId, g_managers.size(), order_note_locked());
-        for (ManagerObj* other : g_managers) {
-            if (other != m) kick_manager_locked(other);
-        }
-        tell_ports_locked();
-    }
+    if (now && !g_attached && manager_wants_pads(m)) attach_from_start_locked(m);
+    sdl_pad_from_start_locked(m);
+    intel_pad_from_start_locked(m);
     kick_manager_locked(m);
     return kIOReturnSuccess;
 }

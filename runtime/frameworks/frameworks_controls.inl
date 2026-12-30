@@ -1724,6 +1724,51 @@ std::mutex g_task_mtx;
 std::condition_variable g_task_cv;
 std::unordered_map<const void*, TaskRun> g_task_runs;
 
+// The menu bar every Mac program begins with, for one whose Info.plist names a main nib; nullptr for any other.
+void* menu_of_the_main_nib() {
+    static void* s_menu = nullptr;
+    static std::once_flag s_once;
+    std::call_once(s_once, [] {
+        void* const bundle = fw_msg(objc::lookup_class("NSBundle"), "mainBundle");
+        void* const nib = fw_msg(bundle, "objectForInfoDictionaryKey:", new_text("NSMainNibFile"));
+        if (!nib || !cf_is_string(nib) || cf_string_utf8(nib).empty()) return;
+        void* const given = fw_msg(bundle, "objectForInfoDictionaryKey:", new_text("CFBundleName"));
+        const std::string name = given && cf_is_string(given) ? cf_string_utf8(given) : std::string("Program");
+        struct Item {
+            std::string title;  // empty = a line between the items
+            const char* action;
+            const char* key;
+        };
+        const auto new_menu = [](const std::string& title) {
+            return fw_msg(fw_msg(objc::lookup_class("NSMenu"), "alloc"), "initWithTitle:", new_text(title));
+        };
+        void* const bar = new_menu("MainMenu");
+        const auto add = [&](const std::string& title, const std::vector<Item>& items) -> void* {
+            void* const menu = new_menu(title);
+            for (const Item& i : items) {
+                if (i.title.empty()) fw_msg<void>(menu, "addItem:", fw_msg(objc::lookup_class("NSMenuItem"), "separatorItem"));
+                else fw_msg(menu, "addItemWithTitle:action:keyEquivalent:", new_text(i.title), i.action ? objc::register_selector(i.action) : nullptr, new_text(i.key));
+            }
+            void* const item = fw_msg(bar, "addItemWithTitle:action:keyEquivalent:", new_text(title), static_cast<const void*>(nullptr), new_text(""));
+            fw_msg<void>(item, "setSubmenu:", menu);
+            objc::release_object(static_cast<objc::ObjcObject*>(menu));  // the item keeps it
+            return menu;
+        };
+        add(name, {{"About " + name, "orderFrontStandardAboutPanel:", ""}, {"", nullptr, ""}, {"Hide " + name, "hide:", "h"},
+                   {"Hide Others", "hideOtherApplications:", "h"}, {"Show All", "unhideAllApplications:", ""}, {"", nullptr, ""},
+                   {"Quit " + name, "terminate:", "q"}});
+        void* const window = add("Window", {{"Minimize", "performMiniaturize:", "m"}, {"Zoom", "performZoom:", ""}, {"", nullptr, ""},
+                                            {"Bring All to Front", "arrangeInFront:", ""}});
+        void* const help = add("Help", {{name + " Help", "showHelp:", "?"}});
+        void* const app = fw_msg(objc::lookup_class("NSApplication"), "sharedApplication");
+        fw_msg<void>(app, "setWindowsMenu:", window);
+        fw_msg<void>(app, "setHelpMenu:", help);
+        MLR_LOGI(kTag, "The main menu of the nib '%s': the usual one is given", cf_string_utf8(nib).c_str());
+        s_menu = bar;
+    });
+    return s_menu;
+}
+
 // "file:///a%20b/" -> "/a b"; a plain path stays as it is.
 std::string file_path_of(std::string s) {
     if (s.rfind("file://", 0) == 0) {
@@ -3644,6 +3689,59 @@ void register_controls(loader::SymbolResolver& resolver) {
         });
     }
 
+    // --- The Dock: there is none, its tile takes everything and shows nothing -----------------------------------------
+    static ObjcClass* const s_dock_tile = cls_or_new("NSDockTile", nsobj, sizeof(ObjcObject));
+    for (const char* sel : {"setBadgeLabel:", "setContentView:", "setOwner:"}) M(s_dock_tile, sel, +[](ObjcObject*, SEL, void*) {});
+    for (const char* sel : {"badgeLabel", "contentView", "owner"}) M(s_dock_tile, sel, +[](ObjcObject*, SEL) -> void* { return nullptr; });
+    M(s_dock_tile, "display", +[](ObjcObject*, SEL) {});
+    M(s_dock_tile, "setShowsApplicationBadge:", +[](ObjcObject*, SEL, bool) {});
+    M(s_dock_tile, "showsApplicationBadge", +[](ObjcObject*, SEL) -> bool { return false; });
+    if (ObjcClass* app = objc::lookup_class("NSApplication")) {
+        M(app, "dockTile", +[](ObjcObject*, SEL) -> void* {
+            static ObjcObject* const s_tile = objc::alloc_object(s_dock_tile, sizeof(ObjcObject));
+            return s_tile;
+        });
+    }
+
+    // --- Notifications between programs: this is the only one, so what comes in is what it sends itself ---------------
+    ObjcClass* const dist = cls_or_new("NSDistributedNotificationCenter", objc::lookup_class("NSNotificationCenter"), sizeof(ObjcObject));
+    static void* (*const s_dist_center)(ObjcClass*, SEL) = +[](ObjcClass* c, SEL) -> void* {
+        static ObjcObject* const s_center = objc::alloc_object(c, sizeof(ObjcObject));
+        return s_center;
+    };
+    CM(dist, "defaultCenter", s_dist_center);
+    CM(dist, "notificationCenterForType:", +[](ObjcClass* c, SEL sel, void*) -> void* { return s_dist_center(c, sel); });
+    // Without a name it would hear this program's own notifications, which are no business of this center.
+    static void (*const s_dist_add)(ObjcObject*, SEL, void*, SEL, void*, void*) = +[](ObjcObject*, SEL, void* who, SEL what, void* name, void* object) {
+        if (name) fw_msg<void>(fw_msg(objc::lookup_class("NSNotificationCenter"), "defaultCenter"), "addObserver:selector:name:object:", who, what, name, object);
+    };
+    M(dist, "addObserver:selector:name:object:", s_dist_add);
+    M(dist, "addObserver:selector:name:object:suspensionBehavior:", +[](ObjcObject* self, SEL sel, void* who, SEL what, void* name, void* object, uint64_t) {
+        s_dist_add(self, sel, who, what, name, object);
+    });
+    static void (*const s_dist_post)(void*, void*, void*) = +[](void* name, void* object, void* info) {
+        fw_msg<void>(fw_msg(objc::lookup_class("NSNotificationCenter"), "defaultCenter"), "postNotificationName:object:userInfo:", name, object, info);
+    };
+    M(dist, "postNotificationName:object:", +[](ObjcObject*, SEL, void* name, void* object) { s_dist_post(name, object, nullptr); });
+    M(dist, "postNotificationName:object:userInfo:", +[](ObjcObject*, SEL, void* name, void* object, void* info) { s_dist_post(name, object, info); });
+    M(dist, "postNotificationName:object:userInfo:deliverImmediately:", +[](ObjcObject*, SEL, void* name, void* object, void* info, bool) {
+        s_dist_post(name, object, info);
+    });
+    M(dist, "postNotificationName:object:userInfo:options:", +[](ObjcObject*, SEL, void* name, void* object, void* info, uint64_t) {
+        s_dist_post(name, object, info);
+    });
+    M(dist, "setSuspended:", +[](ObjcObject*, SEL, bool) {});
+    M(dist, "suspended", +[](ObjcObject*, SEL) -> bool { return false; });
+
+    // The folder programs of one maker share: macOS names it whether or not the program has the right to it.
+    if (ObjcClass* files = objc::lookup_class("NSFileManager")) {
+        M(files, "containerURLForSecurityApplicationGroupIdentifier:", +[](ObjcObject*, SEL, void* group) -> void* {
+            const char* home = std::getenv("HOME");
+            if (!group || !home) return nullptr;
+            return fw_msg(g_cls_nsurl, "fileURLWithPath:", new_text(std::string(home) + "/Library/Group Containers/" + cf_string_utf8(group)));
+        });
+    }
+
     // --- NSWorkspace: another app, started by the launcher once this one has ended ------------------------------------
     g_cls_running_app = cls_or_new("NSRunningApplication", nsobj, sizeof(RunningAppObj));
     CM(g_cls_running_app, "currentApplication", +[](ObjcClass* c, SEL) -> void* {
@@ -3662,7 +3760,21 @@ void register_controls(loader::SymbolResolver& resolver) {
     M(g_cls_running_app, "executableURL", +[](RunningAppObj* r, SEL) -> void* {
         return r ? fw_msg(g_cls_nsurl, "fileURLWithPath:", new_text(r->path)) : nullptr;
     });
-    M(g_cls_running_app, "bundleIdentifier", +[](RunningAppObj*, SEL) -> void* { return nullptr; });
+    M(g_cls_running_app, "bundleIdentifier", +[](RunningAppObj* r, SEL) -> void* {
+        if (!r || r->pid != static_cast<int>(::getpid())) return nullptr;
+        return fw_msg(fw_msg(objc::lookup_class("NSBundle"), "mainBundle"), "bundleIdentifier");
+    });
+    // The programs that run with this name: the asking one itself, no other (that is how a second start is noticed).
+    CM(g_cls_running_app, "runningApplicationsWithBundleIdentifier:", +[](ObjcClass* c, SEL, void* id) -> void* {
+        auto* a = new_owning_array();
+        void* const own = fw_msg(fw_msg(objc::lookup_class("NSBundle"), "mainBundle"), "bundleIdentifier");
+        if (id && own && cf_string_utf8(id) == cf_string_utf8(own)) {
+            void* const self = fw_msg(c, "currentApplication");
+            objc::retain_object(static_cast<ObjcObject*>(self));
+            a->items.push_back(self);
+        }
+        return objc::autorelease_object(a);
+    });
     M(g_cls_running_app, "localizedName", +[](RunningAppObj* r, SEL) -> void* {
         std::string n = r ? r->path.substr(r->path.rfind('/') + 1) : std::string();
         if (n.size() > 4 && n.compare(n.size() - 4, 4, ".app") == 0) n.resize(n.size() - 4);

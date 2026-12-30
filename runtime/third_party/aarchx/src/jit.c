@@ -25525,6 +25525,17 @@ static void tc_summary(void)
     fflush(g_tc_lf);
 }
 
+/* Machlator: for the log (src/mlr_store.c) */
+void ocerz_jit_store_counts(unsigned long long n[4])
+{
+    n[0] = g_tc_n_load;
+    n[1] = g_tc_n_put;
+    n[2] = g_tc_n_stale + g_tc_n_rej;
+    n[3] = 0;
+    for (int i = 0; i < TCI_N; i++)
+        n[3] += g_tc_n_ibad[i];
+}
+
 void ocerz_jit_tcache_final(void);
 void ocerz_jit_tcache_final(void)
 {
@@ -30607,6 +30618,51 @@ int ocerz_jit_fault_info(const struct OcerzVM *vm, const void *host_pc,
     out->n_pinned = b->n_pinned;
     out->pin_class = b->pin_class;
     memcpy(out->host_holds, b->host_holds, sizeof(out->host_holds));
+    return 1;
+}
+
+/* Machlator: a branch between two blocks that belongs to neither, a veneer (veneer_make) or an island (split_island): the
+   place it goes to. Any other place outside the blocks: NULL. */
+static const uint32_t *between_blocks(const OcerzJit *jit, const uint32_t *pc)
+{
+    for (int k = 0; k < 4; k++) {
+        if (pc < jit->code_base || pc >= jit->code_end)
+            return NULL;
+        if (fault_block(jit, pc))
+            return pc;
+        const uint32_t i = *pc;
+        const uint32_t *lit = NULL;
+        if ((i & 0xfc000000u) == 0x14000000u) {
+            pc += (int32_t)(i << 6) >> 6;
+            continue;
+        }
+        if ((i & 0xffffffe0u) == 0x58000040u && (pc[1] & 0xfffffc1fu) == 0xd61f0000u)
+            lit = pc + 2;
+        else if ((i & 0xfffffc1fu) == 0xd61f0000u && pc > jit->code_base && (pc[-1] & 0xffffffe0u) == 0x58000040u)
+            lit = pc + 1;
+        if (!lit)
+            return NULL;
+        memcpy(&pc, lit, 8);
+    }
+    return NULL;
+}
+
+/*
+ * Machlator: the guest's registers for a thread that was stopped at host_pc, wherever in translated code that is. What
+ * stands before a block's first instruction (the counter of a loop, the constants a loop keeps in registers) belongs to no
+ * instruction, but the guest's registers are in their places there: a loop goes through it every time round. Taking the
+ * CPU's structure instead, as up to 0.6.65, gave what the registers were when the program last left translated code. Mono's
+ * garbage collector looks for objects in these registers, and from rsp on in the stack: what only they held was freed.
+ */
+int ocerz_jit_stop_state(const struct OcerzVM *vm, const void *host_pc, const uint64_t *host_x, const OcerzCPU *cpu,
+                         uint64_t *rip, uint64_t gpr[16])
+{
+    const OcerzJit *jit = vm ? vm->jit : NULL;
+    const uint32_t *pc = jit ? between_blocks(jit, (const uint32_t *)host_pc) : NULL;
+    if (!pc || !ocerz_jit_guest_gprs_at(vm, pc, host_x, cpu, gpr))
+        return 0;
+    if (!ocerz_jit_fault_rip(vm, pc, rip))
+        *rip = blk_rip(fault_block(jit, pc));
     return 1;
 }
 

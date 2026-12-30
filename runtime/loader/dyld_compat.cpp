@@ -120,6 +120,24 @@ std::string DyldRuntime::find_in_library_path(const std::string& path_or_name) c
         const std::filesystem::path file = std::filesystem::absolute(std::filesystem::path(dir) / base, ec);
         if (!ec && std::filesystem::is_regular_file(file, ec)) return file.lexically_normal().string();
     }
+    // A library has a second, plain name on a Mac, a link to the file with its version: libSDL2.dylib to
+    // libSDL2-2.0.0.dylib. The phone's shared storage keeps no links, so the file itself is looked for (tModLoader, whose
+    // start script makes that link).
+    if (base.starts_with("lib") && base.ends_with(".dylib")) {
+        const std::string stem = base.substr(0, base.size() - 6);
+        for (const std::string& dir : library_path_) {
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+                const std::string name = it->path().filename().string();
+                const size_t at = stem.size();
+                if (name.size() <= at + 7 || !name.starts_with(stem) || !name.ends_with(".dylib")) continue;
+                if ((name[at] != '-' && name[at] != '.') || name[at + 1] < '0' || name[at + 1] > '9') continue;
+                std::error_code ec2;
+                const auto file = std::filesystem::absolute(it->path(), ec2);
+                if (!ec2) return file.lexically_normal().string();
+            }
+        }
+    }
     // A launcher can leave the working directory outside the running .app (Tiny Glade).
     // Only fall back for a leaf name or ../Frameworks/leaf, after the explicit search path.
     if (base.ends_with(".dylib") && !executable_dir_.empty() &&

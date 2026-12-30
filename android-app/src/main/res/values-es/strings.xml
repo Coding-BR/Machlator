@@ -154,6 +154,12 @@
     <string name="delete_the_nfru_network">¿Eliminar la red NFRU?</string>
     <string name="download_the_nfru_network">¿Descargar la red NFRU?</string>
     <string name="downloading_the_nfru_network">Descargando la red NFRU</string>
+    <string name="fetching_dotnet">Descargando .NET de Microsoft</string>
+    <string name="folder_game_dotnet">%1$s funciona con .NET de Microsoft: se descargan unos 30 MB más de Microsoft.</string>
+    <string name="folder_game_needs">%1$s no arranca sin %2$s: instala %2$s en la misma carpeta (%3$s).</string>
+    <string name="free_game_add">Añadir</string>
+    <string name="free_game_not_added">Steam no añadió %1$s a tu cuenta: %2$s</string>
+    <string name="free_game_to_account">%1$s es gratis en Steam, pero aún no está en tu cuenta. Machlator lo añadirá, como hace el botón Instalar de Steam, y después lo descargará.</string>
     <string name="intel_can_be_tried">Estos juegos se pueden probar: Configuración → Juegos para Mac con Intel.</string>
     <string name="intel_games">Juegos para Mac con Intel</string>
     <string name="intel_note">Creado solo para Mac con Intel: su código se traduce mientras se ejecuta. Es experimental.</string>
@@ -194,6 +200,7 @@
     <string name="switch_limit_at_present">Juegos empaquetados por nxnative: el límite de fotogramas se aplica donde se muestra la imagen, para que los fotogramas sean regulares. \"0\" = donde el juego pide la siguiente imagen, como antes.</string>
     <string name="switch_factory_objects">Juegos empaquetados por nxnative: los archivos, textos y descripciones de sombreadores leídos para el juego se liberan tras usarlos. \"0\" = quedan en memoria hasta que termina el juego.</string>
     <string name="switch_fetch_readers">Activado por defecto, solo con Turnip: en los juegos cuyos shaders leen el fotograma que están dibujando (Sniper Elite 4, Paralives, Saleblazers), solo esperan al dibujo anterior las llamadas que lo leen. Sin la marca esperan todas las de esa pasada, como hasta la 0.6.51, y es más lento. Quite la marca si la luz, el cielo o los objetos se ven mal, y compare. No tiene efecto en otros juegos.</string>
+    <string name="switch_gl_wait">Activado por defecto, para juegos con OpenGL: el juego prepara el siguiente fotograma mientras el chip gráfico aún dibuja este. Sin la marca espera al chip al final de cada fotograma, como hasta la 0.6.62, y es más lento. Quite la marca si la imagen parpadea o muestra partes de un fotograma anterior.</string>
     <string name="switch_mesh_shaders">Activado por defecto: lo que un juego dibuja con mesh shaders (hierba, hojas, el suelo en algunos juegos) pasa por los mesh shaders del propio controlador gráfico, si ofrece VK_EXT_mesh_shader. \"0\" = lo calculan compute shaders, como en los controladores que no los tienen (véase MACHLATOR_MESH_FALLBACK).</string>
     <string name="switch_mesh_fallback">Activado por defecto: si el controlador gráfico no tiene mesh shaders (VK_EXT_mesh_shader), o MACHLATOR_MESH_SHADERS es \"0\", lo que un juego dibuja con ellos lo calculan compute shaders antes del pase de dibujo. \"0\" = esos dibujos se omiten, como hasta la 0.6.10.</string>
     <string name="switch_metal4_scaler">Juegos empaquetados por nxnative con MetalFX elegido en sus ajustes: MetalFX amplía la imagen. \"0\" = el juego no lo encuentra y amplía la imagen a su manera.</string>
@@ -224,6 +231,12 @@
     <string name="switch_on_with_turnip_830">Activado por sí solo para este juego con el controlador Turnip en un Adreno 830, y solo ahí. Desmarque para comparar.</string>
     <string name="switch_helper_tex_off">Desactivado por sí solo para este juego con el controlador Turnip, para ganar velocidad. Si el juego se cierra con un error del chip gráfico, márquelo.</string>
     <string name="switch_x86_order">Los accesos a memoria del código traducido del juego no se mantienen en orden. Más rápido, pero el juego puede cerrarse o colgarse.</string>
+    <string name="switch_x86_store">El código del juego se traduce de nuevo en cada inicio y no se guarda. Sirve para saber si el código guardado causa un error.</string>
+    <string name="translated_code_ask">¿Eliminar el código traducido?</string>
+    <string name="translated_code_delete">Eliminar el código traducido</string>
+    <string name="translated_code_deleted">Código traducido eliminado</string>
+    <string name="translated_code_none">Aún no hay nada guardado. Lo que se traduzca la primera vez que se ejecute el juego se guardará, y después se iniciará más rápido.</string>
+    <string name="translated_code_note">El código Intel del juego, traducido en ejecuciones anteriores para que se inicie más rápido: %1$s. Si se elimina, se traducirá de nuevo en el próximo inicio. Las partidas y los ajustes se conservan.</string>
     <string name="switch_zone_blocks">Los bloques grandes de memoria del juego se piden a Android de uno en uno, como antes. Actívelo solo si un juego empezó a cerrarse tras una actualización: en una partida larga pueden agotarse.</string>
     <string name="switch_bc_small">Activado por defecto en Mali: los mapas de luz, los mapas de normales y las imágenes del cielo (BC4, BC5 y BC6H) se guardan en los formatos pequeños que lee el chip gráfico. Desactivado, se desempaquetan y ocupan de dos a ocho veces más memoria, como hasta la 0.6.40. Pruébelo si una superficie así se ve mal. No tiene efecto en Adreno.</string>
     <string name="switch_bc_decode">Prueba de imagen para teléfonos con Adreno: las texturas del juego se convierten como en Mali, a los formatos que lee un Mali. Sirve para ver en este teléfono si allí se ven bien. La carga tarda más. En Mali siempre es así.</string>
@@ -1267,6 +1280,7 @@
     <string name="presses">Pulsaciones</string>
     <string name="presses_per_second">Pulsaciones por segundo</string>
     <string name="probe">Sondear</string>
+    <string name="problem_encrypted">%1$s está cifrado: la protección anticopia de este juego mantiene cerrado su código, así que no se puede iniciar aquí</string>
     <string name="problem_executable_missing">Falta el ejecutable %1$s</string>
     <string name="problem_no_executable">Info.plist no indica un ejecutable (CFBundleExecutable)</string>
     <string name="problem_not_arm64">El ejecutable%1$s es solo %2$s: se necesita una versión Apple Silicon (arm64)</string>

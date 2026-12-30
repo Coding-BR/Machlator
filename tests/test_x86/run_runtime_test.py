@@ -90,7 +90,7 @@ def build_bench(out: pathlib.Path) -> pathlib.Path:
     if not exe.exists() or exe.stat().st_mtime < newest(objs):
         rsp = out / "bench" / "objects.rsp"
         rsp.write_text("\n".join(f'"{o.as_posix()}"' for o in objs), encoding="utf-8")
-        r = run([cxx, "--target=aarch64-linux-android34", "-static", "-o", exe, f"@{rsp}", "-lz", "-lm", "-Wl,--warn-unresolved-symbols",
+        r = run([cxx, "--target=aarch64-linux-android34", "-static", "-o", exe, f"@{rsp}", "-lz", "-lm", "-Wl,--warn-unresolved-symbols", "-Wl,--build-id=sha1",
                  "-Wl,--error-limit=0", "-Wl,--wrap=dlopen", "-Wl,--wrap=dlsym"])
         missing = sorted({x.split("undefined symbol: ")[1] for x in r.stderr.splitlines() if "undefined symbol: " in x})
         (out / "not_in_the_bench.txt").write_text("\n".join(missing), encoding="utf-8")
@@ -123,7 +123,9 @@ def build_programs(out: pathlib.Path, names) -> list[tuple[str, pathlib.Path]]:
                 if r.returncode:
                     sys.exit(f"{src.name}: {r.stderr[:4000]}")
                 r = run([ld, "-arch", arch, "-platform_version", "macos", version, version, "-undefined", "dynamic_lookup",
-                         *(["-no_fixup_chains"] if tag == "old" else ["-fixup_chains"]), "-o", exe, obj])
+                         *(["-no_fixup_chains"] if tag == "old" else ["-fixup_chains"]),
+                         # low addresses for the program, as LuaJIT wants them
+                         *(["-pagezero_size", "10000"] if src.stem == "games" and arch == "x86_64" else []), "-o", exe, obj])
                 if r.returncode:
                     sys.exit(f"{src.name}, link: {r.stderr[:4000]}")
             made.append((f"{src.stem} ({tag})", exe))

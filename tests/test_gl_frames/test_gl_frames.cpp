@@ -4,6 +4,8 @@
 #include <dlfcn.h>
 #include <vulkan/vulkan.h>
 
+#include <poll.h>
+
 #include <cstdio>
 #include <vector>
 
@@ -23,6 +25,7 @@ void check(bool ok, const char* what) {
 VkInstance g_inst;
 VkPhysicalDevice g_phys;
 VkDevice g_dev;
+bool g_semaphores = false;  // VK_KHR_external_semaphore_fd
 
 bool make_device() {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -46,12 +49,13 @@ bool make_device() {
     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     q.queueCount = 1;
     q.pQueuePriorities = &prio;
-    const char* ext = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+    const char* const ext[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME};
+    for (const auto& x : list) g_semaphores |= std::strcmp(x.extensionName, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) == 0;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &q;
-    dci.enabledExtensionCount = 1;
-    dci.ppEnabledExtensionNames = &ext;
+    dci.enabledExtensionCount = g_semaphores ? 2 : 1;
+    dci.ppEnabledExtensionNames = ext;
     return vkCreateDevice(g_phys, &dci, nullptr, &g_dev) == VK_SUCCESS;
 }
 
@@ -163,7 +167,76 @@ bool make_gl(Egl& e) {
     get(e, Clear, "glClear");
     get(e, Scissor, "glScissor");
     e.dpy = e.GetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, nullptr, nullptr);
-    return e.dpy && e.Initialize(e.dpy, nullptr, nullptr);
+    if (!e.dpy || !e.Initialize(e.dpy, nullptr, nullptr)) return false;
+    get(e, e.QueryString, "eglQueryString");
+    if (std::strstr(e.QueryString(e.dpy, EGL_EXTENSIONS), "EGL_ANDROID_native_fence_sync")) {
+        get(e, e.CreateSync, "eglCreateSyncKHR");
+        get(e, e.DestroySync, "eglDestroySyncKHR");
+        get(e, e.DupNativeFenceFD, "eglDupNativeFenceFDANDROID");
+    }
+    return true;
+}
+
+// Frames this thread does not wait for: the queue does, over a semaphore made of OpenGL's fence, as gl_context.cpp and
+// VkContext::import_ready_fd do it. Behind that wait the image holds the whole frame. `into`: the framebuffer over `image`.
+void check_fences(const Egl& e, GLuint into, const LinearImage& image, uint32_t w, uint32_t h) {
+    if (!g_semaphores || !e.CreateSync) return std::printf("      no fences here: not checked\n"), void();
+    VkQueue queue{};
+    vkGetDeviceQueue(g_dev, 0, 0, &queue);
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkSemaphore drawn{};
+    VkFence fence{};
+    vkCreateSemaphore(g_dev, &sci, nullptr, &drawn);
+    vkCreateFence(g_dev, &fci, nullptr, &fence);
+    const auto import = reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(vkGetDeviceProcAddr(g_dev, "vkImportSemaphoreFdKHR"));
+    const auto gw = static_cast<GLint>(w), gh = static_cast<GLint>(h);
+    int fences = 0, early = 0, whole = 0, times = 0;
+    constexpr int kFrames = 40;
+    for (int i = 0; i < kFrames; ++i) {
+        const auto color = static_cast<uint8_t>(20 + 5 * i);
+        e.BindFramebuffer(GL_DRAW_FRAMEBUFFER, into);
+        ClearColor(0, 0, 0, 1);
+        Clear(GL_COLOR_BUFFER_BIT);
+        e.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        for (int k = 0; k < 30; ++k) {  // something to do, the color of this frame last
+            ClearColor(static_cast<float>(k == 29 ? color : k) / 255.0f, 0, 1, 1);
+            Clear(GL_COLOR_BUFFER_BIT);
+            e.BindFramebuffer(GL_DRAW_FRAMEBUFFER, into);
+            e.BlitFramebuffer(0, 0, gw, gh, 0, gh, gw, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            e.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        }
+        const int fd = gpu_done_fence(&e);
+        if (fd < 0) break;
+        ++fences;
+        pollfd ready{fd, POLLIN, 0};
+        early += ::poll(&ready, 1, 0) == 0;
+        const int watched = ::dup(fd);
+        VkImportSemaphoreFdInfoKHR info{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
+        info.semaphore = drawn;
+        info.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+        info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        info.fd = fd;
+        if (import(g_dev, &info) != VK_SUCCESS) break;
+        const VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &drawn;
+        si.pWaitDstStageMask = &all;
+        vkQueueSubmit(queue, 1, &si, fence);
+        if (vkWaitForFences(g_dev, 1, &fence, VK_TRUE, 10'000'000'000) != VK_SUCCESS) break;
+        vkResetFences(g_dev, 1, &fence);
+        times += ready_since_ns(watched) > 0;
+        ::close(watched);
+        const uint8_t* const last = image.pixels + (h - 1) * image.pitch + (w - 1) * 4;
+        whole += image.pixels[0] == color && last[0] == color && last[2] == 255;
+    }
+    std::printf("      %d fences, %d of them before the frame was done, %d frames whole behind the wait, %d times read\n", fences, early, whole, times);
+    check(fences == kFrames && whole == kFrames, "the queue waits for a frame OpenGL is still drawing");
+    if (times != 0) check(times == kFrames, "the fence says when that was");  // the kernel's own fences alone do
+    check(e.GlGetError() == 0, "no GL error comes of it");
+    vkDestroySemaphore(g_dev, drawn, nullptr);
+    vkDestroyFence(g_dev, fence, nullptr);
 }
 
 // A game that asks for 24 bits of color without alpha gets 8 bits a channel, not the 10 that EGL puts first.
@@ -281,6 +354,7 @@ void run(const Egl& e, EGLConfig cfg, bool core, uint32_t w, uint32_t h) {
         check(frame_is_in(shared, w, h), "a frame arrives through the shared memory");
         const FrameLook l = look_at(shared.pixels, shared.pitch, w, h);
         check(l.lit == 1000 && l.mean[0] > 200 && l.mean[1] > 10 && l.mean[2] == 0, "the log's look at it sees the colors");
+        check_fences(e, fb, shared, w, h);
     }
 
     const LinearImage copy = make_image(w, h);

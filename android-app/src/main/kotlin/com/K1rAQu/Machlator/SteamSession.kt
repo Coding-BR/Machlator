@@ -183,7 +183,12 @@ class SteamSession(/** The server to connect to ([SteamCm]); null = the one Stea
             if (it.result == EResult.OK) { logonCell = it.cellID; log("steam: logged on, Steam's download region (cell) for this connection: ${it.cellID}") }
             loggedOn.complete(it.result)
         }
-        manager.subscribe(LicenseListCallback::class.java) { licenses.complete(it.licenseList) }
+        manager.subscribe(LicenseListCallback::class.java) {
+            // Sent at the logon, and again when a licence came to the account while it lasts ([addFree]).
+            val before = if (licenses.isDone) runCatching { licenses.get() }.getOrNull() else null
+            if (before == null) licenses.complete(it.licenseList)
+            else licenses = CompletableFuture.completedFuture((it.licenseList + before).distinctBy { l -> l.packageID })
+        }
         // Why Steam ended the session (LogonSessionReplaced: another logon of the account took its place); the
         // disconnect that follows says nothing.
         manager.subscribe(LoggedOffCallback::class.java) { log("steam: logged off by Steam: ${it.result}") }
@@ -333,6 +338,13 @@ class SteamSession(/** The server to connect to ([SteamCm]); null = the one Stea
         }
         log("steam: ${appIds.size} apps in those licences")
         return describe(appIds.toList(), timeoutSec)
+    }
+
+    /** Adds a free game to the account, as the Install button of Steam's own client does. Null when it is there now, else Steam's reason. */
+    fun addFree(appId: Int, timeoutSec: Long = 30): String? {
+        val r = apps.requestFreeLicense(appId).toFuture().get(timeoutSec, TimeUnit.SECONDS)
+        log("steam: the free game $appId: ${r.result}, games added: ${r.grantedApps}, packages: ${r.grantedPackages}")
+        return if (r.result == EResult.OK && (appId in r.grantedApps || r.grantedPackages.isNotEmpty())) null else r.result.name
     }
 
     /** Descriptions of the given apps; one the account (or an anonymous session) may not read is left out. */

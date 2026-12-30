@@ -208,6 +208,8 @@ ObjcClass* lookup_class(const char* name);
 // Classes of the game's images whose own instance methods include `sel` (not inherited), in name order.
 std::vector<ObjcClass*> game_classes_implementing(const char* sel);
 SEL register_selector(const char* name);
+// Whether anything loaded so far names this selector (a program's code that sends it has it in its list).
+bool selector_known(std::string_view name);
 
 // Protocols. One is told by its name: every image of a program has its own copy of @protocol(X). A class of the game
 // conforms to what its metadata lists; a class of the runtime to what add_protocols says, and one named Mlr<X>, the

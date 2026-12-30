@@ -247,6 +247,20 @@ void register_all(loader::SymbolResolver& resolver) {
         number[1] = 2;  // kCurrentProcess
         return 0;
     });
+    reg("ApplicationServices", "_GetProcessPID", [](const uint32_t* number, int32_t* pid) -> int32_t {
+        if (!number || !pid) return kParamErr;
+        *pid = getpid();
+        return 0;
+    });
+    reg(cs, "_TickCount", []() -> uint32_t { return static_cast<uint32_t>(darwin_mach_absolute_time() / 16'666'667ull); });  // sixtieths of a second
+    reg(cs, "_Microseconds", [](uint64_t* out) {
+        if (out) *out = darwin_mach_absolute_time() / 1000;
+    });
+    // Who the user is, from the directory of users: nobody is found, and the program goes on without a name.
+    reg(cs, "_CSIdentityQueryCreateForCurrentUser", [](void*) -> void* { return nullptr; });
+    reg(cs, "_CSIdentityQueryExecute", [](void*, uint64_t, void**) -> uint8_t { return 0; });
+    reg(cs, "_CSIdentityQueryCopyResults", [](void*) -> void* { return nullptr; });
+    reg(cs, "_CSIdentityGetUUID", [](void*) -> void* { return nullptr; });
     reg("ApplicationServices", "_SetFrontProcess", [](const uint32_t*) -> int32_t { return 0; });
     reg("ApplicationServices", "_TransformProcessType", [](const uint32_t*, uint32_t) -> int32_t { return 0; });
     reg("ApplicationServices", "_CGSetLocalEventsSuppressionInterval", [](double) -> int32_t { return 0; });
@@ -284,7 +298,7 @@ void register_all(loader::SymbolResolver& resolver) {
     reg(carbon, "_SetSystemUIMode", [](uint32_t, uint32_t) -> int32_t { return 0; });
     reg("ApplicationServices", "_ExitToShell", []() {
         MLR_LOGI(kTag, "ExitToShell: the program ends itself");
-        std::exit(0);
+        darwin::guest_exit(0);  // the program's own end; std::exit would take the phone's libraries down under their threads
     });
 
     // Carbon's clipboard: a program without one carries on

@@ -208,12 +208,15 @@ struct ThreadInfo {
     bool app = false;          // existed before the game started: Android's and the launcher's threads
     bool low_class = false;    // asked for QoS utility / background
     bool compiles = false;     // spends its time in the driver's compiler (CompileJudge)
+    bool unnamed = false;      // the game never named it: it carries the name of the thread the game was started on
     Role before = Role::kFree;
 };
 
 inline constexpr size_t kMaxFrameThreads = 4;
 inline constexpr double kFrameShare = 0.05;      // a frame thread uses at least this much of a core ...
 inline constexpr double kFrameStayShare = 0.02;  // ... and stays one down to this, so it does not come and go
+// Of a thread without a name nothing is known but how busy it is.
+inline constexpr double kUnnamedShare = 0.70, kUnnamedStayShare = 0.50;
 
 // Engine names of work that no frame waits for: Unity "Background Job.Worker N" and its asset collector, Unreal
 // "Background Worker" / "BackgroundThreadPool"; and the runtime's own helpers.
@@ -237,6 +240,9 @@ inline std::string_view name_stem(std::string_view n) {
 // work and those with an engine's frame-thread name, the busiest kMaxFrameThreads of them; the presenting thread is
 // always one. Pools (three threads or more of one name: job workers, parallel encoders) are left to the system: their
 // work has to spread over every core.
+// An engine that names no thread looks like one big pool. There the frame waits for the threads that hardly ever rest:
+// Dying Light (log of 2026-12-30) has three at 83 - 94 % of a core, five that encode at 43 - 48 %, and a main thread at 18 %,
+// which was the only one called a frame thread and got the fastest core for itself.
 inline std::vector<Role> assign_roles(const std::vector<ThreadInfo>& threads) {
     std::map<std::string_view, int> stems;
     for (const ThreadInfo& t : threads) ++stems[name_stem(t.name)];
@@ -244,8 +250,10 @@ inline std::vector<Role> assign_roles(const std::vector<ThreadInfo>& threads) {
     std::vector<size_t> frame;
     for (size_t i = 0; i < threads.size(); ++i) {
         const ThreadInfo& t = threads[i];
-        if (!t.app && (t.main || t.presents || t.commits || t.frame_name)) {
-            const bool pool = !t.main && !t.presents && stems[name_stem(t.name)] >= 3;
+        const bool never_rests = t.unnamed && !t.compiles && !t.low_class &&
+                                 t.share >= (t.before == Role::kFrame ? kUnnamedStayShare : kUnnamedShare);
+        if (!t.app && (t.main || t.presents || t.commits || t.frame_name || never_rests)) {
+            const bool pool = !t.main && !t.presents && !never_rests && stems[name_stem(t.name)] >= 3;
             const double least = t.before == Role::kFrame ? kFrameStayShare : kFrameShare;
             if (!pool && (t.presents || t.share >= least)) {
                 frame.push_back(i);

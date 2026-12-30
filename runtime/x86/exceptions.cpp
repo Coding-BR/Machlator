@@ -557,12 +557,16 @@ Does read_table(const Function& f, uint64_t pc, bool forced, uint64_t cls, _Unwi
     const uint64_t site_size = uleb(p);
     const uint64_t actions = p + site_size;
     const bool cxx = is_cxx(cls);
-    const auto* const thrown = cxx ? static_cast<const CatchType*>(header_of(exc)->type) : nullptr;
+    // A description this runtime does not have stands for an import nobody answers: memory full of zeros. Such a type
+    // catches nothing and is caught by catch (...) alone.
+    const auto described = [](const void* type) { return type && *static_cast<const void* const*>(type); };
+    const auto* const thrown =
+        cxx && described(header_of(exc)->type) ? static_cast<const CatchType*>(header_of(exc)->type) : nullptr;
     // whether the type with this number takes the exception; no type: catch (...)
     const auto takes_type = [&](uint64_t number, void*& object) {
         uint64_t q = types - number * encoded_size(type_enc);
         const auto* type = reinterpret_cast<const CatchType*>(encoded(q, type_enc));
-        return !type || (thrown && type->can_catch(thrown, object));
+        return !type || (thrown && described(type) && type->can_catch(thrown, object));
     };
     while (p < actions) {
         const uint64_t start = encoded(p, site_enc, false);

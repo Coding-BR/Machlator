@@ -379,6 +379,10 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
      */
     fun look(plan: Plan): Look {
         val main = mainExecutable(plan)
+        // A folder without an .app that the launcher knows how to start: with .NET for Apple silicon.
+        if (main == null) FolderGames.among(plan.files.map { it.path })?.let {
+            return Look(StoreListing.ARM64, "", Executable(FolderGames.PROGRAM, MachO.Info(listOf(MachO.CPU_ARM64), false)), null, plan.notes)
+        }
         val exe = main?.first
         val result = when {
             exe == null || !exe.info.isMachO -> StoreListing.NOTHING

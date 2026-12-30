@@ -49,6 +49,20 @@ constexpr int64_t kReadySig = 0x4D324452LL;  // "MlrR"
 // the host's object stands in ordinary memory, and the game's holds its address.
 constexpr int64_t kAwaySig = 0x4D324441LL;
 
+// The signature of a lock, whose low half says all of it. By halves, because a program's lock may lie at an address that is
+// a multiple of 4 only (macOS allows that, and Borderlands 2 has one): an 8-byte atomic faults there where it crosses 16 bytes.
+// The host's objects inside of such a lock are made of atomics of 2 and 4 bytes.
+template <class Lock>
+std::atomic<int32_t>& sig_of(Lock* l) {
+    return *reinterpret_cast<std::atomic<int32_t>*>(&l->sig);
+}
+// Under g_lazy_init_mutex, once the host's object stands.
+template <class Lock>
+void publish_sig(Lock* l, int64_t sig) {
+    std::memset(reinterpret_cast<char*>(&l->sig) + 4, 0, 4);
+    sig_of(l).store(static_cast<int32_t>(sig), std::memory_order_release);
+}
+
 // The host's object for the lock `l` that is about to be made, and what its signature will be.
 template <class Host, class Lock>
 std::pair<Host*, int64_t> new_place(Lock* l) {
@@ -123,10 +137,9 @@ constexpr int64_t kDarwinRecursiveMutexSigInit = 0x32AAABA2;
 // The game's locks come through ensure_* at every call. Making the host's object is the rare case and stays out of line, so
 // that the usual one is a load and a compare in the caller, without a call and a stack frame of its own.
 [[gnu::noinline, gnu::cold]] pthread_mutex_t* make_mutex(DarwinPthreadMutex* m) {
-    auto* sig_atomic = reinterpret_cast<std::atomic<int64_t>*>(&m->sig);
-    if (sig_atomic->load(std::memory_order_acquire) == kAwaySig) return place_of<pthread_mutex_t>(m, kAwaySig);
+    if (sig_of(m).load(std::memory_order_acquire) == kAwaySig) return place_of<pthread_mutex_t>(m, kAwaySig);
     std::lock_guard lock(g_lazy_init_mutex);
-    const int64_t sig = sig_atomic->load(std::memory_order_relaxed);
+    const int64_t sig = sig_of(m).load(std::memory_order_relaxed);
     if (auto* const there = place_of<pthread_mutex_t>(m, sig)) return there;
     const auto [native, ready] = new_place<pthread_mutex_t>(m);
     int type = PTHREAD_MUTEX_NORMAL;
@@ -147,12 +160,12 @@ constexpr int64_t kDarwinRecursiveMutexSigInit = 0x32AAABA2;
                      static_cast<void*>(m));
         }
     }
-    sig_atomic->store(ready, std::memory_order_release);
+    publish_sig(m, ready);
     return native;
 }
 
 inline pthread_mutex_t* ensure_mutex(DarwinPthreadMutex* m) {
-    if (reinterpret_cast<std::atomic<int64_t>*>(&m->sig)->load(std::memory_order_acquire) != kReadySig) return make_mutex(m);
+    if (sig_of(m).load(std::memory_order_acquire) != kReadySig) return make_mutex(m);
     return reinterpret_cast<pthread_mutex_t*>(m->opaque);
 }
 
@@ -170,14 +183,14 @@ void* make_cond() {
 
 [[gnu::noinline, gnu::cold]] void make_static_cond(DarwinPthreadCond* c) {
     std::lock_guard lock(g_lazy_init_mutex);
-    if (c->sig == kReadySig) return;
+    if (sig_of(c).load(std::memory_order_relaxed) == kReadySig) return;
     void* const host = make_cond();
     std::memcpy(c->opaque, &host, sizeof(host));
-    reinterpret_cast<std::atomic<int64_t>*>(&c->sig)->store(kReadySig, std::memory_order_release);
+    publish_sig(c, kReadySig);
 }
 
 inline void* ensure_cond(DarwinPthreadCond* c) {
-    if (reinterpret_cast<std::atomic<int64_t>*>(&c->sig)->load(std::memory_order_acquire) != kReadySig) make_static_cond(c);
+    if (sig_of(c).load(std::memory_order_acquire) != kReadySig) make_static_cond(c);
     void* host = nullptr;
     std::memcpy(&host, c->opaque, sizeof(host));
     return host;
@@ -198,18 +211,17 @@ int cond_wait_until(DarwinPthreadCond* c, DarwinPthreadMutex* m, clockid_t clock
 }
 
 [[gnu::noinline, gnu::cold]] pthread_rwlock_t* make_rwlock(DarwinPthreadRwlock* rw) {
-    auto* sig_atomic = reinterpret_cast<std::atomic<int64_t>*>(&rw->sig);
-    if (sig_atomic->load(std::memory_order_acquire) == kAwaySig) return place_of<pthread_rwlock_t>(rw, kAwaySig);
+    if (sig_of(rw).load(std::memory_order_acquire) == kAwaySig) return place_of<pthread_rwlock_t>(rw, kAwaySig);
     std::lock_guard lock(g_lazy_init_mutex);
-    if (auto* const there = place_of<pthread_rwlock_t>(rw, rw->sig)) return there;
+    if (auto* const there = place_of<pthread_rwlock_t>(rw, sig_of(rw).load(std::memory_order_relaxed))) return there;
     const auto [native, ready] = new_place<pthread_rwlock_t>(rw);
     pthread_rwlock_init(native, nullptr);
-    sig_atomic->store(ready, std::memory_order_release);
+    publish_sig(rw, ready);
     return native;
 }
 
 inline pthread_rwlock_t* ensure_rwlock(DarwinPthreadRwlock* rw) {
-    if (reinterpret_cast<std::atomic<int64_t>*>(&rw->sig)->load(std::memory_order_acquire) != kReadySig) return make_rwlock(rw);
+    if (sig_of(rw).load(std::memory_order_acquire) != kReadySig) return make_rwlock(rw);
     return reinterpret_cast<pthread_rwlock_t*>(rw->opaque);
 }
 
@@ -365,6 +377,16 @@ extern "C" int darwin_pthread_cond_wait(DarwinPthreadCond* c, DarwinPthreadMutex
 extern "C" int darwin_pthread_cond_timedwait(DarwinPthreadCond* c, DarwinPthreadMutex* m, const DarwinTimespec* abstime) {
     if (!abstime) return darwin_pthread_cond_wait(c, m);
     timespec ts{abstime->tv_sec, abstime->tv_nsec};
+    // Darwin takes the difference to the clock, so nanoseconds past a second (a time summed without the carry, as in the
+    // Chrome engine) are a time like any other; Linux refuses them, and the wait would end at once.
+    if (ts.tv_nsec >= 1000000000L || ts.tv_nsec < 0) {
+        ts.tv_sec += ts.tv_nsec / 1000000000L;
+        ts.tv_nsec %= 1000000000L;
+        if (ts.tv_nsec < 0) {
+            ts.tv_nsec += 1000000000L;
+            ts.tv_sec -= 1;
+        }
+    }
     return linux_errno_to_darwin(cond_wait_until(c, m, CLOCK_REALTIME, &ts));
 }
 

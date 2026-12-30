@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -91,6 +92,9 @@ void set_spawn_handler(SpawnFn spawn);
 // `path` as the game gave it (a Mac path, or a bare name to look up in PATH when `search` is set). Answers a Darwin errno
 // or 0, with *pid set to a number of its own then.
 int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller);
+// What `uname`, `sw_vers` or `arch` of a Mac prints for these arguments (args[0] is the program's own name); none for
+// any other program or option.
+std::optional<std::string> mac_tool_output(const std::string& path, const std::vector<std::string>& args);
 
 // fork(): the child's part of the calling code runs first, in the same thread, up to its exec (taken as spawn_program)
 // or _exit; then fork returns again in the parent (fork_in_place.hpp), with -1 when no program was started.

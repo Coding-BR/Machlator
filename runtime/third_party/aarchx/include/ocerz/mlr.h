@@ -209,6 +209,16 @@ uint64_t ocerz_method_of(uint64_t self, uint64_t sel);
 struct OcerzVM *ocerz_mlr_start(int memory_order);
 void ocerz_vm_adopt(struct OcerzVM *vm);
 
+/* ---- the store of translated code (src/mlr_store.c) ------------------------------------------------------------------ */
+
+/* Before ocerz_mlr_start: translations are kept in dir, max_mb at most, while min_free_mb of the storage stay free. */
+void ocerz_mlr_store(const char *dir, unsigned max_mb, unsigned min_free_mb);
+/* A file of the program is mapped at [lo, hi); ident: the same for the same file in every run, 0: it is gone. */
+void ocerz_mlr_image(uint64_t lo, uint64_t hi, uint64_t ident);
+/* What is not written yet is; waits a few seconds at most. */
+void ocerz_mlr_store_flush(void);
+void ocerz_mlr_store_report(void);   /* a line for the log */
+
 /* The program's own handling of a fault: whether it has a handler for the signal, and the call of it with the registers
  * of cpu, which it may change (1 when it ran). */
 extern int (*ocerz_guest_handles)(int sig);
@@ -242,7 +252,8 @@ int ocerz_vm_fault(int sig, siginfo_t *si, void *ctx);
  * translator's that others may wait for. The signal is sent again when that is over; its handler returns at once. */
 int ocerz_guest_not_now(int sig, const siginfo_t *info);
 
-/* What the guest was doing when the host's registers were these (a crash report): 1 with rip and the registers. */
+/* What the guest was doing when the host's registers were these (a crash report): 1 with rip and the registers; 2 when it
+ * is inside a function of the host, with the place that function returns to; 0 when the thread runs no guest code. */
 int ocerz_guest_state(void *ctx, uint64_t *rip, uint64_t gpr[16]);
 
 #ifdef __cplusplus

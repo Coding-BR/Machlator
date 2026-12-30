@@ -670,6 +670,11 @@ void get_perf_stats(MetalPerfStats& out) {
     out.gpu_fault_stubs = gpu_fault_stub_count();
 }
 
+void note_opengl_gpu_time(uint64_t ns, bool waited_for) {
+    g_gpu_busy_ns_total.fetch_add(ns, std::memory_order_relaxed);
+    if (!waited_for) g_stat_gpu_busy_ns.fetch_add(ns, std::memory_order_relaxed);
+}
+
 uint32_t measured_gpu_clock_mhz() { return gpu_clock::for_hud(); }
 
 uint32_t pipelines_left_by_start() { return g_hud_q_later.load(std::memory_order_relaxed); }

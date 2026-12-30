@@ -725,6 +725,34 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         if (cf_is_foreign(d, CfKind::kData)) tell<void>(d, "appendBytes:length:", bytes, len);
         else d->bytes.insert(d->bytes.end(), bytes, bytes + len);
     });
+    struct DataRange {
+        long at, length;
+    };
+    reg_cf("_CFDataSetLength", +[](CFMutableData* d, long len) {
+        if (!d || len < 0) return;
+        if (cf_is_foreign(d, CfKind::kData)) tell<void>(d, "setLength:", len);
+        else d->bytes.resize(static_cast<size_t>(len));  // what is new is zero
+    });
+    reg_cf("_CFDataIncreaseLength", +[](CFMutableData* d, long more) {
+        if (!d || more <= 0) return;
+        if (cf_is_foreign(d, CfKind::kData)) tell<void>(d, "increaseLengthBy:", more);
+        else d->bytes.resize(d->bytes.size() + static_cast<size_t>(more));
+    });
+    static void (*const s_replace)(CFMutableData*, DataRange, const uint8_t*, long) =
+        +[](CFMutableData* d, DataRange r, const uint8_t* with, long len) {
+            if (!d || r.at < 0 || r.length < 0 || len < 0) return;
+            if (cf_is_foreign(d, CfKind::kData)) {
+                tell<void>(d, "replaceBytesInRange:withBytes:length:", r.at, r.length, with, len);
+                return;
+            }
+            const long size = static_cast<long>(d->bytes.size());
+            if (r.at > size) return;
+            const std::vector<uint8_t> what(with, with ? with + len : with);  // may lie in the data itself
+            const auto from = d->bytes.begin() + r.at;
+            d->bytes.insert(d->bytes.erase(from, from + std::min(r.length, size - r.at)), what.begin(), what.end());
+        };
+    reg_cf("_CFDataReplaceBytes", s_replace);
+    reg_cf("_CFDataDeleteBytes", +[](CFMutableData* d, DataRange r) { s_replace(d, r, nullptr, 0); });
     reg_cf("_CFDataGetMutableBytePtr", +[](CFMutableData* d) -> uint8_t* {
         if (cf_is_foreign(d, CfKind::kData)) return tell<uint8_t*>(d, "mutableBytes");
         return d && !d->bytes.empty() ? d->bytes.data() : nullptr;
@@ -946,6 +974,12 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         reg_ak(s, new void*(framework_string_constant(s + 1)));
     }
     reg_ak("_NSRectFill", +[](Rect) {});
+    reg_ak("_NSRectClip", +[](Rect) {});
+    resolver.register_host_library_symbol("Foundation", "_NSOffsetRect", ::machlator::x86::host_fn(+[](Rect r, double dx, double dy) -> Rect {
+        r.x += dx;
+        r.y += dy;
+        return r;
+    }));
 
     // CoreGraphics remaining constants/funcs
     auto reg_cg = [&](const char* name, auto ptr) {
@@ -1081,9 +1115,12 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         size_t got = 0;
         int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
+            // Through a buffer of our own: the kernel does not write into watched memory of the game.
+            uint8_t piece[256];
             while (got < count) {
-                ssize_t n = ::read(fd, out + got, count - got);
+                const ssize_t n = ::read(fd, piece, std::min(sizeof piece, count - got));
                 if (n <= 0) break;
+                std::memcpy(out + got, piece, static_cast<size_t>(n));
                 got += static_cast<size_t>(n);
             }
             ::close(fd);

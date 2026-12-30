@@ -678,6 +678,11 @@ ImpCacheStats imp_cache_stats() {
     return s;
 }
 
+bool selector_known(std::string_view name) {
+    std::lock_guard lock(g_objc_mtx);
+    return g_selectors.find(name) != g_selectors.end();
+}
+
 SEL register_selector(const char* name) {
     if (!name) return nullptr;
     std::lock_guard lock(g_objc_mtx);
@@ -4276,6 +4281,11 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_objc_msgSendSuper", &mlr_objc_msgSendSuper);
     reg("_objc_allocateClassPair", &rt_objc_allocateClassPair);
     reg("_objc_registerClassPair", &rt_objc_registerClassPair);
+    // The garbage collector macOS has not had since 10.12: a thread that makes itself known to it (Legion TD 2's interface)
+    for (const char* s : {"_objc_registerThreadWithCollector", "_objc_unregisterThreadWithCollector",
+                          "_objc_assertRegisteredThreadWithCollector"}) {
+        reg(s, +[]() {});
+    }
     reg("_class_addMethod", &rt_class_addMethod);
     reg("_objc_alloc", &rt_objc_alloc);
     reg("_objc_alloc_init", &rt_objc_alloc_init);

@@ -18,11 +18,15 @@ inline void varargs(const void*, const char*, Varargs, int, bool) {}
 inline void* program_fn(void* fn) { return fn; }
 inline void* callable_method(void* imp, const char*) { return imp; }
 inline void methods_changed() {}
+inline void set_store_dir(const std::string&) {}
 inline bool begin(Guest guest) { return guest != Guest::kIntel; }
 inline void register_intel_symbols(loader::SymbolResolver&) {}
 inline void set_library_dir(const std::string&) {}
 inline void add_libraries(loader::DyldRuntime&) {}
 inline void set_code(std::uintptr_t, std::uintptr_t, int) {}
+inline void add_image(std::uintptr_t, std::uintptr_t, std::uintptr_t) {}
+inline void image_gone(std::uintptr_t, std::uintptr_t) {}
+inline void save_translations() {}
 inline bool is_program_code(std::uintptr_t) { return false; }
 inline bool fault(int, void*, void*) { return false; }
 inline void set_fault_handler(bool (*)(int), bool (*)(int, std::uint64_t, int, std::uint32_t, Registers&)) {}
@@ -32,6 +36,8 @@ inline bool to_signal_stack() { return false; }
 inline void left_by_jump() {}
 inline bool not_now(int, const void*) { return false; }
 inline bool program_state(void*, std::uint64_t*, std::uint64_t[16]) { return false; }
+inline int program_place(void*, std::uint64_t*, std::uint64_t[16]) { return 0; }
+inline void translated_code(std::uintptr_t* lo, std::uintptr_t* hi) { *lo = *hi = 0; }
 inline bool program_stack(unsigned long, std::uintptr_t*, std::uintptr_t*) { return false; }
 inline void keep_for_parent() {}
 inline void back_to_parent() {}

@@ -380,6 +380,39 @@ void cb_drop_unsubmitted(MlrMTLCommandBuffer* cb) MLR_EXCLUDES(g_cmd_book_mtx) {
     }
 }
 
+// What the open batch holds in staging buffers. The counter is read without the lock (send_uploads_if_many).
+std::atomic<uint64_t> g_init_queued_bytes{0};
+void init_staging_add_locked(const vk::VkAllocatedBuffer& b) MLR_REQUIRES(g_init_mtx) {
+    g_init_staging.push_back(b);
+    g_init_queued_bytes.fetch_add(b.size, std::memory_order_relaxed);
+}
+
+// Small uploads of one batch lie behind one another in a staging buffer they share. Each had one of its own, of
+// kStagingMinBytes at the least: Dying Light gives 11000 textures level by level, 335 MiB in all, and they took 4.7 GB.
+constexpr VkDeviceSize kInitSmallBytes = 32ULL * 1024;
+constexpr VkDeviceSize kInitShareBytes = 256ULL * 1024;
+constexpr VkDeviceSize kInitShareAlign = 256;  // of the texel block's size and the driver's wish for copies
+struct InitShare {
+    vk::VkAllocatedBuffer buffer{};  // also in g_init_staging
+    VkDeviceSize used = 0;
+};
+InitShare g_init_share MLR_GUARDED_BY(g_init_mtx);
+// The bytes go in under the lock: once it is given up a commit may send the batch away.
+bool init_small_upload_locked(const void* bytes, VkDeviceSize n, VkBuffer& buffer, VkDeviceSize& at) MLR_REQUIRES(g_init_mtx) {
+    at = (g_init_share.used + kInitShareAlign - 1) & ~(kInitShareAlign - 1);
+    if (g_init_share.buffer.buffer == VK_NULL_HANDLE || at + n > g_init_share.buffer.size) {
+        vk::VkAllocatedBuffer fresh{};
+        if (!staging_acquire(std::max(kInitShareBytes, n), fresh)) return false;
+        init_staging_add_locked(fresh);
+        g_init_share = {fresh, 0};
+        at = 0;
+    }
+    std::memcpy(static_cast<uint8_t*>(g_init_share.buffer.mapped) + at, bytes, static_cast<size_t>(n));
+    g_init_share.used = at + n;
+    buffer = g_init_share.buffer.buffer;
+    return true;
+}
+
 void reap_init_batches_locked(bool wait_all) MLR_REQUIRES(g_init_mtx) {
     VkDevice dev = g_vk->device();
     std::vector<VkFence> done_fences;
@@ -603,6 +636,7 @@ void init_image_upload_locked(VkImage img, VkImageAspectFlags aspect, uint32_t m
             for (size_t i = old.sole ? g_init_staging.size() : 0; i-- > 0;) {  // from the end: mostly the newest one
                 if (g_init_staging[i].buffer != old.src) continue;
                 done.push_back(g_init_staging[i]);
+                g_init_queued_bytes.fetch_sub(g_init_staging[i].size, std::memory_order_relaxed);
                 g_init_staging[i] = g_init_staging.back();
                 g_init_staging.pop_back();
                 break;
@@ -651,6 +685,8 @@ void flush_init_locked(uint64_t seq) MLR_REQUIRES(g_submit_mtx, g_init_mtx) {
     b.seq = seq;
     b.staging = std::move(g_init_staging);
     g_init_staging.clear();
+    g_init_share = {};
+    g_init_queued_bytes.store(0, std::memory_order_relaxed);
     submit_note::InitBatchNote note = g_init_note;
     g_init_note = {};
     note.seq = seq;
@@ -677,6 +713,38 @@ void flush_init_locked(uint64_t seq) MLR_REQUIRES(g_submit_mtx, g_init_mtx) {
     g_init_notes[g_init_note_n++ % g_init_notes.size()] = note;
     g_init_inflight.push_back(std::move(b));
     g_stat_init_batches.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Uploads while nothing is committed. A game may give textures for a whole loading screen without a frame, and the batch went
+// only with the next commit: Dying Light's stood in staging buffers for 27 s until the phone closed the game for want of
+// memory. Past kInitQueuedMax the batch goes to the GPU by itself, just as a commit of another thread would have sent it, and
+// past kInitFlightMax the uploading thread waits for the oldest one. Called after an upload, with no lock held.
+constexpr uint64_t kInitQueuedMax = 64ULL << 20, kInitFlightMax = 384ULL << 20;
+void send_uploads_if_many() MLR_EXCLUDES(g_submit_mtx, g_init_mtx) {
+    if (g_init_queued_bytes.load(std::memory_order_relaxed) < kInitQueuedMax) return;
+    {
+        SubmitLock order;
+        std::lock_guard init_lock(g_init_mtx);
+        if (g_init_queued_bytes.load(std::memory_order_relaxed) < kInitQueuedMax) return;  // sent meanwhile
+        flush_init_locked(0);  // no number: its own fence tells when it is done
+    }
+    static std::atomic<uint64_t> s_sent{0};
+    if (const uint64_t n = s_sent.fetch_add(1, std::memory_order_relaxed) + 1; n == 1 || n % 256 == 0) {
+        MLR_LOGI(kTag, "Texture uploads: more than %llu MiB of them and no commit, sent to the GPU on their own (%llu times so far)",
+                 static_cast<unsigned long long>(kInitQueuedMax >> 20), static_cast<unsigned long long>(n));
+    }
+    std::lock_guard init_lock(g_init_mtx);
+    uint64_t flight = 0;
+    for (const InflightInitBatch& b : g_init_inflight) {
+        for (const vk::VkAllocatedBuffer& s : b.staging) flight += s.size;
+    }
+    if (flight < kInitFlightMax) return;
+    for (const InflightInitBatch& b : g_init_inflight) {
+        if (b.seq != 0 || b.fence == VK_NULL_HANDLE) continue;  // a commit's: given back when that one is done
+        vkWaitForFences(g_vk->device(), 1, &b.fence, VK_TRUE, 500'000'000ULL);
+        break;
+    }
+    reap_init_batches_locked(false);
 }
 
 // After a lost device: what the newest init batches held. No command buffer's trace names them.

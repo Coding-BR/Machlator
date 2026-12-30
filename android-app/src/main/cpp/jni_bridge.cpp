@@ -27,6 +27,7 @@
 #include "game/swift_program.hpp"
 #include "graphics/framegen/lsfg_host.hpp"
 #include "graphics/fsr4lite/fsr4lite_host.hpp"
+#include "graphics/gl/gl_frame_shot.hpp"
 #include "graphics/nfru/nfru_host.hpp"
 #include "graphics/metal/compile_governor.hpp"
 #include "graphics/metal/metal_runtime_away.hpp"
@@ -1094,7 +1095,9 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeTrimMemory(JNIEnv* /*env*/, jclass 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeRequestFrameProbe(JNIEnv* env, jclass /*clazz*/, jstring label,
                                                                jstring log_dir) {
-    return machlator::gfx::metal::request_frame_probe(jstring_to_std(env, label), jstring_to_std(env, log_dir)) ? JNI_TRUE : JNI_FALSE;
+    const std::string name = jstring_to_std(env, label), dir = jstring_to_std(env, log_dir);
+    if (machlator::gfx::gl::shows_frames()) return machlator::gfx::gl::request_frame_shot(name, dir) ? JNI_TRUE : JNI_FALSE;
+    return machlator::gfx::metal::request_frame_probe(name, dir) ? JNI_TRUE : JNI_FALSE;
 }
 
 // The player quits: the game is asked to end (frameworks::request_app_quit); nativeQuitState() is 2 when it has.

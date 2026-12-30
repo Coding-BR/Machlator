@@ -2573,6 +2573,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // says "not installed" for each (steam_bridge.cpp; The Long Dark offered to download WINTERMUTE).
             val addOns = SteamStore.installedAddOnIds(this, appId)
             android.system.Os.setenv("MACHLATOR_STEAM_DLC", addOns.joinToString(","), true)
+            // Where this game is, and the one it belongs to (tModLoader asks Steam for Terraria's folder).
+            val apps = listOfNotNull(appId, FolderGames.ofSteam(appId)?.baseSteamId)
+                .mapNotNull { id -> StoreJob.installedDir(this, "steam", id.toString())?.let { "$id=${it.path}" } }
+            android.system.Os.setenv("MACHLATOR_STEAM_APPS", apps.joinToString("\n"), true)
             startNote("Steam: add-ons of app $appId the launcher installed: ${addOns.joinToString().ifEmpty { "none" }}")
         }.onFailure { android.util.Log.w("MLR_STEAM", "steam env: $it") }
     }

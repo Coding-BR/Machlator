@@ -675,6 +675,11 @@ int32_t au_graph_stop(AUGraphInstance* g) {
     return 0;
 }
 
+struct HostOutput {
+    void (*render)(void*, float*, uint32_t);
+    void* user;
+};
+
 // --- CoreAudio HAL (AudioObject*) ---
 // One system object (kAudioObjectSystemObject = 1) and one output device: the AAudio stream (stereo
 // float32 @ 48 kHz). Answers follow the CoreAudio property contract (type and size per selector); an
@@ -2402,7 +2407,28 @@ void audio_shutdown_for_exit() {
 #endif
 }
 
+void* host_output_open(uint32_t rate, void (*render)(void* user, float* out, uint32_t frames), void* user) {
+    AUGraphInstance* const g = new_au_instance();
+    g->format = default_stream_desc();
+    g->format.mSampleRate = rate;
+    g->format.mFormatID = kFormatLpcm;
+    g->format.mFormatFlags = kFmtFlagFloat | kFmtFlagPacked;
+    g->format.mChannelsPerFrame = 2;
+    g->format.mBitsPerChannel = 32;
+    g->format.mBytesPerFrame = g->format.mBytesPerPacket = 8;
+    g->format.mFramesPerPacket = 1;
+    g->refcon = new HostOutput{render, user};
+    g->callback = [](void* p, uint32_t*, const AudioTimeStamp*, uint32_t, uint32_t frames, AudioBufferList* abl) -> int32_t {
+        const auto* const o = static_cast<const HostOutput*>(p);
+        o->render(o->user, static_cast<float*>(abl->mBuffers[0].mData), frames);
+        return 0;
+    };
+    au_graph_start(g);
+    return g;
+}
+
 void register_audio_shims(loader::SymbolResolver& resolver) {
+    register_openal(resolver);
     auto reg_at = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("AudioToolbox", name, ::machlator::x86::host_fn(ptr));
     };

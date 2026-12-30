@@ -72,6 +72,7 @@ object SteamStore {
         account = p.getString("account", null)
         if (account != null && p.getString("token", null) != null) auth = Auth.SIGNED_IN
         readLibrary(ctx)
+        free = p.getStringSet("free_offered", null).orEmpty().mapNotNull { it.toIntOrNull() }.toSet()
         readArch(ctx)
         StoreJob.register("steam", preparer)
     }
@@ -320,7 +321,8 @@ object SteamStore {
         changed()
         worker("library") {
             try {
-                val everything = session(app).ownedApps()
+                val s = session(app)
+                val everything = s.ownedApps().let { it + freeGames(app, s, it) }
                 val all = everything.filter { it.isGame }
                 // Also those whose page says "Mac" and that have no Mac files: the long list says so.
                 val mac = all.filter { it.hasMac || it.saysMac }.sortedBy { it.name.lowercase() }
@@ -351,6 +353,47 @@ object SteamStore {
             // Which of the games run here is read from their files in the background (kept by file list); what an
             // earlier look could not settle is tried again: the player asked for the list anew.
             checkProcessors(app, again = true)
+        }
+    }
+
+    // ---------------------------------------------------------------- free games that belong to an owned one
+
+    /**
+     * Free games ([FolderGames]: tModLoader) the account does not have yet, though it has the game they belong to. Steam gives
+     * nobody the files of a game without a licence, not of a free one either: they are listed, and added to the account when
+     * the player installs them.
+     */
+    @Volatile private var free: Set<Int> = emptySet()
+
+    fun mustBeAdded(g: SteamSession.Game): Boolean = g.appId in free
+
+    private fun setFree(ctx: Context, ids: Set<Int>) {
+        free = ids
+        prefs(ctx).edit().putStringSet("free_offered", ids.mapTo(HashSet()) { it.toString() }).apply()
+    }
+
+    private fun freeGames(ctx: Context, s: SteamSession, owned: List<SteamSession.Game>): List<SteamSession.Game> {
+        val ids = owned.mapTo(HashSet()) { it.appId }
+        val missing = FolderGames.ALL.filter { it.baseSteamId in ids && it.steamId !in ids }.map { it.steamId }
+        // One added a moment ago may not be among the licences this session was told of.
+        val added = prefs(ctx).getStringSet("free_added", null).orEmpty()
+        setFree(ctx, missing.filterTo(HashSet()) { it.toString() !in added })
+        if (missing.isEmpty()) return emptyList()
+        return runCatching { s.describe(missing) }.onFailure { log("library: the free games $missing: $it") }.getOrDefault(emptyList())
+            .also { l -> log("library: free games of owned ones: ${l.joinToString { "${it.appId} ${it.name}" + if (mustBeAdded(it)) " (not on the account yet)" else "" }}") }
+    }
+
+    /** Adds [game] to the account; the player asked for it. [done] gets null, or why Steam did not, on a worker thread. */
+    fun addFree(ctx: Context, game: SteamSession.Game, done: (String?) -> Unit) {
+        val app = ctx.applicationContext
+        worker("free") {
+            val why = try { session(app).addFree(game.appId) } catch (e: Throwable) { log("free game ${game.appId}: $e"); e.message ?: e.toString() }
+            if (why == null) {
+                prefs(app).edit().putStringSet("free_added", prefs(app).getStringSet("free_added", null).orEmpty() + game.appId.toString()).apply()
+                setFree(app, free - game.appId)
+                changed()
+            }
+            done(why)
         }
     }
 
@@ -505,6 +548,7 @@ object SteamStore {
     /** How the game stands on this phone: what its files say, else what is known without them ([StoreListing.state]). */
     fun stateOf(g: SteamSession.Game): StoreListing.State {
         if (!g.hasMac) return StoreListing.State.NO_FILES
+        if (mustBeAdded(g)) return StoreListing.State.ARM  // its files cannot be read yet, but are known
         val c = checkedOf(g)
         return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), declaredArm(g), failures.containsKey(g.appId), MachO.intelRuns)
     }
@@ -546,7 +590,7 @@ object SteamStore {
      */
     fun checkProcessors(ctx: Context, again: Boolean = false) {
         val app = ctx.applicationContext
-        val todo = games.filter { g -> g.hasMac && checkedOf(g).let { StoreListing.toCheck(it?.result, it?.rule ?: 0, again) } }
+        val todo = games.filter { g -> g.hasMac && !mustBeAdded(g) && checkedOf(g).let { StoreListing.toCheck(it?.result, it?.rule ?: 0, again) } }
             .sortedBy { it.macProcessor == SteamSession.MAC_ARM }
         if (archRunning || todo.isEmpty() || auth != Auth.SIGNED_IN) return
         archRunning = true; archStop = false; archTotal = todo.size; archDone = 0
@@ -842,7 +886,8 @@ object SteamStore {
             }
             prep?.stage(StorePrep.Stage.ROOM)
             val journal = down.readJournal(plan)
-            val p = Prepared(game, branch, steam, exe, wrapper, down.roomNeeded(plan, journal), DmgInstallUi.freeBytes(plan.dest), down.remaining(plan, journal))
+            val dotnet = if (FolderGames.ofSteam(game.appId) != null && !File(plan.dest, FolderGames.PROGRAM).isFile) FolderGames.DOTNET_ROOM else 0L
+            val p = Prepared(game, branch, steam, exe, wrapper, down.roomNeeded(plan, journal) + dotnet, DmgInstallUi.freeBytes(plan.dest), down.remaining(plan, journal))
             prep?.finish("${game.name} prepared")
             p
         }
