@@ -1964,7 +1964,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetNpuFiles(npu?.dir?.path ?: "", npu?.arch ?: "")
         MachlatorJni.nativeSetNfruFile(NfruFile.path(filesDir))
         MachlatorJni.nativeSetSwiftLibraries(File(filesDir, "swift/macosx").path)
-        if (MachO.intelRuns) MachlatorJni.nativeSetIntelLibraries(runCatching { IntelGames.libraries(this) }.getOrDefault(""))
+        if (MachO.intelRuns) MachlatorJni.nativeSetIntelLibraries(runCatching { IntelGames.libraries(this) }
+            .onFailure { android.util.Log.w("MLR_X86", "intel libraries: $it") }
+            .getOrDefault(""))
         MachlatorJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         MachlatorJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))

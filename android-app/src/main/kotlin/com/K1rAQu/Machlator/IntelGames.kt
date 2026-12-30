@@ -13,6 +13,7 @@ import android.os.Process
 import android.view.View
 import android.widget.LinearLayout
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.exp
@@ -55,7 +56,10 @@ object IntelGames {
             dir.mkdirs()
             val part = File(dir, "$name.part")
             ctx.assets.open("x86/$name").use { from -> part.outputStream().use { from.copyTo(it) } }
-            part.renameTo(file)
+            if (!part.renameTo(file)) {
+                part.delete()
+                throw IOException("cannot rename ${part.name}")
+            }
         }
         return dir.path
     }
