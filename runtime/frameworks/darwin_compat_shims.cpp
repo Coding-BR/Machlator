@@ -4310,12 +4310,8 @@ uint32_t compat_steam_drm_ugc_num_items(void*) { return 0; }
 uint32_t compat_steam_drm_ugc_items(void*, uint64_t*, uint32_t) { return 0; }
 // ISteamRemoteStorage: the cloud is off and has no files. FileWriteAsync and FileReadAsync are left out: their answers come
 // as call results, which never come here, and a game could wait for one.
-// ISteamRemoteStorage::GetFileTimestamp: the game shows save dates from this value; without a Steam
-// client return the system clock instead of 0 (which the game displays as 1970-01-01).
-int64_t compat_steam_drm_file_timestamp(void*, const char*) {
-    return std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-}
+// GetFileTimestamp: 0, as Steam answers for a file the cloud does not have. The time of now would pass for a newer save.
+int64_t compat_steam_drm_file_timestamp(void*, const char*) { return 0; }
 const char* compat_steam_drm_file_name_and_size(void*, int32_t, int32_t* size) {
     if (size) *size = 0;
     return "";

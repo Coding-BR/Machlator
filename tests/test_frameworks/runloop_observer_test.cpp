@@ -80,7 +80,7 @@ template <typename Fn>
 struct Callable {
     Fn fn;
     template <typename... Args>
-    void operator()(Args... args) const { fn(args...); }
+    auto operator()(Args... args) const { return fn(args...); }
 };
 template <typename Fn>
 Callable<Fn> callable(Fn fn) { return Callable<Fn>{fn}; }
@@ -208,6 +208,25 @@ int main() {
         eq(static_cast<size_t>(machlator::objc::test_retain_count(o)), 1,
            "the fired one-shot observer's run-loop reference is released");
         machlator::objc::release_object(o);
+    }
+
+    // An observer with a function instead of a block: called with what it was made with, which is released with it.
+    {
+        static int s_called = 0, s_released = 0;
+        int info = 0;
+        machlator::frameworks::RlObserverContext ctx{0, &info, nullptr, +[](const void*) { ++s_released; }, nullptr};
+        RunLoopObj rl;
+        auto* o = static_cast<RlObserver*>(machlator::frameworks::compat_cf_runloop_observer_create(
+            nullptr, kActivityBeforeWaiting, false, 0,
+            +[](void*, unsigned long activity, void* to) { s_called += activity == kActivityBeforeWaiting, ++*static_cast<int*>(to); }, &ctx));
+        compat_cf_runloop_add_observer(&rl, o, mode_ptr(kDefaultMode));
+        perform_activity(&rl, kActivityBeforeWaiting, kDefaultMode);
+        perform_activity(&rl, kActivityBeforeWaiting, kDefaultMode);
+        eq(static_cast<size_t>(s_called), 1, "a function that is called once");
+        eq(static_cast<size_t>(info), 1, "with its own pointer");
+        eq(observer_count(rl, o), 0, "and then leaves the run loop");
+        machlator::objc::release_object(o);
+        eq(static_cast<size_t>(s_released), 1, "the pointer is released with the observer");
     }
 
     // Explicit removal of one mode leaves the other mode's reference for invalidation to release once.

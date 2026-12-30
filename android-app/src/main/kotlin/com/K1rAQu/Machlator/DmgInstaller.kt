@@ -1025,7 +1025,8 @@ class DmgInstaller(
         if (acceptSealMismatch) leftOutEmpty = removeEmptyButSigned(plan)
         // Links of the bundle, as copies of what they point at. Made anew on every pass through here, so a run that was
         // stopped in the middle leaves nothing half-copied.
-        linksNotMade = BundleLinks.materialize(plan.into, plan.links)
+        val why = HashMap<String, String>()
+        linksNotMade = BundleLinks.materialize(plan.into, plan.links, why).map { p -> why[p]?.let { "$p ($it)" } ?: p }
         state.finished = true
         writeState(state)
         return finish(plan, progress, stop)

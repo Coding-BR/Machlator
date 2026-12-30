@@ -219,6 +219,8 @@ const Named kLongDouble[] = {
     MLR_LD1(erf), MLR_LD1(erfc), MLR_LD1(lgamma), MLR_LD1(tgamma),
     MLR_LD2(atan2), MLR_LD2(pow), MLR_LD2(fmod), MLR_LD2(remainder), MLR_LD2(copysign), MLR_LD2(nextafter), MLR_LD2(fdim),
     MLR_LD2(fmax), MLR_LD2(fmin), MLR_LD2(hypot),
+    {"_nexttowardl", reinterpret_cast<const void*>(+[](double x, double y) -> double { return std::nextafter(x, y); }), "D(DD)"},
+    {"_remquol", reinterpret_cast<const void*>(+[](double x, double y, int* q) -> double { return std::remquo(x, y, q); }), "D(DDp)"},
     MLR_LDL(lrint), MLR_LDL(llrint), MLR_LDL(lround), MLR_LDL(llround), MLR_LDL(ilogb),
     {"_fmal", reinterpret_cast<const void*>(+[](double x, double y, double z) -> double { return std::fma(x, y, z); }), "D(DDD)"},
     {"_ldexpl", reinterpret_cast<const void*>(+[](double x, int e) -> double { return std::ldexp(x, e); }), "D(Di)"},

@@ -87,7 +87,10 @@ fun main(args: Array<String>) {
     }
     fun text(path: String): String? = File(dest, path).takeIf { it.isFile }?.readText()
     for (round in 1..2) {  // twice: a second run (after an interruption) must leave the same result
+        val left = File(dest, "$fw/Versions/.link-copy123.part")  // as a killed run leaves it
+        File(left, "inside").mkdirs()
         val unmade = BundleLinks.materialize(dest, r.links)
+        check("round $round: what a killed run left is gone", !left.exists())
         check("round $round: every followed link is made", unmade.isEmpty(), unmade.toString())
         check("round $round: Foo.framework/Foo", text("$fw/Foo") == "contents of $fw/Versions/A/Foo")
         check("round $round: Versions/Current/Foo", text("$fw/Versions/Current/Foo") == "contents of $fw/Versions/A/Foo")
@@ -119,12 +122,13 @@ fun main(args: Array<String>) {
     } else {
         val bad = File(dest, "Contents/BadCopy")
         var unmade = emptyList<String>()
+        val why = HashMap<String, String>()
         var threw: Exception? = null
         try {
             unmade = BundleLinks.materialize(dest, listOf(
                 BundleLinks.Link("Contents/BadCopy", "Contents/Unlistable"),
                 BundleLinks.Link("Contents/GoodCopy", "Contents/Good"),
-            ))
+            ), why)
         } catch (e: Exception) {
             threw = e
         } finally {
@@ -132,6 +136,7 @@ fun main(args: Array<String>) {
         }
         check("unlistable folder: the link stays unmade", threw == null && unmade == listOf("Contents/BadCopy"),
             "threw $threw, unmade $unmade")
+        check("unlistable folder: the reason is told", why.keys == setOf("Contents/BadCopy") && "cannot list" in why.getValue("Contents/BadCopy"), why.toString())
         check("unlistable folder: no half copy is left behind", !bad.exists(), bad.list()?.toList().toString())
         check("unlistable folder: later copies are still made", text("Contents/GoodCopy/file.txt") == "whole")
     }

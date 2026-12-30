@@ -3,6 +3,7 @@
 
 #include <cstdio>
 
+#include "graphics/metal/metal_runtime_vis_join.hpp"
 #include "graphics/metal/vis_slots.hpp"
 
 namespace {

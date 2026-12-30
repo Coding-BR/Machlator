@@ -84,6 +84,7 @@
 #include "heat_hold.hpp"
 #include "spirv_draw_merge.hpp"
 #include "split_pass.hpp"
+#include "metal_runtime_vis_join.hpp"
 #include "vis_slots.hpp"
 #include "lost_pipelines.hpp"
 #include "open_cmdbufs.hpp"

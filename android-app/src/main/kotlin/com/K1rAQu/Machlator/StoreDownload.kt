@@ -706,8 +706,11 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             }
             log("download: ${v.bad} files did not match; their bad chunks are downloaded again")
         }
-        val unmade = BundleLinks.materialize(plan.dest, plan.links)
-        if (unmade.isNotEmpty()) throw IllegalStateException("links that could not be made as copies: ${unmade.take(5)}")
+        val why = HashMap<String, String>()
+        val unmade = BundleLinks.materialize(plan.dest, plan.links, why)
+        if (unmade.isNotEmpty()) {
+            throw IllegalStateException("links that could not be made as copies: ${unmade.take(5).map { p -> why[p]?.let { "$p ($it)" } ?: p }}")
+        }
         java.io.FileOutputStream(jf, true).use { it.write("done\n".toByteArray()); it.fd.sync() }
         return Outcome.DONE
     }
