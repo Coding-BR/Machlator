@@ -82,6 +82,7 @@
 #include "../graphics/metal/metal_api.hpp"
 #include "../graphics/metal/metal_runtime_program.hpp"
 #include "../graphics/metal/metal_runtime_particles.hpp"
+#include "../graphics/metal/metal_runtime_compiler_crash.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
 #include "../graphics/mvk/mvk_direct.hpp"
@@ -1282,7 +1283,9 @@ void start_stall_sampler(bool short_pauses) {
     // arm64. Without the flag (up to 0.5.81) a sample could change two registers of the game: Zelda's sound thread got its
     // frame pointer as a sample count and crashed 13 ms later (2026-12-23).
     sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
-    sigemptyset(&sa.sa_mask);
+    // As in cpu_profiler.cpp: a thread is never stopped inside this handler.
+    sigfillset(&sa.sa_mask);
+    for (const int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT}) sigdelset(&sa.sa_mask, s);
     if (sigaction(sample_signal(), &sa, nullptr) != 0) {
         MLR_LOGW(kTag, "Frame-stall sampler disabled: sigaction(%d) failed (errno=%d)", sample_signal(), errno);
         return;
@@ -1714,6 +1717,14 @@ int exec_prepare(const std::string& asked, std::vector<std::string> argv, std::v
     return 0;
 }
 
+// What exec_prepare asks, without a word in the log.
+bool exec_possible(const std::string& asked) {
+    char cwd[4096];
+    const std::string path = normalize_program_path(asked, getcwd(cwd, sizeof(cwd)) ? cwd : "");
+    vfs::ensure_file(path);
+    return g_exec.tid == gettid() && g_exec.count < kMaxExecs && runs_here(probe_program(path));
+}
+
 void exec_commit() {
     darwin::forget_guest_exit_handlers();
     longjmp(g_exec.back, 1);
@@ -1791,7 +1802,7 @@ int spawn_prepare(const std::string& host, const std::vector<std::string>& argv)
     struct stat st {};
     if (::stat(target.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) target = bundle_main_program(target);
     if (target.empty() || bundle_of_executable(target).empty()) {
-        MLR_LOGW(kTag, "spawn: '%s' is not the program of an .app bundle: not started (ENOEXEC)", target.c_str());
+        MLR_LOGW(kTag, "spawn: '%s' is not the program of an .app bundle, the launcher cannot start it (ENOEXEC)", target.c_str());
         return darwin::kDarwinENOEXEC;
     }
     vfs::ensure_file(target);
@@ -1854,6 +1865,7 @@ void run_game_on_stack(void* p) {
         g->ret = x86::active() ? x86::run_main(reinterpret_cast<uintptr_t>(g->entry), g->start_routine, g->argc, g->argv, g->envp,
                                                g->apple)
                                : g->entry(g->argc, g->argv, g->envp, g->apple);
+        darwin::start_waiting_program();  // comes back below when there is one
     } else {
         x86::left_by_jump();
     }
@@ -2248,9 +2260,10 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
 
     // SPIR-V modules and the VkPipelineCache share one versioned folder
     // (<data_dir>/shader_cache/v<kShaderCacheVersion>/); see metal_shaders.hpp.
-    const std::string cache_dir = gfx::metal::init_shader_disk_cache(
-        cfg.data_dir + "/shader_cache", cfg.vk_driver_lib.empty() ? std::string("system") : cfg.vk_driver_lib);
+    const std::string driver_name = cfg.vk_driver_lib.empty() ? std::string("system") : cfg.vk_driver_lib;
+    const std::string cache_dir = gfx::metal::init_shader_disk_cache(cfg.data_dir + "/shader_cache", driver_name);
     if (!cache_dir.empty()) {
+        gfx::metal::compiler_crash::open(cache_dir, driver_name);
         // IR3_SHADER_DEBUG changes the code ir3 generates, but nothing guarantees that it is part of Turnip's pipeline
         // cache key: a cache filled without it would hand back the old binaries and hide its effect.
         const std::string suffix = compiler_cache_tag(tu.ir3);
@@ -2696,7 +2709,7 @@ void log_unresolved_imports(loader::SymbolResolver& resolver, TrampolinePool& tr
                 const std::string name = sym.substr(is_cls ? 14 : 18);
                 objc::ObjcClass* cls = objc::lookup_class(name.c_str());
                 if (!cls) {
-                    cls = objc::register_class(strdup(name.c_str()), objc::lookup_class("NSObject"));
+                    cls = objc::register_placeholder_class(name.c_str());
                     MLR_LOGW(kTag, "UNRESOLVED ObjC class [%s] %s: placeholder NSObject subclass (methods log, answer nil)",
                              lib.c_str(), name.c_str());
                 }
@@ -3219,6 +3232,7 @@ int run_game(const RunnerConfig& cfg) {
     // Steam DRM-free: the offline Steam API shim pretends init succeeded (game setting; before register_host_symbols).
     frameworks::set_steam_drm_free(cfg.steam_drm_free, cfg.steam_offline_id, cfg.steam_offline_language);
     register_host_symbols(resolver, dyld, paths.exe_path, vk_ctx, cfg.discord_stub);
+    set_host_symbols(&resolver);
     // The engine module of this game, if its bundle is recognised: after the core's shims, it fills only the names
     // nobody else provides.
     EngineModule* engine = find_engine_for(paths.bundle_dir);
@@ -3273,7 +3287,7 @@ int run_game(const RunnerConfig& cfg) {
     if (swift_dir.empty()) disable_heap_pointer_tags();
     install_crash_handlers(cfg.alarm_seconds);
     start_stall_sampler(cfg.perf_diagnostics);
-    // SIGRTMIN + 7: the stall sampler; + 9, + 10: darwin_libsystem_ext.cpp.
+    // SIGRTMIN + 7: the stall sampler; + 9, + 10: darwin_libsystem_ext.cpp; + 11: the translator of Intel programs (mlr_vm.c).
     if (cfg.ab_flags & RunnerConfig::kExpCpuProfile) {
         if (x86::active()) {
             cpu_profiler::Translated t;
@@ -3284,7 +3298,7 @@ int run_game(const RunnerConfig& cfg) {
         cpu_profiler::start(SIGRTMIN + 8, g_va_mask);
     }
 
-    darwin::set_exec_handler(&exec_prepare, &exec_commit);
+    darwin::set_exec_handler(&exec_prepare, &exec_commit, &exec_possible);
     darwin::set_spawn_handler(&spawn_prepare);
     darwin::set_process_end_hook(&on_process_end);
     int ret = -1;

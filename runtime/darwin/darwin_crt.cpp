@@ -185,6 +185,7 @@ void guest_exit(int code) {
     }
     handled.store(true);
     std::fflush(nullptr);
+    start_waiting_program();
     x86::save_translations();
     run_process_end_hook();
     machlator::flush_log();
@@ -1986,6 +1987,7 @@ void register_darwin_symbols(
             // The child of a fork choosing the folder of the program it is about to exec: the game stays where it is.
             MLR_LOGI("MLR_FS", "chdir('%s') in the child's part of fork: accepted, the game's own folder is not changed",
                      path ? path : "<null>");
+            fork_in_place::note_chdir(path);
             return 0;
         }
         const int rc = errno_synced<&chdir, Fails::kMinusOne>(path);
@@ -2346,6 +2348,7 @@ void register_darwin_symbols(
             return;
         }
         report_fault_being_handled("  (the program's own handler wrote its report too and ended the process)\n");
+        start_waiting_program();
         write_file_io_report(&log_io_report_line, false);
         machlator::flush_log();
         ::_exit(code);

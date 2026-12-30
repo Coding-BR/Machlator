@@ -45,7 +45,7 @@ constexpr const char* kTag = "MLR_X86";
     X(ocerz_this_cpu) X(ocerz_notation_of_types) X(ocerz_jit_arena) X(ocerz_guest_frame) X(ocerz_guest_leave)         \
     X(ocerz_guest_in_signal) X(ocerz_guest_alt_stack) X(ocerz_guest_to_alt_stack) X(ocerz_guest_reset) X(ocerz_registers_read) X(ocerz_registers_write)                    \
     X(ocerz_guest_land) X(ocerz_vm_call_sentinel) X(ocerz_host_setjmp) X(ocerz_host_longjmp) X(ocerz_host_nothing)    \
-    X(ocerz_host_fenv) X(ocerz_mlr_store) X(ocerz_mlr_image) X(ocerz_mlr_store_flush) X(ocerz_mlr_store_report)       \
+    X(ocerz_host_fenv) X(ocerz_mlr_store) X(ocerz_mlr_image) X(ocerz_mlr_store_flush) X(ocerz_mlr_store_report) X(ocerz_guest_run) \
     X(ocerz_host_msgsend) X(ocerz_host_msgsend_stret) X(ocerz_host_msgsend_fpret) X(ocerz_host_msgsend_super2)        \
     X(ocerz_host_msgsend_super2_stret) X(ocerz_host_msgsend_super) X(ocerz_host_msgsend_super_stret)                  \
     X(ocerz_host_msgsend_fixup) X(ocerz_host_msgsend_stret_fixup) X(ocerz_host_msgsend_super2_fixup)
@@ -509,6 +509,10 @@ bool begin(Guest guest)
     const char* const store = std::getenv("MACHLATOR_X86_STORE");
     const bool keep = !g_store_dir.empty() && !(store && std::strcmp(store, "0") == 0);
     if (keep) g_lib.ocerz_mlr_store(g_store_dir.c_str(), kStoreMaxMiB, kStoreLeaveFreeMiB);
+    if (const char* const tier = std::getenv("MACHLATOR_X86_TIER"); tier && std::strcmp(tier, "0") == 0) {
+        setenv("OCERZ_TIER_SAMPLES", "0", 0);  // mlr_vm.c, tier_start
+        setenv("OCERZ_NO_HUGE", "1", 0);
+    }
     if (!g_lib.ocerz_mlr_start(order ? std::atoi(order) : 0)) {
         MLR_LOGE(kTag, "the translator of Intel programs did not start");
         return false;
@@ -643,9 +647,30 @@ void save_translations()
 
 bool is_program_code(uintptr_t at) { return active() && g_lib.ocerz_guest_page(at) != 0; }
 
+int program_rights(uintptr_t at, int host, uintptr_t* lo, uintptr_t* hi)
+{
+    if (!active()) return host;
+    uint64_t from = lo ? *lo : at, to = hi ? *hi : at + 1;
+    const unsigned page = g_lib.ocerz_guest_run(at, &from, &to);
+    if (lo) *lo = from;
+    if (hi) *hi = to;
+    if (!(page & 1 /* OCERZ_PG_EXEC */)) return host;
+    return PROT_READ | PROT_EXEC | (page & 2 /* OCERZ_PG_WRITE */ ? PROT_WRITE : 0);
+}
+
 bool fault(int sig, void* siginfo, void* ucontext)
 {
     return active() && g_lib.ocerz_vm_fault(sig, static_cast<siginfo_t*>(siginfo), ucontext) == 1;
+}
+bool caller_registers(Registers& r)
+{
+    OcerzCPU* const cpu = active() ? g_lib.ocerz_this_cpu() : nullptr;
+    if (!cpu) return false;
+    OcerzRegisters now;
+    g_lib.ocerz_registers_read(cpu, &now);
+    static_assert(sizeof(now) == sizeof(r));
+    std::memcpy(&r, &now, sizeof(r));
+    return true;
 }
 bool program_state(void* ucontext, uint64_t* rip, uint64_t gpr[16])
 {

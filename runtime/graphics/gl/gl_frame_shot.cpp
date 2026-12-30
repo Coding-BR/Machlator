@@ -20,6 +20,7 @@
 #include "../../core/logger.hpp"
 #include "gl_api.hpp"
 #include "gl_host.hpp"
+#include "gl_surface_texture.hpp"
 
 namespace machlator::gfx::gl {
 namespace {
@@ -840,8 +841,11 @@ constexpr const char* kNoted[] = {
     "glClearBufferfv"};
 void* g_noted[std::size(kNoted)] = {};
 
+constexpr bool reads_framebuffer(std::string_view name) { return name.starts_with("glBlit") || name.starts_with("glCopy"); }
+
 template <size_t N, typename... A>
 void noted(A... a) {
+    if (g_surface_textures.load(std::memory_order_relaxed) != 0) [[unlikely]] refresh_surface_textures(reads_framebuffer(kNoted[N]));
     reinterpret_cast<void (*)(A...)>(g_noted[N])(a...);
     if (g_state.load(std::memory_order_relaxed) != kRecording) [[likely]] return;
     const int64_t args[] = {number(a)..., 0};

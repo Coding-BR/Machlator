@@ -405,6 +405,22 @@ static void signals(void)
     check(r == 5 && g_signals == 8, "a division by zero left with longjmp");
 }
 
+// what a function of the runtime sees of its caller's registers: those the program keeps over a call
+static void registers(void)
+{
+    long rbx = 0, r14 = 0, good = 0;
+    for (int i = 0; i < 2000; i++) {  // enough for the second tier
+        __asm__ volatile("movq %%rsp, %%r12\n subq $256, %%rsp\n andq $-16, %%rsp\n"
+                         " leaq 0x1234567(%2), %%rbx\n leaq 0x7654321(%2), %%r14\n"
+                         " movl $3, %%edi\n callq _bench_register\n movq %%rax, %%r13\n"
+                         " movl $14, %%edi\n callq _bench_register\n movq %%r12, %%rsp\n movq %%r13, %0\n movq %%rax, %1\n"
+                         : "=m"(rbx), "=m"(r14) : "r"((long)i)
+                         : "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "memory", "cc");
+        good += rbx == 0x1234567 + i && r14 == 0x7654321 + i;
+    }
+    check(good == 2000, "the caller's kept registers in a function of the runtime");
+}
+
 static void memory(void)
 {
     // mov eax, edi; add eax, 5; ret
@@ -688,6 +704,7 @@ int main(int argc, char** argv, char** envp, char** apple)
     values();
     formats();
     back();
+    registers();
     position();
     locks_anywhere();
     threads();

@@ -1154,6 +1154,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
         }
         // Only the pipeline cache is asked (metal_runtime_pso_gpl.inl): VK_PIPELINE_COMPILE_REQUIRED = not there.
         const bool used_id = vs_by_id || fs_by_id;
+        gpci.flags |= careful_flags(vs_fn, fs_fn);
         if (cache_only || used_id) gpci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 
         VkPipeline out_pipe = VK_NULL_HANDLE;
@@ -1705,6 +1706,7 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
     // A kernel translated with its linked ray tracing functions reads the set of top-level structures.
     cpci.layout = fn->rt_linked ? rt::pipeline_layout() : g_shared_pipeline_layout;
     const bool ahead = into != VK_NULL_HANDLE;
+    cpci.flags |= careful_flags(fn);
     if (g_perf_diag && !ahead && !not_cached && g_vk->supports_executable_stats()) {  // with it Mesa reads no cache
         cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     }

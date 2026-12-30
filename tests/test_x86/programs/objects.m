@@ -256,6 +256,13 @@ int main(int argc, char** argv)
 
     NSString* s = [NSString stringWithFormat:@"%d %ld %.3f %s %@ %c %x %lld %g %@ %5.1f|%-4d|%u", 1, 2L, 3.25, "four", @"five", '6', 0xabc, 1LL << 40, 0.5, a, 9.75, 7, 4000000000u];
     check(same(s, "1 2 3.250 four five 6 abc 1099511627776 0.5 <animal of 5>   9.8|7   |4000000000"), "stringWithFormat:");
+    // Flags behind the width, as PLCrashReporter's text of a crash writes them.
+    s = [NSString stringWithFormat:@"%18#llx - %18#llx %@%@ %@  <%@> %@", 0x100000000LL, 0x10abcdefLL, @"+", @"game", @"x86_64", @"id", @"/a"];
+    check(same(s, "       0x100000000 -         0x10abcdef +game x86_64  <id> /a"), "flags behind the width");
+    s = [NSString stringWithFormat:@"%2$@ of %1$d, %4$.1f %3$s|%2$@", 7, @"two", "three", 4.25];
+    check(same(s, "two of 7, 4.2 three|two"), "arguments by number");
+    s = [NSString stringWithFormat:@"%*d|%-*d|%.*f|%.*s|%y %@", 5, 42, 4, 7, 2, 1.0, 3, "abcdef", @"end"];
+    check(same(s, "   42|7   |1.00|abc|%y end"), "widths and precisions from arguments");
     s = [[[NSString alloc] initWithFormat:@"%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %d", 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11] autorelease];
     check(same(s, "1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11"), "ten doubles");
     NSMutableString* ms = [NSMutableString string];

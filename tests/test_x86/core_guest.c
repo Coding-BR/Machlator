@@ -305,11 +305,32 @@ static void speeds(void)
     static volatile int sink; sink = k;
 }
 
+/* ---- a program that makes code all the time, as Mono does: a method more, then all of them run ---- */
+static void makes_code(void)
+{
+    /* mov ecx, 50; xor eax, eax; again: add eax, edi; dec ecx; jnz again; add eax, imm32; ret */
+    static const unsigned char code[] = { 0xb9, 50, 0, 0, 0, 0x31, 0xc0, 0x01, 0xf8, 0xff, 0xc9, 0x75, 0xfa, 0x05, 0, 0, 0, 0, 0xc3 };
+    unsigned char *c = H->code_pages(65536);
+    int ok = 1;
+    const u64 t = H->now();
+    u64 calls = 0;
+    for (int i = 0; i < 160; i++) {
+        unsigned char *at = c + i * 64;
+        memcpy(at, code, sizeof code);
+        *(int *)(at + 14) = i;
+        for (int round = 0; round < 8; round++)
+            for (int k = 0; k <= i; k++, calls++)
+                ok &= ((int (*)(int))(void *)(c + k * 64))(3) == 150 + k;
+    }
+    CHECK(ok, 1);
+    H->speed("a call where code is being made", H->now() - t, calls);
+}
+
 int entry(const Host *host, u64 which)
 {
     H = host;
     setjmp_at = (void *)host->setjmp;
-    static void (*const all[])(void) = { calls, variadics, callbacks, jumps, own_code, threads, messages, sums, faults, speeds };
+    static void (*const all[])(void) = { calls, variadics, callbacks, jumps, own_code, threads, messages, sums, faults, speeds, makes_code };
     if (which >= sizeof all / sizeof *all) return 0;
     all[which]();
     return 1;

@@ -15,7 +15,6 @@
     <string name="closing_it_here_loses">Если её картинки уже нет, она зависла. Закрытие отсюда завершит её сразу: несохранённый прогресс пропадёт.</string>
     <string name="close_the_game">Закрыть игру</string>
     <string name="a_game_is_running_close_it">Запущена игра. Сначала закройте её.</string>
-    <string name="a_game_protected_by_steam_s">Игра, защищённая обёрткой Steam DRM, загрузится, но не запустится; обёртка не снимается.</string>
     <string name="a_game_thread_that_waits_for">Поток игры, который ждёт следующего кадра, непрерывно спрашивая время, занимает ядро целиком, как раньше; без этого он спит короткими шагами. Чтобы сравнить нагрузку и плавность.</string>
     <string name="a_large_game_takes_a_minute">Большая игра запускается минуту-две.</string>
     <string name="a_reset_brings_them_back_if">Сброс вернёт их; если шейдер действительно роняет GPU, после двух сбоев он отключится снова.\n%1$s</string>
@@ -232,6 +231,7 @@
     <string name="switch_helper_tex_off">Для этой игры с драйвером Turnip выключено само, ради скорости. Если игра закрывается с ошибкой видеокарты, поставьте галочку.</string>
     <string name="switch_x86_order">Обращения к памяти в переведённом коде игры идут без соблюдения порядка. Быстрее, но игра может вылететь или зависнуть.</string>
     <string name="switch_x86_store">Код игры переводится заново при каждом запуске и не сохраняется. Чтобы понять, не в сохранённом ли переводе причина ошибки.</string>
+    <string name="switch_x86_tier">Самые загруженные части переведённого кода игры не собираются вместе. Чтобы сравнить скорость или если игра стала вылетать.</string>
     <string name="translated_code_ask">Удалить переведённый код?</string>
     <string name="translated_code_delete">Удалить переведённый код</string>
     <string name="translated_code_deleted">Переведённый код удалён</string>
@@ -1727,6 +1727,7 @@
     <string name="the_game_starts_as_soon_as">Игра запустится, как только достроятся текущие шейдеры и пайплайны.</string>
     <string name="the_game_starts_signed_in_to">Игра запускается со входом в аккаунт: нужны сеть и действующий вход на вкладке «Магазины». Без входа игра, которой нужна сеть, дальше не пустит.</string>
     <string name="the_game_starts_them_from_its">Игра запускает их из своего меню, поэтому отдельных плиток в библиотеке у них нет.</string>
+    <string name="chosen_in_what_to_start">Их можно выбрать в «Что запускать», поэтому отдельных плиток в библиотеке у них нет.</string>
     <string name="the_game_stays_on_the_pc">Игра остаётся на ПК. Её кэш и файлы, которые она записала на телефоне, удаляются.</string>
     <string name="the_game_waits_for">игра ждёт</string>
     <string name="the_gamepad_moves_the_cursor_and">Геймпад двигает курсор и камеру и нажимает клавиши.</string>
@@ -1809,6 +1810,9 @@
     <string name="theme_note">Панель поверх игры всегда тёмная и берёт выбранный цвет. «Цвета телефона» берутся с обоев Android.</string>
     <string name="theme_system">Как в системе</string>
     <string name="there_is_no_mac_app_app">Среди файлов игры нет приложения для Mac (.app)</string>
+    <string name="store_gives_linux_files">Магазин отдаёт версию игры для Linux.</string>
+    <string name="store_gives_no_mac_program">Среди файлов нет приложения для Mac (.app): запустить игру здесь нельзя, и в «Играх» она не появится.</string>
+    <string name="store_program_is_32_bit">Проверено только что: файл %1$s в магазине — старая 32-битная программа (%2$s). Здесь игра НЕ запустится: 32-битные программы для Mac не работают и на новых компьютерах Mac.</string>
     <string name="thermal_guard">Тепловая защита</string>
     <string name="these_saves_are_from_another_game">"Эти сохранения от другой игры: %1$s (%2$s).\n\n"</string>
     <string name="this_copy_is_built_under_another">Эта копия собрана под другим именем приложения, релизы её не обновляют.</string>

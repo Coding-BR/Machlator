@@ -340,37 +340,27 @@ static int format_classes(const char *f, int scan, char cls[VA_SLOTS])
         else
             place = 0;
         int skip = 0;
-        while (*f && strchr("-+ #0'", *f))
-            f++;
-        for (int part = 0; part < 2; part++) {
+        char size = 0;
+        /* Flags, width, precision and length come in any order, as macOS and Android read them ("%18#llx"). */
+        for (; *f && strchr("-+ #'.*0123456789hlqjztL", *f); f++) {
             if (*f == '*') {
-                f++;
                 if (scan) {
                     skip = 1;
                 } else {
                     int star = 0;
-                    p = f;
+                    p = f + 1;
                     while (*p >= '0' && *p <= '9')
                         star = star * 10 + (*p++ - '0');
                     if (*p == '$' && star > 0) {
-                        f = p + 1;
+                        f = p;
                         if (star <= VA_SLOTS) cls[star - 1] = 'i', most = star > most ? star : most;
                     } else if (n < VA_SLOTS) {
                         cls[n++] = 'i';
                     }
                 }
+            } else if (strchr("hlqjztL", *f)) {
+                size = *f == 'h' ? size : *f == 'L' ? 'L' : 'l';
             }
-            while (*f >= '0' && *f <= '9')
-                f++;
-            if (part == 0 && *f == '.')
-                f++;
-            else
-                break;
-        }
-        char size = 0;
-        while (*f && strchr("hlqjztL", *f)) {
-            size = *f == 'h' ? size : *f == 'L' ? 'L' : 'l';
-            f++;
         }
         char c;
         switch (*f) {
@@ -415,6 +405,26 @@ static int format_classes(const char *f, int scan, char cls[VA_SLOTS])
     return n;
 }
 
+/* The same for a Java method's signature: "(ILjava/lang/String;[FD)V" takes an integer, two objects and a double. */
+static int java_classes(const char *sig, char cls[VA_SLOTS])
+{
+    int n = 0;
+    const char *p = sig ? strchr(sig, '(') : NULL;
+    if (!p)
+        return 0;
+    for (p++; *p && *p != ')' && n < VA_SLOTS; n++) {
+        cls[n] = *p == 'F' || *p == 'D' ? 'd' : 'L';
+        while (*p == '[')
+            p++;
+        if (*p == 'L')
+            while (*p && *p != ';')
+                p++;
+        if (*p)
+            p++;
+    }
+    return n;
+}
+
 const char *(*ocerz_format_of_object)(uint64_t object, char *buf, size_t n);
 
 static int fill_slots(VaSource *src, const OcerzHostFn *hf, uint64_t format, uint64_t *slots, int max)
@@ -443,6 +453,9 @@ static int fill_slots(VaSource *src, const OcerzHostFn *hf, uint64_t format, uin
         n = f ? format_classes(f, 0, cls) : 0;
         break;
     }
+    case OCERZ_VA_JAVA_SIGNATURE:
+        n = format ? java_classes((const char *)(uintptr_t)ocerz_ld(format + 8, 8), cls) : 0;
+        break;
     case OCERZ_VA_NIL_ENDED:
         for (n = 0; n < max;) {
             slots[n] = va_word(src, 'L');
@@ -891,6 +904,35 @@ struct OcerzVM *ocerz_mlr_start(int memory_order)
 /* ---- for the runtime ------------------------------------------------------------------------------------------------------ */
 
 unsigned ocerz_guest_page(uint64_t at) { return ocerz_page_flags(at) & OCERZ_PG_EXEC; }
+
+unsigned ocerz_guest_run(uint64_t at, uint64_t *lo, uint64_t *hi)
+{
+    const unsigned kinds = OCERZ_PG_EXEC | OCERZ_PG_WRITE, f = ocerz_page_flags(at) & kinds;
+    const uint64_t giga = 1ull << 30;
+    uint64_t a = at & ~0xfffull, b = a + 0x1000;
+    while (a > *lo) {
+        const uint64_t p = a - 0x1000;
+        if (!f && !ocerz_pg_top[p >> 30])   /* a gigabyte without code */
+            a = p & ~(giga - 1);
+        else if ((ocerz_page_flags(p) & kinds) == f)
+            a = p;
+        else
+            break;
+    }
+    while (b < *hi) {
+        if (!f && !ocerz_pg_top[b >> 30])
+            b = (b | (giga - 1)) + 1;
+        else if ((ocerz_page_flags(b) & kinds) == f)
+            b += 0x1000;
+        else
+            break;
+    }
+    if (a > *lo)
+        *lo = a;
+    if (b < *hi)
+        *hi = b;
+    return f;
+}
 
 int ocerz_android_objc_notation(const char *encoding, char *out, size_t outlen, int *nargs);
 

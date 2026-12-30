@@ -2152,6 +2152,13 @@ void register_controls(loader::SymbolResolver& resolver) {
     cls_or_new("NSWindow", nsobj);
     cls_or_new("NSViewController", nsobj);
     g_cls_ui_watch = objc::register_class("MLRUiWatch", nsobj, sizeof(UiWatchObj));
+    // WebKit's old view. A page is not shown here, but the view is one: a program that writes into its own subclass of it
+    // (Feral's options window) wrote into nothing.
+    M(cls_or_new("WebView", view), "initWithFrame:frameName:groupName:", +[](ObjcObject* self, SEL, NSRect frame, void*, void*) -> void* {
+        static std::atomic<bool> s_told{false};
+        if (!s_told.exchange(true)) MLR_LOGW(kTag, "WebView: web pages inside the game's own windows are not shown here: the view stays empty");
+        return fw_msg(self, "initWithFrame:", frame);
+    });
 
     // --- Classes ------------------------------------------------------------------------------------------------------
     g_cls_nscontrol = cls_or_new("NSControl", view);
@@ -2243,6 +2250,46 @@ void register_controls(loader::SymbolResolver& resolver) {
         ui_add_subview(self, v, place, rel);
     });
     M(view, "removeFromSuperview", +[](ObjcObject* self, SEL) { ui_remove_from_parent(self); });
+    M(view, "removeFromSuperviewWithoutNeedingDisplay", +[](ObjcObject* self, SEL) { ui_remove_from_parent(self); });
+    // The view goes into a window of its own, as large as the screen, and hears the keys there. On the way back the window
+    // goes; the view returns to where it was only if it had been in a window (LWJGL 2's never was).
+    static std::unordered_map<void*, void*> s_full_windows;  // view -> its window (retained); under g_ui_mtx
+    M(view, "enterFullScreenMode:withOptions:", +[](ObjcObject* self, SEL, void* screen, void*) -> bool {
+        if (!self) return false;
+        {
+            std::lock_guard lock(g_ui_mtx);
+            if (s_full_windows.count(self)) return true;
+        }
+        if (!screen) screen = fw_msg(objc::lookup_class("NSScreen"), "mainScreen");
+        void* const w = fw_msg(fw_msg(objc::lookup_class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:",
+                               fw_msg<NSRect>(screen, "frame"), uint64_t{0}, uint64_t{2}, false);
+        if (!w) return false;
+        {
+            std::lock_guard lock(g_ui_mtx);
+            s_full_windows[self] = w;
+        }
+        fw_msg<void>(w, "setContentView:", static_cast<void*>(self));
+        fw_msg<void>(w, "makeFirstResponder:", static_cast<void*>(self));
+        fw_msg<void>(w, "makeKeyAndOrderFront:", static_cast<void*>(nullptr));
+        return true;
+    });
+    M(view, "exitFullScreenModeWithOptions:", +[](ObjcObject* self, SEL, void*) {
+        void* w = nullptr;
+        {
+            std::lock_guard lock(g_ui_mtx);
+            const auto it = s_full_windows.find(self);
+            if (it == s_full_windows.end()) return;
+            w = it->second;
+            s_full_windows.erase(it);
+        }
+        fw_msg<void>(w, "orderOut:", static_cast<void*>(nullptr));
+        fw_msg<void>(w, "setContentView:", static_cast<void*>(nullptr));
+        release_any(w);
+    });
+    M(view, "isInFullScreenMode", +[](ObjcObject* self, SEL) -> bool {
+        std::lock_guard lock(g_ui_mtx);
+        return s_full_windows.count(self) != 0;
+    });
     M(view, "subviews", +[](ObjcObject* self, SEL) -> void* {
         auto* a = new_owning_array();
         {
@@ -2535,6 +2582,10 @@ void register_controls(loader::SymbolResolver& resolver) {
     M(win, "orderOut:", +[](ObjcObject* w, SEL, void* sender) {
         if (g_old_win_order_out) call_imp(g_old_win_order_out, w, "orderOut:", sender);
         ui_window_hidden(w);
+    });
+    // NSWindowOut is 0, above and below are 1 and -1: there is one screen and no order among windows to keep.
+    M(win, "orderWindow:relativeTo:", +[](ObjcObject* w, SEL, int64_t place, int64_t) {
+        fw_msg<void>(w, place == 0 ? "orderOut:" : "orderFront:", static_cast<void*>(nullptr));
     });
     M(win, "performClose:", +[](ObjcObject* w, SEL, void*) {
         void* delegate = fw_msg(w, "delegate");

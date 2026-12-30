@@ -409,6 +409,18 @@ void register_all(loader::SymbolResolver& resolver) {
     reg(sys, "_NSIsSymbolNameDefined", [](const char* name) -> uint32_t { return name && s_resolver->resolve("", name, true) ? 1 : 0; });
     reg(sys, "_NSLookupAndBindSymbol", [](const char* name) -> void* { return name ? s_resolver->resolve("", name, true) : nullptr; });
     reg(sys, "_NSAddressOfSymbol", [](void* symbol) -> void* { return symbol; });
+    // The same for one library: LWJGL 2 opens the OpenAL of its game so. What is handed out for the library is what dlopen
+    // answers, which dlsym takes back.
+    static void* (*const s_symbol)(void*, const char*) = [](void* image, const char* name) -> void* {
+        const auto look = reinterpret_cast<void* (*)(void*, const char*)>(s_resolver->find("", "_dlsym"));
+        return look && image && name ? look(image, name[0] == '_' ? name + 1 : name) : nullptr;
+    };
+    reg(sys, "_NSAddImage", [](const char* path, uint32_t) -> void* {
+        const auto open = reinterpret_cast<void* (*)(const char*, int)>(s_resolver->find("", "_dlopen"));
+        return open && path ? open(path, 0x9 /* RTLD_LAZY | RTLD_GLOBAL */) : nullptr;
+    });
+    reg(sys, "_NSLookupSymbolInImage", [](void* image, const char* name, uint32_t) -> void* { return s_symbol(image, name); });
+    reg(sys, "_NSIsSymbolNameDefinedInImage", [](void* image, const char* name) -> uint32_t { return s_symbol(image, name) ? 1 : 0; });
 
     reg(sys, "_get_etext", []() -> uint64_t { return segment_end(*s_resolver, "__TEXT"); });
     reg(sys, "_get_edata", []() -> uint64_t { return segment_end(*s_resolver, "__DATA"); });

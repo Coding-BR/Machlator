@@ -591,6 +591,9 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
         return nullptr;  // the NSButton is not made; callers that set its key equivalent message nil
     });
     M(alert, "setShowsHelp:", +[](void*, SEL, bool) {});
+    M(alert, "setShowsSuppressionButton:", +[](void*, SEL, bool) {});  // "do not show this again": never ticked
+    M(alert, "showsSuppressionButton", +[](void*, SEL) -> bool { return false; });
+    M(alert, "suppressionButton", +[](void*, SEL) -> void* { return nullptr; });
     M(alert, "setIcon:", +[](void*, SEL, void*) {});
     M(alert, "setDelegate:", +[](void*, SEL, void*) {});  // asked only when the help button is pressed
     M(alert, "setAccessoryView:", +[](void* self, SEL, ObjcObject* view) {

@@ -910,6 +910,34 @@ namespace {
 #include "frameworks_small_classes.inl"
 #include "frameworks_ordered_set.inl"
 
+// "*" is any text, "?" any one letter (-[NSString isCaseInsensitiveLike:]).
+bool like16(const std::u16string& text, const std::u16string& pattern) {
+    size_t t = 0, p = 0, star = std::u16string::npos, from = 0;
+    while (t < text.size()) {
+        if (p < pattern.size() && (pattern[p] == u'?' || (pattern[p] != u'*' && compare16(text.substr(t, 1), pattern.substr(p, 1), kCaseInsensitive) == 0))) {
+            ++t, ++p;
+        } else if (p < pattern.size() && pattern[p] == u'*') {
+            star = p++;
+            from = t;
+        } else if (star != std::u16string::npos) {
+            p = star + 1;
+            t = ++from;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == u'*') ++p;
+    return p == pattern.size();
+}
+
+#define M(cls, sel, ...) objc::register_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define CM(cls, sel, ...) objc::register_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#define ACM(cls, sel, ...) add_class_method(cls, sel, ::machlator::x86::host_fn(__VA_ARGS__))
+#include "frameworks_invocation.inl"
+#undef M
+#undef CM
+#undef ACM
+
 void register_foundation_more(loader::SymbolResolver& resolver) {
     using objc::IMP;
     using objc::ObjcClass;
@@ -1186,19 +1214,21 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             }
             return {kNsNotFound, 0};
         });
-        AM(s, "rangeOfCharacterFromSet:options:", +[](void* self, SEL, void* set, uint64_t opts) -> NsRange {
+        static NsRange (*const first_of)(void*, void*, uint64_t, NsRange) = +[](void* self, void* set, uint64_t opts, NsRange in) -> NsRange {
             const std::u16string t = cf_string_utf16(self);
             const CharSetObj* cs = char_set_of(set);
-            if (opts & kBackwards) {
-                for (size_t i = t.size(); i-- > 0;) {
-                    if (in_set(cs, t[i])) return {i, 1};
-                }
-            } else {
-                for (size_t i = 0; i < t.size(); ++i) {
-                    if (in_set(cs, t[i])) return {i, 1};
-                }
+            in = clamp_range(in, t.size());
+            for (uint64_t n = 0; n < in.length; ++n) {
+                const uint64_t i = in.location + (opts & kBackwards ? in.length - 1 - n : n);
+                if (in_set(cs, t[i])) return {i, 1};
             }
             return {kNsNotFound, 0};
+        };
+        AM(s, "rangeOfCharacterFromSet:options:", +[](void* self, SEL, void* set, uint64_t opts) -> NsRange {
+            return first_of(self, set, opts, {0, kNsNotFound});
+        });
+        AM(s, "rangeOfCharacterFromSet:options:range:", +[](void* self, SEL, void* set, uint64_t opts, uint64_t loc, uint64_t len) -> NsRange {
+            return first_of(self, set, opts, {loc, len});
         });
         AM(s, "compare:options:", +[](void* self, SEL, void* other, uint64_t opts) -> int64_t {
             return compare16(cf_string_utf16(self), cf_string_utf16(other), opts);
@@ -1213,6 +1243,9 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         });
         AM(s, "localizedCaseInsensitiveCompare:", +[](void* self, SEL, void* other) -> int64_t {
             return compare16(cf_string_utf16(self), cf_string_utf16(other), kCaseInsensitive);
+        });
+        AM(s, "isCaseInsensitiveLike:", +[](void* self, SEL, void* other) -> bool {
+            return other && like16(cf_string_utf16(self), cf_string_utf16(other));
         });
         AM(s, "localizedCompare:", +[](void* self, SEL, void* other) -> int64_t {
             return compare16(cf_string_utf16(self), cf_string_utf16(other), 0);
@@ -1425,6 +1458,15 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             if (self) {
                 std::vector<void*> v = self->items;
                 if (sel) sort_by_selector(v, sel);
+                for (void* o : v) arr_insert(r, r->items.size(), o);
+            }
+            return handed_out(r);
+        });
+        AM(a, "sortedArrayUsingFunction:context:", +[](CFArrayObj* self, SEL, int64_t (*order)(void*, void*, void*), void* context) -> void* {
+            auto* r = new_owning_array();
+            if (self) {
+                std::vector<void*> v = self->items;
+                if (order) std::stable_sort(v.begin(), v.end(), [&](void* x, void* y) { return order(x, y, context) < 0; });
                 for (void* o : v) arr_insert(r, r->items.size(), o);
             }
             return handed_out(r);
@@ -2715,6 +2757,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                          objc::lookup_class("NSDate"), objc::lookup_class("NSValue")}) {
         objc::add_protocols(c, {"NSCopying", "NSCoding", "NSSecureCoding"});
     }
+    register_invocation(nsobj, resolver);
     for (ObjcClass* c : {g_cls_nsstring, g_cls_nsdata, g_cls_nsarray, g_cls_nsdict, g_cls_nsset}) {
         objc::add_protocols(c, {"NSMutableCopying"});
     }

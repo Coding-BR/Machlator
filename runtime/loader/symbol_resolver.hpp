@@ -39,6 +39,9 @@ using UnresolvedSymbolHandler =
 // loaded): asked when no table has the symbol, before a weak import is left null. `lib_basename` is empty for a lookup
 // by name alone (dlsym). nullptr: not one of its names.
 using LazyProvider = void* (*)(const std::string& lib_basename, const std::string& sym_name);
+// The class or metaclass object of the runtime behind "_OBJC_CLASS_$_X" / "_OBJC_METACLASS_$_X" when no table has the
+// symbol; nullptr: the runtime has no such class.
+using ClassFinder = void* (*)(const char* class_name, bool metaclass);
 // May replace the address of an export of a loaded image (diagnostic wrappers); returns the address to bind.
 using ExportInterceptor = std::function<void*(const std::string& image_basename, const std::string& name, void* addr)>;
 
@@ -101,6 +104,7 @@ public:
     void set_unresolved_handler(UnresolvedSymbolHandler handler) { unresolved_handler_ = std::move(handler); }
     void set_export_interceptor(ExportInterceptor interceptor) { export_interceptor_ = std::move(interceptor); }
     void set_lazy_provider(LazyProvider provider) { lazy_provider_ = provider; }
+    void set_class_finder(ClassFinder finder) { class_finder_ = finder; }
 
     // Not synchronized (a reference into the list): for tests and reports while no image is being loaded.
     const std::vector<std::string>& unresolved_log() const MLR_NO_THREAD_SAFETY_ANALYSIS { return unresolved_symbols_; }
@@ -125,6 +129,7 @@ private:
     UnresolvedSymbolHandler unresolved_handler_;
     ExportInterceptor export_interceptor_;
     std::atomic<LazyProvider> lazy_provider_{nullptr};
+    std::atomic<ClassFinder> class_finder_{nullptr};
     mutable std::mutex unresolved_mtx_;
     std::vector<std::string> unresolved_symbols_ MLR_GUARDED_BY(unresolved_mtx_);
 };

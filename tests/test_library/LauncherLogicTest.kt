@@ -332,6 +332,19 @@ fun libraryIdsTests() {
     eq("two bundles at the top: every tile stays",
         LibraryIds.partsOf(tiles(Triple("a", "$dir/A.app", dir), Triple("b", "$dir/B.app", dir), Triple("c", "$dir/x/C.app", dir))),
         emptyMap<String, String>())
+    // 7 Days to Die from Steam: the game, its copy for Easy Anti-Cheat and a launcher side by side.
+    val sd = "/sdcard/Games/7 Days to Die"
+    fun of(app: String, native: Boolean = false, fits: Boolean = true, store: String = "steam:251570", folder: String = sd) =
+        LibraryIds.Tile(app, "$folder/$app.app", folder, store, native, fits)
+    eq("several programs of one download are one game", LibraryIds.partsOf(listOf(of("7dLauncher"), of("7DaysToDie_EAC"), of("7DaysToDie"))),
+        mapOf("7dLauncher" to "7DaysToDie", "7DaysToDie_EAC" to "7DaysToDie"))
+    eq("a launcher made for ARM is still no game", LibraryIds.partsOf(listOf(of("Launcher", native = true), of("Some Long Name"))), mapOf("Launcher" to "Some Long Name"))
+    eq("the program for ARM before the one for Intel", LibraryIds.partsOf(listOf(of("ArmA3"), of("ArmA3 AS Native", native = true))), mapOf("ArmA3" to "ArmA3 AS Native"))
+    eq("the one that can start", LibraryIds.partsOf(listOf(of("A", fits = false), of("Bigger"))), mapOf("A" to "Bigger"))
+    eq("with one below them", LibraryIds.partsOf(listOf(of("A"), of("A Editor"), of("x/C"))), mapOf("A Editor" to "A", "x/C" to "A"))
+    eq("a folder two downloads share: every tile stays", LibraryIds.partsOf(listOf(of("A"), of("B", store = "steam:7"))), emptyMap<String, String>())
+    eq("names of tools", listOf("7dLauncher", "7DaysToDie_EAC", "Dedicated Server", "Crash Reporter", "Oceanhorn", "Beacon", "7DaysToDie").map { LibraryIds.isHelper("/g/$it.app/") },
+        listOf(true, true, true, true, false, false, false))
     eq("games the player added (no installation folder) are never parts",
         LibraryIds.partsOf(tiles(Triple(tld, root, ""), Triple("$tld~episode5", ep5, ""))), emptyMap<String, String>())
     eq("one bundle in an installation: no parts", LibraryIds.partsOf(tiles(Triple(tld, root, dir))), emptyMap<String, String>())

@@ -96,6 +96,7 @@ enum {
     OCERZ_VA_WPRINTF = 3,
     OCERZ_VA_OBJECT_FORMAT = 4,  /* the format is an NSString: ocerz_format_of_object reads it */
     OCERZ_VA_NIL_ENDED = 5,      /* pointers up to the first nil */
+    OCERZ_VA_JAVA_SIGNATURE = 6, /* the format is a structure whose second word is a Java method's signature, "(IJF)V" */
 };
 /* fn(named..., ...), or with is_list fn(named..., va_list). The notation has the named arguments (and the list, as a p);
  * format is the number of the integer argument that holds the format. */
@@ -165,6 +166,8 @@ uint64_t ocerz_vm_call_sentinel(void);   /* the return address of the outermost 
 /* ---- for the runtime, which has the library by its functions ------------------------------------------------------- */
 
 unsigned ocerz_guest_page(uint64_t at);                      /* ocerz_guest_code */
+/* OCERZ_PG_EXEC | OCERZ_PG_WRITE of the page at `at`; [*lo, *hi), bounds around it, becomes the pages with the same ones */
+unsigned ocerz_guest_run(uint64_t at, uint64_t *lo, uint64_t *hi);
 int ocerz_guest_stack(uint64_t pthread, uint64_t *lo, uint64_t *hi);   /* 0: the thread has run no guest code */
 /* an Objective-C type encoding as a notation; 0 when it has something no notation says */
 int ocerz_notation_of_types(const char *types, char *to, size_t n);

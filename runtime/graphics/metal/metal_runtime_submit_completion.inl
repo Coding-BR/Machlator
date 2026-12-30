@@ -335,6 +335,9 @@ bool any_held();
 bool on_own_thread();
 void log_window(double secs, uint64_t frames);
 }  // namespace queue_ahead
+namespace surface_pictures {  // metal_runtime_surface_picture.inl
+void drop(MlrMTLCommandBuffer* cb);
+}
 // The objects `cb` kept alive in its own table (adopt_cb_transient) lose that reference: the GPU is done with the command
 // buffer, or it was never committed.
 void cb_release_kept(MlrMTLCommandBuffer* cb) {
@@ -366,6 +369,7 @@ void cb_recording_done(MlrMTLCommandBuffer* cb, bool finished) {
     cb->xfer.drop();
     cb->scratch.drop();
     delete std::exchange(cb->readback, nullptr);  // made again by the next copy out of a texture, if one comes
+    surface_pictures::drop(cb);
     // Empty since the commit; their memory is not the object's and would stay behind it (the object is freed as memory).
     std::vector<MlrMTLBuffer*>().swap(cb->host_read_writes);
     std::vector<MlrMTLCommandBuffer::StagingCheck>().swap(cb->staging_checks);

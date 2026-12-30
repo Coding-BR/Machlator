@@ -27,6 +27,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <setjmp.h>
 #include <stdio.h>
@@ -34,6 +35,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ---- what src/jit.c and the interpreter read of the original's debugging aids; all off -------------------------------- */
@@ -111,6 +113,7 @@ typedef struct Thread {
     uint64_t alt, alt_len;   /* what the program gave sigaltstack */
     void *sig_map;           /* the host's stack for signal handlers, and what was there before */
     stack_t sig_before;
+    int tier_timer;          /* tier_watch: the kernel's number of the thread's timer, -1 for none */
 } Thread;
 
 /* A handler of the program is translated and run on the stack the kernel calls the host's handler on. The translator
@@ -165,6 +168,165 @@ unsigned ocerz_vm_riphist(uint64_t *out, unsigned max)
     return n;
 }
 
+/* ---- where the program spends its time ----------------------------------------------------------------------------------
+ *
+ * The second tier (src/jit.c, "two tiers") lays a hot function out again, the words that run next to each other and those
+ * that do not elsewhere, once a thread has been found in it. The original asks the Mach kernel where its threads are. Off
+ * macOS it only counted backward edges, a million for each look, so what is hot without a loop of its own, or is spread
+ * over many functions, stayed as it was first laid out: 85 % of the instructions of a Mono program ran in blocks of which
+ * one word in seven is ever executed, 80 % of its time spread over 427 pages of code.
+ *
+ * Here every thread that runs guest code has a timer on its own CPU clock: a thread that waits costs nothing. Its signal
+ * notes where the thread was, if that was translated code, and a thread of our own hands the places to
+ * ocerz_jit_tier_feed, the less often the fewer of them are still in the first tier. The handler touches nothing but the
+ * ring and the semaphore: no lock, no memory of the thread's own (thread_local allocates on Android).
+ */
+enum { TIER_RING = 256, TIER_PCS = 8, TIER_LOOK = 64, TIER_SAMPLE_NS = 5000000 };
+static struct {
+    uintptr_t lo, len;
+    int signal;
+    uintptr_t ring[TIER_RING];
+    unsigned head;
+    int told;
+    sem_t some;
+} g_tier;
+
+static void tier_sample(int sig, siginfo_t *si, void *ctx)
+{
+    (void)sig;
+    (void)si;
+    const uintptr_t pc = (uintptr_t)ocerz_uc_pc(OCERZ_MC((ucontext_t *)ctx));
+    if (pc - g_tier.lo >= g_tier.len)
+        return;
+    __atomic_store_n(&g_tier.ring[__atomic_fetch_add(&g_tier.head, 1, __ATOMIC_SEQ_CST) % TIER_RING], pc, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&g_tier.told, __ATOMIC_SEQ_CST) && !__atomic_exchange_n(&g_tier.told, 1, __ATOMIC_SEQ_CST)) {
+        const int e = errno;
+        sem_post(&g_tier.some);
+        errno = e;
+    }
+}
+
+/* how much of the translations is in pages of 2 MB (madvise in ocerz_jit_create), in MiB */
+static unsigned huge_mib(void)
+{
+    unsigned kb = 0, sum = 0;
+    unsigned long lo, hi;
+    int ours = 0;
+    char line[256];
+    FILE *f = fopen("/proc/self/smaps", "re");
+    while (f && fgets(line, sizeof line, f)) {
+        if (sscanf(line, "%lx-%lx ", &lo, &hi) == 2)
+            ours = lo - g_tier.lo < g_tier.len;
+        else if (ours && sscanf(line, "AnonHugePages: %u kB", &kb) == 1)
+            sum += kb;
+    }
+    if (f)
+        fclose(f);
+    return sum >> 10;
+}
+
+/* a line in the log when much has been laid out since the last one: the first minutes of a run, then rarely */
+static void tier_say(void)
+{
+    static uint64_t said;
+    uint64_t s[15];
+    ocerz_jit_tier_stats(s);
+    if (s[0] < 32 || s[0] < said * 2)
+        return;
+    said = s[0];
+    ocerz_mlr_logf("translated code: %llu hot places laid out again, %llu blocks; %llu samples, "
+                   "%llu of them still in the first tier; %u MiB of the translations in pages of 2 MB",
+                   (unsigned long long)s[0], (unsigned long long)s[1], (unsigned long long)s[2],
+                   (unsigned long long)s[3], huge_mib());
+}
+
+static void *tier_main(void *arg)
+{
+    OcerzVM *vm = arg;
+    pthread_setname_np("x86 tier");
+    unsigned at = 0, fed = 0, cold = 0;
+    useconds_t nap = 8000;
+    for (;;) {
+        while (sem_wait(&g_tier.some) != 0)
+            ;
+        usleep(nap);
+        __atomic_store_n(&g_tier.told, 0, __ATOMIC_SEQ_CST);
+        const unsigned head = __atomic_load_n(&g_tier.head, __ATOMIC_SEQ_CST);
+        if (head - at > TIER_RING)
+            at = head - TIER_RING;
+        while (at != head) {
+            const void *pcs[TIER_PCS];
+            int n = 0;
+            for (; at != head && n < TIER_PCS; at++) {
+                const uintptr_t pc = __atomic_exchange_n(&g_tier.ring[at % TIER_RING], (uintptr_t)0, __ATOMIC_SEQ_CST);
+                if (pc)
+                    pcs[n++] = (const void *)pc;
+            }
+            if (n)
+                cold += (unsigned)ocerz_jit_tier_feed(vm, pcs, n);
+            fed += (unsigned)n;
+        }
+        if (fed >= TIER_LOOK) {
+            nap = cold * 8 >= fed ? 8000 : cold ? 40000 : 250000;
+            fed = cold = 0;
+            tier_say();
+        }
+    }
+    return NULL;
+}
+
+static void tier_start(OcerzVM *vm)
+{
+    uint64_t lo, hi;
+    uint32_t frame;
+    const char *off = getenv("OCERZ_TIER_SAMPLES");
+    if (!ocerz_jit_tier_on() || (off && atoi(off) == 0))
+        return;
+    ocerz_jit_arena(&lo, &hi, &frame);
+    if (hi <= lo || sem_init(&g_tier.some, 0, 0) != 0)
+        return;
+    g_tier.lo = (uintptr_t)lo;
+    g_tier.len = (uintptr_t)(hi - lo);
+    /* + 7 to + 10 are the runtime's own (game_runner.cpp, darwin_libsystem_ext.cpp) */
+    const int number = SIGRTMIN + 11;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = tier_sample;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+    /* Nothing comes in between: the signal that stops a thread reads the program's registers from the place it interrupted,
+     * which must not be this handler (thread_suspend, by which a garbage collector finds what a thread holds). */
+    sigfillset(&sa.sa_mask);
+    pthread_t t;
+    if (sigaction(number, &sa, NULL) != 0 || pthread_create(&t, NULL, tier_main, vm) != 0)
+        return;
+    pthread_detach(t);
+    g_tier.signal = number;
+}
+
+static void tier_watch(Thread *t)
+{
+    t->tier_timer = -1;
+    if (!g_tier.signal)
+        return;
+    struct sigevent ev;
+    memset(&ev, 0, sizeof ev);
+    ev.sigev_notify = SIGEV_THREAD_ID;
+    ev.sigev_signo = g_tier.signal;
+#if defined(__BIONIC__)
+    ev.sigev_notify_thread_id = gettid();
+#else
+    ev._sigev_un._tid = gettid();
+#endif
+    int id = -1;
+    if (syscall(SYS_timer_create, CLOCK_THREAD_CPUTIME_ID, &ev, &id) != 0)
+        return;
+    const struct itimerspec every = { { 0, TIER_SAMPLE_NS }, { 0, TIER_SAMPLE_NS } };
+    if (syscall(SYS_timer_settime, id, 0, &every, NULL) == 0)
+        t->tier_timer = id;
+    else
+        syscall(SYS_timer_delete, id);
+}
+
 int ocerz_vm_init(OcerzVM *vm)
 {
     memset(vm, 0, sizeof *vm);
@@ -178,6 +340,7 @@ void ocerz_vm_adopt(OcerzVM *vm)
 {
     g_vm = vm;
     vm->jit = ocerz_jit_create(vm);
+    tier_start(vm);
 }
 
 static void thread_end(void *p)
@@ -193,6 +356,8 @@ static void thread_end(void *p)
     ocerz_unlock(&g_threads_lock);
     t_cpu = NULL;
     t_thread = NULL;
+    if (t->tier_timer >= 0)   /* a signal still on its way comes before the call returns */
+        syscall(SYS_timer_delete, t->tier_timer);
     if (t->sig_map && sigaltstack(&t->sig_before, NULL) == 0)
         munmap(t->sig_map, SIG_STACK + 0x4000);
     munmap(t->map, t->map_len);
@@ -265,6 +430,7 @@ OcerzCPU *ocerz_thread_attach(OcerzVM *vm)
     t_thread = t;
     t_cpu = cpu;
     signal_stack(t);
+    tier_watch(t);
     ocerz_jit_thread_appears(vm);
     return cpu;
 }

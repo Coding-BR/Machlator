@@ -21,6 +21,9 @@ uint32_t CFLocaleGetWindowsLocaleCodeFromLocaleIdentifier(CFTypeRef);
 CFTypeRef CFLocaleCreateLocaleIdentifierFromWindowsLocaleCode(const void*, uint32_t);
 CFTypeRef CFURLCreateWithString(const void*, CFTypeRef, CFTypeRef);
 CFTypeRef CFURLCreateStringByReplacingPercentEscapes(const void*, CFTypeRef, CFTypeRef);
+CFTypeRef CFURLCreateWithFileSystemPath(const void*, CFTypeRef, long, unsigned char);
+CFTypeRef CFURLCreateWithFileSystemPathRelativeToBase(const void*, CFTypeRef, long, unsigned char, CFTypeRef);
+CFTypeRef CFURLCopyFileSystemPath(CFTypeRef, long);
 CFTypeRef CFDateCreate(const void*, double);
 CFTypeRef CFBundleGetMainBundle(void);
 CFTypeRef CFArrayGetValueAtIndex(CFTypeRef, long);
@@ -80,6 +83,29 @@ static void locales(void)
               is(CFLocaleCreateLocaleIdentifierFromWindowsLocaleCode(NULL, 0x0407), "de_DE"), "and the languages of the numbers");
 }
 
+// A file's place in the three styles: 0 "/a/b", 1 "Disk:a:b" (HFS), 2 "\\a\\b" (Windows).
+static int goes(const char* text, long from, const char* want, long to)
+{
+    return is(CFURLCopyFileSystemPath(CFURLCreateWithFileSystemPath(NULL, str(text), from, 0), to), want);
+}
+
+static void places(void)
+{
+    check(goes("/tmp/some folder/file.dat", 0, "Macintosh HD:tmp:some folder:file.dat", 1), "a place in the HFS style");
+    check(goes("Macintosh HD:tmp:some folder:file.dat", 1, "/tmp/some folder/file.dat", 0), "and back");
+    check(goes("Macintosh HD:tmp:a/b", 1, "/tmp/a:b", 0) && goes("/tmp/a:b", 0, "Macintosh HD:tmp:a/b", 1), "a name with a colon");
+    check(goes("/Volumes/Games/x", 0, "Games:x", 1) && goes("Games:x", 1, "/Volumes/Games/x", 0), "another disk");
+    check(goes("/tmp/a", 0, "\\tmp\\a", 2) && goes("\\tmp\\a", 2, "/tmp/a", 0), "the Windows style");
+    const CFTypeRef folder = CFURLCreateWithFileSystemPath(NULL, str("/tmp/base"), 0, 1);
+    check(is(CFURLCopyFileSystemPath(CFURLCreateWithFileSystemPathRelativeToBase(NULL, str(":data:file"), 1, 0, folder), 0),
+             "/tmp/base/data/file"), "a place from a folder on");
+    // What Feral's games do: the folder's place in the HFS style, ":name" added to it, a URL of the whole.
+    void* all = CFStringCreateMutableCopy(NULL, 0, CFURLCopyFileSystemPath(folder, 1));
+    CFStringAppend(all, str(":file.dat"));
+    check(is(CFURLCopyFileSystemPath(CFURLCreateWithFileSystemPath(NULL, all, 1, 0), 0), "/tmp/base/file.dat"),
+          "a file's name added in the HFS style");
+}
+
 static void kinds(void)
 {
     const CFTypeRef url = CFURLCreateWithString(NULL, str("https://example.com/a"), NULL);
@@ -95,6 +121,7 @@ int main(void)
     strings();
     calendar();
     locales();
+    places();
     kinds();
     char want[512];
     snprintf(want, sizeof(want), "%s/Pictures", getenv("HOME"));

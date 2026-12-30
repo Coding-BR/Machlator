@@ -82,7 +82,10 @@ class MainActivity : Activity(), TurnedScreen {
             intent.removeExtra(Relaunch.EXTRA_EXE)
             val target = if (savedInstanceState == null) GameLibrary.forProgram(this, relaunchExe, intent.getStringExtra(Relaunch.EXTRA_FROM)) else null
             if (target != null) {
-                intent.putExtra(EXTRA_GAME_ID, target.id)
+                // One of several programs of a game: that game's page, and this program without a question.
+                val whole = GameLibrary.gameOf(this, target)
+                if (GameLibrary.programsBeside(this, whole).isNotEmpty()) launchOverride = target.exePath
+                intent.putExtra(EXTRA_GAME_ID, whole.id)
                 intent.putExtra(EXTRA_AUTOSTART, true)
                 relaunchArgs = intent.getStringArrayExtra(Relaunch.EXTRA_ARGS) ?: emptyArray()
                 relaunchDataDir = intent.getStringExtra(Relaunch.EXTRA_DATA_DIR)?.takeIf { it.isNotEmpty() }
@@ -451,13 +454,23 @@ class MainActivity : Activity(), TurnedScreen {
         val app = File(game.appDir)
         val mainExe = setup.exe()
         Thread({
-            val targets = runCatching { MacBundles.launchTargets(app, mainExe) }.getOrDefault(emptyList())
+            val targets = whatStarts(app, mainExe)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 setup.launchTargets = targets
                 if (targets.size > 1) page.update()
             }
         }, "mlr-launch-targets").start()
+    }
+
+    /** What the game's bundle has to start, and the programs that stand beside it in its installation. */
+    private fun whatStarts(app: File, mainExe: File): List<MacBundles.LaunchTarget> {
+        val own = runCatching { MacBundles.launchTargets(app, mainExe) }.getOrDefault(emptyList())
+        if (own.isEmpty()) return own
+        return own + GameLibrary.programsBeside(applicationContext, game).filter { it.exePath.isNotEmpty() }.map {
+            MacBundles.LaunchTarget(File(it.exePath).absoluteFile, File(it.appDir).name.removeSuffix(".app"), main = false,
+                helper = LibraryIds.isHelper(it.appDir), app = it.appDir)
+        }
     }
 
     /** The game's folder: the library entry's (another folder = add the game again in the library). */
@@ -545,7 +558,7 @@ class MainActivity : Activity(), TurnedScreen {
         if (launchOverride != null) return true
         // What the page found when it opened; a start that comes before that answer (the library's "Play") looks
         // itself, with the executable the library already knows (no second read of the whole bundle).
-        val targets = setup.launchTargets ?: runCatching { MacBundles.launchTargets(File(game.appDir), setup.exe()) }.getOrDefault(emptyList())
+        val targets = setup.launchTargets ?: whatStarts(File(game.appDir), setup.exe())
         if (targets.size < 2) return true
         val saved = setup.launchTarget
         if (saved != null && targets.any { it.file.absolutePath == saved }) { launchOverride = saved; return true }
@@ -717,7 +730,8 @@ class MainActivity : Activity(), TurnedScreen {
             putExtra(GameActivity.EXTRA_GAME_ID, game.id)
             putExtra(GameActivity.EXTRA_PROFILE_ID, game.profileId)
             putExtra(GameActivity.EXTRA_ART, launchSplash.hasArt)
-            putExtra(GameActivity.EXTRA_APP_BUNDLE, game.appDir)
+            putExtra(GameActivity.EXTRA_APP_BUNDLE, GameLibrary.programsBeside(this@MainActivity, game)
+                .firstOrNull { File(it.exePath).absolutePath == exe.absolutePath }?.appDir ?: game.appDir)
             putExtra(GameActivity.EXTRA_EXE_PATH, exe.absolutePath)
             putExtra(GameActivity.EXTRA_DATA_DIR, dataDir.absolutePath)
             putExtra(GameActivity.EXTRA_LOG_PATH, logFile.absolutePath)

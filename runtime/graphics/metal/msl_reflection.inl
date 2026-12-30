@@ -11,6 +11,7 @@ std::vector<AirParamMeta::StructMember> Compiler::reflected_members(int st) {
     const std::vector<StructInfo::Member> members = structs_[static_cast<size_t>(ty(st).sid)].members;
     const uint32_t sa = air_t(st);
     for (size_t i = 0; i < members.size(); ++i) {
+        if (members[i].gap()) continue;
         const auto [et, count] = array_items(members[i].type);
         const MType e = ty(et);
         AirParamMeta::StructMember sm;

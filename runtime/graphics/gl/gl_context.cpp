@@ -16,10 +16,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -36,6 +38,7 @@
 #include "gl_frames.hpp"
 #include "gl_host.hpp"
 #include "gl_selftest.hpp"
+#include "gl_surface_texture.hpp"
 
 namespace machlator::gfx::gl {
 namespace {
@@ -134,7 +137,10 @@ struct Context {
     PixelFormat* pf = nullptr;  // retained
     EGLConfig config = nullptr;
     EGLContext egl_context = nullptr;  // changes hands in take_over
+    std::shared_ptr<char> group;       // one for all contexts that share objects (current_share_group)
     std::recursive_mutex game_lock;  // CGLLockContext: the game's own lock, nothing of the runtime takes it
+    std::atomic<pthread_t> lock_owner{};  // the thread that has it; 0: none
+    uint32_t lock_depth = 0;              // that thread's
     std::atomic<int32_t> helpers{0};  // threads that have it current through a helper (make_current)
     std::atomic<bool> shown{false};   // a frame was given to be shown
     std::mutex mtx;                  // the fields below
@@ -147,6 +153,10 @@ struct Context {
     bool errors_reported = false;  // report_gl_errors was called
     pthread_t bound_thread{};
     EGLSurface bound_surface = nullptr;  // what is current with it on bound_thread
+    std::condition_variable left;        // bound_thread has left it, or waits for the game's lock with it
+    bool left_after_lock = false;        // the threads leave it after CGLUnlockContext (wait_until_left)
+    bool kept_after_lock = false;        // one did not
+    bool holder_waits = false;           // bound_thread is in CGLLockContext
     int32_t swap_interval = 1;
     int32_t opacity = 1;
     void* ns = nullptr;  // its NSOpenGLContext, if any (not retained: the object owns the context)
@@ -161,6 +171,7 @@ struct Mine {
     uint32_t width = 0, height = 0;
 };
 thread_local Mine t_mine;
+thread_local const Context* t_unlocked = nullptr;  // the context this thread has left the game's lock of last (put_down)
 pthread_key_t g_thread_key;
 
 std::mutex g_tables_mtx;
@@ -330,6 +341,7 @@ Context* new_context(PixelFormat* pf, Context* share, CGLError& err) {
     pf->refs.fetch_add(1, std::memory_order_relaxed);
     c->config = cfg;
     c->egl_context = ctx;
+    c->group = share ? share->group : std::make_shared<char>();
     EGLint bits[7] = {};
     constexpr EGLint kSizes[7] = {EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE, EGL_DEPTH_SIZE, EGL_STENCIL_SIZE,
                                   EGL_SAMPLES};
@@ -348,6 +360,7 @@ Context* cgl_retain_context(Context* c);
 void release_context(Context* c) {
     if (!c || c->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     const Egl* e = egl();
+    if (c->group.use_count() == 1) forget_surface_textures(c->group.get());
     destroy_presenter(c);
     if (c->pbuffer) e->DestroySurface(e->dpy, c->pbuffer);
     e->DestroyContext(e->dpy, c->egl_context);
@@ -414,6 +427,22 @@ bool has_helper(Context* c) {
     return t_mine.context != c->egl_context;
 }
 
+// The context is another thread's, and this one has the game's lock on it. Threads that take turns with one context do
+// CGLLockContext, CGLSetCurrentContext, their work, CGLUnlockContext and only then CGLSetCurrentContext(NULL) (the games of
+// Feral Interactive): the next thread is here before the one before is out, which EGL makes slow, since it ends with a flush.
+// With a helper instead it had none of the state the program believes in: no buffer was bound where Sleeping Dogs mapped one,
+// it wrote to address zero; Deus Ex drew without its vertex array. So the thread before is waited for. Not where threads keep
+// the context after the lock: the first one that does costs this short wait once.
+void wait_until_left(Context* c, std::unique_lock<std::mutex>& lock) {
+    if (c->kept_after_lock || !pthread_equal(c->lock_owner.load(std::memory_order_relaxed), pthread_self())) return;
+    darwin::WaitNote note(darwin::WaitFor::kPicture);
+    const auto most = std::chrono::milliseconds(c->left_after_lock ? 5000 : 250);
+    if (c->left.wait_for(lock, most, [c] { return !c->bound || c->holder_waits; }) && !c->bound) return;
+    c->kept_after_lock = true;
+    MLR_LOGI(kTag, "Context %p: the thread before keeps it after CGLUnlockContext: each works with a state of its own",
+             static_cast<void*>(c));
+}
+
 // What this thread had for `c` is not current any more.
 void put_down(const Egl* e, Context* c, const Mine& had) {
     {
@@ -421,6 +450,11 @@ void put_down(const Egl* e, Context* c, const Mine& had) {
         if (had.context == c->egl_context) {
             c->bound = false;
             c->bound_surface = nullptr;
+            if (t_unlocked == c) {
+                c->left_after_lock = true;
+                c->kept_after_lock = false;
+            }
+            c->left.notify_all();
             return;
         }
     }
@@ -435,7 +469,8 @@ void put_down(const Egl* e, Context* c, const Mine& had) {
 // Sin); the state, vertex arrays and framebuffer objects stay the first thread's. A thread that may come to draw has a
 // framebuffer 0 of its own in it, and the first frame it shows makes its helper the context itself (take_over): Unity
 // leaves the context current on the main thread and draws on another (ENDLESS Legend). Once the first thread has left
-// `c`, the next makeCurrent here takes the real one.
+// `c`, the next makeCurrent here takes the real one. Threads that take turns by CGLLockContext and leave the context after it
+// get the context itself, each in its turn (wait_until_left).
 CGLError make_current(Context* c) {
     Context* const old = t_current;
     if (!c && !old) return kCGLNoError;  // without making EGL's display: a Metal game may clear the current context
@@ -445,8 +480,10 @@ CGLError make_current(Context* c) {
     for (;;) {
         bool helper = false;
         if (c) {
-            std::lock_guard lock(c->mtx);
-            helper = c->bound && !pthread_equal(c->bound_thread, pthread_self());
+            std::unique_lock lock(c->mtx);
+            const auto others = [c] { return c->bound && !pthread_equal(c->bound_thread, pthread_self()); };
+            if (old != c && others()) wait_until_left(c, lock);
+            helper = others();
             if (old == c && (had.context != c->egl_context ? helper : c->bound_surface == c->pbuffer)) return kCGLNoError;
             if (!helper) {
                 now = {c->egl_context, nullptr, 0, 0};
@@ -723,19 +760,12 @@ bool import_image(Context* c, uint32_t i, uint32_t w, uint32_t h) {
     }
     vk::VkContext::SharedImage buf;
     if (!metal::vk_direct_shared_image(p.swapchain, i, buf)) return false;
-    const intptr_t attrs[] = {EGL_WIDTH, static_cast<intptr_t>(w), EGL_HEIGHT, static_cast<intptr_t>(h),
-                              EGL_LINUX_DRM_FOURCC_EXT, kDrmFormatAbgr8888, EGL_DMA_BUF_PLANE0_FD_EXT, buf.fd,
-                              EGL_DMA_BUF_PLANE0_OFFSET_EXT, static_cast<intptr_t>(buf.offset),
-                              EGL_DMA_BUF_PLANE0_PITCH_EXT, static_cast<intptr_t>(buf.pitch),
-                              EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
-                              EGL_NONE};
-    p.images[i] = e->CreateImage(e->dpy, nullptr, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
+    p.images[i] = import_dma_buf(e, buf.fd, buf.offset, buf.pitch, w, h);
     if (!p.images[i]) {
         MLR_LOGE(kTag, "eglCreateImage of a %ux%u dma-buf (pitch %llu) failed: EGL error 0x%x", w, h,
                  static_cast<unsigned long long>(buf.pitch), e->GetError());
         return false;
     }
-    e->EGLImageTargetTexture2DOES(GL_TEXTURE_2D, p.images[i]);
     return true;
 }
 
@@ -1044,6 +1074,23 @@ void flush(Context* c) {
 
 // --- CGL --------------------------------------------------------------------------------------------------------------
 
+// The texture bound to `target` in `c` shows a plane of an IOSurface from now on (gl_surface_texture.hpp).
+CGLError cgl_tex_image_io_surface(Context* c, uint32_t target, uint32_t internal_format, int32_t width, int32_t height,
+                                  uint32_t format, uint32_t type, void* surface, uint32_t plane) {
+    if (!c) return kCGLBadContext;
+    Context* const old = cgl_retain_context(t_current);
+    CGLError err = old == c ? kCGLNoError : make_current(c);
+    if (err == kCGLNoError) {
+        const Egl* const e = egl();
+        const bool dma_buf = g_vk && g_vk->dma_buf_export() && e->dma_buf;
+        const SurfaceImage image{target, internal_format, width, height, format, type, surface, plane};
+        if (!show_surface(image, dma_buf)) err = kCGLBadValue;
+        if (old != c) make_current(old);
+    }
+    release_context(old);
+    return err;
+}
+
 CGLError cgl_choose_pixel_format(const int32_t* attrs, PixelFormat** pix, int32_t* npix) {
     if (!pix) return kCGLBadAttribute;
     *pix = new_pixel_format(attrs);
@@ -1098,7 +1145,21 @@ CGLError cgl_flush_drawable(Context* c) {
 }
 CGLError cgl_lock_context(Context* c) {
     if (!c) return kCGLBadContext;
-    c->game_lock.lock();
+    if (!c->game_lock.try_lock()) {
+        // With the context current here the thread that has the lock would wait for this one, and this one for it.
+        const bool mine = t_current == c && !has_helper(c);
+        if (mine) {
+            std::lock_guard lock(c->mtx);
+            c->holder_waits = true;
+            c->left.notify_all();
+        }
+        c->game_lock.lock();
+        if (mine) {
+            std::lock_guard lock(c->mtx);
+            c->holder_waits = false;
+        }
+    }
+    if (c->lock_depth++ == 0) c->lock_owner.store(pthread_self(), std::memory_order_relaxed);
     return kCGLNoError;
 }
 CGLError cgl_unlock_context(Context* c) {
@@ -1107,6 +1168,11 @@ CGLError cgl_unlock_context(Context* c) {
     if (t_current == c && c->helpers.load(std::memory_order_relaxed) > 0) {
         egl()->Flush();
         work_off(egl());
+    }
+    if (!pthread_equal(c->lock_owner.load(std::memory_order_relaxed), pthread_self())) return kCGLNoError;  // not this thread's
+    if (--c->lock_depth == 0) {
+        c->lock_owner.store(pthread_t{}, std::memory_order_relaxed);
+        t_unlocked = c;
     }
     c->game_lock.unlock();
     return kCGLNoError;
@@ -1474,6 +1540,8 @@ void settle() noexcept {
 }
 
 void* current_context() noexcept { return t_current; }
+const void* current_share_group() noexcept { return t_current ? t_current->group.get() : nullptr; }
+uint32_t new_texture_name() { return t_current ? new_name(t_current, egl()->GenTextures) : 0; }
 bool make_context_current(void* context) { return make_current(static_cast<Context*>(context)) == kCGLNoError; }
 
 void before_sleep() noexcept {
@@ -1525,6 +1593,7 @@ void register_opengl_framework(loader::SymbolResolver& resolver, vk::VkContext* 
     };
     reg("_CGLSetFullScreen", +[](void* c) -> int32_t { return s_full_screen(c), 0; });
     reg("_CGLSetFullScreenOnDisplay", +[](void* c, uint32_t) -> int32_t { return s_full_screen(c), 0; });
+    reg("_CGLTexImageIOSurface2D", &cgl_tex_image_io_surface);
     reg("_CGLErrorString", &cgl_error_string);
     reg("_CGLGetShareGroup", &cgl_get_share_group);
     reg("_CGLSetOption", &cgl_set_option);

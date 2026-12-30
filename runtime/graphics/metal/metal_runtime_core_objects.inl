@@ -155,6 +155,10 @@ struct MlrMTLTexture : objc::ObjcObject {
     // is such a texture once more, the image is `parent`'s (heap_twin_of). To the game that one is not its parent.
     const void* listed_heap = nullptr;
     bool heap_twin = false;
+    // newTextureWithDescriptor:iosurface:plane: only, not its views: the surface (held) and which of its planes. The image is
+    // `parent`'s, the texture the surface keeps.
+    objc::ObjcObject* iosurface = nullptr;
+    uint64_t iosurface_plane = 0;
     // CPU copy of level 0 / layer 0 of a Shared or Managed texture (Metal: the CPU reads it with getBytes:): filled in
     // the command buffer of every blit copy into the texture, tightly packed rows of cpu_shadow_bpp-byte texels. Created
     // at the first such copy (under g_cpu_shadow_mtx: copies are recorded on several threads), released with the
@@ -655,6 +659,10 @@ struct CmdHandle {
     bool operator!=(VkCommandBuffer c) const { return raw != c; }
 };
 
+struct SurfaceDraw {  // metal_runtime_surface_picture.inl
+    MlrMTLTexture* tex;  // retained
+    std::shared_ptr<SurfacePicture> picture;
+};
 struct Bg3Frame;  // metal_runtime_bg3fx.inl
 struct MlrMTLCommandBuffer : objc::ObjcObject {
     Bg3Frame* bg3 = nullptr;  // the passes of Baldur's Gate 3 followed in this command buffer (bg3fx); null otherwise
@@ -730,6 +738,8 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // uploads or with compute_finish_pending / xfer_pending: its first copy flushes those, and each of them closes it.
     // Same guard as compute_finish_pending.
     ReadbackRun<VkBufferImageCopy>* readback = nullptr;
+    // IOSurfaces it draws into that OpenGL shows (metal_runtime_surface_picture.inl): made at the first one, freed like that.
+    std::vector<SurfaceDraw>* surface_draws = nullptr;
     bool readback_open() const { return readback && !readback->empty(); }
     uint32_t swap_passes = 0;  // render passes targeting a swapchain image in this command buffer
     // Something was recorded into `cmd` (or an earlier chunk) with a swapchain image's own handles: a pass into it, a

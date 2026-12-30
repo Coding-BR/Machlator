@@ -868,7 +868,7 @@ class StoreTab(
                 SteamStore.prepare(activity, game, parent, prep, branch) { p, why ->
                     done(p != null, why) {
                         confirmInstall(game.name, p!!.plan, p.exe, p.wrapper, p.room, p.free, p.remaining,
-                            if (folderGame != null) folderGameNote(folderGame, p.plan.dest) else str(R.string.a_game_protected_by_steam_s),
+                            if (folderGame != null) folderGameNote(folderGame, p.plan.dest) else "",
                             start = { SteamStore.start(activity, p) }, another = { askInstall(game, it, branch) }, more = another)
                     }
                 }
@@ -962,7 +962,12 @@ class StoreTab(
         val tryWrapper = exe?.info?.hasArm64 == true && wrapper?.translatesForArm == true
         val arm = exe?.info?.hasArm64 == true && (wrapper == null || tryWrapper)
         val translated = !arm && exe?.info?.runs == MachO.CPU_X86_64 && wrapper == null
+        // Nothing the launcher could start or put among the games: said before the gigabytes, not after them (Saints Row:
+        // The Third and Serious Sam 3 of Steam, 2026-12-30: 15 GB, then no tile and no word).
+        val noProgram = exe == null && wrapper == null && StoreListing.bundles(plan.files.map { it.path }, emptyList()).isEmpty()
         when {
+            noProgram -> line((if (StoreListing.forLinux(plan.files.map { it.path })) str(R.string.store_gives_linux_files) + " " else "") +
+                str(R.string.store_gives_no_mac_program), Ui.DANGER)
             tryWrapper -> line(str(R.string.a_windows_game_in_an_eon), Ui.WARN)
             // A second check beside the executable's: an arm64 executable may be the wrapper itself.
             wrapper != null -> line(str(R.string.a_windows_game_in_an_wrapper, wrapper.kind, wrapper.evidence.joinToString("; ")), Ui.DANGER)
@@ -971,6 +976,8 @@ class StoreTab(
             // arm64 is what most listed games are: nothing to say (the player's remark: too much text here).
             arm -> {}
             translated -> line(str(R.string.intel_note), Ui.WARN)
+            // No 64-bit code at all: it would not run with Rosetta either.
+            !exe.info.hasX86_64 -> line(str(R.string.store_program_is_32_bit, exe.path, exe.info.describe()), Ui.DANGER)
             // The file the answer was read from is named: the player may have read elsewhere that the game has an arm64
             // build (2026-12-15, Mafia III), and what counts is what this store gives.
             else -> line(str(R.string.checked_just_now_the_store_s, exe.path, exe.info.describe()), Ui.DANGER)
@@ -994,7 +1001,7 @@ class StoreTab(
             .setView(android.widget.ScrollView(activity).apply { addView(content) })
             .setNegativeButton(str(R.string.cancel), null)
             .setNeutralButton(str(R.string.another_folder)) { _, _ -> pickFolder { chosen -> another(chosen) } }
-        if (enough) b.setPositiveButton(if (arm || translated || (exe == null && wrapper == null)) str(R.string.download_2) else str(R.string.download_anyway)) { _, _ ->
+        if (enough) b.setPositiveButton(if (arm || translated || (exe == null && wrapper == null && !noProgram)) str(R.string.download_2) else str(R.string.download_anyway)) { _, _ ->
             // The download's notification needs the player's leave on Android 13 and later; the download works without it.
             if (activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
                 runCatching { activity.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 0) }

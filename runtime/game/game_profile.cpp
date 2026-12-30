@@ -60,6 +60,12 @@ void register_image_hook(ImageHook hook, HookFor what) {
     if (hook) image_hooks().push_back({hook, what});
 }
 
+namespace {
+loader::SymbolResolver* g_host_symbols = nullptr;
+}  // namespace
+loader::SymbolResolver* host_symbols() { return g_host_symbols; }
+void set_host_symbols(loader::SymbolResolver* resolver) { g_host_symbols = resolver; }
+
 void run_image_hooks(loader::LoadedImage& img, const RunnerConfig& cfg) {
     const bool intel = x86::active();
     for (const RegisteredHook& h : image_hooks()) {

@@ -78,6 +78,7 @@ def main() -> int:
         ROOT / "runtime" / "audio" / "audio_converter.cpp",
         # Games run from a PC: the darwin layer's file calls pass through runtime/vfs.
         ROOT / "runtime" / "darwin" / "darwin_commoncrypto.cpp",
+        ROOT / "runtime" / "darwin" / "darwin_cryptor.cpp",
         ROOT / "runtime" / "vfs" / "net_crypto.cpp",
         ROOT / "runtime" / "vfs" / "net_client.cpp",
         ROOT / "runtime" / "vfs" / "net_cache.cpp",

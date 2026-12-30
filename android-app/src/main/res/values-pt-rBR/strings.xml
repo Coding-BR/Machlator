@@ -15,7 +15,6 @@
     <string name="closing_it_here_loses">Se a imagem dele já sumiu, ele travou. Fechar por aqui o encerra na hora: o progresso não salvo é perdido.</string>
     <string name="close_the_game">Fechar o jogo</string>
     <string name="a_game_is_running_close_it">Um jogo está sendo executado. Feche primeiro.</string>
-    <string name="a_game_protected_by_steam_s">Um jogo protegido pelo wrapper DRM da Steam será baixado, mas não iniciará; o wrapper não é removido.</string>
     <string name="a_game_thread_that_waits_for">Uma thread do jogo que espera o próximo quadro lendo o relógio sem parar mantém um núcleo ocupado, como antes; sem isto, ela dorme em intervalos curtos. Para comparar carga e fluidez.</string>
     <string name="a_large_game_takes_a_minute">Um jogo grande leva um ou dois minutos para começar.</string>
     <string name="a_reset_brings_them_back_if">Uma redefinição os traz de volta; se um shader realmente travar a GPU, ele será desativado de novo após duas falhas.\n%1$s</string>
@@ -231,6 +230,7 @@
     <string name="switch_helper_tex_off">Desativado sozinho para este jogo com o driver Turnip, para ganhar velocidade. Se o jogo fechar com um erro do chip gráfico, marque.</string>
     <string name="switch_x86_order">Os acessos à memória do código traduzido do jogo não são mantidos em ordem. Mais rápido, mas o jogo pode travar ou fechar.</string>
     <string name="switch_x86_store">O código do jogo é traduzido de novo a cada início e nada é guardado. Serve para saber se o código guardado é a causa de um erro.</string>
+    <string name="switch_x86_tier">As partes mais usadas do código traduzido do jogo não são agrupadas. Para comparar a velocidade, ou se um jogo começou a fechar sozinho.</string>
     <string name="translated_code_ask">Excluir o código traduzido?</string>
     <string name="translated_code_delete">Excluir o código traduzido</string>
     <string name="translated_code_deleted">Código traduzido excluído</string>
@@ -1681,6 +1681,7 @@
     <string name="the_game_starts_as_soon_as">O jogo inicia assim que os shaders e pipelines atuais terminarem.</string>
     <string name="the_game_starts_signed_in_to">O jogo inicia conectado à conta: para isso são necessários a rede e um login válido na aba Lojas. Sem login, um jogo que precisa da rede não deixa você entrar.</string>
     <string name="the_game_starts_them_from_its">O jogo os inicia pelo próprio menu, por isso não há blocos na biblioteca.</string>
+    <string name="chosen_in_what_to_start">Eles são escolhidos em “O que iniciar”, por isso não há blocos na biblioteca.</string>
     <string name="the_game_stays_on_the_pc">O jogo permanece no PC. O cache e os arquivos que ele gravou no telefone são excluídos.</string>
     <string name="the_game_waits_for">o jogo aguarda</string>
     <string name="the_gamepad_moves_the_cursor_and">O controle move o cursor e a câmera e aciona teclas.</string>
@@ -1763,6 +1764,9 @@
     <string name="theme_note">O painel sobre o jogo é sempre escuro e usa a cor escolhida. As cores do telefone vêm do papel de parede do Android.</string>
     <string name="theme_system">Como no sistema</string>
     <string name="there_is_no_mac_app_app">Não há app Mac (.app) entre os arquivos do jogo</string>
+    <string name="store_gives_linux_files">O que a loja oferece é a versão do jogo para Linux.</string>
+    <string name="store_gives_no_mac_program">Não há app Mac (.app) entre os arquivos: o jogo não pode ser iniciado aqui e não aparecerá em Jogos.</string>
+    <string name="store_program_is_32_bit">Verificado agora: o arquivo da loja %1$s é um programa antigo de 32 bits (%2$s). O jogo NÃO vai rodar aqui: programas de 32 bits para Mac também não rodam nos Macs novos.</string>
     <string name="thermal_guard">Proteção térmica</string>
     <string name="these_saves_are_from_another_game">"Estes dados salvos são de outro jogo: %1$s (%2$s).\n\n"</string>
     <string name="this_copy_is_built_under_another">Esta cópia foi compilada com outro nome de app. As versões publicadas não podem atualizá-la.</string>

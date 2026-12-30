@@ -516,6 +516,7 @@ VkPipeline compile(const GfxBuild& b) {
         gpci.pStages = stages;
         gpci.layout = b.layout;
         gpci.renderPass = b.rp;
+        gpci.flags |= careful_flags(m.stage[kMesh]->fn.fn, fs);
         InflightPipeline* inflight = inflight_begin();
         if (inflight) {
             std::snprintf(inflight->desc, sizeof(inflight->desc), "mesh pipeline object=%s mesh=%s fragment=%s (%ux%ux%u, %ux%ux%u)",

@@ -61,6 +61,7 @@
 #include "../vfs/net_vfs.hpp"
 #include "av_media.hpp"
 #include "av_objects.hpp"
+#include "format_spec.hpp"
 #include "host_net.hpp"
 #include "host_net_util.hpp"
 #include "newest_input.hpp"
@@ -865,11 +866,37 @@ void* key_string(uint32_t ch) {
     return s;
 }
 
+// Events the program puts into the queue itself (-[NSApplication postEvent:atStart:]), each with a reference of the queue's.
+// Guarded by g_input_mtx; the count is read without it, for the pumps of the many games that never post one.
+constexpr uint64_t kEvApplicationDefined = 15;
+std::vector<NSEventObj*> g_posted_events;
+std::atomic<uint32_t> g_posted_count{0};
+
+// The first of them that `mask` takes. They come before the player's input, also those posted for the end of the queue.
+void* posted_event(uint64_t mask, bool dequeue) {
+    if (g_posted_count.load(std::memory_order_acquire) == 0) return nullptr;
+    NSEventObj* found = nullptr;
+    {
+        std::lock_guard lock(g_input_mtx);
+        for (auto it = g_posted_events.begin(); it != g_posted_events.end(); ++it) {
+            if ((*it)->type < 64 && !(mask & (1ull << (*it)->type))) continue;
+            found = *it;
+            if (dequeue) {
+                g_posted_events.erase(it);
+                g_posted_count.fetch_sub(1, std::memory_order_release);
+            }
+            break;
+        }
+    }
+    return found && dequeue ? objc::autorelease_object(found) : found;
+}
+
 // Next queued event as an NSEvent, nullptr when none matches `mask`. Objects come from a ring that is never freed:
 // the game handles each event inside -sendEvent: (UE4: copies it into its deferred-event queue from the local monitor
 // and reads it again on the game thread within a frame), so a slot is free again long before it comes round.
 void* input_next_event(uint64_t mask, bool dequeue) {
     if (!g_cls_nsevent) return nullptr;
+    if (void* posted = posted_event(mask, dequeue)) return posted;
     PendingInputEvent e;
     {
         std::lock_guard lock(g_input_mtx);
@@ -2472,6 +2499,24 @@ void nsapp_replyToShouldTerminate(objc::ObjcObject*, objc::SEL, bool yes) {
     if (yes) finish_quit_on_main();
 }
 
+// An event on its way out of the queue. One of the program's own kind (type 15) is shown to the monitors by -sendEvent:.
+void* past_monitors(void* ev) {
+    return static_cast<NSEventObj*>(ev)->type == kEvApplicationDefined ? ev : apply_local_monitors(ev);
+}
+
+// Any thread. A program ends a wait of its main thread this way: Rise of the Tomb Raider waits in
+// -nextEventMatchingMask:... without a time limit until its own event is there.
+void nsapp_postEvent(objc::ObjcObject*, objc::SEL, objc::ObjcObject* ev, bool at_start) {
+    if (!ev || !g_cls_nsevent || ev->isa != g_cls_nsevent) return;
+    objc::retain_object(ev);
+    {
+        std::lock_guard lock(g_input_mtx);
+        g_posted_events.insert(at_start ? g_posted_events.begin() : g_posted_events.end(), static_cast<NSEventObj*>(ev));
+        g_posted_count.fetch_add(1, std::memory_order_release);
+    }
+    wake_main_run_loop();
+}
+
 void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
     MLR_LOGI(kTag, "nsapp_run entered");
     g_in_nsapp_run = true;
@@ -2493,7 +2538,7 @@ void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
         for (int n = 0; n < 256; ++n) {
             void* ev = input_next_event(~0ull, true);
             if (!ev) break;
-            ev = apply_local_monitors(ev);
+            ev = past_monitors(ev);
             // As a message: the game's application class may have its own.
             if (ev) objc::mlr_objc_msgSend(self, s_send_event, ev);
         }
@@ -2781,7 +2826,7 @@ int ns_application_main(int argc, const char** argv) {
 void* next_event_past_monitors(uint64_t mask, bool dequeue) {
     void* ev = input_next_event(mask, dequeue);
     while (ev && dequeue) {
-        if (void* kept = apply_local_monitors(ev)) return kept;
+        if (void* kept = past_monitors(ev)) return kept;
         ev = input_next_event(mask, dequeue);
     }
     return ev;
@@ -5068,6 +5113,17 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 #include "frameworks_net.inl"
 #include "frameworks_tls.inl"
 #include "frameworks_app_extra.inl"
+objc::ObjcObject** io_surface_texture(void* surface, uint64_t plane) { return io_surface_place(surface, plane); }
+std::shared_ptr<void>* io_surface_picture(void* surface, uint64_t plane) {
+    return io_surface_place(surface, plane) ? &static_cast<IoSurface*>(surface)->pictures[plane] : nullptr;
+}
+bool io_surface_bytes(void* surface, uint64_t plane, SurfaceBytes& out) {
+    if (!io_surface_place(surface, plane)) return false;
+    const auto* s = static_cast<const IoSurface*>(surface);
+    const SurfacePlane& p = s->planes.empty() ? s->whole : s->planes[plane];
+    out = {s->memory.data() + p.offset, p.width, p.height, p.bytes_per_row, p.bytes_per_element};
+    return true;
+}
 #include "frameworks_cloudkit.inl"
 #include "frameworks_plist.inl"
 #include "frameworks_foundation_more.inl"
@@ -5407,6 +5463,18 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsapp, "stop:", ::machlator::x86::host_fn(&nsapp_terminate));
     objc::register_method(g_cls_nsapp, "replyToApplicationShouldTerminate:", ::machlator::x86::host_fn(&nsapp_replyToShouldTerminate));
     objc::register_method(g_cls_nsapp, "nextEventMatchingMask:untilDate:inMode:dequeue:", ::machlator::x86::host_fn(&nsapp_nextEventMatchingMask));
+    objc::register_method(g_cls_nsapp, "postEvent:atStart:", ::machlator::x86::host_fn(&nsapp_postEvent));
+    objc::register_method(g_cls_nsapp, "updateWindows", ::machlator::x86::host_fn(+[](void*, objc::SEL) {}));
+    // A modal session: the window comes to the front, and the session goes on until the program ends it.
+    objc::register_method(g_cls_nsapp, "beginModalSessionForWindow:", ::machlator::x86::host_fn(+[](void*, objc::SEL, void* w) -> void* {
+        static char s_session[64];
+        if (w) objc::mlr_objc_msgSend(w, objc::register_selector("makeKeyAndOrderFront:"), static_cast<void*>(nullptr));
+        return s_session;
+    }));
+    objc::register_method(g_cls_nsapp, "runModalSession:", ::machlator::x86::host_fn(+[](void*, objc::SEL, void*) -> int64_t {
+        return -1002;  // NSModalResponseContinue
+    }));
+    objc::register_method(g_cls_nsapp, "endModalSession:", ::machlator::x86::host_fn(+[](void*, objc::SEL, void*) {}));
     {
         static uint64_t s_pres_opts = 0;
         objc::register_method(g_cls_nsapp, "presentationOptions", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> uint64_t { return s_pres_opts; }));
@@ -8268,6 +8336,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     static double s_appkit_version = 2575.0;
     reg_ak("_NSAppKitVersionNumber", &s_appkit_version);
     reg_ak("_NSApplicationMain", &ns_application_main);
+    reg_ak("_NSApplicationLoad", +[]() -> bool { return nsapp_sharedApplication(nullptr, nullptr) != nullptr; });
     reg_cf_str_ptr("AppKit", "_NSEventTrackingRunLoopMode", &g_ns_event_tracking_mode);
 
     auto reg_cg = [&](const char* name, auto ptr) {

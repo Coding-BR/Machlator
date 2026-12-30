@@ -1332,6 +1332,12 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
         }
     }
 
+    for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
+        if (!catts[i] || !catts[i]->texture) continue;
+        surface_pictures::note(cb, catts[i]->texture);
+        if (catts[i]->resolve_texture) surface_pictures::note(cb, catts[i]->resolve_texture);
+    }
+
     // Recording mode (RecGuard: shared g_vk_cmd_mtx + this command buffer) since 2026-11-28
     // (docs/optimization-audit-7.md, 3.1): before, every render pass took the lock exclusively and stopped all other
     // recording threads (~130 times per frame). What other threads share is guarded on its own: the render pass /

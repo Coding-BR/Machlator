@@ -1604,6 +1604,7 @@ void cenc_finish_dispatch(VkCommandBuffer cmd) {
 // submission completed (getBytes / contents after waitUntilCompleted, completion handlers, MTLSharedEvent waits).
 void cb_host_barrier_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
     if (!cb || cb->cmd == VK_NULL_HANDLE) return;
+    surface_pictures::record_locked(cb);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;

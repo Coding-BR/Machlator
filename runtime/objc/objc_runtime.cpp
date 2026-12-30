@@ -759,6 +759,26 @@ ObjcClass* register_class(const char* name, ObjcClass* superclass, size_t instan
     return cls;
 }
 
+namespace {
+std::unordered_set<const ObjcClass*> g_placeholders;  // guarded by g_objc_mtx
+
+// what a weak import of a class is bound to (SymbolResolver::resolve)
+void* class_for_weak_import(const char* name, bool metaclass) {
+    std::lock_guard lock(g_objc_mtx);
+    const auto it = g_classes.find(std::string_view(name));
+    if (it == g_classes.end() || of_program(it->second) || g_placeholders.count(it->second)) return nullptr;
+    return metaclass ? it->second->isa : it->second;
+}
+}  // namespace
+
+ObjcClass* register_placeholder_class(const char* name) {
+    if (ObjcClass* const known = lookup_class(name)) return known;
+    ObjcClass* const cls = register_class(strdup(name), g_ns_object_class);
+    std::lock_guard lock(g_objc_mtx);
+    g_placeholders.insert(cls);
+    return cls;
+}
+
 // --- Class clusters (objc_runtime.hpp, set_storage_class) ---------------------------------------------------------------
 namespace {
 // A class of the program's that is not foreign has one below it that is (Swift's __SwiftNativeNSString, which leaves
@@ -4211,6 +4231,7 @@ struct ReflMethodDescription {
 }  // namespace
 
 void register_objc_runtime(loader::SymbolResolver& resolver) {
+    resolver.set_class_finder(&class_for_weak_import);
     if (!g_ns_object_class) {
         g_ns_object_meta = new ObjcClass();
         // Swift reads the word at this place of a class it does not know as `data` and its two low bits as flags.

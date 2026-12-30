@@ -32,7 +32,7 @@ inline std::atomic<Guest> g_guest{Guest::kArm64};
 inline bool active() { return g_guest.load(std::memory_order_relaxed) == Guest::kIntel; }
 
 // how the arguments past the named ones are told apart (OCERZ_VA_* of ocerz/mlr.h)
-enum class Varargs : int { kWords = 0, kPrintf = 1, kScanf = 2, kWidePrintf = 3, kObjectFormat = 4, kNilEnded = 5 };
+enum class Varargs : int { kWords = 0, kPrintf = 1, kScanf = 2, kWidePrintf = 3, kObjectFormat = 4, kNilEnded = 5, kJavaSignature = 6 };
 
 // How a function that nobody described takes and answers: every integer and floating point register as it is.
 inline constexpr const char* kAnyNotation = "a(LLLLLLLLLLLLLLdddddddd)";
@@ -183,6 +183,11 @@ void image_gone(std::uintptr_t lo, std::uintptr_t hi);
 // Before the process ends: what is not in storage yet is written (it is by itself, two seconds after it was made).
 void save_translations();
 bool is_program_code(std::uintptr_t at);
+// What the program may do with the page at `at` (PROT_*), where the kernel says `host`. The two differ for its code: that is
+// never executable for the processor, and no longer writable once it has been translated. A program that asks what a page
+// allows and sets it again (Harmony, before it changes a method) must hear its own answer. lo, hi: bounds around `at`,
+// narrowed to the pages with the same rights as far as the program's code goes; may be null.
+int program_rights(std::uintptr_t at, int host, std::uintptr_t* lo, std::uintptr_t* hi);
 
 // SIGSEGV and SIGBUS: true when the thread may go on
 bool fault(int sig, void* siginfo, void* ucontext);
@@ -205,6 +210,8 @@ bool signal_stack(const std::uint64_t* now, std::uint64_t old[2]);
 bool to_signal_stack();
 // the thread left the program's code by a longjmp of the runtime's
 void left_by_jump();
+// In a function the program called: its registers at the call. False when this thread runs none of it.
+bool caller_registers(Registers& r);
 // what the program was doing in this context; false when the thread runs none of it
 bool program_state(void* ucontext, std::uint64_t* rip, std::uint64_t gpr[16]);
 // The same, and which of the two it is: 1 in its own code, 2 in a function it called (rip: where that one returns to), 0.

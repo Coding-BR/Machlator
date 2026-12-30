@@ -1132,6 +1132,7 @@ struct GuestThread {
     bool created_here;               // by darwin_pthread_create (joinable unless detached)
     bool detached;
     std::atomic<uint32_t> port;      // guest_set_port; 0 = not asked for yet, or the thread has ended
+    int32_t tid;                     // the kernel's number once the thread itself has come here (g_handle_mtx), else 0
 };
 struct DarwinHandlerRec {  // struct __darwin_pthread_handler_rec
     void (*routine)(void*);
@@ -1237,6 +1238,10 @@ thread_local ThreadEndGuard t_end_guard;
 
 void adopt_self(GuestThread* h) {
     t_self = h;
+    {
+        std::lock_guard lock(g_handle_mtx);
+        h->tid = static_cast<int32_t>(gettid());
+    }
     ThreadEndGuard* volatile guard = &t_end_guard;  // odr-use: constructed now, destroyed at this thread's end
     (void)guard;
 }
@@ -1318,6 +1323,18 @@ void guest_set_port(pthread_t t, uint32_t port) {
     if (!h) return;
     std::lock_guard lock(g_handle_mtx);  // against the thread's end
     if (h->state == kRunning) h->port.store(port, std::memory_order_release);
+}
+
+// Its threads: those it made, and those of the runtime that run its code and have asked who they are.
+std::vector<uint32_t> program_threads() {
+    std::vector<uint32_t> tids;
+    std::lock_guard lock(g_handle_mtx);
+    uint8_t* const base = g_handle_base.load(std::memory_order_relaxed);
+    for (size_t i = 0; base && i < g_handle_used.load(std::memory_order_relaxed); ++i) {
+        const auto* const h = reinterpret_cast<const GuestThread*>(base + i * kHandleBytes);
+        if (h->state == kRunning && h->tid > 0) tids.push_back(static_cast<uint32_t>(h->tid));
+    }
+    return tids;
 }
 
 pthread_t guest_of_host(pthread_t host) {

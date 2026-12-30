@@ -596,9 +596,10 @@ object MacBundles {
 
     /**
      * Something of a bundle that can be started: [main] is the one Info.plist names; [helper] marks what looks like a
-     * tool of the game rather than the game (a crash reporter, an updater), by its name.
+     * tool of the game rather than the game (a crash reporter, an updater), by its name. [app]: the .app it belongs to when
+     * that is another one, beside the game's ([GameLibrary.programsBeside]).
      */
-    class LaunchTarget(val file: File, val name: String, val main: Boolean, val helper: Boolean)
+    class LaunchTarget(val file: File, val name: String, val main: Boolean, val helper: Boolean, val app: String = "")
 
     private val HELPER_WORDS = listOf("crash", "report", "updat", "helper", "uninstall", "install", "setup", "diagnos", "bootstrap")
 

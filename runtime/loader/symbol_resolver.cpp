@@ -260,6 +260,14 @@ void* SymbolResolver::resolve(const std::string& lib_name, const std::string& sy
     }
 
     if (weak_import) {
+        // Not every class of the runtime has a linker symbol of its own. A strong import finds the class by its name (the
+        // unresolved handler); a weak one has to as well, or the program takes the class for missing. Unity 2017 for Intel
+        // imports AVFoundation this way (Blasphemous had no movies, issue 276), LWJGL its NSOpenGLPixelFormat (issue 275).
+        const bool metaclass = sym_name.rfind("_OBJC_METACLASS_$_", 0) == 0;
+        if (metaclass || sym_name.rfind("_OBJC_CLASS_$_", 0) == 0) {
+            const ClassFinder finder = class_finder_.load(std::memory_order_acquire);
+            if (void* const cls = finder ? finder(sym_name.c_str() + (metaclass ? 18 : 14), metaclass) : nullptr) return cls;
+        }
         // Visible on purpose: a weak import nobody provides is null, and code that calls it unchecked jumps to 0.
         MLR_LOGW(kTag, "Weak import unresolved (null): %s (%s)", sym_name.c_str(), lib_name.c_str());
         return nullptr;

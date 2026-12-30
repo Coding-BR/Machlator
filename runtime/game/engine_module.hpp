@@ -58,6 +58,11 @@ enum class HookFor { kArm64, kAnyProcessor };
 void register_image_hook(ImageHook hook, HookFor what = HookFor::kArm64);
 void run_image_hooks(loader::LoadedImage& img, const RunnerConfig& cfg);
 
+// The names the runtime provides, for a hook that adds a system library only some games ask for (JavaNativeFoundation
+// once a Java machine is mapped). Set before the first image is; null in a test without the runner.
+loader::SymbolResolver* host_symbols();
+void set_host_symbols(loader::SymbolResolver* resolver);
+
 struct ImageHookRegistration {
     explicit ImageHookRegistration(ImageHook hook, HookFor what = HookFor::kArm64) { register_image_hook(hook, what); }
 };

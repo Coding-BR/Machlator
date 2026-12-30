@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -13,6 +14,10 @@
 #include <vector>
 
 #include "../loader/symbol_resolver.hpp"
+
+namespace machlator::objc {
+struct ObjcObject;
+}
 
 namespace machlator::frameworks {
 
@@ -33,6 +38,17 @@ void note_picture_size(uint32_t width, uint32_t height);
 void note_picture_place(float x, float y, float w, float h);
 // The screen the game sees (NSScreen / NSWindow / CGDisplay); CAMetalLayer drawables default to this size.
 DisplayConfig get_display_config();
+// The place where an IOSurface keeps the texture made over one of its planes (a reference of its own, given back with the
+// surface); null when `surface` is none of ours or has no such plane.
+objc::ObjcObject** io_surface_texture(void* surface, uint64_t plane);
+// The same for the picture OpenGL shows of it (metal::SurfacePicture; empty until OpenGL asks for one).
+std::shared_ptr<void>* io_surface_picture(void* surface, uint64_t plane);
+// A plane's memory for the CPU. False when there is no such surface or plane.
+struct SurfaceBytes {
+    const uint8_t* at = nullptr;
+    size_t width = 0, height = 0, row_bytes = 0, element_bytes = 0;
+};
+bool io_surface_bytes(void* surface, uint64_t plane, SurfaceBytes& out);
 // The refresh rate the game is told (NSScreen, CGDisplayMode, CVDisplayLink); 60 without a call. Before the game starts.
 void set_screen_rate(float hz);
 // The interval between the panel's refreshes as the system reports them, ns; 0 when none was seen lately. They are

@@ -24,6 +24,10 @@ void register_opengl_framework(loader::SymbolResolver& resolver, vk::VkContext* 
 
 // The calling thread's context as the game sees it (a CGLContextObj), and CGLSetCurrentContext without its error code.
 void* current_context() noexcept;
+// Which contexts share their textures with it: the same address for all of them, null without a current one. And a name for a
+// texture of the runtime's own in it, one the game will not use.
+const void* current_share_group() noexcept;
+uint32_t new_texture_name();
 bool make_context_current(void* context);
 
 // For darwin::set_before_sleep: a thread about to sleep hands over what it asked of an OpenGL context that other threads

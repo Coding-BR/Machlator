@@ -137,6 +137,21 @@ object StoreListing {
         "editor", "server", "config", "settings")
 
     /**
+     * Whether what a store gives for the Mac is the game's Linux version, as with Saints Row: The Third on Steam: programs
+     * and libraries named as Linux has them, and not one of a Mac.
+     */
+    fun forLinux(paths: Iterable<String>): Boolean {
+        var linux = false
+        for (p in paths) {
+            val name = p.substringAfterLast('/').lowercase()
+            if (name.endsWith(".dylib") || ".app/contents/" in p.lowercase() || ".framework/" in p.lowercase()) return false
+            if (LINUX_NAME.containsMatchIn(name)) linux = true
+        }
+        return linux
+    }
+    private val LINUX_NAME = Regex("\\.(so(\\.\\d+)*|i386|i686|x86|x86_64|amd64)$")
+
+    /**
      * The .app bundles to look into, the likeliest first: those the store's own launcher starts ([launch]), else the one
      * nearest to the game's folder; then the other bundles of the folder that do not look like a tool. A bundle inside
      * another one counts only when there is no other.

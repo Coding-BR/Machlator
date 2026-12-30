@@ -1,48 +1,17 @@
 #include "gl_video_texture.hpp"
 
-#include <iterator>
 #include <mutex>
 #include <vector>
 
 #include "../../core/logger.hpp"
 #include "gl_api.hpp"
-#include "gl_host.hpp"
+#include "gl_surface_copy.hpp"
 
 namespace machlator::gfx::gl {
 namespace {
 
 constexpr const char* kTag = "MLR_GL";
-constexpr GLenum kBindingRectangle = 0x84F6, kUnpackBuffer = 0x88EC, kUnpackBufferBinding = 0x88EF, kBgra = 0x80E1,
-                 kWholeWordsReversed = 0x8367;  // GL_UNSIGNED_INT_8_8_8_8_REV: with BGRA, the bytes B G R A
-// What of the game's state says how pixels are read from memory, and what it has to be here.
-constexpr struct {
-    GLenum name;
-    GLint value;
-} kUnpack[] = {{0x0CF0 /* SWAP_BYTES */, 0}, {0x0CF1 /* LSB_FIRST */, 0}, {0x0CF2 /* ROW_LENGTH */, 0},
-               {0x0CF3 /* SKIP_ROWS */, 0},  {0x0CF4 /* SKIP_PIXELS */, 0}, {0x0CF5 /* ALIGNMENT */, 1}};
-constexpr int kRowLength = 2;  // in kUnpack
-
-struct Fn {
-    void (*PixelStorei)(GLenum, GLint);
-    void (*BindBuffer)(GLenum, GLuint);
-    void (*TexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*);
-    void (*TexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void*);
-    void (*TexParameteri)(GLenum, GLenum, GLint);
-    bool ok;
-};
-const Fn& functions(const Egl* e) {
-    static const Fn s_fn = [e] {
-        Fn f{};
-        const auto load = [&](auto& fn, const char* name) {
-            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(e->GetProcAddress(name));
-            return fn != nullptr;
-        };
-        f.ok = load(f.PixelStorei, "glPixelStorei") & load(f.BindBuffer, "glBindBuffer") & load(f.TexImage2D, "glTexImage2D") &
-               load(f.TexSubImage2D, "glTexSubImage2D") & load(f.TexParameteri, "glTexParameteri");
-        return f;
-    }();
-    return s_fn;
-}
+constexpr GLenum kBgra = 0x80E1, kWholeWordsReversed = 0x8367;  // GL_UNSIGNED_INT_8_8_8_8_REV: with BGRA, the bytes B G R A
 
 struct Dropped {
     void* context;
@@ -64,7 +33,7 @@ uint32_t put_video_picture(void* context, uint32_t name, int had_w, int had_h, i
     void* const before = current_context();
     if (before != context && !make_context_current(context)) return 0;
     const Egl* const e = egl();
-    const Fn& f = functions(e);
+    const CopyFn& f = copy_functions(e);
     if (f.ok) {
         std::vector<GLuint> gone;
         {
@@ -76,14 +45,9 @@ uint32_t put_video_picture(void* context, uint32_t name, int had_w, int had_h, i
         }
         if (!gone.empty()) e->DeleteTextures(static_cast<GLsizei>(gone.size()), gone.data());
 
-        GLint bound = 0, buffer = 0, had[std::size(kUnpack)] = {};
-        e->GetIntegerv(kBindingRectangle, &bound);
-        e->GetIntegerv(kUnpackBufferBinding, &buffer);
-        for (size_t i = 0; i < std::size(kUnpack); ++i) {
-            e->GetIntegerv(kUnpack[i].name, &had[i]);
-            f.PixelStorei(kUnpack[i].name, i == kRowLength ? static_cast<GLint>(stride / 4) : kUnpack[i].value);
-        }
-        if (buffer) f.BindBuffer(kUnpackBuffer, 0);
+        GLint bound = 0;
+        e->GetIntegerv(surface_binding(kVideoTextureTarget), &bound);
+        const PlainUnpack rows(e, f, static_cast<GLint>(stride / 4));
         const bool fresh = !name || had_w != w || had_h != h;
         if (!name) e->GenTextures(1, &name);
         e->BindTexture(kVideoTextureTarget, name);
@@ -97,8 +61,6 @@ uint32_t put_video_picture(void* context, uint32_t name, int had_w, int had_h, i
             f.TexSubImage2D(kVideoTextureTarget, 0, 0, 0, w, h, kBgra, kWholeWordsReversed, bgra);
         }
         e->BindTexture(kVideoTextureTarget, static_cast<GLuint>(bound));
-        if (buffer) f.BindBuffer(kUnpackBuffer, static_cast<GLuint>(buffer));
-        for (size_t i = 0; i < std::size(kUnpack); ++i) f.PixelStorei(kUnpack[i].name, had[i]);
     } else {
         MLR_LOGW(kTag, "A movie's picture: the host GL lacks a function for it");
         name = 0;

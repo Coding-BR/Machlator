@@ -43,6 +43,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -71,6 +72,9 @@
 #include "carbon_keylayout.hpp"
 #include "code_signature.hpp"
 #include "curl_shims.hpp"
+#include "format_spec.hpp"
+#include "host_net.hpp"
+#include "host_net_util.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "frameworks_core.hpp"
 #include "steam_input.hpp"
@@ -1243,26 +1247,22 @@ int compat_task_info(uint32_t, int flavor, uint32_t* info, uint32_t* count) {
     return kKernInvalidArgument;
 }
 // task_threads(task, &threads, &count): every thread of this task as a Mach port. Here a thread port is simply its
-// Linux tid (see mach_thread_info / thread_suspend in darwin_libsystem_ext.cpp), so enumerate /proc/self/task. The
-// caller releases the array with vm_deallocate, which is munmap here: allocate with mmap, not malloc.
+// Linux tid (see mach_thread_info / thread_suspend in darwin_libsystem_ext.cpp). The program is told of its own threads
+// only. Up to 0.6.67 it was told of Android's too, and a crash reporter stops all it is told of before it writes: Deus Ex's
+// (PLCrashReporter) stopped the screen's thread and the log's, stood still itself, and the player saw a frozen app
+// without a word in the log. The caller releases the array with vm_deallocate, which is munmap here: allocate with mmap,
+// not malloc.
 // CoreCLR's thread manager (Thread::GetThreads / GC suspension on macOS) calls this at startup and treats a failure as
 // fatal (Slay the Spire 2 2026-12-25: "task_threads: not supported (KERN_FAILURE)" followed by abort).
 int compat_task_threads(uint32_t, void** list, uint32_t* count) {
     if (!list || !count) return kKernInvalidArgument;
     *list = nullptr;
     *count = 0;
-    DIR* dir = ::opendir("/proc/self/task");
-    if (!dir) return kKernFailure;
-    std::vector<uint32_t> tids;
-    while (struct dirent* e = ::readdir(dir)) {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-        char* end = nullptr;
-        const unsigned long tid = std::strtoul(e->d_name, &end, 10);
-        if (end && *end == 0 && tid > 0) tids.push_back(static_cast<uint32_t>(tid));
-    }
-    ::closedir(dir);
-    if (tids.empty()) return kKernFailure;
+    std::vector<uint32_t> tids = darwin::program_threads();
+    tids.push_back(static_cast<uint32_t>(::syscall(SYS_gettid)));
+    if (const int main = darwin::placement::main_tid(); main > 0) tids.push_back(static_cast<uint32_t>(main));
     std::sort(tids.begin(), tids.end());
+    tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
     const size_t bytes = tids.size() * sizeof(uint32_t);
     const size_t page = static_cast<size_t>(::getpagesize());
     const size_t alloc = std::max(page, (bytes + page - 1) & ~(page - 1));
@@ -1330,6 +1330,7 @@ int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask, const void
             return kKernNoSpace;
         }
         change.unmapped();
+        if (flags & kVmFlagsOverwrite) x86::code_gone(*addr, *addr + len);
         darwin_note_vm_allocate(p, len, caller);
         return kKernSuccess;
     }
@@ -1382,7 +1383,9 @@ int compat_mach_vm_map(uint32_t, uint64_t* addr, uint64_t size, uint64_t mask, i
     }
     const int rc = vm_alloc(addr, size, flags, mask, __builtin_return_address(0));
     if (rc == kKernSuccess && (cur_prot & 7) != 3) {
-        ::mprotect(reinterpret_cast<void*>(*addr), round_page(size), cur_prot & 7);
+        void* const p = reinterpret_cast<void*>(*addr);
+        if (x86::active()) darwin_mprotect(p, round_page(size), cur_prot & 7);  // it knows what an Intel program's code is
+        else ::mprotect(p, round_page(size), cur_prot & 7);
     }
     return rc;
 }
@@ -1433,8 +1436,14 @@ int compat_mach_vm_region(uint32_t, uint64_t* addr, uint64_t* size, int flavor, 
         unsigned long long lo = 0, hi = 0, offset = 0;
         char prot[5] = {};
         if (!first_part || std::sscanf(line, "%llx-%llx %4s %llx", &lo, &hi, prot, &offset) != 4 || hi <= asked) continue;
+        // The pages of an Intel program's code are a region of their own, with the rights the program gave them.
+        const auto at = static_cast<uintptr_t>(std::max<uint64_t>(lo, asked));
+        const bool code = x86::is_program_code(at);
+        uintptr_t from = code ? 0 : lo, to = code ? uintptr_t{1} << 47 : hi;
         BasicInfo64 out{};
-        out.protection = (prot[0] == 'r' ? 1 : 0) | (prot[1] == 'w' ? 2 : 0) | (prot[2] == 'x' ? 4 : 0);
+        out.protection = x86::program_rights(at, (prot[0] == 'r' ? 1 : 0) | (prot[1] == 'w' ? 2 : 0) | (prot[2] == 'x' ? 4 : 0),
+                                             &from, &to);
+        if (from > lo) offset += from - lo;
         out.max_protection = 7;
         out.inheritance = 1;  // VM_INHERIT_COPY
         out.shared = prot[3] == 's' ? 1 : 0;
@@ -1442,8 +1451,8 @@ int compat_mach_vm_region(uint32_t, uint64_t* addr, uint64_t* size, int flavor, 
         out.offset[1] = static_cast<uint32_t>(offset >> 32);
         std::memcpy(info, &out, sizeof(out));
         *count = sizeof(out) / 4;
-        *addr = lo;
-        *size = hi - lo;
+        *addr = from;
+        *size = to - from;
         found = true;
     }
     std::fclose(f);
@@ -1635,7 +1644,10 @@ std::string os_log_format(const char* fmt, const uint8_t* buf, uint32_t size) {
         }
     }
     size_t next = 0;
-    auto take = [&]() -> const Arg* { return next < args.size() ? &args[next++] : nullptr; };
+    auto take = [&](int place = 0) -> const Arg* {
+        const size_t i = place > 0 ? static_cast<size_t>(place) - 1 : next++;
+        return i < args.size() ? &args[i] : nullptr;
+    };
     auto as_u64 = [](const Arg* a) -> uint64_t {
         uint64_t v = 0;
         if (a && a->data) std::memcpy(&v, a->data, std::min<size_t>(a->size, sizeof(v)));
@@ -1651,25 +1663,14 @@ std::string os_log_format(const char* fmt, const uint8_t* buf, uint32_t size) {
             while (*c && *c != '}') ++c;
             if (*c) ++c;
         }
-        std::string spec = "%";
-        int precision = -1;
-        while (*c && std::strchr("-+ #0", *c)) spec += *c++;
-        if (*c == '*') { take(); ++c; }  // width from an argument: not applied
-        while (*c && std::isdigit(static_cast<unsigned char>(*c))) spec += *c++;
-        if (*c == '.') {
-            ++c;
-            if (*c == '*') { precision = static_cast<int>(as_u64(take())); ++c; }  // %.*s / %.*P: a count argument
-            else {
-                std::string digits;
-                while (*c && std::isdigit(static_cast<unsigned char>(*c))) digits += *c++;
-                precision = digits.empty() ? 0 : std::atoi(digits.c_str());
-            }
-        }
-        bool wide = false;
-        while (*c && std::strchr("hlLqjzt", *c)) { if (*c == 'l' || *c == 'q' || *c == 'j' || *c == 'z' || *c == 't') wide = true; ++c; }
+        FormatSpec fs;
+        c = read_format_spec(c, fs, [&](int place) { return static_cast<int>(as_u64(take(place))); });  // %.*s / %.*P: a count argument
         if (!*c) break;
+        const int precision = fs.precision;
+        const bool wide = fs.wide();
+        const std::string spec = fs.text();
         const char conv = *c;
-        const Arg* a = take();
+        const Arg* a = take(fs.place);
         char tmp[128];
         switch (conv) {
             case 'd': case 'i': {
@@ -1691,7 +1692,6 @@ std::string os_log_format(const char* fmt, const uint8_t* buf, uint32_t size) {
                 double v = 0;
                 if (a && a->data && a->size == 8) std::memcpy(&v, a->data, 8);
                 else if (a && a->data && a->size == 4) { float f; std::memcpy(&f, a->data, 4); v = f; }
-                if (precision >= 0) spec += "." + std::to_string(precision);
                 std::snprintf(tmp, sizeof(tmp), (spec + conv).c_str(), v);
                 out += tmp;
                 break;
@@ -1740,11 +1740,13 @@ int compat_check_fd_set_overflow(int, const void*, int) { return 1; }
 
 struct RlSource;
 struct RlObserver;
+struct CfTimerObj;
 struct RunLoopObj : objc::ObjcObject {
     std::mutex mtx;
     std::condition_variable cv;
     std::vector<std::pair<RlSource*, std::string>> sources;
     std::vector<std::pair<RlObserver*, std::string>> observers;
+    std::vector<std::pair<CfTimerObj*, std::string>> timers;  // not for the main run loop: its timers are NSTimers
     std::vector<std::string> mode_stack;
     bool woken = false;
     bool is_main = false;
@@ -1850,8 +1852,14 @@ struct RlObserver : objc::ObjcObject {
     std::atomic<bool> firing{false};  // its block runs: not entered again when the block turns the loop, as CoreFoundation does
     long order = 0;
     void* block = nullptr;
+    // CFRunLoopObserverCreate: a function in place of the block, with what its context holds
+    using Callback = void (*)(void* observer, unsigned long activity, void* info);
+    Callback callback = nullptr;
+    void* info = nullptr;
+    void (*release_info)(const void*) = nullptr;
     ~RlObserver() {
         if (block) darwin_Block_release(block);
+        if (release_info && info) x86::callable(release_info)(info);
     }
 };
 objc::ObjcClass* g_cls_rl_observer = nullptr;
@@ -1883,26 +1891,49 @@ void perform_activity(RunLoopObj* rl, uint64_t activity, const std::string& mode
                 ~Done() { firing = false; }
             } done{o->firing};
             if (!o->repeats) o->valid = false;
-            call_block(o->block, static_cast<void*>(o), static_cast<unsigned long>(activity));
+            if (o->callback) x86::callable(o->callback)(o, static_cast<unsigned long>(activity), o->info);
+            else call_block(o->block, static_cast<void*>(o), static_cast<unsigned long>(activity));
         }
         objc::release_object(o);
     }
 }
 
-void* compat_cf_runloop_observer_create_with_handler(void*, uint64_t activities, bool repeats, long order, void* block) {
-    if (!block) return nullptr;
+RlObserver* new_observer(uint64_t activities, bool repeats, long order) {
     auto* o = objc::make_object<RlObserver>(g_cls_rl_observer);
     o->activities = activities;
     o->repeats = repeats;
     o->valid = true;
     o->order = order;
-    o->block = darwin_Block_copy(block);
     if (activities & ~(kActivityBeforeWaiting | kActivityAfterWaiting)) {
         static std::atomic<bool> s_told{false};
         if (!s_told.exchange(true)) {
             MLR_LOGW(kTag, "CFRunLoopObserver for activities 0x%llx: only \"before waiting\" and \"after waiting\" are told here",
                      static_cast<unsigned long long>(activities));
         }
+    }
+    return o;
+}
+void* compat_cf_runloop_observer_create_with_handler(void*, uint64_t activities, bool repeats, long order, void* block) {
+    if (!block) return nullptr;
+    RlObserver* const o = new_observer(activities, repeats, order);
+    o->block = darwin_Block_copy(block);
+    return o;
+}
+struct RlObserverContext {
+    long version;
+    void* info;
+    const void* (*retain)(const void*);
+    void (*release)(const void*);
+    void* (*describe)(const void*);
+};
+void* compat_cf_runloop_observer_create(void*, uint64_t activities, bool repeats, long order, RlObserver::Callback callback,
+                                        const RlObserverContext* ctx) {
+    if (!callback) return nullptr;
+    RlObserver* const o = new_observer(activities, repeats, order);
+    o->callback = callback;
+    if (ctx) {
+        o->info = ctx->info && ctx->retain ? const_cast<void*>(x86::callable(ctx->retain)(ctx->info)) : ctx->info;
+        o->release_info = ctx->release;
     }
     return o;
 }
@@ -2093,14 +2124,23 @@ void* compat_cf_runloop_copy_current_mode(void* rl_raw) {
     return rl->is_main ? cf_make_string(kDefaultMode) : nullptr;  // the main thread runs -[NSApplication run]
 }
 
+// The timers of a run loop other than the main one (below, with CFRunLoopTimer).
+bool any_timer_locked(RunLoopObj* rl, const std::string& mode);
+double seconds_to_timer_locked(RunLoopObj* rl, const std::string& mode);
+void fire_due_timers(RunLoopObj* rl, const std::string& mode);
+
+// Nothing in this mode can end a wait: CFRunLoopRunInMode answers kCFRunLoopRunFinished at once.
+bool mode_is_empty(RunLoopObj* rl, const std::string& mode) {
+    std::lock_guard lock(rl->mtx);
+    for (auto& [s, m] : rl->sources) {
+        if (mode_matches(m, mode)) return false;
+    }
+    return !any_timer_locked(rl, mode);
+}
+
 int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_source) {
     RunLoopObj* rl = current_run_loop();
-    if (!rl->is_main) {
-        std::lock_guard lock(rl->mtx);
-        bool any = false;
-        for (auto& [s, m] : rl->sources) any = any || mode_matches(m, mode);
-        if (!any) return kRunFinished;
-    }
+    if (!rl->is_main && mode_is_empty(rl, mode)) return kRunFinished;
     using clock = std::chrono::steady_clock;
     const double secs = std::isfinite(seconds) ? std::clamp(seconds, 0.0, 1.0e7) : 1.0e7;
     const auto deadline = clock::now() + std::chrono::microseconds(static_cast<int64_t>(secs * 1e6));
@@ -2129,6 +2169,7 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
             if (handled == 0 && waited && return_after_source && darwin_dispatch_main_queue_held()) handled = 1;
         } else {
             handled = perform_signaled(rl, mode, return_after_source);
+            fire_due_timers(rl, mode);  // no handled source, as in CoreFoundation
             perform_activity(rl, kActivityBeforeWaiting, mode);
         }
         if (handled > 0 && return_after_source) {
@@ -2141,6 +2182,10 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
         }
         const auto now = clock::now();
         if (now >= deadline) break;
+        if (!rl->is_main && mode_is_empty(rl, mode)) {  // its last source or timer is gone
+            result = kRunFinished;
+            break;
+        }
         const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
         if (rl->is_main) {
             rl->waiting.store(true, std::memory_order_release);
@@ -2149,7 +2194,8 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
         } else {
             std::unique_lock lock(rl->mtx);
             rl->waiting.store(true, std::memory_order_release);
-            rl->cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(100)),
+            const auto turn = std::chrono::microseconds(static_cast<int64_t>(std::min(0.1, seconds_to_timer_locked(rl, mode)) * 1e6));
+            rl->cv.wait_until(lock, std::min(deadline, now + turn),
                               [&] { return rl->woken || rl->stop.load() || any_signaled_locked(rl, mode); });
             rl->waiting.store(false, std::memory_order_release);
             rl->woken = false;
@@ -2184,6 +2230,9 @@ void cf_runloop_stop(void* rl_raw) {
 // CFRunLoopTimer. Java's launcher (libjli.dylib, ParkEventLoop) gives the main run loop a timer due in 10^20 seconds
 // only to keep the loop from ending, then sits in CFRunLoopRunInMode for the life of the game. Such a timer is an object
 // and nothing else; one that is due some day runs through an NSTimer of the main run loop.
+// The timers of any other thread's run loop are fired by that loop. The message queues of Feral's games live on them: each
+// thread keeps a timer 1000 years away in its loop, and a message for the thread sets its time to now. Without the timer
+// CFRunLoopRunInMode returned at once, and seven threads of Rise of the Tomb Raider asked again without a pause (0.6.70).
 struct CfTimerContext {
     long version;
     void* info;
@@ -2192,17 +2241,87 @@ struct CfTimerContext {
     void* (*copy_description)(const void*);
 };
 struct CfTimerObj : objc::ObjcObject {
-    double fire_at, interval;  // CFAbsoluteTime, seconds (0: once)
-    void (*callout)(void*, void*);
-    void* info;
-    void (*info_release)(const void*);
-    void* ns_timer;  // not owned: the run loop keeps it while it is valid
-    bool valid;
-    bool added;    // to a run loop
-    bool by_date;  // fires at fire_at rather than every `interval`: see cf_timer_schedule
+    double fire_at = 0.0, interval = 0.0;  // CFAbsoluteTime, seconds (0: once)
+    void (*callout)(void*, void*) = nullptr;
+    void* info = nullptr;
+    void (*info_release)(const void*) = nullptr;
+    void* ns_timer = nullptr;  // not owned: the run loop keeps it while it is valid
+    std::atomic<bool> valid{true};
+    bool added = false;    // to the main run loop
+    bool by_date = false;  // fires at fire_at rather than every `interval`: see cf_timer_schedule
+    std::atomic<RunLoopObj*> loop{nullptr};  // another thread's run loop it is in; that loop's mtx guards fire_at then
+    ~CfTimerObj() {
+        if (info_release && info) x86::callable(info_release)(info);
+    }
 };
 void cf_timer_schedule(CfTimerObj* t);
 double cf_absolute_now();
+bool any_timer_locked(RunLoopObj* rl, const std::string& mode) {
+    for (auto& [t, m] : rl->timers) {
+        if (mode_matches(m, mode)) return true;
+    }
+    return false;
+}
+double seconds_to_timer_locked(RunLoopObj* rl, const std::string& mode) {
+    double at = std::numeric_limits<double>::infinity();
+    for (auto& [t, m] : rl->timers) {
+        if (mode_matches(m, mode)) at = std::min(at, t->fire_at);
+    }
+    return std::max(0.0, at - cf_absolute_now());
+}
+// Takes the timer out of its loop: one mode, or all of them (nullptr). The loop's hold on it goes to the caller.
+int take_from_loop_locked(RunLoopObj* rl, CfTimerObj* t, const std::string* mode) {
+    int taken = 0;
+    bool left = false;
+    for (auto it = rl->timers.begin(); it != rl->timers.end();) {
+        if (it->first == t && (!mode || it->second == *mode)) {
+            it = rl->timers.erase(it);
+            ++taken;
+        } else {
+            left = left || it->first == t;
+            ++it;
+        }
+    }
+    if (!left) t->loop.store(nullptr, std::memory_order_release);
+    return taken;
+}
+void leave_loop(CfTimerObj* t, const std::string* mode) {
+    RunLoopObj* const rl = t->loop.load(std::memory_order_acquire);
+    if (!rl) return;
+    int taken = 0;
+    {
+        std::lock_guard lock(rl->mtx);
+        taken = take_from_loop_locked(rl, t, mode);
+    }
+    while (taken-- > 0) objc::release_object(t);
+}
+void fire_due_timers(RunLoopObj* rl, const std::string& mode) {
+    std::vector<CfTimerObj*> due;
+    int holds = 0;
+    {
+        std::lock_guard lock(rl->mtx);
+        if (rl->timers.empty()) return;
+        const double now = cf_absolute_now();
+        for (auto& [t, m] : rl->timers) {
+            if (!mode_matches(m, mode) || t->fire_at > now || std::find(due.begin(), due.end(), t) != due.end()) continue;
+            objc::retain_object(t);
+            due.push_back(t);
+        }
+        for (CfTimerObj* t : due) {
+            if (t->interval > 0.0) {
+                t->fire_at += t->interval * (std::floor((now - t->fire_at) / t->interval) + 1.0);
+            } else {  // fires once: invalid by the time its function runs
+                t->valid.store(false, std::memory_order_release);
+                for (holds = take_from_loop_locked(rl, t, nullptr); holds > 1; --holds) objc::release_object(t);
+                objc::release_object(t);  // the hold taken above stays
+            }
+        }
+    }
+    for (CfTimerObj* t : due) {
+        if ((t->valid.load(std::memory_order_acquire) || t->interval <= 0.0) && t->callout) t->callout(t, t->info);
+        objc::release_object(t);
+    }
+}
 objc::ObjcClass* cf_timer_class() {
     static objc::ObjcClass* const s_cls = [] {
         objc::ObjcClass* c = objc::register_class("__NSCFTimer", objc::lookup_class("NSObject"), sizeof(CfTimerObj));
@@ -2224,22 +2343,15 @@ objc::ObjcClass* cf_timer_class() {
 }
 void* compat_cf_runloop_timer_create(void*, double fire_at, double interval, uint64_t, long, void (*callout)(void*, void*),
                                      const CfTimerContext* ctx) {
-    auto* t = static_cast<CfTimerObj*>(objc::alloc_object(cf_timer_class(), sizeof(CfTimerObj)));
+    auto* t = objc::make_object<CfTimerObj>(cf_timer_class());
     t->fire_at = fire_at;
     t->interval = interval;
     t->callout = callout;
-    t->info = ctx ? (ctx->retain ? const_cast<void*>(ctx->retain(ctx->info)) : ctx->info) : nullptr;
+    t->info = ctx ? (ctx->retain ? const_cast<void*>(x86::callable(ctx->retain)(ctx->info)) : ctx->info) : nullptr;
     t->info_release = ctx ? ctx->release : nullptr;
-    t->ns_timer = nullptr;
-    t->valid = true;
-    t->added = false;
     // WebKit's timer (Coherent UI, Legion TD 2): made with a first time and an interval centuries away, and set to its next
     // time again and again.
     t->by_date = interval > 1.0e9;
-    objc::set_object_dtor(t, +[](objc::ObjcObject* o) {
-        auto* self = static_cast<CfTimerObj*>(o);
-        if (self->info_release && self->info) self->info_release(self->info);
-    });
     return t;
 }
 void cf_timer_block_callout(void* timer, void* info) {
@@ -2253,17 +2365,28 @@ void* compat_cf_runloop_timer_create_with_handler(void*, double fire_at, double 
     ctx.release = +[](const void* p) { darwin_Block_release(const_cast<void*>(p)); };
     return compat_cf_runloop_timer_create(nullptr, fire_at, interval, flags, order, &cf_timer_block_callout, &ctx);
 }
-void compat_cf_runloop_add_timer(void* rl_raw, void* timer, void*) {
+void compat_cf_runloop_add_timer(void* rl_raw, void* timer, void* mode_obj) {
     auto* t = static_cast<CfTimerObj*>(timer);
     if (!t || objc::object_class(t) != cf_timer_class() || !t->valid || t->ns_timer) return;
-    const RunLoopObj* rl = as_run_loop(rl_raw);
-    if (!rl || !rl->is_main) {
-        static std::atomic<int> s_logged{0};
-        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
-            MLR_LOGW(kTag, "CFRunLoopAddTimer on a run loop other than the main one: the timer does not fire");
+    RunLoopObj* const rl = as_run_loop(rl_raw);
+    if (!rl) return;
+    if (!rl->is_main) {
+        const std::string mode = mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode;
+        {
+            std::lock_guard lock(rl->mtx);
+            RunLoopObj* const in = t->loop.load(std::memory_order_acquire);
+            if (t->added || (in && in != rl)) return;  // a timer belongs to one run loop
+            for (auto& [et, em] : rl->timers) {
+                if (et == t && em == mode) return;
+            }
+            objc::retain_object(t);
+            rl->timers.emplace_back(t, mode);
+            t->loop.store(rl, std::memory_order_release);
         }
+        if (rl != t_rl) wake_loop(rl);
         return;
     }
+    if (t->loop.load(std::memory_order_acquire)) return;
     t->added = true;
     cf_timer_schedule(t);
 }
@@ -2277,19 +2400,32 @@ void cf_timer_schedule(CfTimerObj* t) {
 }
 void compat_cf_runloop_timer_invalidate(void* timer) {
     auto* t = static_cast<CfTimerObj*>(timer);
-    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return;
-    t->valid = false;
+    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid.exchange(false)) return;
     if (void* ns = std::exchange(t->ns_timer, nullptr)) msg<void>(ns, "invalidate");
+    leave_loop(t, nullptr);
 }
-void compat_cf_runloop_remove_timer(void*, void* timer, void*) {
+void compat_cf_runloop_remove_timer(void* rl_raw, void* timer, void* mode_obj) {
     auto* t = static_cast<CfTimerObj*>(timer);
     if (!t || objc::object_class(t) != cf_timer_class()) return;
+    if (RunLoopObj* const in = t->loop.load(std::memory_order_acquire)) {
+        const std::string mode = mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode;
+        if (in == as_run_loop(rl_raw)) leave_loop(t, &mode);
+        return;
+    }
     t->added = false;
     if (void* ns = std::exchange(t->ns_timer, nullptr)) msg<void>(ns, "invalidate");
 }
 void compat_cf_runloop_timer_set_next(void* timer, double fire_at) {
     auto* t = static_cast<CfTimerObj*>(timer);
     if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return;
+    if (RunLoopObj* const rl = t->loop.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard lock(rl->mtx);
+            t->fire_at = fire_at;
+        }
+        if (rl != t_rl) wake_loop(rl);  // it may sleep until the time the timer had before
+        return;
+    }
     t->fire_at = fire_at;
     t->by_date = true;
     if (!t->added) return;
@@ -2298,15 +2434,19 @@ void compat_cf_runloop_timer_set_next(void* timer, double fire_at) {
 }
 double compat_cf_runloop_timer_get_next(void* timer) {
     auto* t = static_cast<CfTimerObj*>(timer);
-    return t && objc::object_class(t) == cf_timer_class() ? t->fire_at : 0.0;
+    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return 0.0;
+    std::unique_lock<std::mutex> lock;
+    if (RunLoopObj* const rl = t->loop.load(std::memory_order_acquire)) lock = std::unique_lock(rl->mtx);
+    return t->fire_at;
 }
 uint8_t compat_cf_runloop_timer_is_valid(void* timer) {
     auto* t = static_cast<CfTimerObj*>(timer);
     return t && objc::object_class(t) == cf_timer_class() && t->valid;
 }
-uint8_t compat_cf_runloop_contains_timer(void*, void* timer, void*) {
+uint8_t compat_cf_runloop_contains_timer(void* rl, void* timer, void*) {
     auto* t = static_cast<CfTimerObj*>(timer);
-    return t && objc::object_class(t) == cf_timer_class() && t->valid && t->added;
+    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return 0;
+    return t->added ? rl == g_main_rl : rl && t->loop.load(std::memory_order_acquire) == rl;
 }
 
 // NSRunLoop: the CFRunLoop objects are of class NSRunLoop (-getCFRunLoop answers self).
@@ -2638,10 +2778,24 @@ std::recursive_mutex g_plugin_mtx;  // recursive: a plugin's initializers may as
 std::unordered_map<std::string, objc::ObjcObject*> g_plugin_by_path;
 std::unordered_map<const void*, PluginBundle> g_plugins;  // bundle object -> state
 
+void* plugin_place(const void* bundle, const char* inside) {
+    std::string at;
+    {
+        std::lock_guard lock(g_plugin_mtx);
+        const auto it = g_plugins.find(bundle);
+        if (it == g_plugins.end()) return nullptr;
+        at = it->second.path + (it->second.system_framework ? "" : inside);
+    }
+    return msg(cf_make_string(at), "autorelease");
+}
 objc::ObjcClass* plugin_bundle_class() {
     static objc::ObjcClass* const s_cls = [] {
         objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
-        return objc::register_class("MLRPluginBundle", nsobj);
+        objc::ObjcClass* const c = objc::register_class("MLRPluginBundle", nsobj);
+        objc::register_method(c, "bundlePath", ::machlator::x86::host_fn(+[](void* self, objc::SEL) -> void* { return plugin_place(self, ""); }));
+        objc::register_method(c, "resourcePath",
+                              ::machlator::x86::host_fn(+[](void* self, objc::SEL) -> void* { return plugin_place(self, "/Contents/Resources"); }));
+        return c;
     }();
     return s_cls;
 }
@@ -2778,9 +2932,55 @@ void* compat_cf_bundle_get_function(void* bundle, void* name) {
 void* cf_bundle_get_data(void* bundle, void* name) {
     return cf_bundle_lookup(bundle, name, "CFBundleGetDataPointerForName");
 }
-void* compat_cf_url_copy_file_system_path(void* url, long) {
+// The other styles of a file's place that CoreFoundation knows beside "/a/b" (CFURLPathStyle 0):
+// 1, HFS: "Macintosh HD:Users:me" from a disk down, ":a:b" from a folder on, "::" one folder up; a ':' in a name is
+//    written '/', and the other way round. A disk that is not the start disk is a folder of /Volumes.
+// 2, Windows: "\a\b".
+// Feral's games (Rise of the Tomb Raider, Deus Ex, Sleeping Dogs) ask for the place of their data folder in the HFS
+// style, add ":file" to it and make a URL of the whole again. With the style left out they looked for one file named
+// "folder:file" and closed with "Invalid installation detected".
+constexpr const char* kStartDisk = "Macintosh HD";
+constexpr long kHfsStyle = 1, kWindowsStyle = 2;
+
+std::string styled_path(std::string at, long style) {
+    if (style != kHfsStyle && style != kWindowsStyle) return at;
+    while (at.size() > 1 && at.back() == '/') at.pop_back();
+    if (style == kWindowsStyle) {
+        std::replace(at.begin(), at.end(), '/', '\\');
+        return at;
+    }
+    for (char& c : at) c = c == '/' ? ':' : c == ':' ? '/' : c;
+    if (at.empty() || at[0] != ':') return ":" + at;
+    const std::string disks = ":Volumes:";
+    return at.size() > disks.size() && at.compare(0, disks.size(), disks) == 0 ? at.substr(disks.size()) : kStartDisk + at;
+}
+
+std::string plain_path(std::string at, long style) {
+    if (style == kWindowsStyle) std::replace(at.begin(), at.end(), '\\', '/');
+    if (style != kHfsStyle || at.empty()) return at;
+    std::vector<std::string> parts(1);
+    for (const char c : at) {
+        if (c == ':') parts.emplace_back();
+        else parts.back() += c == '/' ? ':' : c;
+    }
+    std::string out;
+    size_t i = 1;
+    if (at[0] == ':') out = "";  // from a folder on
+    else if (parts[0] == kStartDisk) out = "/";
+    else if (parts.size() > 1) out = "/Volumes/" + parts[0] + "/";
+    else i = 0;  // one name alone
+    for (; i < parts.size(); ++i) {
+        if (parts[i].empty() && i + 1 == parts.size()) break;  // "folder:" is the folder
+        if (!out.empty() && out.back() != '/') out += '/';
+        out += parts[i].empty() ? ".." : parts[i];
+    }
+    return out;
+}
+
+void* compat_cf_url_copy_file_system_path(void* url, long style) {
     if (!url) return nullptr;
     void* p = msg(url, "path");
+    if (p && style) return cf_make_string(styled_path(cf_string_utf8(p), style));
     if (p) objc::retain_object(static_cast<objc::ObjcObject*>(p));
     return p;
 }
@@ -4720,8 +4920,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (!bytes || location >= size) return;
         std::memcpy(buffer, bytes + location, static_cast<size_t>(std::min(length, size - location)));
     });
-    reg("CoreFoundation", "_CFURLCreateWithFileSystemPath", +[](void*, void* path, long /*style*/, uint8_t) -> void* {
-        void* url = path_to_url(path);
+    reg("CoreFoundation", "_CFURLCreateWithFileSystemPath", +[](void*, void* path, long style, uint8_t folder) -> void* {
+        void* url = !style || !path ? path_to_url(path)
+                                    : msg(objc::lookup_class("NSURL"), "fileURLWithPath:isDirectory:",
+                                          cf_make_string(plain_path(cf_string_utf8(path), style)), folder != 0);
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
         return url;
     });
@@ -5145,6 +5347,15 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
                 if (rects && count > 0) std::memset(rects, 0, static_cast<size_t>(count) * sizeof(CGRectD));
                 return CGRectD{0.0, 0.0, 0.0, 0.0};
             });
+        reg("CoreText", "_CTFontGetBoundingBox", +[](void*) -> CGRectD { return CGRectD{0.0, 0.0, 0.0, 0.0}; });
+    }
+    reg("CoreText", "_CTFontCreateUIFontForLanguage", +[](uint32_t, double, void*) -> void* {
+        UE4_ONCE("CTFontCreateUIFontForLanguage", "CoreText fonts are not available here: NULL");
+        return nullptr;
+    });
+    // Asked of the font above all the same (Deus Ex: Mankind Divided): without them the answer was whatever lay in the register.
+    for (const char* s : {"_CTFontGetSize", "_CTFontGetAscent", "_CTFontGetDescent", "_CTFontGetLeading"}) {
+        reg("CoreText", s, +[](void*) -> double { return 0.0; });
     }
     reg("CoreText", "_CTFontCreatePathForGlyph", +[](void*, uint16_t, const void*) -> void* {
         UE4_ONCE("CTFontCreatePathForGlyph", "CoreText glyph paths are not available here: NULL");
@@ -5602,6 +5813,15 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         reg(sys, "_CCHmacFinal", &cc::hmac_final);
         reg(sys, "_CCHmac", &cc::hmac);
         reg(sys, "_CCKeyDerivationPBKDF", &cc::pbkdf2);
+        reg(sys, "_CCCrypt", &cc::crypt);
+        reg(sys, "_CCCryptorCreate", &cc::cryptor_create);
+        if (x86::active()) reg(sys, "_CCCryptorCreateWithMode", &cc::cryptor_create_with_mode);
+        else reg(sys, "_CCCryptorCreateWithMode", &cc::cryptor_create_with_mode_arm64);
+        reg(sys, "_CCCryptorUpdate", &cc::cryptor_update);
+        reg(sys, "_CCCryptorFinal", &cc::cryptor_final);
+        reg(sys, "_CCCryptorReset", &cc::cryptor_reset);
+        reg(sys, "_CCCryptorRelease", &cc::cryptor_release);
+        reg(sys, "_CCCryptorGetOutputLength", &cc::cryptor_output_length);
         reg(sys, "_CC_SHA512_Final", &cc::sha512_final);
     }
     reg(sys, "_OSAtomicEnqueue", &compat_osatomic_enqueue);
@@ -5664,6 +5884,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "__dyld_get_image_name", &compat_dyld_get_image_name);
     reg(sys, "__dyld_register_func_for_add_image", &compat_dyld_register_add_image);
     reg(sys, "__dyld_register_func_for_remove_image", &compat_dyld_register_remove_image);
+    reg(sys, "__dyld_bind_fully_image_containing_address", +[](const void* at) -> bool { return at != nullptr; });  // bound as it was loaded
     // IL2CPP (GameAssembly.dylib +0x18d1f8 .. +0x18d2b4, il2cpp::os::Image): the slide of its own image and its
     // __TEXT,__text section, read from the mapped header (addr + slide = where the code is).
     reg(sys, "__dyld_get_image_vmaddr_slide", +[](uint32_t idx) -> intptr_t {
@@ -5900,6 +6121,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFRunLoopRun", &cf_runloop_run);
     reg(cf, "_CFRunLoopStop", &cf_runloop_stop);
     reg(cf, "_CFRunLoopObserverCreateWithHandler", &compat_cf_runloop_observer_create_with_handler);
+    reg(cf, "_CFRunLoopObserverCreate", &compat_cf_runloop_observer_create);
     reg(cf, "_CFRunLoopAddObserver", &compat_cf_runloop_add_observer);
     reg(cf, "_CFRunLoopRemoveObserver", &compat_cf_runloop_remove_observer);
     reg(cf, "_CFRunLoopObserverInvalidate", &compat_cf_runloop_observer_invalidate);
@@ -6283,6 +6505,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cv, "_CVMetalTextureCacheCreateTextureFromImage", &av::metal_texture_from_image);
     reg(cv, "_CVMetalTextureCacheFlush", &av::metal_texture_cache_flush);
     reg(cv, "_CVMetalTextureGetTexture", &av::metal_texture_of);
+    reg(cv, "_CVMetalTextureIsFlipped", +[](void*) -> uint8_t { return 1; });  // its first row is the picture's upper one
     // The same for OpenGL (Unity's player): refused up to 0.6.63, and a movie in an OpenGL game had sound and no picture
     // (Legion TD 2).
     reg(cv, "_CVOpenGLTextureCacheCreate", &av::gl_texture_cache_create);
@@ -6807,6 +7030,19 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     objc::register_method(g_cls_runloop, "runMode:beforeDate:", ::machlator::x86::host_fn(&nsrl_run_mode_before_date));
     objc::register_method(g_cls_runloop, "run", ::machlator::x86::host_fn(&nsrl_run));
     objc::register_method(g_cls_runloop, "currentMode", ::machlator::x86::host_fn(&nsrl_current_mode));
+    // A port nobody sends to: programs put one into a loop so that it waits rather than ends, which ours does anyway.
+    objc::ObjcClass* const port = objc::register_class("NSPort", nsobj);
+    objc::ObjcClass* const mach_port = objc::register_class("NSMachPort", port);
+    for (objc::ObjcClass* const c : {port, mach_port}) {
+        resolver.register_host_symbol(std::string("_OBJC_CLASS_$_") + c->name, c);
+        resolver.register_host_symbol(std::string("_OBJC_METACLASS_$_") + c->name, c->isa);
+        objc::register_class_method(c, "port", ::machlator::x86::host_fn(+[](objc::ObjcClass* cls, objc::SEL) -> void* {
+            return objc::autorelease_object(objc::alloc_object(cls, sizeof(objc::ObjcObject)));
+        }));
+    }
+    for (const char* sel : {"addPort:forMode:", "removePort:forMode:"}) {
+        objc::register_method(g_cls_runloop, sel, ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*, void*) {}));
+    }
 
     g_cls_nsthread = objc::lookup_class("NSThread");
     if (!g_cls_nsthread) {

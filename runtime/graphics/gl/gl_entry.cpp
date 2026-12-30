@@ -19,12 +19,19 @@
 #include "../../core/logger.hpp"
 #include "../../x86/guest.hpp"
 #ifdef __ANDROID__
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstdlib>
+#include <thread>
 
 #include "../vulkan/vk_context.hpp"
 #endif
 #include "gl_api.hpp"
 #include "gl_frame_shot.hpp"
+#include "gl_surface_texture.hpp"
 #include "gl_host.hpp"
 #include "gl_shader_source.hpp"
 
@@ -135,6 +142,41 @@ void hand_vulkan_to_zink() {
 }
 #endif
 
+#ifdef __ANDROID__
+// Mesa tells what goes wrong below OpenGL (a shader the Vulkan driver refuses: such draws are left out, and OpenGL knows
+// of no error) to the phone's system log alone. It takes a file besides: the end of a pipe, whose lines come into the
+// game's log. A message that repeats with every draw is cut off after kMost.
+void hear_mesa() {
+    int ends[2];
+    if (std::getenv("MESA_LOG_FILE") || pipe2(ends, O_CLOEXEC) != 0) return;
+    char path[40];
+    std::snprintf(path, sizeof(path), "/proc/self/fd/%d", ends[1]);  // stays open: Mesa opens it at its first message
+    setenv("MESA_LOG_FILE", path, 1);
+    std::thread([from = ends[0]] {
+        pthread_setname_np(pthread_self(), "MLR-MesaLog");
+        constexpr int kMost = 200;
+        int said = 0;
+        std::string line;
+        char part[512];
+        for (;;) {
+            const ssize_t n = read(from, part, sizeof(part));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return;
+            for (ssize_t i = 0; i < n; ++i) {
+                if (part[i] != '\n') {
+                    if (line.size() < 900) line += part[i];
+                    continue;
+                }
+                if (!line.empty() && said < kMost) {
+                    MLR_LOGW(kTag, "Mesa: %s%s", line.c_str(), ++said == kMost ? " (the last one written down)" : "");
+                }
+                line.clear();
+            }
+        }
+    }).detach();
+}
+#endif
+
 bool has_ext(const char* list, const char* name) {
     if (!list) return false;
     const size_t n = std::strlen(name);
@@ -175,6 +217,7 @@ void init_egl() {
     }
 #ifdef __ANDROID__
     hand_vulkan_to_zink();
+    hear_mesa();
 #endif
     // Apple's GLSL compiler takes an #extension line after the first declaration, Mesa only with this option of its own.
     setenv("allow_glsl_extension_directive_midshader", "true", 0);
@@ -635,6 +678,7 @@ void* resolve_for_arm64(const GlEntry* entry, const std::string& lib_base) {
     if (name == "glGetShaderiv") return reinterpret_cast<void*>(&mac_glGetStatus<Asked::kShader>);
     if (name == "glGetProgramiv") return reinterpret_cast<void*>(&mac_glGetStatus<Asked::kProgram>);
     if (name == "glGetObjectParameterivARB") return reinterpret_cast<void*>(&mac_glGetStatus<Asked::kEither>);
+    if (name == "glDeleteTextures") return surface_texture_delete_entry(host);
     host = frame_shot_entry(name, host);  // draws, clears and copies: one function more on their way
     if (entry->bind == GlBind::kDirect) return host;
     std::lock_guard lock(g_resolve_mtx);

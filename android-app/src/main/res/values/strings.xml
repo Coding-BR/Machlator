@@ -17,7 +17,6 @@
     <string name="closing_it_here_loses">If its picture is gone, it is stuck. Closing it here ends it at once: progress that is not saved is lost.</string>
     <string name="close_the_game">Close the game</string>
     <string name="a_game_is_running_close_it">A game is running. Close it first.</string>
-    <string name="a_game_protected_by_steam_s">A game protected by Steam\'s DRM wrapper will download but not start; the wrapper is not removed.</string>
     <string name="a_game_thread_that_waits_for">A game thread that waits for the next frame by reading the clock over and over keeps a core busy, as before; without this it sleeps in short steps. To compare load and smoothness.</string>
     <string name="a_large_game_takes_a_minute">A large game takes a minute or two to start.</string>
     <string name="a_reset_brings_them_back_if">A reset brings them back; if a shader really crashes the GPU, it is disabled again after two faults.\n%1$s</string>
@@ -234,6 +233,7 @@
     <string name="switch_helper_tex_off">Off by itself for this game with the Turnip driver, for speed. If the game closes with an error of the graphics chip, tick it.</string>
     <string name="switch_x86_order">Memory accesses of the game\'s translated code are not kept in order. Faster, but the game may crash or hang.</string>
     <string name="switch_x86_store">The game\'s code is translated anew at every start, and nothing of it is stored. To find out whether stored code is to blame for an error.</string>
+    <string name="switch_x86_tier">The busiest parts of the game\'s translated code are not brought together. To compare the speed, or if a game has begun to crash.</string>
     <string name="translated_code_ask">Delete the translated code?</string>
     <string name="translated_code_delete">Delete translated code</string>
     <string name="translated_code_deleted">Translated code deleted</string>
@@ -1726,6 +1726,7 @@
     <string name="the_game_starts_as_soon_as">The game starts as soon as the current shaders and pipelines are done.</string>
     <string name="the_game_starts_signed_in_to">The game starts signed in to the account: that needs the network and a valid sign-in in the Stores tab. Signed out, a game that needs the network will not let you in.</string>
     <string name="the_game_starts_them_from_its">The game starts them from its own menu, so they have no tiles in the library.</string>
+    <string name="chosen_in_what_to_start">They are chosen in \"What to start\", so they have no tiles in the library.</string>
     <string name="the_game_stays_on_the_pc">The game stays on the PC. Its cache and the files it wrote on the phone are deleted.</string>
     <string name="the_game_waits_for">the game waits for</string>
     <string name="the_gamepad_moves_the_cursor_and">The gamepad moves the cursor and the camera and presses keys.</string>
@@ -1808,6 +1809,9 @@
     <string name="theme_note">The panel over a game is always dark and takes the chosen color. The phone\'s colors come from Android\'s wallpaper.</string>
     <string name="theme_system">As in the system</string>
     <string name="there_is_no_mac_app_app">There is no Mac app (.app) among the game\'s files</string>
+    <string name="store_gives_linux_files">What the store gives is the game\'s Linux version.</string>
+    <string name="store_gives_no_mac_program">There is no Mac app (.app) among the files: the game cannot be started here and will not appear in Games.</string>
+    <string name="store_program_is_32_bit">Checked just now: the store\'s file %1$s is an old 32-bit program (%2$s). The game will NOT run here: 32-bit Mac programs do not run on new Macs either.</string>
     <string name="thermal_guard">Thermal guard</string>
     <string name="these_saves_are_from_another_game">"These saves are from another game: %1$s (%2$s).\n\n"</string>
     <string name="this_copy_is_built_under_another">This copy is built under another app name; releases cannot update it.</string>

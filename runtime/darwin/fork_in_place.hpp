@@ -51,6 +51,7 @@ struct State {
     int result = 0;             // what begin() returns the second time
     int64_t began_ns = 0;
     int fds[3] = {-1, -1, -1};  // the descriptor the child's part made its standard input / output / error; -1: none
+    char cwd[1024] = {};        // the folder the child's part went to; empty: the caller's
 };
 
 inline State& state() {
@@ -109,6 +110,7 @@ inline constexpr int kNothingStarted = -2;
     s.child_pid = child_pid;
     s.began_ns = now_ns();
     for (int& fd : s.fds) fd = -1;
+    s.cwd[0] = 0;
     // After the second return nothing of this frame but what the prologue saved is used: the result is the state's.
     if (setjmp(s.back) != 0) return state().result;
     memcpy(s.kept.data(), reinterpret_cast<const void*>(s.lo), s.size);
@@ -134,6 +136,21 @@ inline void note_dup2(int from, int to) {
     State& s = state();
     if (to < 0 || to > 2) return;
     s.fds[to] = from >= 0 && from <= 2 && s.fds[from] >= 0 ? s.fds[from] : from;
+}
+
+// chdir(path) of the child's part.
+inline void note_chdir(const char* path) {
+    State& s = state();
+    if (!path || !*path) return;
+    char dir[sizeof(s.cwd)];
+    if (path[0] == '/') {
+        snprintf(dir, sizeof(dir), "%s", path);
+    } else {
+        char here[sizeof(s.cwd)];
+        const char* const from = s.cwd[0] ? s.cwd : getcwd(here, sizeof(here));
+        snprintf(dir, sizeof(dir), "%s/%s", from ? from : "", path);
+    }
+    memcpy(s.cwd, dir, sizeof(dir));
 }
 
 [[gnu::noinline, noreturn]] inline void restore_and_return() {

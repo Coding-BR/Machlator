@@ -16,7 +16,6 @@
     <string name="closing_it_here_loses">如果它的画面已经消失，说明它卡住了。在这里关闭会立即结束游戏：未保存的进度将会丢失。</string>
     <string name="close_the_game">关闭游戏</string>
     <string name="a_game_is_running_close_it">有游戏正在运行。请先关闭它。</string>
-    <string name="a_game_protected_by_steam_s">受 Steam 的 DRM 封装层保护的游戏会下载完成，但无法启动；该封装层不会被移除。</string>
     <string name="a_game_thread_that_waits_for">一个通过反复读取时钟来等待下一帧的游戏线程，会像以前一样占满一个核心；不开启此项时，它会以较短的间隔休眠。用于比较负载和流畅度。</string>
     <string name="a_large_game_takes_a_minute">大型游戏可能需要一两分钟才能启动。</string>
     <string name="a_reset_brings_them_back_if">重置会让它们恢复；如果某个着色器确实导致 GPU 崩溃，它会在两次故障后被再次禁用。\n%1$s</string>
@@ -233,6 +232,7 @@
     <string name="switch_helper_tex_off">使用 Turnip 驱动时，此项会针对此游戏自动关闭，以提升速度。如果游戏因图形芯片错误而退出，请勾选它。</string>
     <string name="switch_x86_order">游戏翻译代码的内存访问不保持顺序。更快，但游戏可能崩溃或卡死。</string>
     <string name="switch_x86_store">每次启动都重新翻译游戏代码，不保存。用于判断错误是否由已保存的翻译引起。</string>
+    <string name="switch_x86_tier">游戏翻译代码中运行最多的部分不会集中放在一起。用于比较速度，或在游戏开始崩溃时使用。</string>
     <string name="translated_code_ask">要删除已翻译的代码吗？</string>
     <string name="translated_code_delete">删除已翻译的代码</string>
     <string name="translated_code_deleted">已翻译的代码已删除</string>
@@ -1717,6 +1717,7 @@
     <string name="the_game_starts_as_soon_as">当前的着色器和管线一完成，游戏就会启动。</string>
     <string name="the_game_starts_signed_in_to">游戏会以已登录该账号的状态启动：这需要网络，并且需要在“商店”标签页中有有效的登录。未登录时，需要网络的游戏不会让你进入。</string>
     <string name="the_game_starts_them_from_its">游戏会从自己的菜单启动它们，所以它们在游戏库中没有磁贴。</string>
+    <string name="chosen_in_what_to_start">可在“要启动哪一项”中选择，因此它们在游戏库中没有单独的磁贴。</string>
     <string name="the_game_stays_on_the_pc">游戏会保留在电脑上。它在手机上的缓存以及它在手机上写入的文件会被删除。</string>
     <string name="the_game_waits_for">游戏正在等待</string>
     <string name="the_gamepad_moves_the_cursor_and">手柄会移动光标和视角，并按下按键。</string>
@@ -1799,6 +1800,9 @@
     <string name="theme_note">游戏上方的面板始终为深色，并采用所选的颜色。手机界面的配色来自 Android 壁纸。</string>
     <string name="theme_system">跟随系统</string>
     <string name="there_is_no_mac_app_app">游戏文件中没有 Mac 应用（.app）</string>
+    <string name="store_gives_linux_files">商店提供的是此游戏的 Linux 版本。</string>
+    <string name="store_gives_no_mac_program">文件中没有 Mac 应用（.app）：游戏无法在这里启动，也不会出现在“游戏”中。</string>
+    <string name="store_program_is_32_bit">刚刚检查过：商店中的文件 %1$s 是旧的 32 位程序（%2$s）。此游戏无法在这里运行：32 位 Mac 程序在新的 Mac 上也无法运行。</string>
     <string name="thermal_guard">温控保护</string>
     <string name="these_saves_are_from_another_game">"这些存档来自另一款游戏：%1$s（%2$s）。\n\n"</string>
     <string name="this_copy_is_built_under_another">此副本以另一个应用名称构建，正式版本无法更新它。</string>

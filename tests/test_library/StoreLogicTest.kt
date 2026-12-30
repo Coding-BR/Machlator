@@ -274,6 +274,10 @@ fun storeListingTests() {
     eq("not owned", state(StoreListing.NOTHING, reason = "no .app among the files; 2694493: Steam gave no key (not owned)"), State.NOT_OWNED)
     eq("no depot", state(StoreListing.NOTHING, reason = "no macOS depot to download for X"), State.NO_FILES)
     eq("no .app", state(StoreListing.NOTHING, reason = StoreListing.REASON_NO_APP), State.NO_APP)
+    check("a Linux version", StoreListing.forLinux(listOf("SaintsRow3.i386", "libsteam_api.so", "libSDL2-2.0.so.0", "packfiles/data.vpp_pc")))
+    check("... not by its data", !StoreListing.forLinux(listOf("Bin/Sam3", "Content/All_01.gro", "readme.sof")))
+    check("... not a Mac's folder with a few such files", !StoreListing.forLinux(listOf("Bin/game", "Bin/libsteam_api.dylib", "linux/libsteam_api.so")) &&
+        !StoreListing.forLinux(listOf("G.app/Contents/MacOS/G", "tools/x.x86_64")))
     eq("a program that cannot be judged", state(StoreListing.NOTHING, reason = "X.app/Contents/MacOS/X is not a program for the Mac"), State.UNCLEAR)
     // What is known without them.
     eq("not looked at", state(null), State.CHECKING)

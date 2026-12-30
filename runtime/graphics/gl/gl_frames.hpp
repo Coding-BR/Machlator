@@ -76,6 +76,20 @@ inline bool import_memory_fd(const Egl* e, const LinearImage& image, uint32_t w,
     return ok;
 }
 
+// A dma-buf with rows of RGBA, `pitch` bytes apart, as the storage of the texture bound to GL_TEXTURE_2D. nullptr: refused
+// (eglGetError says why); else the EGL image, the caller's to destroy.
+inline EGLImage import_dma_buf(const Egl* e, int fd, uint64_t offset, uint64_t pitch, uint32_t w, uint32_t h) {
+    const intptr_t attrs[] = {EGL_WIDTH, static_cast<intptr_t>(w), EGL_HEIGHT, static_cast<intptr_t>(h),
+                              EGL_LINUX_DRM_FOURCC_EXT, kDrmFormatAbgr8888, EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+                              EGL_DMA_BUF_PLANE0_OFFSET_EXT, static_cast<intptr_t>(offset),
+                              EGL_DMA_BUF_PLANE0_PITCH_EXT, static_cast<intptr_t>(pitch),
+                              EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
+                              EGL_NONE};
+    const EGLImage image = e->CreateImage(e->dpy, nullptr, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
+    if (image) e->EGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
+    return image;
+}
+
 // Zink's glFinish now and then returns about half a millisecond before the GPU is done (1 frame in 100 on a PC, Mesa
 // 26.0.8 with its driver thread): what is looked for in the mapped memory may still be on its way.
 template <typename Arrived>

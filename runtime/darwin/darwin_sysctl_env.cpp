@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -579,6 +580,7 @@ extern "C" int darwin_sysctl(
             return write_sysctl_val<int32_t>(oldp, oldlenp, cpu_count_answer("sysctl HW_AVAILCPU"));
         }
         if (name[1] == kHwPagesize) return write_sysctl_val<int32_t>(oldp, oldlenp, getpagesize());
+        if (name[1] == 15) return darwin_sysctlbyname("hw.cpufrequency", oldp, oldlenp, nullptr, 0);  // HW_CPU_FREQ, Intel only
         if (name[1] == kHwMemsize) return write_sysctl_val<uint64_t>(oldp, oldlenp, get_safe_memsize_bytes());
         // HW_PHYSMEM (5), HW_USERMEM (6): the memory as programs of 32 bits asked for it, 2 GiB at most, in 4 or 8 bytes.
         if (name[1] == 5 || name[1] == 6) {
@@ -988,6 +990,30 @@ extern "C" char** darwin_backtrace_symbols(void* const* addrs, int n) {
     return out;
 }
 
+namespace {
+// Libraries the runtime stands in for, each with a handle of its own: what is asked of such a handle is looked up in that
+// library first. A program may have a function of the same name itself: Sleeping Dogs' own SteamAPI_Init asks libsteam_api
+// for "SteamAPI_Init" and calls what it gets, and with one handle for everything it got itself, without end.
+std::mutex g_stand_in_mtx;
+std::deque<std::string> g_stand_ins;  // base names; a handle is the address of one
+void* stand_in_handle(const char* path) {
+    const char* const slash = std::strrchr(path, '/');
+    const std::string base = slash ? slash + 1 : path;
+    std::lock_guard lock(g_stand_in_mtx);
+    for (std::string& s : g_stand_ins) {
+        if (s == base) return &s;
+    }
+    return &g_stand_ins.emplace_back(base);
+}
+std::string stand_in_of(const void* handle) {  // "" = not such a handle
+    std::lock_guard lock(g_stand_in_mtx);
+    for (const std::string& s : g_stand_ins) {
+        if (&s == handle) return s;
+    }
+    return {};
+}
+}  // namespace
+
 extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
     t_dl_error.clear();
     if (!g_dyld) {
@@ -1008,7 +1034,7 @@ extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
     if (g_dyld->is_host_provided_dylib(path)) {
         // Its exports are host shims (e.g. the offline Steam API): dlsym on the pseudo handle searches them.
         MLR_LOGI(kTag, "dlopen(%s) -> host-provided library (runtime shim)", path);
-        return reinterpret_cast<void*>(1);
+        return stand_in_handle(path);
     }
     if (is_system_libc_dylib(path)) {
         // macOS's C library under one of its names (part of libSystem): its functions are the runtime's libSystem
@@ -1205,7 +1231,12 @@ extern "C" void* darwin_dlsym(void* handle, const char* symbol) {
         if (!res) t_dl_error = std::string("dlsym(") + symbol + "): symbol not found";
         return eos_login::wrap(symbol, res);
     }
-    if (handle == reinterpret_cast<void*>(1) || handle == reinterpret_cast<void*>(-2) /* RTLD_DEFAULT */) {
+    if (const std::string library = stand_in_of(handle); !library.empty()) {
+        res = g_dyld->resolver().find(library, std::string("_") + symbol);
+        handle = reinterpret_cast<void*>(1);  // not in it: everything the runtime has, as before
+    }
+    if (res) {
+    } else if (handle == reinterpret_cast<void*>(1) || handle == reinterpret_cast<void*>(-2) /* RTLD_DEFAULT */) {
         for (uint32_t i = 0; i < g_dyld->image_count(); ++i) {
             if (auto* img = g_dyld->find_loaded(g_dyld->image_name(i))) {
                 if (void* sym = g_dyld->lookup_symbol(img, symbol)) {

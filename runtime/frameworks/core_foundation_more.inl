@@ -236,48 +236,8 @@ void* format_date(DateFormatter* f, double at) {
     return f ? cf_make_string(date_text(f->format, at, f->zone ? f->zone : zone_of(nullptr))) : nullptr;
 }
 
-// ---- files read and written as streams; a stream to a host is made and says at its opening that there is no way there
-struct Stream : objc::ObjcObject {
-    enum Status : long { kNotOpen = 0, kOpen = 2, kAtEnd = 5, kClosed = 6, kError = 7 };
-    std::string path;
-    bool write = false, append = false, host = false;
-    FILE* file = nullptr;
-    long status = kNotOpen;
-    int error = 0;  // errno of the phone
-    ~Stream() {
-        if (file) std::fclose(file);
-    }
-    bool failed(int code) {
-        error = code;
-        status = kError;
-        return false;
-    }
-    bool open() {
-        if (status != kNotOpen) return false;
-        if (host) return failed(ENETUNREACH);
-        const std::string at = darwin::remap_darwin_path(path.c_str());
-        if (!write && !vfs::ensure_file(at)) return failed(ENOENT);
-        file = std::fopen(at.c_str(), write ? append ? "ab" : "wb" : "rb");
-        if (!file) return failed(errno);
-        if (write) darwin::note_host_path_changed(at);
-        status = kOpen;
-        return true;
-    }
-    void close() {
-        if (file) std::fclose(file);
-        file = nullptr;
-        status = kClosed;
-    }
-};
-objc::ObjcClass* g_stream = nullptr;
-Stream* stream_to(const void* url, bool write) {
-    void* const path = url ? msg(url, "path") : nullptr;
-    if (!path) return nullptr;
-    auto* const s = objc::make_object<Stream>(g_stream);
-    s->path = text_of(path);
-    s->write = write;
-    return s;
-}
+#include "core_foundation_streams.inl"
+#include "core_services_more.inl"
 
 // ---- addresses
 bool url_letter(char c) { return std::isalnum(static_cast<unsigned char>(c)) || std::strchr("-_.!~*'();/?:@&=+$,", c) != nullptr; }
@@ -323,6 +283,9 @@ std::string bundle_path(const void* bundle) {
 
 void register_strings(auto& reg) {
     const char* const cf = "CoreFoundation";
+    reg(cf, "_CFStringAppendCharacters", +[](void* s, const uint16_t* text, long n) {
+        if (s && text && n > 0) msg<void>(s, "appendString:", msg(objc::lookup_class("NSString"), "stringWithCharacters:length:", text, static_cast<uint64_t>(n)));
+    });
     reg(cf, "_CFStringAppend", +[](void* s, const void* more) {
         if (s && more) msg<void>(s, "appendString:", more);
     });
@@ -470,7 +433,12 @@ void register_urls(auto& reg) {
     reg(cf, "_CFURLCopyAbsoluteURL", +[](void* url) -> void* { return url ? kept(msg(url, "absoluteURL")) : nullptr; });
     reg(cf, "_CFURLCopyHostName", +[](void* url) -> void* { return url ? kept(msg(url, "host")) : nullptr; });
     reg(cf, "_CFURLCopyScheme", +[](void* url) -> void* { return url ? kept(msg(url, "scheme")) : nullptr; });
-    reg(cf, "_CFURLGetString", +[](void* url) -> void* { return url ? msg(url, "relativeString") : nullptr; });
+    reg(cf, "_CFURLGetString", +[](void* url) -> void* {
+        if (!url || msg<bool>(url, "isKindOfClass:", url_class())) return url ? msg(url, "relativeString") : nullptr;
+        // Some of the runtime's functions hand out a file's place as plain text.
+        const std::string at = text_of(url);
+        return at.empty() || at[0] != '/' ? url : msg(msg(url_class(), "fileURLWithPath:", url), "absoluteString");
+    });
     reg(cf, "_CFURLCreateFromFSRef", +[](void*, const uint8_t* ref) -> void* {
         uint32_t tag = 0, at = 0;
         if (ref) {
@@ -480,9 +448,9 @@ void register_urls(auto& reg) {
         if (tag != old_mac::kPathRefTag) return nullptr;
         return kept(path_to_url(cf_make_string(old_mac::path_of_ref(at))));
     });
-    reg(cf, "_CFURLCreateWithFileSystemPathRelativeToBase", +[](void*, const void* path, long, uint8_t folder, void* base) -> void* {
+    reg(cf, "_CFURLCreateWithFileSystemPathRelativeToBase", +[](void*, const void* path, long style, uint8_t folder, void* base) -> void* {
         if (!path) return nullptr;
-        std::string at = text_of(path);
+        std::string at = plain_path(text_of(path), style);
         if (base && (at.empty() || at[0] != '/')) {
             const std::string from = text_of(msg(base, "path"));
             at = from + (from.empty() || from.back() == '/' ? "" : "/") + at;
@@ -528,78 +496,10 @@ void register_urls(auto& reg) {
     });
 }
 
-void register_streams(auto& reg) {
-    const char* const cf = "CoreFoundation";
-    reg(cf, "_CFReadStreamCreateWithFile", +[](void*, const void* url) -> void* { return stream_to(url, false); });
-    reg(cf, "_CFWriteStreamCreateWithFile", +[](void*, const void* url) -> void* { return stream_to(url, true); });
-    reg(cf, "_CFStreamCreatePairWithSocketToHost", +[](void*, const void*, uint32_t, void** read, void** write) {
-        UE4_ONCE("CFStreamCreatePairWithSocketToHost", "connections made as streams are not here: their opening fails");
-        for (void** out : {read, write}) {
-            if (!out) continue;
-            auto* const s = objc::make_object<Stream>(g_stream);
-            s->host = true;
-            s->write = out == write;
-            *out = s;
-        }
-    });
-    for (const char* name : {"_CFReadStreamOpen", "_CFWriteStreamOpen"}) {
-        reg(cf, name, +[](Stream* s) -> uint8_t { return s && s->open(); });
-    }
-    for (const char* name : {"_CFReadStreamClose", "_CFWriteStreamClose"}) {
-        reg(cf, name, +[](Stream* s) {
-            if (s) s->close();
-        });
-    }
-    for (const char* name : {"_CFReadStreamGetStatus", "_CFWriteStreamGetStatus"}) {
-        reg(cf, name, +[](Stream* s) -> long { return s ? s->status : Stream::kError; });
-    }
-    for (const char* name : {"_CFReadStreamCopyError", "_CFWriteStreamCopyError"}) {
-        reg(cf, name, +[](Stream* s) -> void* {
-            if (!s || s->status != Stream::kError) return nullptr;
-            errno = s->error;
-            darwin::sync_darwin_errno_from_host();
-            return kept(msg(objc::lookup_class("NSError"), "errorWithDomain:code:userInfo:", cf_make_string("NSPOSIXErrorDomain"),
-                            static_cast<int64_t>(*darwin::darwin_errno_ptr()), nullptr));
-        });
-    }
-    for (const char* name : {"_CFReadStreamSetProperty", "_CFWriteStreamSetProperty"}) {
-        reg(cf, name, +[](Stream* s, const void* key, const void* value) -> uint8_t {
-            if (!s || text_of(key).find("AppendToFile") == std::string::npos) return 0;
-            s->append = value && msg<bool>(value, "boolValue");
-            return 1;
-        });
-    }
-    // What a stream has to say it says at once: nobody has to be called later.
-    for (const char* name : {"_CFReadStreamSetClient", "_CFWriteStreamSetClient"}) {
-        reg(cf, name, +[](Stream*, uint64_t, void*, void*) -> uint8_t { return 1; });
-    }
-    for (const char* name : {"_CFReadStreamScheduleWithRunLoop", "_CFWriteStreamScheduleWithRunLoop", "_CFReadStreamUnscheduleFromRunLoop",
-                             "_CFWriteStreamUnscheduleFromRunLoop"}) {
-        reg(cf, name, +[](Stream*, void*, void*) {});
-    }
-    reg(cf, "_CFReadStreamHasBytesAvailable", +[](Stream* s) -> uint8_t { return s && s->status == Stream::kOpen; });
-    reg(cf, "_CFWriteStreamCanAcceptBytes", +[](Stream* s) -> uint8_t { return s && s->status == Stream::kOpen; });
-    reg(cf, "_CFReadStreamRead", +[](Stream* s, uint8_t* to, long room) -> long {
-        if (!s || !s->file || s->write || !to || room < 0) return s && s->status == Stream::kAtEnd ? 0 : -1;
-        const darwin::cold::KernelWrite kernel_write(to, static_cast<size_t>(room));
-        const size_t n = std::fread(to, 1, static_cast<size_t>(room), s->file);
-        if (n == 0 && room && std::ferror(s->file)) return s->failed(errno), -1;
-        if (n == 0 && room) s->status = Stream::kAtEnd;
-        return static_cast<long>(n);
-    });
-    reg(cf, "_CFWriteStreamWrite", +[](Stream* s, const uint8_t* from, long length) -> long {
-        if (!s || !s->file || !s->write || !from || length < 0) return -1;
-        const size_t n = std::fwrite(from, 1, static_cast<size_t>(length), s->file);
-        if (n == 0 && length) return s->failed(errno), -1;
-        return static_cast<long>(n);
-    });
-}
-
 // The processes, files and events of Carbon that are still named beside CoreFoundation.
 void register_carbon(auto& reg) {
     const char* const cs = "CoreServices";
     const char* const as = "ApplicationServices";
-    const char* const carbon = "Carbon";
     constexpr int32_t kParam = -50, kNotFound = -43, kDenied = -5000;
     reg(as, "_GetProcessBundleLocation", +[](const uint32_t* number, uint8_t* ref) -> int32_t {
         return number ? old_mac::path_make_ref(bundle_dir().c_str(), ref, nullptr) : kParam;
@@ -618,13 +518,6 @@ void register_carbon(auto& reg) {
     reg(as, "_LaunchApplication", +[](void*) -> int32_t { return kNotFound; });
     reg(cs, "_AEInstallEventHandler", +[](uint32_t, uint32_t, void*, void*, uint8_t) -> int32_t { return 0; });
     reg(cs, "_AERemoveEventHandler", +[](uint32_t, uint32_t, void*, uint8_t) -> int32_t { return 0; });
-    reg(carbon, "_ReceiveNextEvent", +[](uint64_t, const void*, double, uint8_t, void** event) -> int32_t {
-        if (event) *event = nullptr;
-        return -9875;  // eventLoopTimedOutErr
-    });
-    reg(carbon, "_ReleaseEvent", +[](void*) {});
-    reg(carbon, "_SendEventToEventTarget", +[](void*, void*) -> int32_t { return -9874; });  // eventNotHandledErr
-
     reg(cs, "_FSCompareFSRefs", +[](const uint8_t* a, const uint8_t* b) -> int32_t {
         if (!a || !b) return kParam;
         return std::memcmp(a, b, 8) == 0 ? 0 : -1303;  // diffVolErr: not the same file
@@ -817,6 +710,7 @@ void register_all(loader::SymbolResolver& resolver) {
     g_calendar = objc::register_class("__NSCFCalendar", object, sizeof(Calendar));
     g_date_formatter = objc::register_class("__NSCFDateFormatter", object, sizeof(DateFormatter));
     g_stream = objc::register_class("__NSCFStream", object, sizeof(Stream));
+    g_http_message = objc::register_class("__NSCFHTTPMessage", object, sizeof(HttpMessage));
     g_zone_name = reinterpret_cast<decltype(g_zone_name)>(resolver.find("CoreFoundation", "_CFTimeZoneGetName"));
     g_own_zone = reinterpret_cast<decltype(g_own_zone)>(resolver.find("CoreFoundation", "_CFTimeZoneCopySystem"));
 
@@ -829,6 +723,9 @@ void register_all(loader::SymbolResolver& resolver) {
     register_urls(reg);
     register_streams(reg);
     register_carbon(reg);
+    register_event_loop(reg);
+    register_apple_events(reg);
+    register_names(reg);
     register_locales(reg);
     register_absent(reg);
 
@@ -845,6 +742,7 @@ void register_all(loader::SymbolResolver& resolver) {
     register_cf_type_id(objc::lookup_class("NSURL"), kTypeIdUrl);
     register_cf_type_id(objc::lookup_class("NSBundle"), kTypeIdBundle);
     register_cf_type_id(objc::lookup_class("NSNull"), kTypeIdNull);
+    register_cf_type_id(g_http_message, kTypeIdHttpMessage);
     reg(cf, "_CFDateGetTypeID", +[]() -> uint64_t { return kTypeIdDate; });
     reg(cf, "_CFURLGetTypeID", +[]() -> uint64_t { return kTypeIdUrl; });
     reg(cf, "_CFBundleGetTypeID", +[]() -> uint64_t { return kTypeIdBundle; });
@@ -860,9 +758,18 @@ void register_all(loader::SymbolResolver& resolver) {
                              "_kCFNumberFormatterUseGroupingSeparator", "_kCFDateFormatterTimeZone", "_kCFStreamPropertyAppendToFile",
                              "_kCFStreamSocketSecurityLevelNegotiatedSSL", "_kCFStreamPropertySSLSettings", "_kCFStreamSSLIsServer",
                              "_kCFStreamSSLLevel", "_kCFStreamSSLPeerName", "_kCFStreamSSLValidatesCertificateChain",
-                             "_kCFStringTransformStripDiacritics", "_kCFStringTransformStripCombiningMarks"}) {
+                             "_kCFStringTransformStripDiacritics", "_kCFStringTransformStripCombiningMarks",
+                             "_kCFStreamPropertyFileCurrentOffset", "_kCFStreamPropertyHTTPResponseHeader", "_kCFStreamPropertyHTTPFinalURL",
+                             "_kCFStreamPropertyHTTPFinalRequest", "_kCFStreamPropertyHTTPShouldAutoredirect",
+                             "_kCFStreamPropertyHTTPAttemptPersistentConnection", "_kCFStreamPropertyHTTPProxy",
+                             "_kCFStreamPropertyHTTPProxyHost", "_kCFStreamPropertyHTTPProxyPort", "_kCFStreamPropertyHTTPSProxyHost",
+                             "_kCFStreamPropertyHTTPSProxyPort", "_kCFErrorDomainCFNetwork"}) {
         auto* const slot = new void*(cf_make_string(name + 1));
         resolver.register_host_library_symbol(cf, name, slot);
+    }
+    for (const auto& [name, text] : {std::pair{"_kCFHTTPVersion1_0", "HTTP/1.0"}, std::pair{"_kCFHTTPVersion1_1", "HTTP/1.1"},
+                                     std::pair{"_kCFHTTPVersion2_0", "HTTP/2.0"}, std::pair{"_kCFBundleExecutableKey", "CFBundleExecutable"}}) {
+        resolver.register_host_library_symbol(cf, name, new void*(cf_make_string(text)));
     }
     // the keys -[NSLocale objectForKey:] knows
     for (const auto& [name, key] : {std::pair{"_kCFLocaleCurrencyCode", "kCFLocaleCurrencyCodeKey"}, std::pair{"_kCFLocaleIdentifier", "kCFLocaleIdentifierKey"}}) {

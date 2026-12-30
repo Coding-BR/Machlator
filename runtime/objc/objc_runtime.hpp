@@ -149,6 +149,10 @@ ObjcClass* register_class(
     ObjcClass* superclass,
     size_t instance_size = sizeof(ObjcObject));
 
+// The class of a name nobody provides (AppKit's NSTouchBar ...), for a program that cannot start without one: below
+// NSObject, without methods. A program that asks whether there is such a class at all (a weak import) hears no.
+ObjcClass* register_placeholder_class(const char* name);
+
 // An instance of `cls`, and of the runtime's classes below it, has at least `instance_size` bytes.
 void widen_class(ObjcClass* cls, size_t instance_size);
 

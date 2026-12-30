@@ -107,6 +107,32 @@ inline CoreMask lead_cores(const std::vector<CoreClass>& classes, const std::vec
     return power(a, a_now) >= power(b, b_now) * kLeadWorth ? a.cores & frame : 0;
 }
 
+// A loading game that does everything on its main thread: 7 Days to Die reads its interface for 40 s with that thread at 97 %
+// of a core and nothing else to do, on cores held at 2.2 GHz, while core 7 idled (log of 2026-12-30). There the main thread
+// gets the fastest core as well (lead_cores says whether that is worth it). `share`: of one core, in the last second.
+struct SoloJudge {
+    static constexpr double kEnter = 0.85, kStay = 0.60;
+    static constexpr int kEnterTicks = 2, kLeaveTicks = 3;
+    bool solo = false;
+    int odd = 0;
+
+    bool tick(double share) {
+        odd = (solo ? share < kStay : share >= kEnter) ? odd + 1 : 0;
+        if (odd >= (solo ? kLeaveTicks : kEnterTicks)) {
+            solo = !solo;
+            odd = 0;
+        }
+        return solo;
+    }
+};
+
+// Where the threads go that are left to the system: not onto the core the frame waits for. Two threads that hand work to
+// each other shared core 7 there, and the bound one stood 180 - 290 ms of every second in the queue of its only core.
+inline CoreMask free_cores(CoreMask allowed, CoreMask lead) {
+    const CoreMask rest = allowed & ~lead;
+    return lead && core_count(rest) >= 4 ? rest : allowed;
+}
+
 // ---- Where shaders and pipelines are compiled ------------------------------------------------------------------------
 enum class CompileCores : uint8_t {
     kMiddle,  // what the game has asked for, next to its frames: not the slowest class, and not the fastest, which the

@@ -402,7 +402,7 @@ struct TapObj : ObjcObject {
     int64_t time_us = 0, duration_us = 0;
     uint32_t flags = 0;
     ~TapObj() {
-        if (cb.finalize) cb.finalize(this);
+        if (cb.finalize) x86::callable(cb.finalize)(this);
     }
 };
 TapObj* as_tap(void* tap) {
@@ -425,11 +425,11 @@ public:
         d.bits = 32;
         MLR_LOGI(kTag, "movie: sound goes through the game's processing tap (%.0f Hz, %d channel(s))", rate, channels);
         const objc::AutoreleasePoolScope pool;
-        if (t_->cb.prepare) t_->cb.prepare(t_, max_frames, &d);
+        if (t_->cb.prepare) x86::callable(t_->cb.prepare)(t_, max_frames, &d);
     }
     void unprepare() override {
         const objc::AutoreleasePoolScope pool;
-        if (t_->cb.unprepare) t_->cb.unprepare(t_);
+        if (t_->cb.unprepare) x86::callable(t_->cb.unprepare)(t_);
     }
     void process(float* samples, int frames, int channels, int64_t time_us, int64_t duration_us, bool start) override {
         if (!t_->cb.process || frames <= 0 || channels <= 0) return;
@@ -453,7 +453,7 @@ public:
         uint32_t flags_out = 0;
         {
             const objc::AutoreleasePoolScope pool;
-            t_->cb.process(t_, frames, t_->flags, list, &got, &flags_out);
+            x86::callable(t_->cb.process)(t_, frames, t_->flags, list, &got, &flags_out);
         }
         t_->frames = 0;
         // What the tap left in the buffers is played; a buffer it emptied (or frames it did not give) is silence.
@@ -569,7 +569,7 @@ int32_t audio_tap_create(void*, const void* callbacks, uint32_t flags, void** ou
     if (!callbacks || !g_tap_cls) return -50;
     auto* t = objc::make_object<TapObj>(g_tap_cls);
     std::memcpy(&t->cb, callbacks, sizeof(TapCallbacks));
-    if (t->cb.init) t->cb.init(t, t->cb.client_info, &t->storage);
+    if (t->cb.init) x86::callable(t->cb.init)(t, t->cb.client_info, &t->storage);
     MLR_LOGI(kTag, "MTAudioProcessingTapCreate: tap %p (%s)", static_cast<void*>(t), (flags & 1) ? "before the mix" : "after the mix");
     *out = t;
     return 0;

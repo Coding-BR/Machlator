@@ -204,7 +204,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 return false;
             }
         };
-        struct SamplerDesc : objc::ObjcObject {
+        struct SamplerValues {
             uint64_t min_filter = 0;
             uint64_t mag_filter = 0;
             uint64_t mip_filter = 0;
@@ -221,6 +221,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             uint64_t compare_fn = 0;
             uint64_t reduction_mode = 0;
             bool support_arg_buf = false;
+        };
+        struct SamplerDesc : objc::ObjcObject, SamplerValues {
             std::string label;
         };
         struct SamplerState : objc::ObjcObject {
@@ -228,6 +230,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             uint64_t gpu_id = 0x20000001ULL;
             VkSampler vk_sampler = VK_NULL_HANDLE;
             VkSampler vk_sampler_cmp = VK_NULL_HANDLE;  // compareEnable twin for sample_compare (binding 7)
+            bool described = false;
+            SamplerValues made_from;  // with `described`
         };
         struct SharedEvent : objc::ObjcObject {
             MlrMTLDevice* device = nullptr;
@@ -565,9 +569,51 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 default: return VK_COMPARE_OP_NEVER;
             }
         }
+        static uint32_t slot_of(const SamplerState* s) {
+            return s && s->gpu_id >= 0x20000001ULL ? static_cast<uint32_t>(s->gpu_id - 0x20000001ULL) : 0u;
+        }
+        // The slot of a sampler bound with a range of mip levels of its own (setVertexSamplerState:lodMinClamp:lodMaxClamp:
+        // atIndex: and its like, sent by Rise of the Tomb Raider and Deus Ex: Mankind Divided): the range takes the place of the
+        // one in the sampler's descriptor. A sampler is made for each range met, with the levels told apart to a sixteenth, so
+        // that a range that slides does not use the slots up; past 256 of them the sampler goes with its own range.
+        static uint32_t slot_with_levels(SamplerState* s, float low, float high) {
+            const uint32_t own = slot_of(s);
+            if (own == 0 || !s->described || s->made_from.mip_filter == 0 || !s->made_from.norm_coords) return own;
+            const auto steps = [](float v) { return v > 0.0f ? static_cast<uint32_t>(std::min(v, 1000.0f) * 16.0f + 0.5f) : 0u; };
+            const uint32_t from = steps(low), to = std::max(from, steps(high));
+            if (from == steps(s->made_from.lod_min) && to == steps(s->made_from.lod_max)) return own;
+            static std::mutex s_mtx;
+            static VkDevice s_device = VK_NULL_HANDLE;
+            static std::unordered_map<uint64_t, uint32_t> s_slots;
+            const VkDevice device = g_vk ? g_vk->device() : VK_NULL_HANDLE;
+            const uint64_t key = uint64_t{own} << 32 | from << 16 | to;
+            {
+                std::lock_guard lock(s_mtx);
+                if (s_device != device) s_slots.clear();
+                s_device = device;
+                if (const auto it = s_slots.find(key); it != s_slots.end()) return it->second;
+                if (s_slots.size() >= 256) {
+                    static bool s_told = false;
+                    if (!s_told) MLR_LOGW(kTag, "samplers bound with a range of levels: more than 256 ranges, the rest go with their own");
+                    s_told = true;
+                    return own;
+                }
+            }
+            SamplerDesc d{};
+            static_cast<SamplerValues&>(d) = s->made_from;
+            d.lod_min = static_cast<float>(from) / 16.0f;
+            d.lod_max = static_cast<float>(to) / 16.0f;
+            auto* made = static_cast<SamplerState*>(dev_new_sampler(s->device, nullptr, &d));
+            const uint32_t slot = slot_of(made);
+            objc::release_object(made);  // the slot and its VkSampler stay, as every sampler's
+            std::lock_guard lock(s_mtx);
+            return s_slots.emplace(key, slot).first->second;
+        }
         static void* dev_new_sampler(MlrMTLDevice* dev, objc::SEL, SamplerDesc* sd) {
             auto* s = static_cast<SamplerState*>(objc::alloc_object(cls_sampler(), sizeof(SamplerState)));
             s->device = dev;
+            s->described = sd != nullptr;
+            if (sd) s->made_from = *sd;
             if (g_vk && g_vk->device() != VK_NULL_HANDLE) {
                 VkDevice vk_dev = g_vk->device();
                 VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -2177,6 +2223,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         if (cb && d) cb->open.tracked = d->retained;
         return cb;
     }));
+    objc::register_method(g_cls_queue, "insertDebugCaptureBoundary", ::machlator::x86::host_fn(+[](void*, objc::SEL) {}));
     objc::register_method(g_cls_queue, "commandBufferWithUnretainedReferences", ::machlator::x86::host_fn(+[](MlrMTLCommandQueue* q, objc::SEL) -> void* {
         auto* cb = static_cast<MlrMTLCommandBuffer*>(queue_command_buffer(q, nullptr));
         if (cb) cb->open.tracked = false;
@@ -3376,6 +3423,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         MlrMTLBuffer* const shadow =
             (!same_image && !d3d && dmip == 0 && dlayer == 0 && dst->view_levels == 0) ? tex_cpu_shadow_wanted(dst) : nullptr;
         if (!shadow && dmip == 0 && dlayer == 0) tex_level0_written(dst, 0, 0, "a copy through a view");
+        surface_pictures::note(be->cmd_buf, dst);
         // Recording mode unless either texture is a swapchain image (blit_needs_exclusive).
         RecOrExclusive cmd_lock(be->cmd_buf, blit_needs_exclusive(src, dst), kExBlitTexCopy);
         // A drawable whose swapchain went away (while this thread waited for the lock, or earlier): the copy is left out.
@@ -3923,6 +3971,28 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 enc->vs_args_dirty = true;
             }
         }));
+    objc::register_method(g_cls_render_enc, "setVertexSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* smp, float low, float high, uint64_t idx) {
+            if (!enc || idx >= 16) return;
+            const uint32_t slot = ExtraMetalTypes::slot_with_levels(smp, low, high);
+            if (enc->vs_args.samplers[idx] != slot) {
+                enc->vs_args.samplers[idx] = slot;
+                enc->vs_args_dirty = true;
+            }
+        }));
+    objc::register_method(g_cls_render_enc, "setVertexSamplerStates:lodMinClamps:lodMaxClamps:withRange:",
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* const* smps, const float* low,
+                        const float* high, NSRange r) {
+            if (!enc) return;
+            for (uint64_t i = 0; i < r.length && (r.location + i) < 16; ++i) {
+                auto* s = smps ? smps[i] : nullptr;
+                const uint32_t slot = low && high ? ExtraMetalTypes::slot_with_levels(s, low[i], high[i]) : ExtraMetalTypes::slot_of(s);
+                if (enc->vs_args.samplers[r.location + i] != slot) {
+                    enc->vs_args.samplers[r.location + i] = slot;
+                    enc->vs_args_dirty = true;
+                }
+            }
+        }));
     objc::register_method(g_cls_render_enc, "setVertexSamplerStates:withRange:",
         MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* const* smps, NSRange r) {
             if (!enc) return;
@@ -4031,6 +4101,28 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             if (enc->fs_args.samplers[idx] != slot) {
                 enc->fs_args.samplers[idx] = slot;
                 enc->fs_args_dirty = true;
+            }
+        }));
+    objc::register_method(g_cls_render_enc, "setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* smp, float low, float high, uint64_t idx) {
+            if (!enc || idx >= 16) return;
+            const uint32_t slot = ExtraMetalTypes::slot_with_levels(smp, low, high);
+            if (enc->fs_args.samplers[idx] != slot) {
+                enc->fs_args.samplers[idx] = slot;
+                enc->fs_args_dirty = true;
+            }
+        }));
+    objc::register_method(g_cls_render_enc, "setFragmentSamplerStates:lodMinClamps:lodMaxClamps:withRange:",
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* const* smps, const float* low,
+                        const float* high, NSRange r) {
+            if (!enc) return;
+            for (uint64_t i = 0; i < r.length && (r.location + i) < 16; ++i) {
+                auto* s = smps ? smps[i] : nullptr;
+                const uint32_t slot = low && high ? ExtraMetalTypes::slot_with_levels(s, low[i], high[i]) : ExtraMetalTypes::slot_of(s);
+                if (enc->fs_args.samplers[r.location + i] != slot) {
+                    enc->fs_args.samplers[r.location + i] = slot;
+                    enc->fs_args_dirty = true;
+                }
             }
         }));
     objc::register_method(g_cls_render_enc, "setFragmentSamplerStates:withRange:",
@@ -4218,6 +4310,20 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             cenc_set_table_word(enc, enc->cs_args.samplers[idx],
                                 (smp && smp->gpu_id >= 0x20000001ULL) ? static_cast<uint32_t>(smp->gpu_id - 0x20000001ULL)
                                                                       : 0u);
+        }));
+    objc::register_method(g_cls_compute_enc, "setSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+        MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* smp, float low, float high, uint64_t idx) {
+            if (enc && idx < 16) cenc_set_table_word(enc, enc->cs_args.samplers[idx], ExtraMetalTypes::slot_with_levels(smp, low, high));
+        }));
+    objc::register_method(g_cls_compute_enc, "setSamplerStates:lodMinClamps:lodMaxClamps:withRange:",
+        MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* const* smps, const float* low,
+                        const float* high, NSRange r) {
+            if (!enc) return;
+            for (uint64_t i = 0; i < r.length && (r.location + i) < 16; ++i) {
+                auto* s = smps ? smps[i] : nullptr;
+                cenc_set_table_word(enc, enc->cs_args.samplers[r.location + i],
+                                    low && high ? ExtraMetalTypes::slot_with_levels(s, low[i], high[i]) : ExtraMetalTypes::slot_of(s));
+            }
         }));
     objc::register_method(g_cls_compute_enc, "setSamplerStates:withRange:",
         MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* const* smps, NSRange r) {

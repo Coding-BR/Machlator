@@ -516,13 +516,14 @@ long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss
         loc = std::min(std::max(loc, 0L), size);
         len = std::min(std::max(len, 0L), size - loc);
     }
-    enum class Out { kUtf8, kAscii, kLatin1, kMacRoman, kUtf16Le, kUtf16Be, kUtf32Le, kUtf32Be };
+    enum class Out { kUtf8, kAscii, kLatin1, kWindows, kMacRoman, kUtf16Le, kUtf16Be, kUtf32Le, kUtf32Be };
     Out mode = Out::kUtf8;
     bool bom = false;
     switch (enc) {
         case 0x08000100: mode = Out::kUtf8; break;                     // kCFStringEncodingUTF8
         case 0x0600: mode = Out::kAscii; break;                        // kCFStringEncodingASCII
         case 0x0201: mode = Out::kLatin1; break;                       // kCFStringEncodingISOLatin1
+        case 0x0500: mode = Out::kWindows; break;                      // kCFStringEncodingWindowsLatin1 (1252)
         // kCFStringEncodingMacRoman, what CFStringGetSystemEncoding answers; an absolute path stays UTF-8.
         case 0: mode = !u.empty() && u[0] == u'/' ? Out::kUtf8 : Out::kMacRoman; break;
         case 0x0100: mode = Out::kUtf16Le; bom = external; break;     // kCFStringEncodingUnicode / UTF16, host order
@@ -591,6 +592,19 @@ long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss
                 case Out::kLatin1:
                     if (c < 0x100) bytes[n++] = static_cast<uint8_t>(c);
                     break;
+                case Out::kWindows: {
+                    static constexpr char16_t kHigh[33] =  // 0x80 - 0x9f; five of them mean nothing and stand for themselves
+                        u"\u20ac\u0081\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u008d\u017d\u008f"
+                        u"\u0090\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u009d\u017e\u0178";
+                    if (c < 0x80 || (c >= 0xa0 && c < 0x100)) {
+                        bytes[n++] = static_cast<uint8_t>(c);
+                    } else {
+                        for (int b = 0; b < 32 && n == 0; ++b) {
+                            if (kHigh[b] == c) bytes[n++] = static_cast<uint8_t>(0x80 + b);
+                        }
+                    }
+                    break;
+                }
                 case Out::kMacRoman:
                     if (const int b = mac_roman_byte(c); b >= 0) bytes[n++] = static_cast<uint8_t>(b);
                     break;
@@ -953,6 +967,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
              "_NSApplicationWillResignActiveNotification", "_NSApplicationWillFinishLaunchingNotification",
              "_NSApplicationDidFinishLaunchingNotification",
              "_NSViewBoundsDidChangeNotification", "_NSViewFrameDidChangeNotification",
+             "_NSViewGlobalFrameDidChangeNotification",  // LWJGL 2 reads it without a look at whether it is there
              "_NSWindowDidEndLiveResizeNotification", "_NSWindowDidEnterFullScreenNotification",
              "_NSWindowDidExitFullScreenNotification", "_NSWindowDidMoveNotification", "_NSWindowWillMoveNotification",
              "_NSWindowWillStartLiveResizeNotification", "_NSWindowWillEnterFullScreenNotification",
@@ -1045,6 +1060,10 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         static void* s_enc = make_cf_const("--------RRRRRRRRGGGGGGGGBBBBBBBB");
         return s_enc;
     });
+    reg_cg("_CGDisplayRestoreColorSyncSettings", +[]() {});
+    reg_cg("_CGDisplayBitsPerPixel", +[](uint32_t) -> uint64_t { return 32; });
+    reg_cg("_CGDisplayBitsPerSample", +[](uint32_t) -> uint64_t { return 8; });
+    reg_cg("_CGDisplaySamplesPerPixel", +[](uint32_t) -> uint64_t { return 3; });
     reg_cg("_CGEventSourceCreate", +[](int32_t) -> void* { return reinterpret_cast<void*>(1); });
     reg_cg("_CGEventSourceSetLocalEventsSuppressionInterval", +[](void*, double) {});
 
@@ -1131,36 +1150,6 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         }
         return 0;
     }));
-    resolver.register_host_symbol("_CCCrypt", ::machlator::x86::host_fn(
-        +[](uint32_t, uint32_t, uint32_t, const void*, size_t, const void*, const void*, size_t, void*, size_t, size_t* moved) -> int32_t {
-            if (moved) *moved = 0;
-            return -4304;  // kCCUnimplemented
-        }));
-    // The incremental form, refused the same way: no cryptor is made, so Update / Final / Release get NULL. Unresolved
-    // until 0.4.63 (stubs returning 0 = kCCSuccess with the out pointer left as it was; Assassin's Creed Shadows).
-    // CCCryptorCreateWithMode has 12 arguments: the last four (tweakLength, numRounds, options, cryptorRef) are on the
-    // stack, packed by their size on Darwin (cryptorRef at sp+16) and in 8-byte slots here: the out pointer is not
-    // written (it would be read from the wrong place); the caller is told to give up.
-    resolver.register_host_symbol("_CCCryptorCreateWithMode", ::machlator::x86::host_fn(
-        +[](uint32_t, uint32_t, uint32_t, uint32_t, const void*, const void*, size_t, const void*) -> int32_t {
-            return -4304;
-        }));
-    resolver.register_host_symbol("_CCCryptorCreate", ::machlator::x86::host_fn(
-        +[](uint32_t, uint32_t, uint32_t, const void*, size_t, const void*, void** cryptor) -> int32_t {
-            if (cryptor) *cryptor = nullptr;
-            return -4304;
-        }));
-    resolver.register_host_symbol("_CCCryptorUpdate", ::machlator::x86::host_fn(
-        +[](void*, const void*, size_t, void*, size_t, size_t* moved) -> int32_t {
-            if (moved) *moved = 0;
-            return -4301;  // kCCParamError: no cryptor
-        }));
-    resolver.register_host_symbol("_CCCryptorFinal", ::machlator::x86::host_fn(
-        +[](void*, void*, size_t, size_t* moved) -> int32_t {
-            if (moved) *moved = 0;
-            return -4301;
-        }));
-    resolver.register_host_symbol("_CCCryptorRelease", ::machlator::x86::host_fn(+[](void*) -> int32_t { return 0; }));
 
     auto reg_sec = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("Security", name, ::machlator::x86::host_fn(ptr));

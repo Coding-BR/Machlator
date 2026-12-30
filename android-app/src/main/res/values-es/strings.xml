@@ -15,7 +15,6 @@
     <string name="closing_it_here_loses">Si ya no se ve su imagen, se ha quedado bloqueado. Cerrarlo aquí lo termina al instante: se pierde el progreso sin guardar.</string>
     <string name="close_the_game">Cerrar el juego</string>
     <string name="a_game_is_running_close_it">Se está ejecutando un juego. Ciérralo primero.</string>
-    <string name="a_game_protected_by_steam_s">Un juego protegido por el envoltorio DRM de Steam se descargará, pero no se iniciará; el envoltorio no se elimina.</string>
     <string name="a_game_thread_that_waits_for">Un hilo del juego que espera el siguiente fotograma leyendo el reloj una y otra vez mantiene ocupado un núcleo, como antes; sin esto duerme en intervalos cortos. Para comparar carga y fluidez.</string>
     <string name="a_large_game_takes_a_minute">Un juego grande tarda uno o dos minutos en comenzar.</string>
     <string name="a_reset_brings_them_back_if">Un restablecimiento los trae de vuelta; si un sombreador realmente bloquea la GPU, se desactiva de nuevo después de dos fallos.\n%1$s</string>
@@ -232,6 +231,7 @@
     <string name="switch_helper_tex_off">Desactivado por sí solo para este juego con el controlador Turnip, para ganar velocidad. Si el juego se cierra con un error del chip gráfico, márquelo.</string>
     <string name="switch_x86_order">Los accesos a memoria del código traducido del juego no se mantienen en orden. Más rápido, pero el juego puede cerrarse o colgarse.</string>
     <string name="switch_x86_store">El código del juego se traduce de nuevo en cada inicio y no se guarda. Sirve para saber si el código guardado causa un error.</string>
+    <string name="switch_x86_tier">Las partes más usadas del código traducido del juego no se agrupan. Para comparar la velocidad, o si un juego ha empezado a cerrarse.</string>
     <string name="translated_code_ask">¿Eliminar el código traducido?</string>
     <string name="translated_code_delete">Eliminar el código traducido</string>
     <string name="translated_code_deleted">Código traducido eliminado</string>
@@ -1685,6 +1685,7 @@
     <string name="the_game_starts_as_soon_as">El juego se inicia en cuanto terminan los sombreadores y canalizaciones actuales.</string>
     <string name="the_game_starts_signed_in_to">El juego se inicia con la sesión de la cuenta abierta: para eso hacen falta la red y una sesión válida en la pestaña Tiendas. Sin sesión, un juego que necesita la red no le dejará entrar.</string>
     <string name="the_game_starts_them_from_its">El juego los inicia desde su propio menú, por lo que no tienen fichas en la biblioteca.</string>
+    <string name="chosen_in_what_to_start">Se eligen en «Qué iniciar», por lo que no tienen fichas en la biblioteca.</string>
     <string name="the_game_stays_on_the_pc">El juego permanece en el PC. Se eliminan su caché y los archivos que escribió en el teléfono.</string>
     <string name="the_game_waits_for">el juego espera</string>
     <string name="the_gamepad_moves_the_cursor_and">El gamepad mueve el cursor y la cámara y presiona teclas.</string>
@@ -1767,6 +1768,9 @@
     <string name="theme_note">El panel sobre el juego es siempre oscuro y usa el color elegido. Los colores del teléfono vienen del fondo de pantalla de Android.</string>
     <string name="theme_system">Como en el sistema</string>
     <string name="there_is_no_mac_app_app">No hay ninguna aplicación para Mac (.app) entre los archivos del juego</string>
+    <string name="store_gives_linux_files">Lo que ofrece la tienda es la versión del juego para Linux.</string>
+    <string name="store_gives_no_mac_program">No hay ninguna aplicación para Mac (.app) entre los archivos: el juego no se puede iniciar aquí y no aparecerá en Juegos.</string>
+    <string name="store_program_is_32_bit">Comprobado ahora mismo: el archivo de la tienda %1$s es un programa antiguo de 32 bits (%2$s). El juego NO funcionará aquí: los programas de 32 bits para Mac tampoco funcionan en los Mac nuevos.</string>
     <string name="thermal_guard">Protección térmica</string>
     <string name="these_saves_are_from_another_game">"Estas partidas guardadas son de otro juego: %1$s (%2$s).\n\n"</string>
     <string name="this_copy_is_built_under_another">Esta copia está compilada con otro nombre de aplicación; las versiones publicadas no pueden actualizarla.</string>

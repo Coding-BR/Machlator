@@ -99,6 +99,25 @@ static void lead() {
     CHECK(lead_cores(k8sGen4, {2016000, 2803200, 2500000, 3206400}, frame, 2) == 0);
 }
 
+// A loading game: the main thread alone keeps a core busy.
+static void solo() {
+    SoloJudge j;
+    CHECK(!j.tick(0.97));
+    CHECK(j.tick(0.97));
+    CHECK(j.tick(0.55) && j.tick(0.55) && j.tick(0.70));  // two short waits do not end it
+    CHECK(j.tick(0.10) && j.tick(0.10) && !j.tick(0.10));
+    CHECK(!j.tick(0.90) && !j.tick(0.80) && !j.tick(0.90));
+    const std::vector<CoreClass> oppo = {{2016000, cores({0, 1}), 569}, {2803200, cores({5, 6}), 792},
+                                         {3014400, cores({2, 3, 4}), 852}, {3206400, cores({7}), 1024}};
+    const CoreMask all = 0xFF;
+    CHECK(lead_cores(oppo, {1080000, 2320000, 2320000, 3206400}, all, 1) == cores({7}));
+    CHECK(lead_cores(k8Elite, {2000000, 4320000}, all, 1) == cores({6, 7}));
+    CHECK(lead_cores(k8Elite, {3532800, 4320000}, all, 1) == 0);
+    CHECK(free_cores(all, cores({7})) == cores({0, 1, 2, 3, 4, 5, 6}));
+    CHECK(free_cores(all, 0) == all);
+    CHECK(free_cores(cores({4, 5, 6, 7}), cores({7})) == cores({4, 5, 6, 7}));  // few cores: nothing to keep off
+}
+
 static void compile_threads() {
     const CoreMask all = 0xFF;
     const std::vector<CoreClass> k4x4 = {{2000000, cores({0, 1, 2, 3})}, {2600000, cores({4, 5, 6, 7})}};
@@ -503,6 +522,7 @@ int main() {
     darwin_priorities();
     masks();
     lead();
+    solo();
     compile_threads();
     game_compilers();
     roles();

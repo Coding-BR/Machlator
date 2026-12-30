@@ -287,6 +287,7 @@ void mtl_texture_dtor(objc::ObjcObject* obj) {
         t->parent = nullptr;
         objc::release_object(p);
     }
+    if (t->iosurface) objc::release_object(std::exchange(t->iosurface, nullptr));  // likewise: it holds a texture itself
     if (t->own_mask == 0) return;
     DeferredRelease d;
     d.ticket = make_retire_ticket();
@@ -2633,6 +2634,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         v->own_mask = 0;  // copied from the parent: ownership is recomputed below
         v->listed_heap = nullptr;
         v->heap_twin = false;
+        v->iosurface = nullptr;  // the parent's
         v->cpu_shadow = nullptr;  // the parent's
         v->cpu_shadow_bpp = 0;
         // Up to 0.5.63 a view had no parent. A program that keeps what it knows of a texture (written, in use, its

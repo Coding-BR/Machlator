@@ -2,8 +2,9 @@
 """Runs exec/source_exec.metal, compiled from source by the MSL compiler, and compares what it writes with the values
 computed here: addresses in argument buffers, byte pointers, 64-bit and small integers, struct templates, parameter packs,
 operands that must not be evaluated, the choice among overloads and templates, bytes of threadgroup words, packed vectors
-in structs. Then exec/arrays_exec.metal (arrays_exec.py): arrays of arrays; and exec/multisample.metal
-(multisample_exec.py): a target with four samples a pixel.
+in structs. Then exec/arrays_exec.metal (arrays_exec.py): arrays of arrays; exec/templates_exec.metal (templates_exec.py):
+templates that answer with types, classes, alignas; and exec/multisample.metal (multisample_exec.py): a target with four
+samples a pixel.
 
 The module comes from msl_bench (run_msl_bench.py builds it). It is executed on Mesa's software driver inside WSL (gcc,
 libvulkan-dev, mesa-vulkan-drivers); says so and passes when there is no WSL.
@@ -22,6 +23,7 @@ from pathlib import Path
 
 import arrays_exec
 import multisample_exec
+import templates_exec
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = Path(__file__).resolve().parent / "exec"
@@ -50,8 +52,9 @@ def main() -> int:
         print("no WSL here: not run")
         return 0
     r = subprocess.run([sys.executable, "-I", str(SRC.parent / "run_msl_bench.py"), str(SRC)], capture_output=True, text=True, errors="replace")
-    spv, arrays = (next(iter((WORK / "spv").glob(f"{n}@none.spv")), None) for n in ("source_exec.k", "arrays_exec.arrays"))
-    if r.returncode or not spv or not arrays:
+    spv, arrays, templates = (next(iter((WORK / "spv").glob(f"{n}@none.spv")), None)
+                              for n in ("source_exec.k", "arrays_exec.arrays", "templates_exec.templates"))
+    if r.returncode or not spv or not arrays or not templates:
         print(r.stdout + r.stderr)
         return 1
 
@@ -105,6 +108,7 @@ def main() -> int:
         print("written past the results")
     print(f"{len(want)} values: " + ("FAILED" if bad else "PASSED"))
     bad += arrays_exec.run(arrays, exe, icd, WORK, wsl, posix)
+    bad += templates_exec.run(templates, exe, icd, WORK, wsl, posix)
     return 1 if multisample_exec.run(WORK / "spv", wsl, posix) or bad else 0
 
 

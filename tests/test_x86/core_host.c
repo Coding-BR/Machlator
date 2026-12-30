@@ -313,14 +313,15 @@ int main(int argc, char **argv)
             if (!strcmp(str + sy[k].st_name, "guest_imp")) g_guest_imp = ocerz_guest_call(sy[k].st_value, NULL, 0);
     }
     int (*entry)(const Host *, u64) = (int (*)(const Host *, u64))ocerz_guest_callable(eh->e_entry, "i(pL)");
-    static const char *const names[] = { "calls", "variadics", "callbacks", "jumps", "own code", "threads", "messages", "sums", "faults", "speeds" };
+    static const char *const names[] = { "calls", "variadics", "callbacks", "jumps", "own code", "threads", "messages", "sums", "faults", "speeds", "makes code" };
     const int only = argc > 2 ? atoi(argv[2]) : -1;
     packer();
-    for (u64 i = 0; i < 10; i++) {
+    for (u64 i = 0; i < 11; i++) {
         if (only >= 0 && (u64)only != i) continue;
         printf("%s\n", names[i]);
         entry(&h, i);
     }
+    { extern unsigned long long ocerz_churn_refused; printf("  instructions refused a translation: %llu\n", ocerz_churn_refused); }
     printf("checks: %d good, %d bad\n", g_ok, g_bad);
     return g_bad != 0;
 }

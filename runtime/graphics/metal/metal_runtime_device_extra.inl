@@ -331,10 +331,50 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     objc::register_method(g_cls_texture, "parentRelativeSlice", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->parent_slice : 0; }));
     objc::register_method(g_cls_texture, "bufferOffset", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->buf_off : 0; }));
     objc::register_method(g_cls_texture, "bufferBytesPerRow", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, SEL) -> uint64_t { return t ? t->buf_bpr : 0; }));
-    for (const char* s : {"iosurface", "remoteStorageTexture"}) {
-        objc::register_method(g_cls_texture, s, ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
-    }
-    objc::register_method(g_cls_texture, "iosurfacePlane", ::machlator::x86::host_fn(+[](void*, SEL) -> uint64_t { return 0; }));
+    objc::register_method(g_cls_texture, "remoteStorageTexture", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
+    static const auto of_surface = [](const MlrMTLTexture* t) {
+        while (t && !t->iosurface) t = t->parent;
+        return t;
+    };
+    objc::register_method(g_cls_texture, "iosurface", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, SEL) -> void* {
+        const MlrMTLTexture* const s = of_surface(t);
+        return s ? s->iosurface : nullptr;
+    }));
+    objc::register_method(g_cls_texture, "iosurfacePlane", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, SEL) -> uint64_t {
+        const MlrMTLTexture* const s = of_surface(t);
+        return s ? s->iosurface_plane : 0;
+    }));
+    // A texture over a plane of an IOSurface: one image for each plane, kept by the surface, so all textures made over it show
+    // the same picture, as they do on a Mac. The surface's memory for the CPU is not that picture. Deus Ex: Mankind Divided
+    // draws into such textures and puts them on the screen itself; it never looks at the memory.
+    objc::register_method(g_cls_device, "newTextureWithDescriptor:iosurface:plane:",
+        ::machlator::x86::host_fn(+[](MlrMTLDevice* dev, SEL, MlrMTLTextureDescriptor* desc, objc::ObjcObject* surface, uint64_t plane) -> void* {
+            objc::ObjcObject** const place = desc ? frameworks::io_surface_texture(surface, plane) : nullptr;
+            if (!place) {
+                MLR_LOGW(kTag, "newTextureWithDescriptor:iosurface:plane: %llu: nil (no such surface or plane)", static_cast<unsigned long long>(plane));
+                return nullptr;
+            }
+            static std::mutex s_mtx;
+            std::lock_guard lock(s_mtx);
+            auto* image = static_cast<MlrMTLTexture*>(*place);
+            if (image && (image->width != desc->width || image->height != desc->height || image->texture_type != desc->texture_type)) {
+                objc::release_object(std::exchange(image, nullptr));  // the bytes in another shape: not kept here
+            }
+            if (!image) image = static_cast<MlrMTLTexture*>(dev_new_texture(dev, nullptr, desc));
+            *place = image;
+            if (!image) return nullptr;
+            static std::atomic<uint32_t> s_logs{0};
+            if (s_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                MLR_LOGI(kTag, "Texture %llux%llu %s over an IOSurface: an image of its own, the surface's bytes for the CPU are not it (first 4 logged)",
+                         static_cast<unsigned long long>(desc->width), static_cast<unsigned long long>(desc->height),
+                         mtl_pixel_format_name(desc->pixel_format));
+            }
+            MlrMTLTexture* const t = heap_twin_of(image, desc);
+            objc::retain_object(surface);
+            t->iosurface = surface;
+            t->iosurface_plane = plane;
+            return t;
+        }));
 
     // Compile options newer than fast math: like it, they do not change what the MSL compiler makes. What Relaxed and Safe
     // promise about not-a-number and the infinities is a mode of the whole run (kTranslatorAbHonestNan).

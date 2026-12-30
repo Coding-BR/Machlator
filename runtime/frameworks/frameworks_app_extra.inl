@@ -1031,7 +1031,8 @@ void* mtk_current_pass(void* view) {
 }
 
 // =====================================================================================================================
-// IOSurface: plain memory with the layout it was asked for (nothing shares it with another process or the GPU)
+// IOSurface: plain memory with the layout it was asked for (nothing shares it with another process). Metal's textures over a
+// surface show one picture (metal_runtime_device_extra.inl), but not these bytes.
 // =====================================================================================================================
 struct SurfacePlane {
     size_t width = 0, height = 0, bytes_per_element = 4, element_width = 1, element_height = 1, bytes_per_row = 0, offset = 0;
@@ -1041,8 +1042,19 @@ struct IoSurface : objc::ObjcObject {
     std::vector<SurfacePlane> planes;
     uint32_t pixel_format = 0;
     std::vector<uint8_t> memory;
+    std::vector<objc::ObjcObject*> textures;  // io_surface_texture: one for each plane
+    std::vector<std::shared_ptr<void>> pictures;  // io_surface_picture: likewise
+    ~IoSurface() {
+        for (objc::ObjcObject* t : textures) {
+            if (t) objc::release_object(t);
+        }
+    }
 };
 objc::ObjcClass* g_cls_iosurface = nullptr;
+objc::ObjcObject** io_surface_place(void* surface, uint64_t plane) {
+    auto* s = static_cast<IoSurface*>(surface);
+    return s && s->isa == g_cls_iosurface && plane < s->textures.size() ? &s->textures[plane] : nullptr;
+}
 
 size_t dict_size(const void* dict, const char* key, size_t otherwise) {
     const Readable<CFDictObj> d(dict);
@@ -1096,6 +1108,8 @@ void* io_surface_create(const void* props) {
     auto* s = objc::make_object<IoSurface>(g_cls_iosurface);
     s->whole = w;
     s->planes = std::move(planes);
+    s->textures.resize(std::max<size_t>(1, s->planes.size()));
+    s->pictures.resize(s->textures.size());
     s->pixel_format = static_cast<uint32_t>(dict_size(props, "IOSurfacePixelFormat", 0));
     s->memory.resize(total);
     MLR_LOGI(kTag, "IOSurfaceCreate: %zux%zu, %zu plane(s), %zu bytes of plain memory", w.width, w.height, s->planes.size(), total);
@@ -1145,7 +1159,7 @@ void register_io_surface(loader::SymbolResolver& resolver, objc::ObjcClass* nsob
                             "_kIOSurfaceElementHeight", "_kIOSurfaceBytesPerRow", "_kIOSurfaceAllocSize", "_kIOSurfacePixelFormat",
                             "_kIOSurfaceIsGlobal", "_kIOSurfacePlaneInfo", "_kIOSurfacePlaneWidth", "_kIOSurfacePlaneHeight",
                             "_kIOSurfacePlaneBytesPerElement", "_kIOSurfacePlaneElementWidth", "_kIOSurfacePlaneElementHeight",
-                            "_kIOSurfacePlaneBytesPerRow"}) {
+                            "_kIOSurfacePlaneBytesPerRow", "_kIOSurfacePixelSizeCastingAllowed"}) {
         reg(key, new void*(framework_string_constant(key + 2)));  // the text has no "k": "IOSurfaceWidth"
     }
 }

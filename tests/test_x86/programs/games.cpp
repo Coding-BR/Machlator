@@ -12,6 +12,7 @@ int open(const char*, int, ...);
 int close(int);
 ssize_t read(int, void*, size_t);
 ssize_t write(int, const void*, size_t);
+int getpid(void);
 int unlink(const char*);
 int mkdir(const char*, unsigned short);
 int rmdir(const char*);
@@ -152,26 +153,33 @@ static void test_iconv()
 // --- Gear Up: a list of files by a pattern
 static void test_glob()
 {
-    mkdir("/tmp/mlr_glob", 0755);
-    const char* files[] = {"/tmp/mlr_glob/b.dylib", "/tmp/mlr_glob/a.dylib", "/tmp/mlr_glob/c.txt"};
+    // The variants of this program run at the same time.
+    char dir[64], files[3][80], pattern[3][80];
+    snprintf(dir, sizeof(dir), "/tmp/mlr_glob_%d", getpid());
+    mkdir(dir, 0755);
+    const char* const names[] = {"b.dylib", "a.dylib", "c.txt"}, *const kinds[] = {"*.dylib", "*.txt", "*.none"};
+    for (int i = 0; i < 3; ++i) {
+        snprintf(files[i], sizeof(files[i]), "%s/%s", dir, names[i]);
+        snprintf(pattern[i], sizeof(pattern[i]), "%s/%s", dir, kinds[i]);
+    }
     for (const char* f : files) close(open(f, 0x201, 0644));  // O_WRONLY | O_CREAT
     glob_t g;
     memset(&g, 0x55, sizeof(g));
-    int r = glob("/tmp/mlr_glob/*.dylib", 0, nullptr, &g);
+    int r = glob(pattern[0], 0, nullptr, &g);
     check(r == 0 && g.count == 2 && g.matched == 2, "glob finds two files");
     check(r == 0 && !strcmp(g.paths[0], files[1]) && !strcmp(g.paths[1], files[0]) && !g.paths[2], "in order, by the names the program uses");
-    r = glob("/tmp/mlr_glob/*.txt", 1 /* APPEND */, nullptr, &g);
+    r = glob(pattern[1], 1 /* APPEND */, nullptr, &g);
     check(r == 0 && g.count == 3 && g.matched == 1 && !strcmp(g.paths[2], files[2]), "GLOB_APPEND");
     globfree(&g);
     check(g.paths == nullptr && g.count == 0, "globfree");
-    r = glob("/tmp/mlr_glob/*.none", 0, nullptr, &g);
+    r = glob(pattern[2], 0, nullptr, &g);
     check(r == -3 && g.count == 0, "nothing found is GLOB_NOMATCH");
     globfree(&g);
-    r = glob("/tmp/mlr_glob/*.none", 0x10 /* NOCHECK */, nullptr, &g);
-    check(r == 0 && g.count == 1 && !strcmp(g.paths[0], "/tmp/mlr_glob/*.none"), "GLOB_NOCHECK");
+    r = glob(pattern[2], 0x10 /* NOCHECK */, nullptr, &g);
+    check(r == 0 && g.count == 1 && !strcmp(g.paths[0], pattern[2]), "GLOB_NOCHECK");
     globfree(&g);
     for (const char* f : files) unlink(f);
-    rmdir("/tmp/mlr_glob");
+    rmdir(dir);
 }
 
 // --- Deponia: LuaJIT names its objects by 32-bit numbers and tries addresses until one is low enough

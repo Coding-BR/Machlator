@@ -140,6 +140,60 @@ static void* third_thread(void* p)
     return NULL;
 }
 
+// Two threads that take turns with one context: the lock, the context, the work, the lock left and only then the context.
+// Each finds what the other left bound.
+enum { kTurns = 400 };
+static uint32_t g_turn_buffers[2];
+static int g_expected, g_lost, g_turns;
+static void* take_turns(void* p)
+{
+    for (int i = 0; i < kTurns; i++) {
+        CGLLockContext(g_context);
+        CGLLockContext(g_context);  // it may be taken twice by one thread
+        CGLSetCurrentContext(g_context);
+        if (bound() != g_expected) g_lost++;
+        g_expected = (int)g_turn_buffers[g_turns++ & 1];
+        glBindBuffer(kArray, (uint32_t)g_expected);
+        CGLUnlockContext(g_context);
+        if (bound() != g_expected) g_lost++;
+        CGLUnlockContext(g_context);
+        CGLSetCurrentContext(NULL);
+    }
+    return NULL;
+}
+static void* g_asks;
+static void* wants_it(void* p)
+{
+    CGLLockContext(g_context);
+    dispatch_semaphore_signal(g_asks);
+    check(CGLSetCurrentContext(g_context) == 0 && CGLGetCurrentContext() == g_context, "a context its thread keeps is had all the same");
+    CGLUnlockContext(g_context);
+    CGLSetCurrentContext(NULL);
+    return NULL;
+}
+static void turns(void)
+{
+    CGLSetCurrentContext(g_context);
+    glGenBuffers(2, g_turn_buffers);
+    g_expected = bound();
+    CGLSetCurrentContext(NULL);
+    void* thread[2];
+    for (int i = 0; i < 2; i++) pthread_create(&thread[i], NULL, take_turns, NULL);
+    for (int i = 0; i < 2; i++) pthread_join(thread[i], NULL);
+    char what[96];
+    snprintf(what, sizeof what, "threads that take turns with a context find its state (%d of %d lost)", g_lost, g_turns);
+    check(g_turns == 2 * kTurns && g_lost == 0, what);
+    // One that keeps it, and wants the lock itself while the other waits for the context.
+    g_asks = dispatch_semaphore_create(0);
+    CGLSetCurrentContext(g_context);
+    pthread_create(&thread[0], NULL, wants_it, NULL);
+    dispatch_semaphore_wait(g_asks, ~0ull);
+    CGLLockContext(g_context);
+    CGLUnlockContext(g_context);
+    pthread_join(thread[0], NULL);
+    glBindBuffer(kArray, g_buffer);
+}
+
 int main(void)
 {
     const int want[] = {99 /* profile */, 0x3200, 8 /* color */, 24, 12 /* depth */, 24, 5 /* double buffer */, 0};
@@ -173,6 +227,7 @@ int main(void)
     int id = 0;
     if (integer) integer(kArrayBinding, &id);
     check(id == (int)g_buffer, "one found by name works");
+    turns();
     frames_of_another_thread();
 
     CGLSetCurrentContext(NULL);

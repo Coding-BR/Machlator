@@ -63,6 +63,16 @@ NOINLINE void burn_one_quarter() {
     keep(x);
     asm volatile("" ::: "memory");
 }
+NOINLINE void read_clock() {  // stands for the kernel's code behind the C library's
+    uint64_t x = g_sink;
+    for (int i = 0; i < 1000000; ++i) x = x * 6364136223846793005ull + 1442695040888963407ull;
+    keep(x);
+    asm volatile("" ::: "memory");
+}
+NOINLINE void library_clock() {
+    read_clock();
+    asm volatile("" ::: "memory");
+}
 NOINLINE void game_frame() {
     burn_three_quarters();
     burn_one_quarter();
@@ -89,6 +99,7 @@ NOINLINE void translated() {
     for (int i = 0; i < 3000000; ++i) x = x * 6364136223846793005ull + 1442695040888963407ull;
     keep(x);
     burn_one_quarter();  // a function of the system
+    library_clock();     // and one that calls another
     asm volatile("" ::: "memory");
 }
 constexpr uintptr_t kProgram = 0x7100000000;
@@ -136,10 +147,15 @@ static int intel() {
     }
     const double render = share(own, "Game+0x100 render"), system = share(own, "burn_one_quarter");
     std::printf("  own time: %.1f %% and %.1f %%\n", render, system);
-    check(render > 68 && render < 82 && system > 18 && system < 32, "the program's function and the system's");
+    check(render > 52 && render < 68 && system > 14 && system < 26, "the program's function and the system's");
     check(own.find("Game+0x100 render (from Game+0x200 frame)") != std::string::npos, "who calls the program's");
     size_t at = own.find("burn_one_quarter");
     check(at != std::string::npos && own.compare(own.find('(', at), 24, "(from Game+0x100 render)") == 0, "who calls the system's");
+    at = own.find("read_clock (from ");
+    const size_t end = at == std::string::npos ? at : own.find(';', at);
+    const std::string clock = at == std::string::npos ? "" : own.substr(at, end == std::string::npos ? end : end - at);
+    check(clock.find("library_clock)") != std::string::npos && clock.find("% of it for Game+0x100 render]") != std::string::npos,
+          "who calls it, and for whom");
     quit = true;
     program.join();
     std::printf(g_failed ? "%d FAILED\n" : "all passed\n", g_failed);

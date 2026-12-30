@@ -1261,7 +1261,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         L10n.load(this)  // the ":game" process: the language the launcher had when the game was started
         LauncherTheme.applyOverGame(this)
         // Which game: before any setting is read (live settings and the control layout are filed per game).
-        GameLibrary.select(this, intent.getStringExtra(EXTRA_GAME_ID))
+        GameLibrary.select(this, intent.getStringExtra(EXTRA_GAME_ID), intent.getStringExtra(EXTRA_APP_BUNDLE))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         perfDiag = intent.getBooleanExtra(EXTRA_PERF_DIAG, false)
         abFlags = intent.getIntExtra(EXTRA_AB_FLAGS, 0)

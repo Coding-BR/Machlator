@@ -2034,10 +2034,24 @@ static void jl_wait(void)
         if (s < 64) {
             sched_yield();
         } else {
+#if defined(__APPLE__)
             struct timespec ts;
             ts.tv_sec = 0;
             ts.tv_nsec = s < 512 ? 200000 : 2000000;
             nanosleep(&ts, NULL);
+#else
+            /* Machlator: asleep in the lock, whose release wakes it. A nap of 200 us, and of 2 ms after a while, went on
+               when the lock had long been free: a translation takes a fraction of that. */
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_nsec += 100000000;
+            if (until.tv_nsec >= 1000000000) {
+                until.tv_nsec -= 1000000000;
+                until.tv_sec++;
+            }
+            if (pthread_mutex_timedlock(&jit_lock, &until) == 0)
+                break;
+#endif
         }
         if (pthread_mutex_trylock(&jit_lock) == 0)
             break;
@@ -24949,6 +24963,27 @@ static int inline_calls_off(void)
     if (off < 0) off = getenv("OCERZ_NO_INLINE_CALL") != NULL;
     return off;
 }
+/*
+ * Machlator: an instruction of the block itself.  Its page is closed for writing (ocerz_mem_arm_exec) before it is read:
+ * cache_insert does that too, but only when the block is made, and what another thread wrote in between went unseen, the
+ * block of the old bytes staying for good.  A write from here on faults, and its ocerz_jit_invalidate_range waits for the
+ * JIT's lock, so it finds the block.  Only the second page of an instruction that really goes over the end is closed: the
+ * one behind the code may hold data.
+ */
+static int jit_decode_own(uint64_t pc, X86Insn *out, int mode32)
+{
+    if (!(ocerz_page_flags(pc) & OCERZ_PG_WRITE))
+        return jit_decode(pc, out, mode32);
+    ocerz_mem_arm_exec(pc, pc + 1);
+    if ((pc & 0xfff) > 0x1000 - 15) {
+        X86Insn first;
+        const uint8_t *code = (const uint8_t *)ocerz_g2h(pc);
+        if (ocerz_decode_mode(code, 15, pc, &first, mode32) == OCERZ_OK && (pc & 0xfff) + first.len > 0x1000)
+            ocerz_mem_arm_exec(pc + first.len - 1, pc + first.len);
+    }
+    return jit_decode(pc, out, mode32);
+}
+
 static int splice_callee(uint64_t target, uint64_t ret_rip, uint64_t self_rip,
                          X86Insn *scratch, int *vn, int depth)
 {
@@ -24960,7 +24995,7 @@ static int splice_callee(uint64_t target, uint64_t ret_rip, uint64_t self_rip,
         if (*vn + 2 >= JIT_MAX_BLOCK_INSNS)
             goto fail;
         X86Insn *in = &scratch[*vn];
-        if (jit_decode(pc, in, 0) != OCERZ_OK)
+        if (jit_decode_own(pc, in, 0) != OCERZ_OK)
             goto fail;
         unsigned op = in->op;
         if (op == OCERZ_OP_RET) {
@@ -27452,7 +27487,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
         if (sigsetjmp(db, 0) == 0) {
             ocerz_jit_decode_recover = &db;
             for (; vn < JIT_MAX_BLOCK_INSNS; ) {
-                int rc = jit_decode(vpc, &scratch[vn], mode32);
+                int rc = jit_decode_own(vpc, &scratch[vn], mode32);
                 if (rc != OCERZ_OK)
                     break;
                 unsigned op = scratch[vn].op;
@@ -30764,6 +30799,12 @@ OcerzJit *ocerz_jit_create(struct OcerzVM *vm)
         free(jit);
         return NULL;
     }
+#if !defined(__APPLE__)
+    /* Machlator: translated code is spread over thousands of pages of 4 KB, more than the processor keeps the addresses
+       of; pages of 2 MB, where the kernel gives them, hold all of it in a dozen. */
+    if (!getenv("OCERZ_NO_HUGE"))
+        madvise(p, bytes, MADV_HUGEPAGE);
+#endif
     jit->owner_pid = (int)getpid();
     jit->code_base = (uint32_t *)p;
     jit->code_cur = (uint32_t *)p;
@@ -31055,7 +31096,14 @@ static void invmap_check_reject(const OcerzJit *jit, uint64_t addr, uint64_t len
 #define CHURN_SLOTS 4096
 #define CHURN_LIMIT 3
 #define CHURN_QUIET_NS 1500000000ull
-#define CHURN_REFUSE_MAX 4096ull
+/*
+ * How many instructions of a region are interpreted before it is translated after all.  Each one costs the JIT's lock, two
+ * look-ups and a decode, so 4096 of them cost more than translating what they were for.  A program that makes code all the
+ * time (Mono in 7 Days to Die, whose region is one 64 KB block of methods) was found here in about one of fifteen samples of
+ * its main thread's pauses; tests/test_x86/core_guest.c (makes_code) went from 630,000 of them to 45,000.
+ */
+#define CHURN_REFUSE_MAX 256ull
+unsigned long long ocerz_churn_refused;   /* instructions interpreted because of it, for the log and the tests */
 static struct { uint64_t page; uint32_t hits; uint64_t last_ns; uint64_t refused; } g_churn[CHURN_SLOTS];
 
 static void churn_note_refusal(uint64_t rip)
@@ -31164,7 +31212,9 @@ static int churn_blacklisted(uint64_t rip)
         if (g_churn[i].page == page) {
             if (g_churn[i].hits < CHURN_LIMIT)
                 return 0;
-            uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            /* the clock is as dear as the rest of the look: it is read at every 16th refusal */
+            uint64_t now = (g_churn[i].refused & 15) == 0 || g_churn[i].refused >= CHURN_REFUSE_MAX
+                               ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : g_churn[i].last_ns;
             if (now - g_churn[i].last_ns > CHURN_QUIET_NS) {
                 g_churn[i].hits = CHURN_LIMIT - 1;
                 g_churn[i].last_ns = now;
@@ -31183,6 +31233,7 @@ static int churn_blacklisted(uint64_t rip)
                             (int)getpid(), (unsigned long long)(page << 16));
                 return 0;
             }
+            __atomic_store_n(&ocerz_churn_refused, ocerz_churn_refused + 1, __ATOMIC_RELAXED);
             return 1;
         }
         if (g_churn[i].page == 0) return 0;
@@ -31368,11 +31419,16 @@ static void retire_hit_blocks_locked(struct OcerzVM *vm, OcerzJit *jit, JitBlock
 {
     __atomic_add_fetch(&ocerz_jit_retire_count, 1, __ATOMIC_RELEASE);
     invsrc_note(0, 1);
+    /* one write counts once for a region, however many blocks of it were on the page */
     int any_code = 0;
+    uint64_t counted = 0;
     for (size_t m = 0; m < n_hits; m++)
         if (hits[m]->code) {
+            const uint64_t rip = blk_insn_rip(hits[m], 0);
+            if (!any_code || rip >> 16 != counted)
+                churn_bump(rip);
+            counted = rip >> 16;
             any_code = 1;
-            churn_bump(blk_insn_rip(hits[m], 0));
         }
     if (!any_code) {
         retire_unlink_hits(jit, hits, n_hits);

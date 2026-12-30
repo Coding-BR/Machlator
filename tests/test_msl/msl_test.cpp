@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -3616,6 +3617,41 @@ TEST(MslArrays, WhatIsRefused) {
     EXPECT_NE(error(head, "uint a[][2] = {}; o[0] = 1;").find("array size must be positive"), std::string::npos);
 }
 
+TEST(MslTextures, TexelSamplersFetch) {
+    const std::string head = std::string(kPrelude) + "struct I { float4 p [[ user(TEXCOORD0) ]]; uint4 q [[ user(TEXCOORD1), flat ]]; };\n";
+    const std::string texel = "constexpr sampler ld(coord::pixel, address::clamp_to_zero, filter::nearest);\n";
+    // {fetches, implicit samples, explicit samples, floors}
+    const auto ops = [&](const char* name, const std::string& smp, const std::string& body) {
+        std::vector<uint32_t> spv;
+        EXPECT_EQ(spirv(name, head + smp + R"(
+fragment float4 f(I i [[ stage_in ]], texture2d<float> a [[ texture(0) ]], texture2d_array<int> b [[ texture(1) ]], texture3d<uint> c [[ texture(2) ]],
+                  depth2d<float> d [[ texture(3) ]], sampler s [[ sampler(0) ]]) { float4 r = 0.0; )" + body + " return r; }\n", &spv), "");
+        int floors = 0;
+        for (size_t at = 5; at < spv.size(); at += spv[at] >> 16) floors += (spv[at] & 0xFFFF) == 12 /* OpExtInst */ && spv[at + 4] == 8 /* Floor */;
+        return std::array<int, 4>{count_op(spv, 95), count_op(spv, 87), count_op(spv, 88), floors};
+    };
+    using N = std::array<int, 4>;
+    EXPECT_EQ(ops("ld_all", texel, "r = a.sample(ld, float2(i.q.xy), level(i.q.w)) + float4(b.sample(ld, float2(i.q.xy), i.q.z, level(i.q.w)));"
+                                   "r += float4(c.sample(ld, float3(i.q.xyz), level(i.q.w))) + d.sample(ld, float2(i.q.xy));"), (N{4, 0, 0, 0}));
+    EXPECT_EQ(ops("ld_fractions", texel, "r = a.sample(ld, i.p.xy, level(i.p.w)) + float4(c.sample(ld, float3(i.p.xyz), int3(1, 0, -1)));"), (N{2, 0, 0, 2}));
+    // Not a texel's: a filter, repeating, a sampler of the program.
+    EXPECT_EQ(ops("ld_linear", "constexpr sampler ld(coord::pixel, address::clamp_to_zero, filter::linear);\n", "r = a.sample(ld, i.p.xy, level(0));"), (N{0, 0, 1, 0}));
+    EXPECT_EQ(ops("ld_edge", "constexpr sampler ld(coord::pixel, address::clamp_to_edge, filter::nearest);\n", "r = a.sample(ld, i.p.xy, level(0));"), (N{0, 0, 1, 0}));
+    EXPECT_EQ(ops("integers", texel, "r = float4(c.sample(s, i.p.xyz)) + float4(b.sample(s, i.p.xy, 1u, level(2)));"), (N{0, 1, 1, 0}));
+}
+
+TEST(MslCompile, AttributesAfterTheStageWord) {
+    const std::string body = " float4 f(float4 p [[ position ]], device uint* o [[ buffer(0) ]]) { o[0] = 1; return p; }\n";
+    for (const char* before : {"fragment [[early_fragment_tests]]", "[[early_fragment_tests]] fragment"}) {
+        air::AirModule m;
+        ASSERT_EQ(compile_air(std::string(kPrelude) + before + body, m), "") << before;
+        EXPECT_TRUE(m.early_fragment_tests) << before;
+    }
+    air::AirModule plain;
+    ASSERT_EQ(compile_air(std::string(kPrelude) + "fragment" + body, plain), "");
+    EXPECT_FALSE(plain.early_fragment_tests);
+}
+
 TEST(MslTextures, CubesAreWrittenByFace) {
     const std::string src = std::string(kPrelude) + R"(
 kernel void k(texturecube<float, access::write> a [[texture(0)]], texturecube_array<half, access::write> b [[texture(1)]],
@@ -3655,4 +3691,88 @@ kernel void k(texturecube<float, access::write> a [[texture(0)]], texturecube_ar
     EXPECT_NE(error("texturecube<float, access::write>", "t.write(float4(1.0), id.xy, 1u, 2u);").find("mip level"), std::string::npos);
     EXPECT_NE(error("depthcube<float>", "t.write(float4(1.0), id.xy, 1u);").find("write() on this texture type is not supported"), std::string::npos);
     EXPECT_NE(error("texture1d<float, access::write>", "t.write(float4(1.0), id.x);"), "");
+}
+
+// What they compute: exec/templates_exec.metal.
+TEST(MslTemplates, StagesWithAlignedMembersAndSharedNames) {
+    const std::string head = std::string(kPrelude) + R"(
+struct alignas(16) Corner {
+    alignas(16) float4 at [[ position ]];
+    alignas(16) float2 uv [[ user(uv) ]];
+    alignas(16) float3 tint [[ user(tint) ]];
+};
+struct alignas(16) Feed { alignas(16) float2 a [[ attribute(0) ]]; alignas(16) uint b [[ attribute(1) ]]; };
+namespace {
+#define HELPER inline __attribute__((__always_inline__)) __attribute__((unused))
+    template <typename T> struct Wide;
+    template <> struct Wide<float> { using To = float4; };
+    template <> struct Wide<uint2> { using To = float4; };
+    template <typename T> HELPER typename Wide<T>::To wide(T v) { return typename Wide<T>::To(float2(v), 0.0, 1.0); }
+    template <typename Tex> HELPER float2 texels(const float2 uv, const thread Tex& tex) {
+        const float2 size {float(tex.get_width()), float(tex.get_height())};
+        const float levels (tex.get_num_mip_levels());
+        return clamp(uv * size, 0.0f, levels);
+    }
+    HELPER float max(const half a, const float b) { return ::max(float(a), b); }
+}
+struct Clipped { float4 at [[ position ]]; float distance [[ clip_distance ]] [3]; float2 uv [[ user(uv) ]]; };
+constexpr sampler kNear(coord::pixel, s_address::clamp_to_zero, t_address::repeat, filter::nearest, compare_func::less);
+)";
+    const std::string vertex = head + R"(
+vertex Corner v(Feed in [[ stage_in ]], constant float4x4& m [[ buffer(0) ]]) {
+    Corner out;
+    out.at = m * float4(in.a, float(in.b), 1.0);
+    out.uv = in.a;
+    out.tint = float3(max(1.0h, in.a.x));
+    return out;
+}
+)";
+    air::AirModule m;
+    ASSERT_EQ(compile_air(vertex, m), "");
+    EXPECT_EQ(m.output_meta.size(), 3u);  // nothing for the bytes between the members
+    EXPECT_EQ(m.param_meta.size(), 3u);
+    EXPECT_EQ(spirv("aligned_vertex", vertex), "");
+    EXPECT_EQ(spirv("aligned_fragment", head + R"(
+fragment float4 f(Corner in [[ stage_in ]], depth2d<float> d [[ texture(0) ]], texture2d<uint> t [[ texture(1) ]]) {
+    const Corner copy(in);
+    return float4(texels(copy.uv, d), texels(in.uv, t)) + wide(d.sample(kNear, in.at.xy)) + wide(t.read(uint2(in.uv)).xy) + float4(copy.tint, 0.0);
+}
+)"), "");
+    EXPECT_EQ(spirv("clip_array_vertex", head + R"(
+vertex Clipped c(uint id [[ vertex_id ]]) {
+    Clipped out;
+    out.at = float4(id);
+    for (int i = 0; i < 3; ++i) out.distance[i] = float(id) - float(i);
+    out.uv = float2(sizeof(Feed), sizeof(out.uv));
+    return out;
+}
+)"), "");
+}
+
+TEST(MslTemplates, WhatIsRefused) {
+    const auto error = [](const std::string& file, const std::string& body) {
+        return spirv("refused", "using namespace metal;\n" + file + "\nkernel void k(device uint* o [[buffer(0)]]) {\n" + body + "\n}\n");
+    };
+    const std::string traits = "template <typename T> struct Of; template <> struct Of<uint> { typedef uint2 Pair; enum { kN = 2 }; };";
+    EXPECT_EQ(error(traits, "o[0] = Of<uint>::kN;"), "");
+    EXPECT_EQ(error(traits, "o[0] = Of<int>::kN;"), "4:17: 'Of<int>' is not defined");
+    EXPECT_EQ(error(traits, "o[0] = Of<uint>::kM;"), "4:18: 'Of<uint>::kM' is not defined");
+    EXPECT_NE(error(traits, "Of<uint> v;").find("4:1: an object of 'Of'"), std::string::npos);
+    EXPECT_EQ(error(traits, "Of<uint, 2>::Pair p;"), "4:14: too many template arguments");
+    EXPECT_EQ(error(traits + " template <typename T> typename Of<T>::Pair two(T v) { return typename Of<T>::Pair(v, v); }", "o[0] = two(1u).x;"), "");
+    EXPECT_EQ(error(traits + " template <typename T> typename Of<T>::Pear two(T v) { return typename Of<T>::Pear(v, v); }", "o[0] = two(1u).x;"),
+              "2:142: 'Of<uint>::Pear' is not defined");
+    EXPECT_NE(error("template <uint N> struct Up { enum { kN = Up<N + 1>::kN }; };", "o[0] = Up<0>::kN;").find("nested too deeply"), std::string::npos);
+
+    const std::string sum = "class Sum { uint n; device uint* const at; public: Sum(device uint* p) : n(0), at(p) {} void add(uint v) { n += v; at[0] = n; } };";
+    EXPECT_EQ(error(sum, "Sum s(o); s.add(3); s.add(4);"), "");
+    EXPECT_EQ(error(sum, "Sum s(o, 1);"), "4:5: the constructor of Sum takes 1 argument(s)");
+    EXPECT_EQ(error(sum, "Sum s(o); Sum t = s;"), "4:11: class Sum: only a local variable made with its constructor is supported");
+    EXPECT_NE(error(sum, "Sum s(o); o[1] = s.m;").find("no member 'm' in Sum"), std::string::npos);
+    EXPECT_NE(error("class Next { device uint* at; Next(device uint* p) : at(p) {} void put(uint v) { *at++ = v; } };", "Next n(o); n.put(1);")
+                  .find("changes the pointer 'at'"), std::string::npos);
+    EXPECT_NE(error("static uint first(uint v[]) { return v[0]; }", "uint a[2] = {1, 2}; o[0] = first(a);").find("array parameter without a size"), std::string::npos);
+    EXPECT_NE(error("struct S { alignas(12) uint a; };", "S s; s.a = 1; o[0] = s.a;").find("alignas(12)"), std::string::npos);
+    EXPECT_NE(error("", "o[0] = sizeof(nothing);").find("nothing"), std::string::npos);
+    EXPECT_NE(error("", "float2 v(1.0, 2.0, 3.0); o[0] = uint(v.x);"), "");
 }

@@ -281,12 +281,12 @@ void append_utf32(std::string& out, uint32_t cp) {
 }
 
 // NSString format (printf plus %@ objects, %C unichar, %S unichar strings, %ls UTF-32 strings). `va` = the caller's
-// anonymous arguments, one 8-byte slot each (Darwin arm64).
+// anonymous arguments, one 8-byte slot each (Darwin arm64). `%2$@` names an argument by its number.
 std::string ns_format(const char* fmt, const uint64_t* va) {
     std::string out;
     if (!fmt) return out;
     size_t ai = 0;
-    auto next = [&]() -> uint64_t { return va ? va[ai++] : 0; };
+    auto arg = [&](int place) -> uint64_t { return !va ? 0 : place > 0 ? va[place - 1] : va[ai++]; };
     for (const char* p = fmt; *p; ++p) {
         if (*p != '%') {
             out += *p;
@@ -297,30 +297,15 @@ std::string ns_format(const char* fmt, const uint64_t* va) {
             out += '%';
             continue;
         }
-        std::string spec = "%";
-        while (*p && std::strchr("-+ #0'", *p)) spec += *p++;
-        if (*p == '*') {
-            spec += std::to_string(static_cast<int>(next()));
-            ++p;
-        } else {
-            while (*p >= '0' && *p <= '9') spec += *p++;
-        }
-        if (*p == '.') {
-            spec += *p++;
-            if (*p == '*') {
-                spec += std::to_string(static_cast<int>(next()));
-                ++p;
-            } else {
-                while (*p >= '0' && *p <= '9') spec += *p++;
-            }
-        }
-        std::string len;
-        while (*p && std::strchr("hlqLzjt", *p)) len += *p++;
+        FormatSpec fs;
+        const char* const from = p;
+        p = read_format_spec(p, fs, [&](int place) { return static_cast<int>(arg(place)); });
         const char conv = *p;
         if (!conv) break;
-        const bool wide = len.find('l') != std::string::npos || len.find('q') != std::string::npos ||
-                          len.find('z') != std::string::npos || len.find('j') != std::string::npos ||
-                          len.find('t') != std::string::npos;
+        auto next = [&]() -> uint64_t { return arg(fs.place); };
+        const std::string spec = fs.text();
+        const std::string& len = fs.length;
+        const bool wide = fs.wide();
         char buf[512];
         buf[0] = 0;
         switch (conv) {
@@ -390,7 +375,7 @@ std::string ns_format(const char* fmt, const uint64_t* va) {
                 next();
                 continue;
             default:
-                out += spec + len + conv;  // unknown conversion: kept as written
+                out += '%' + std::string(from, p + 1);  // unknown conversion: kept as written
                 continue;
         }
         out += buf;
@@ -1703,6 +1688,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         });
     }
     M(s, "initWithFormat:", &compat_fw_str_init_with_format);
+    // A va_list of the arm64 Mac is the address of the eight-byte slots.
+    objc::register_method(s, "initWithFormat:arguments:", x86::host_varargs<void* (*)(void*, SEL, void*, const uint64_t*)>(
+        reinterpret_cast<const void*>(&compat_fw_str_init_with_format_impl), x86::Varargs::kObjectFormat, 2, true));
     M(s, "stringByAppendingFormat:", &compat_fw_str_append_format);
     M(s, "initWithString:", +[](void* self, SEL, void* o) -> void* { return str_init(self, cf_string_utf8(o)); });
     M(s, "initWithBytes:length:encoding:", +[](void* self, SEL, const uint8_t* b, uint64_t n, uint64_t enc) -> void* {
@@ -1984,6 +1972,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         new (&d->bytes) std::vector<uint8_t>(out.begin(), out.end());
         objc::set_object_dtor(d, &cf_data_obj_dtor);
         return objc::autorelease_fresh(d);  // up to 0.6.46 with a reference that was nobody's: each stayed
+    });
+    M(s, "dataUsingEncoding:allowLossyConversion:", +[](void* self, SEL, uint64_t enc, bool) -> void* {
+        return fw_msg(self, "dataUsingEncoding:", enc);
     });
     M(s, "canBeConvertedToEncoding:", +[](void*, SEL, uint64_t) -> bool { return true; });
 
@@ -2544,6 +2535,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return make_nsstring(at == std::string::npos ? ("//" + self->utf8) : self->utf8.substr(at + 1));
     });
     M(url, "isFileURL", +[](CFStringObj* self, SEL) -> bool { return self && self->utf8.find("://") == std::string::npos; });
+    M(url, "hasDirectoryPath", +[](void* self, SEL) -> bool { return cf_string_utf8(fw_msg(self, "path")).ends_with('/'); });
 
     // File URLs made by +fileURLWithPath: (and the NSFileManager / NSBundle URL methods) are NSStrings holding the path,
     // those of +URLWithString: NSURL objects with the same layout. Both answer NSURL's path methods; the result is of
@@ -2623,6 +2615,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(g_cls_nsstring, "isFileURL", +[](void* self, SEL) -> bool {
         return self && cf_string_utf8(self).find("://") == std::string::npos;
     });
+    M(g_cls_nsstring, "hasDirectoryPath", +[](void* self, SEL) -> bool { return cf_string_utf8(self).ends_with('/'); });
     M(g_cls_nsstring, "absoluteString", +[](void* self, SEL) -> void* {
         if (!self) return nullptr;
         const std::string t = cf_string_utf8(self);
@@ -2978,6 +2971,12 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         const std::time_t now = std::time(nullptr);
         std::tm tm{};
         localtime_r(&now, &tm);
+        return static_cast<int64_t>(tm.tm_gmtoff);
+    });
+    M(tz, "secondsFromGMTForDate:", +[](void*, SEL, void* date) -> int64_t {
+        const std::time_t at = date ? static_cast<std::time_t>(fw_msg<double>(date, "timeIntervalSince1970")) : std::time(nullptr);
+        std::tm tm{};
+        localtime_r(&at, &tm);
         return static_cast<int64_t>(tm.tm_gmtoff);
     });
     M(tz, "isDaylightSavingTime", +[](void*, SEL) -> bool {
@@ -5611,6 +5610,13 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     reg_cf("_CFStringCreateWithFormat", &compat_fw_cf_str_with_format);
     // CFStringAppendFormat(string, formatOptions, format, ...): the arguments lie as those of -appendFormat: do.
     reg_cf("_CFStringAppendFormat", &compat_fw_mstr_append_format);
+    // The same with a va_list.
+    reg_cf("_CFStringCreateWithFormatAndArguments", x86::host_varargs<void* (*)(void*, void*, void*, const uint64_t*)>(
+        reinterpret_cast<const void*>(&compat_fw_cf_str_with_format_impl), x86::Varargs::kObjectFormat, 2, true));
+    reg_cf("_CFStringAppendFormatAndArguments", x86::host_varargs<void (*)(void*, void*, void*, const uint64_t*)>(
+        reinterpret_cast<const void*>(&compat_fw_mstr_append_format_impl), x86::Varargs::kObjectFormat, 2, true));
+    resolver.register_host_library_symbol("Foundation", "_NSLogv", x86::host_varargs<void (*)(void*, const uint64_t*)>(
+        reinterpret_cast<const void*>(&compat_fw_nslog_impl), x86::Varargs::kObjectFormat, 0, true));
     // NSLog that formats its arguments (the core's prints the format string only): UE4 writes its whole log through
     // NSLog(@"[UE4] %s", ...), and the engine module's observer reads the fatal-error text from those lines.
     resolver.register_host_library_symbol("Foundation", "_NSLog", ::machlator::x86::host_fn(&compat_fw_nslog));

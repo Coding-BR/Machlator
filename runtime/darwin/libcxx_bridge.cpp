@@ -1001,6 +1001,8 @@ void ndk_bad_cast_d1(void*) __asm__("_ZNSt8bad_castD1Ev");
 void ndk_bad_arr_c1(void*) __asm__("_ZNSt20bad_array_new_lengthC1Ev");
 void ndk_bad_typeid_d1(void*) __asm__("_ZNSt10bad_typeidD1Ev");
 void ndk_bad_exception_d1(void*) __asm__("_ZNSt13bad_exceptionD1Ev");
+void ndk_bad_exception_d2(void*) __asm__("_ZNSt13bad_exceptionD2Ev");
+const char* ndk_bad_exception_what(const void*) __asm__("_ZNKSt13bad_exception4whatEv");
 void ndk_bad_arr_d1(void*) __asm__("_ZNSt20bad_array_new_lengthD1Ev");
 void ndk_exc_d2(void*) __asm__("_ZNSt9exceptionD2Ev");
 const char* ndk_exc_what(const void*) __asm__("_ZNKSt9exception4whatEv");
@@ -2686,6 +2688,8 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTISt13bad_exception", ndk_zti_bad_exception);
     reg("__ZNSt10bad_typeidD1Ev", &ThisReturning<&ndk_bad_typeid_d1>::call);
     reg("__ZNSt13bad_exceptionD1Ev", &ThisReturning<&ndk_bad_exception_d1>::call);
+    reg("__ZNSt13bad_exceptionD2Ev", &ThisReturning<&ndk_bad_exception_d2>::call);
+    reg("__ZNKSt13bad_exception4whatEv", &ndk_bad_exception_what);
     reg("___cxa_throw_bad_array_new_length", &__cxa_throw_bad_array_new_length);
     reg("__ZTVNSt3__117bad_function_callE", ndk_ztv_bad_fn);
     reg("__ZTIc", ndk_zti_char);

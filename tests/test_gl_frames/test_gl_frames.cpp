@@ -12,6 +12,7 @@
 #include "../../runtime/graphics/gl/gl_frames.hpp"
 #include "../../runtime/graphics/gl/gl_selftest.hpp"
 #include "../../runtime/graphics/gl/gl_shader_source.hpp"
+#include "../../runtime/graphics/gl/gl_surface_copy.hpp"
 
 using namespace machlator::gfx::gl;
 
@@ -140,6 +141,8 @@ bool make_gl(Egl& e) {
     get(e, e.BindTexture, "glBindTexture");
     get(e, e.GenFramebuffers, "glGenFramebuffers");
     get(e, e.BindFramebuffer, "glBindFramebuffer");
+    get(e, e.DeleteFramebuffers, "glDeleteFramebuffers");
+    get(e, e.DeleteTextures, "glDeleteTextures");
     get(e, e.FramebufferTexture2D, "glFramebufferTexture2D");
     get(e, e.CheckFramebufferStatus, "glCheckFramebufferStatus");
     get(e, e.ReadBuffer, "glReadBuffer");
@@ -377,6 +380,111 @@ void run(const Egl& e, EGLConfig cfg, bool core, uint32_t w, uint32_t h) {
     e.DestroyContext(e.dpy, ctx);
 }
 
+// A picture of the runtime's Vulkan side in a game's rectangle texture (gl_surface_copy.hpp), shown as a game shows it: a
+// framebuffer over the texture, blitted into framebuffer 0. The pictures: one color with a corner of another.
+void paint(const LinearImage& l, uint32_t w, uint32_t h, const uint8_t (&ground)[4], const uint8_t (&corner)[4]) {
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) std::memcpy(l.pixels + y * l.pitch + x * 4, x < w / 3 && y < h / 4 ? corner : ground, 4);
+    }
+}
+bool texture_holds(const Egl& e, GLuint frame, uint32_t w, uint32_t h, const uint8_t (&ground)[4], const uint8_t (&corner)[4]) {
+    const auto gw = static_cast<GLint>(w), gh = static_cast<GLint>(h);
+    e.BindFramebuffer(GL_READ_FRAMEBUFFER, frame);
+    e.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    e.BlitFramebuffer(0, 0, gw, gh, 0, 0, gw, gh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    e.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    std::vector<uint8_t> seen(size_t{w} * h * 4);
+    e.ReadPixels(0, 0, gw, gh, GL_RGBA, GL_UNSIGNED_BYTE, seen.data());
+    e.BindFramebuffer(GL_READ_FRAMEBUFFER, frame);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint8_t* const p = seen.data() + (size_t{y} * w + x) * 4;
+            const auto& want = x < w / 3 && y < h / 4 ? corner : ground;
+            if (std::memcmp(p, want, 3) != 0) {
+                std::printf("      first wrong pixel: %u,%u = %u %u %u\n", x, y, p[0], p[1], p[2]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+void check_surface_copies(const Egl& e, EGLConfig cfg, uint32_t w, uint32_t h, GLenum storage) {
+    std::printf("--- a surface's picture in a rectangle texture, %ux%u, storage 0x%x\n", w, h, storage);
+    const EGLint attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                            EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
+    const EGLContext ctx = e.CreateContext(e.dpy, cfg, nullptr, attrs);
+    const EGLint pb[] = {EGL_WIDTH, static_cast<EGLint>(w), EGL_HEIGHT, static_cast<EGLint>(h), EGL_NONE};
+    const EGLSurface surface = e.CreatePbufferSurface(e.dpy, cfg, pb);
+    if (!ctx || !e.MakeCurrent(e.dpy, surface, surface, ctx)) return check(false, "a context on a pbuffer");
+    const CopyFn& f = copy_functions(&e);
+    check(f.ok && f.CopyImageSubData, "the host GL has what the copy needs");
+
+    GLuint mine[2] = {}, frame = 0;  // the game's: the surface's texture, and a 2D one it has bound meanwhile
+    e.GenTextures(2, mine);
+    e.BindTexture(GL_TEXTURE_2D, mine[1]);
+    e.BindTexture(GL_TEXTURE_RECTANGLE, mine[0]);
+    f.TexImage2D(GL_TEXTURE_RECTANGLE, 0, static_cast<GLint>(storage), static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0, 0x80E1,
+                 0x8367, nullptr);
+    e.GenFramebuffers(1, &frame);
+    e.BindFramebuffer(GL_READ_FRAMEBUFFER, frame);
+    e.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE, mine[0], 0);
+    e.ReadBuffer(GL_COLOR_ATTACHMENT0);
+    check(e.CheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "the game's framebuffer over it is complete");
+    check(texture_in_use(&e, f, GL_TEXTURE_RECTANGLE, mine[0], true) && !texture_in_use(&e, f, GL_TEXTURE_RECTANGLE, mine[1], true),
+          "a blit out of that framebuffer reads it");
+    check(texture_in_use(&e, f, GL_TEXTURE_RECTANGLE, mine[0], false) && !texture_in_use(&e, f, GL_TEXTURE_RECTANGLE, 999, false),
+          "a draw with it bound may read it");
+    f.PixelStorei(0x0CF2 /* UNPACK_ROW_LENGTH */, 17);
+
+    static constexpr uint8_t kA[4] = {250, 10, 30, 255}, kB[4] = {1, 240, 60, 255}, kC[4] = {20, 40, 200, 255}, kD[4] = {90, 200, 7, 255};
+    const auto run_way = [&](LinearImage image, PictureCopy::Way want, const char* first, const char* next) {
+        SharedPicture p;
+        p.memory = image;
+        p.width = w + 16;  // the surface is larger than the texture
+        p.height = h + 8;
+        const auto name = [&] {
+            GLuint n = 0;
+            e.GenTextures(1, &n);
+            return n;
+        };
+        PictureCopy copy;
+        const auto gw = static_cast<GLsizei>(w), gh = static_cast<GLsizei>(h);
+        paint(image, w, h, kA, kB);
+        copy.take(&e, p, GL_TEXTURE_RECTANGLE, mine[0], gw, gh, name);
+        check(copy.way() == want && texture_holds(e, frame, w, h, kA, kB), first);
+        bool all = true;
+        for (int i = 0; i < 6; ++i) {
+            e.Finish();  // the GPU is past the picture before this one
+            paint(image, w, h, i % 2 ? kA : kC, i % 2 ? kB : kD);
+            copy.take(&e, p, GL_TEXTURE_RECTANGLE, mine[0], gw, gh, name);
+            all &= i % 2 ? texture_holds(e, frame, w, h, kA, kB) : texture_holds(e, frame, w, h, kC, kD);
+        }
+        check(all, next);
+        copy.drop(&e);
+    };
+    LinearImage image = make_image(w + 16, h + 8);
+    run_way(image, PictureCopy::Way::kGpu, "the first picture arrives", "the pictures after it arrive through the shared memory");
+    image.fd = -1;
+    run_way(image, PictureCopy::Way::kCpu, "the first picture arrives without shared memory", "and so do the ones after it");
+    image.pixels = nullptr;
+    SharedPicture none;
+    none.memory = image, none.width = w, none.height = h;
+    PictureCopy nothing;
+    nothing.take(&e, none, GL_TEXTURE_RECTANGLE, mine[0], static_cast<GLsizei>(w), static_cast<GLsizei>(h), [] { return GLuint{0}; });
+    check(nothing.way() == PictureCopy::Way::kNone, "a driver that shares nothing at all is noticed");
+
+    GLint flat = 0, rect = 0, length = 0, read = 0;
+    e.GetIntegerv(GL_TEXTURE_BINDING_2D, &flat);
+    e.GetIntegerv(0x84F6, &rect);
+    e.GetIntegerv(0x0CF2, &length);
+    e.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    check(static_cast<GLuint>(flat) == mine[1] && static_cast<GLuint>(rect) == mine[0] && length == 17 &&
+              static_cast<GLuint>(read) == frame && e.GlGetError() == 0,
+          "the game's state is as it was and no error is left");
+    e.MakeCurrent(e.dpy, nullptr, nullptr, nullptr);
+    e.DestroyContext(e.dpy, ctx);
+}
+
 // GLSL as games that Apple's compiler has taken have it, and what Mesa says to it before and after our change.
 struct SourceCase {
     const char* what;
@@ -462,6 +570,8 @@ int main() {
     run(e, with_alpha, false, 1920, 1080);
     run(e, with_alpha, true, 1366, 771);  // rows that are no round number of bytes
     run(e, opaque, true, 1280, 720);
+    check_surface_copies(e, opaque, 1920, 1080, GL_RGBA8);
+    check_surface_copies(e, opaque, 1366, 771, 0x8C43 /* SRGB8_ALPHA8 */);
     check_wishes(e);
     std::printf("--- framebuffer 0 with 4 samples a pixel\n");
     run(e, choose_config(&e, false, 24, 8, 4), false, 1280, 720);

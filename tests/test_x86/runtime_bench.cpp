@@ -13,16 +13,20 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "audio/audio_shim.hpp"
 #include "core/logger.hpp"
 #include "darwin/darwin_abi.hpp"
 #include "darwin/darwin_crt.hpp"
+#include "darwin/darwin_libsystem_ext.hpp"
+#include "engines/java/java_native_foundation.hpp"
 #include "darwin/libcxx_bridge.hpp"
 #include "frameworks/darwin_compat_shims.hpp"
 #include "frameworks/frameworks_core.hpp"
 #include "frameworks/frameworks_ext.hpp"
 #include "frameworks/host_net.hpp"
+#include "game/engine_module.hpp"
 #include "graphics/gl/gl_api.hpp"
 #include "graphics/gl/gl_frame_shot.hpp"
 #include "loader/dyld_compat.hpp"
@@ -209,9 +213,7 @@ void* unresolved(const std::string& lib, const std::string& sym, loader::ImportU
                  use == loader::ImportUse::kCall ? "called" : use == loader::ImportUse::kAddress ? "address" : "by name");
     if (sym.rfind("_OBJC_CLASS_$_", 0) == 0 || sym.rfind("_OBJC_METACLASS_$_", 0) == 0) {  // as game_runner.cpp does it
         const bool is_class = sym.rfind("_OBJC_CLASS_$_", 0) == 0;
-        const char* name = strdup(sym.c_str() + (is_class ? 14 : 18));
-        objc::ObjcClass* cls = objc::lookup_class(name);
-        if (!cls) cls = objc::register_class(name, objc::lookup_class("NSObject"));
+        objc::ObjcClass* const cls = objc::register_placeholder_class(sym.c_str() + (is_class ? 14 : 18));
         return is_class ? static_cast<void*>(cls) : static_cast<void*>(cls->isa);
     }
     if (use == loader::ImportUse::kAddress) return s_made.emplace(sym, std::calloc(1, 256)).first->second;
@@ -281,6 +283,30 @@ bool is_intel(const char* path)
     return head[1] == 0x01000007;
 }
 
+// starts_another.c: the program that takes the first one's place. The runner would start it; here it looks at what it got.
+struct TheGame {
+    std::string path;
+    std::vector<std::string> argv, env;
+} g_the_game;
+void take_the_game() {
+    darwin::set_spawn_handler(+[](const std::string&, const std::vector<std::string>&) { return 8; });
+    darwin::set_exec_handler(
+        +[](const std::string& path, std::vector<std::string> args, std::vector<std::string> env, bool) {
+            g_the_game = {path, std::move(args), std::move(env)};
+            return 0;
+        },
+        +[] {
+            char cwd[4096];
+            const bool ok = g_the_game.path.ends_with("the_game") && g_the_game.argv == std::vector<std::string>{"the_game", "-jar", "desktop.jar"} &&
+                            g_the_game.env == std::vector<std::string>{"HELPER=yes", "PATH=/usr/bin"} && getcwd(cwd, sizeof(cwd)) &&
+                            std::strcmp(cwd, "/tmp") == 0;
+            std::printf("%s the game: its arguments, its environment and the folder it was started in\n%s\n", ok ? "ok  " : "FAIL",
+                        ok ? "all passed" : "failed");
+            ::_exit(ok ? 0 : 1);
+        },
+        +[](const std::string& path) { return path.ends_with("the_game"); });
+}
+
 int bench(int argc, char** argv) {
     mallopt(-204, 0);                     // M_BIONIC_SET_HEAP_TAGGING_LEVEL: none, as game_runner.cpp has it
     setvbuf(stdout, nullptr, _IONBF, 0);  // what was checked before a crash is told
@@ -325,6 +351,7 @@ int bench(int argc, char** argv) {
     g_resolver = &resolver;
     g_dyld = &dyld;
     const std::string program = argv[1];
+    static std::vector<std::string> s_args(argv + 2, argv + argc);  // the game's, with what an engine adds (collect_game_argv)
     if (std::getenv("BENCH_SWIFT")) {  // what prepare_for_swift does, and as early
         objc::set_arc_program(true);
         objc::set_raw_class_identity(true);
@@ -342,6 +369,8 @@ int bench(int argc, char** argv) {
         const char* const home = std::getenv("HOME");
         frameworks::set_app_paths(bundle, home ? home : "/tmp");
         frameworks::set_app_identity(id, program.substr(program.rfind('/') + 1));
+        game::LaunchArgs la{bundle + "/Contents", "", &s_args};
+        game::run_launch_args_hooks(la);
     }
     // the order of game_runner.cpp
     darwin::register_darwin_symbols(resolver, &dyld, program);
@@ -357,12 +386,17 @@ int bench(int argc, char** argv) {
     gfx::gl::register_opengl_framework(resolver, nullptr);  // over bench_gl.cpp
     if (const char* shots = std::getenv("BENCH_SHOT")) gfx::gl::watch_for_frame_shot(shots);  // the folder to put machlator_probe in
     x86::register_intel_symbols(resolver);
+    resolver.register_host_symbol("_bench_take_the_game", x86::host_fn(&take_the_game));
     resolver.register_host_symbol("_bench_big", x86::host_fn(&bench_big));
     resolver.register_host_symbol("_bench_mixed", x86::host_fn(&bench_mixed));
     resolver.register_host_symbol("_bench_position", x86::host_fn(&bench_position));
     resolver.register_host_symbol("_bench_four", x86::host_fn(&bench_four));
     resolver.register_host_symbol("_bench_many", x86::host_fn(&bench_many));
     resolver.register_host_symbol("_bench_call_back", x86::host_fn(&bench_call_back));
+    resolver.register_host_symbol("_bench_register", x86::host_fn(+[](long which) -> long {
+        x86::Registers r;
+        return x86::caller_registers(r) ? static_cast<long>(r.gpr[which & 15]) : -1;
+    }));
     resolver.register_host_symbol("_bench_pad_present", x86::host_fn(+[] { frameworks::set_gamepad_present(true); }));
     resolver.register_host_symbol("_bench_pad_press", x86::host_fn(+[] {
         frameworks::VirtualGamepadState st;
@@ -374,13 +408,23 @@ int bench(int argc, char** argv) {
     darwin::init_darwin_sys_context(&dyld, program);
     dyld.set_image_mapped_hook([](loader::LoadedImage& img) {
         objc::register_macho_objc_metadata(img);
+        const std::string& path = img.parsed.path;
+        if (path.size() > 13 && path.compare(path.size() - 13, 13, "/libjvm.dylib") == 0) {  // as java_vm.cpp does
+            uint64_t off = 0;
+            bool weak = false;
+            const bool found = img.parsed.find_export("_JNI_GetCreatedJavaVMs", off, weak);
+            engines::java::provide_native_foundation(*g_resolver, path, found ? reinterpret_cast<void*>(img.base + off) : nullptr);
+        }
     });
     dyld.set_before_initializers_hook([] { objc::run_pending_loads(); });
     if (const char* swift = std::getenv("BENCH_SWIFT")) dyld.set_system_library_dir("/usr/lib/swift/", swift);
     if (const char* libraries = std::getenv("BENCH_LIBRARIES")) x86::set_library_dir(libraries);
     if (x86::active()) x86::add_libraries(dyld);
 
-    Run run{program, argc - 1, argv + 1, 0};
+    static std::vector<char*> s_argv{argv[1]};
+    for (std::string& a : s_args) s_argv.push_back(a.data());
+    s_argv.push_back(nullptr);
+    Run run{program, static_cast<int>(s_argv.size()) - 1, s_argv.data(), 0};
     run_program(&run);
     return run.ret;
 }

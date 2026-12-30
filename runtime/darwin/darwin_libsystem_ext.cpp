@@ -1512,7 +1512,7 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
     // of stubs from its own program, each beside a page of data; Hytale, 2026-12-26: refused, the game took it for a lack of memory
     // and closed). Linux has no second mapping of private memory, and here none is needed.
     MapInfo mi;
-    if (!copy && only_read(src_page, len, &mi.prot)) {
+    if (!copy && only_read(src_page, len, &mi.prot) && !(x86::program_rights(src_page, 0, nullptr, nullptr) & PROT_WRITE)) {
         copy = 1;
     } else if (!find_mapping(src_page, mi) || src_page + len > mi.hi) {
         return kInvalidAddress;
@@ -1543,8 +1543,11 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
         return kKernFailure;
     }
     change.unmapped();
+    const int rights = x86::program_rights(src_page, mi.prot, nullptr, nullptr);
+    const auto to = reinterpret_cast<uintptr_t>(dst);
+    if (x86::active()) x86::set_code(to, to + len, rights);  // a second place of an Intel program's code is code as well
     *address = reinterpret_cast<uint64_t>(dst) + (src & (pg - 1));
-    if (cur_prot) *cur_prot = mi.prot;
+    if (cur_prot) *cur_prot = rights;
     if (max_prot) *max_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
     return kKernSuccess;
 }
@@ -2980,8 +2983,10 @@ int exec_error(const char* path, const char* what, const void* caller) {
              caller_text(caller).c_str(), exists ? "ENOEXEC" : "ENOENT");
     return exists ? kDarwinENOEXEC : kDarwinENOENT;
 }
+loader::SymbolResolver* g_resolver = nullptr;
 ExecPrepareFn g_exec_prepare = nullptr;  // set before the game runs
 void (*g_exec_commit)() = nullptr;
+bool (*g_exec_possible)(const std::string&) = nullptr;
 
 std::vector<std::string> string_list(char* const* list) {
     std::vector<std::string> out;
@@ -3059,7 +3064,7 @@ int execvp_impl(const char* path, char* const* argv) {
 }
 int execve_impl(const char* path, char* const* argv, char* const* envp) {
     if (fork_in_place::in_child())
-        return exec_in_fork_child("execve", path, spawn_program(nullptr, path, argv, false, __builtin_return_address(0)));
+        return exec_in_fork_child("execve", path, spawn_program(nullptr, path, argv, false, __builtin_return_address(0), envp));
     if (exec_accepted("execve", path, argv, envp, true, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
@@ -3076,9 +3081,10 @@ extern "C" int mlr_execle_stk(const char* path, const char* arg0, char* const* s
     if (execl_accepted("execle", path, arg0, stack, true, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
-void set_exec_handler(ExecPrepareFn prepare, void (*commit)()) {
+void set_exec_handler(ExecPrepareFn prepare, void (*commit)(), bool (*possible)(const std::string& path)) {
     g_exec_prepare = prepare;
     g_exec_commit = commit;
+    g_exec_possible = possible;
 }
 namespace {
 SpawnFn g_spawn = nullptr;
@@ -3146,7 +3152,113 @@ EndedChild ended_child(int pid, bool keep) {
     if (!keep) g_children.erase(it);
     return found;
 }
-int waitpid_impl(int pid, int* status, int) {
+
+// The program that takes this one's place when it has nothing left to do (start_waiting_program). The game's main thread's.
+struct WaitingProgram {
+    std::atomic<int> pid{0};  // 0: none
+    std::string path, cwd;
+    std::vector<std::string> argv, env;
+    bool has_env = false;
+    int fds[3] = {-1, -1, -1};
+    std::chrono::steady_clock::time_point since;
+};
+WaitingProgram& waiting_program() {
+    static auto* p = new WaitingProgram;
+    return *p;
+}
+
+// Whether an image of the program was linked with a library that windows and pictures are made with.
+bool program_has_windows() {
+    using Count = uint32_t (*)();
+    using Header = const uint8_t* (*)(uint32_t);
+    static const auto count = reinterpret_cast<Count>(g_resolver ? g_resolver->find("", "__dyld_image_count") : nullptr);
+    static const auto header = reinterpret_cast<Header>(g_resolver ? g_resolver->find("", "__dyld_get_image_header") : nullptr);
+    if (!count || !header) return true;
+    for (uint32_t i = 0; i < count(); ++i) {
+        const uint8_t* const mh = header(i);
+        if (!mh) continue;
+        uint32_t ncmds;
+        std::memcpy(&ncmds, mh + 16, 4);
+        const uint8_t* p = mh + 32;
+        for (uint32_t k = 0; k < ncmds; ++k) {
+            uint32_t cmd, size;
+            std::memcpy(&cmd, p, 4);
+            std::memcpy(&size, p + 4, 4);
+            if (cmd == 0xc || cmd == 0x80000018 || cmd == 0x8000001f || cmd == 0x80000023) {
+                uint32_t name_off;
+                std::memcpy(&name_off, p + 8, 4);
+                const std::string install(reinterpret_cast<const char*>(p + name_off));
+                const std::string leaf = install.substr(install.rfind('/') + 1);
+                for (const char* const w : {"AppKit", "Cocoa", "Carbon", "Metal", "OpenGL", "QuartzCore", "SwiftUI"}) {
+                    if (leaf == w) return true;
+                }
+            }
+            p += size;
+        }
+    }
+    return false;
+}
+
+// Takes the program for later; false: it cannot take this one's place.
+bool keep_waiting_program(int pid, const std::string& path, const std::vector<std::string>& argv, char* const* envp, const int* fds) {
+    WaitingProgram& w = waiting_program();
+    if (!g_exec_prepare || !g_exec_possible || w.pid.load() != 0 || !on_game_main_thread() || program_has_windows()) return false;
+    for (int i = 0; fds && i < 3; ++i) {
+        struct stat st {};
+        if (fds[i] >= 0 && ::fstat(fds[i], &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) {
+            MLR_LOGI(kTag, "'%s' would write to the program that starts it: they cannot run one after the other", path.c_str());
+            return false;
+        }
+    }
+    if (!g_exec_possible(path)) return false;
+    char cwd[4096];
+    w.path = path;
+    w.cwd = fork_in_place::in_child() && fork_in_place::state().cwd[0] ? fork_in_place::state().cwd
+            : ::getcwd(cwd, sizeof(cwd))                               ? cwd
+                                                                       : "";
+    w.argv = argv;
+    w.env = string_list(envp);
+    w.has_env = envp != nullptr;
+    for (int i = 0; i < 3; ++i) w.fds[i] = fds && fds[i] >= 0 ? ::fcntl(fds[i], F_DUPFD_CLOEXEC, 3) : -1;
+    w.since = std::chrono::steady_clock::now();
+    w.pid = pid;
+    MLR_LOGI(kTag, "'%s' takes the place of the program that starts it, once that one only waits for it or ends (child %d)",
+             path.c_str(), pid);
+    return true;
+}
+
+// The program `pid` (0 or less: any) is due. True: exec_commit() is to be called, with nothing of ours left on the stack.
+[[gnu::noinline]] bool waiting_program_accepted(int pid) {
+    WaitingProgram& w = waiting_program();
+    const int child = w.pid.load();
+    if (child == 0 || (pid > 0 && pid != child) || !on_game_main_thread()) return false;
+    w.pid = 0;
+    if (!w.cwd.empty()) [[maybe_unused]] const int moved = ::chdir(w.cwd.c_str());
+    const int err = g_exec_prepare(w.path, std::move(w.argv), std::move(w.env), w.has_env);
+    for (int i = 0; i < 3; ++i) {
+        if (w.fds[i] < 0) continue;
+        if (err == 0) ::dup2(w.fds[i], i);
+        ::close(w.fds[i]);
+        w.fds[i] = -1;
+    }
+    if (err == 0) return true;
+    std::lock_guard lock(g_children_mtx);
+    g_children.push_back({child, 127 << 8});  // what a shell says of a program that could not be started
+    return false;
+}
+
+// wait() for a program that has not begun: 0 with WNOHANG while the caller may still have other things to do.
+bool still_to_begin(int pid, int options) {
+    WaitingProgram& w = waiting_program();
+    const int child = w.pid.load();
+    if (child == 0 || (pid > 0 && pid != child) || ended_child(pid, true).pid != 0) return false;
+    if ((options & 1) != 0 && std::chrono::steady_clock::now() - w.since < std::chrono::seconds(1)) return true;
+    if (waiting_program_accepted(pid)) g_exec_commit();
+    return false;
+}
+
+int waitpid_impl(int pid, int* status, int options) {
+    if (still_to_begin(pid, options)) return 0;
     const EndedChild c = ended_child(pid, false);
     if (c.pid == 0) {
         set_err(kDarwinECHILD);
@@ -3162,6 +3274,10 @@ struct ChildInfo {  // the begin of macOS's siginfo_t; the host's headers have m
     int32_t status;
 };
 int waitid_impl(int idtype, uint32_t id, ChildInfo* info, int options) {
+    if (still_to_begin(idtype == 1 ? static_cast<int>(id) : 0, options)) {
+        if (info) *info = {};
+        return 0;
+    }
     const EndedChild c = ended_child(idtype == 1 ? static_cast<int>(id) : 0, (options & 0x20) != 0);
     if (c.pid == 0) {
         set_err(kDarwinECHILD);
@@ -3206,7 +3322,12 @@ bool run_mac_tool(int pid, const char* path, const std::vector<std::string>& arg
 }
 }  // namespace
 
-int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller) {
+void start_waiting_program() {
+    if (waiting_program_accepted(0)) g_exec_commit();
+}
+
+int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller, char* const* envp,
+                  const int* fds) {
     if (pid) *pid = 0;
     if (!path || !*path) return kDarwinENOENT;
     std::vector<std::string> args = string_list(argv);
@@ -3220,14 +3341,35 @@ int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, 
     // `open` (/usr/bin/open, or found in PATH by posix_spawnp) is Launch Services' tool: the handler reads its arguments.
     const char* slash = std::strrchr(path, '/');
     const bool open_tool = std::strcmp(path, "/usr/bin/open") == 0 || (search && !slash && std::strcmp(path, "open") == 0);
-    const std::string host = open_tool ? std::string("open") : remap_darwin_path(path);
+    std::string host = open_tool ? std::string("open") : remap_darwin_path(path);
+    if (!open_tool && host[0] != '/' && fork_in_place::in_child() && fork_in_place::state().cwd[0]) {
+        host = std::string(fork_in_place::state().cwd) + "/" + host;
+    }
+    // A program that asks for a Linux desktop's tools wants to know whether this is one: with any other error Slay the Spire's
+    // launcher takes the Mac for Linux.
+    if (search && !slash) {
+        for (const char* const tool : {"lsb_release", "xdg-open", "xdg-user-dir", "zenity", "kdialog", "gsettings", "xrandr", "systemctl"}) {
+            if (std::strcmp(path, tool) != 0) continue;
+            MLR_LOGI(kTag, "spawn('%s'): no Mac has it (ENOENT)", path);
+            return kDarwinENOENT;
+        }
+    }
     if (!g_spawn) {
         MLR_LOGW(kTag, "spawn('%s': %s) from %s: no runner to take it", path, text.c_str(), caller_text(caller).c_str());
         return exec_error(path, "posix_spawn", caller);
     }
     MLR_LOGI(kTag, "spawn('%s': %s) from %s", path, text.c_str(), caller_text(caller).c_str());
-    const int err = g_spawn(host, args);
-    if (err == 0 && pid) *pid = g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
+    int err = g_spawn(host, args);
+    if (err == 0) {
+        if (pid) *pid = g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
+    } else if (err == kDarwinENOEXEC && !open_tool) {
+        const bool forked = fork_in_place::in_child();
+        const int child = forked ? fork_in_place::state().child_pid : g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
+        if (keep_waiting_program(child, host, args, envp, forked ? fork_in_place::state().fds : fds)) {
+            err = 0;
+            if (pid) *pid = child;
+        }
+    }
     return err;
 }
 
@@ -3290,19 +3432,18 @@ bool spawn_mac_tool(pid_t* pid, const char* path, SpawnFiles* const* files, char
     ::raise(SIGCHLD);
     return true;
 }
-int posix_spawn_impl(pid_t* pid, const char* path, SpawnFiles* const* files, const void*, char* const* argv, char* const*) {
+int posix_spawn_impl(pid_t* pid, const char* path, SpawnFiles* const* files, const void*, char* const* argv, char* const* envp) {
     if (spawn_mac_tool(pid, path, files, argv)) return 0;
-    return spawn_program(pid, path, argv, false, __builtin_return_address(0));  // returns the error number
+    return spawn_program(pid, path, argv, false, __builtin_return_address(0), envp, files && *files ? (*files)->fds : nullptr);
 }
-int posix_spawnp_impl(pid_t* pid, const char* path, SpawnFiles* const* files, const void*, char* const* argv, char* const*) {
+int posix_spawnp_impl(pid_t* pid, const char* path, SpawnFiles* const* files, const void*, char* const* argv, char* const* envp) {
     if (spawn_mac_tool(pid, path, files, argv)) return 0;
-    return spawn_program(pid, path, argv, true, __builtin_return_address(0));
+    return spawn_program(pid, path, argv, true, __builtin_return_address(0), envp, files && *files ? (*files)->fds : nullptr);
 }
 
 // --- NSVersionOfLinkTimeLibrary(name): the current_version of the library the main executable was linked with, from
 // its LC_LOAD_DYLIB commands; -1 when it was not linked with it (dyld's rule: the install name's leaf equals the name,
 // or is "lib<name>" followed by '.' or '_').
-loader::SymbolResolver* g_resolver = nullptr;
 int32_t ns_version_of_link_time_library(const char* name) {
     if (!name || !g_resolver) return -1;
     using GetHeader = const void* (*)(uint32_t);
@@ -3916,6 +4057,13 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     // vm_write(task, address, data, count): into the process itself; memory that cannot be written is an answer here,
     // not a fault.
     const auto vm_write_impl = +[](uint32_t, uint64_t addr, uint64_t data, uint32_t count) -> int {
+        // Code an Intel program made is write-protected once it has been translated. A write of ours is taken for the
+        // program's own and lifts that; the kernel's would be refused.
+        uintptr_t lo = addr, hi = addr + count;
+        if (count && (x86::program_rights(addr, 0, &lo, &hi) & PROT_WRITE) && hi >= addr + count) {
+            std::memcpy(reinterpret_cast<void*>(addr), reinterpret_cast<const void*>(data), count);
+            return kKernSuccess;
+        }
         iovec local{reinterpret_cast<void*>(data), count};
         iovec remote{reinterpret_cast<void*>(addr), count};
         return ::process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(count)
@@ -4092,7 +4240,6 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_fsetattrlist", &fsetattrlist_impl);
     // A dispatch queue's thread may get a signal meant for the process: always so here.
     reg(sys, "_dispatch_allow_send_signals", +[](int) -> int { return 0; });
-    reg(sys, "_CCCryptorReset", +[](void*, const void*) -> int { return -4301; });  // no cryptor is ever made (kCCParamError)
     // The compiler's helpers for complex numbers.
     reg(sys, "___muldc3", &__muldc3);
     reg(sys, "___mulsc3", &__mulsc3);
@@ -4282,8 +4429,8 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_waitpid", &waitpid_impl);
     reg(sys, "_waitid", &waitid_impl);
     reg(sys, "_wait", +[](int* status) -> int { return waitpid_impl(-1, status, 0); });
-    reg(sys, "_wait3", +[](int* status, int, void*) -> int { return waitpid_impl(-1, status, 0); });
-    reg(sys, "_wait4", +[](int pid, int* status, int, void*) -> int { return waitpid_impl(pid, status, 0); });
+    reg(sys, "_wait3", +[](int* status, int options, void*) -> int { return waitpid_impl(-1, status, options); });
+    reg(sys, "_wait4", +[](int pid, int* status, int options, void*) -> int { return waitpid_impl(pid, status, options); });
     reg(sys, "_posix_spawn_file_actions_addopen", +[](void*, int, const char*, int, mode_t) -> int { return 0; });
     reg(sys, "_posix_spawn_file_actions_addclose", +[](void*, int) -> int { return 0; });
     // libproc: which processes have a file open, and what a descriptor of a process is. An app sees only itself here.
