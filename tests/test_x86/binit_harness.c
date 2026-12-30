@@ -198,5 +198,5 @@ int main(int argc, char **argv)
         printf("FAILOP %s %d\n", g_fop_key[i], g_fop_cnt[i]);
     printf("TOTAL %d FAIL %d UNSUP %d ERR %d TRAP %d EXC_WANT %d EXC_GOT %d\n",
            g_total, g_fail, g_unsup, g_err, g_trap, g_exc_total, g_exc_ok);
-    return 0;
+    return g_fail || g_err || g_trap;
 }

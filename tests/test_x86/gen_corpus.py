@@ -204,12 +204,12 @@ add('xor32_zext', '31d8', flags=0x202, regs={0: 0xFFFFFFFFFFFFFFFF, RBX: 0xFFFFF
 # addressing modes: [rbx+disp8], [rbx+disp32], [rbx+rsi*4], SIB+disp8, abs disp32
 # (the effective address must land on MEM0_ADDR so fxstep's mem window holds it)
 add('mov_disp8', '488b4310', flags=0x202, mem0=MEMM, regs={RBX: MEM0_ADDR - 0x10})
-add('mov_disp32', '488b83%08x' % 0x100, flags=0x202, mem0=MEMM, regs={RBX: MEM0_ADDR - 0x100})
+add('mov_disp32', '488b83' + (0x100).to_bytes(4, 'little').hex(), flags=0x202, mem0=MEMM, regs={RBX: MEM0_ADDR - 0x100})
 add('add_sib', '480304b3', flags=0x202, mem0=MEMM, regs={RBX: MEM0_ADDR, 4: 0, 0: 1})
 add('lea_sib', '488d04b3', flags=0x202, mem0=MEMM, regs={RBX: MEM0_ADDR, 4: 0, 0: 1})
 add('mov_sib_disp8', '488b44b310', flags=0x202, mem0=MEMM, regs={RBX: MEM0_ADDR - 0x10, 4: 0})
 # absolute disp32 (SIB base=101 rm=100, index=100): address comes from the disp32
-add('mov_abs32', '488b0425%08x' % MEM0_ADDR, flags=0x202, mem0=MEMM)
+add('mov_abs32', '488b0425' + MEM0_ADDR.to_bytes(4, 'little').hex(), flags=0x202, mem0=MEMM)
 
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else '/tmp/fx_corpus.txt'

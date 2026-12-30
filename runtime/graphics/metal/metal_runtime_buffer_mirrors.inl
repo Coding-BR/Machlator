@@ -19,29 +19,21 @@ namespace mirrors {
 
 constexpr uint64_t kLargeBytes = 32ull << 20;
 constexpr size_t kPartPages = BufferMirror::kChunkPages;  // of one step of a helper thread: 1 MiB
-constexpr uint32_t kMaxWatch = 8192;
 
 struct Entry {
     uint64_t buffer;  // VkBuffer handle
     std::shared_ptr<BufferMirror> mirror;
-    uint32_t watch_slot = kMaxWatch;
+    uint32_t watch_slot = MirrorWatch::kMost;
 };
 struct GpuWrite {
     const MlrMTLCommandBuffer* cb;  // until it is committed
     uint64_t seq;                   // from then on: its submission number
     uint64_t buffer, at, bytes;
 };
-struct WatchSlot {
-    std::atomic<uintptr_t> begin{0};
-    std::atomic<uintptr_t> end{0};
-    std::atomic<BufferMirror*> mirror{nullptr};
-};
 // Leaf locks: g_mtx for the list and for both sides of every mirror, g_writes_mtx for g_writes. The two are never held together.
 std::mutex g_mtx, g_writes_mtx;
 std::vector<Entry>& g_list = *new std::vector<Entry>;  // never destroyed: the game's threads outlive main
-WatchSlot* const g_watch = new WatchSlot[kMaxWatch];
-std::atomic<uint32_t> g_watch_hi{0};
-uint32_t g_watch_cursor = 0;  // under g_mtx: round-robin slot allocation
+MirrorWatch g_watch;  // changed under g_mtx
 // g_list as work for the helper threads: pages of one mirror, and the pieces of each step (about kPartPages together). Made
 // anew after the list has changed.
 struct Piece {
@@ -65,78 +57,30 @@ std::atomic<uint64_t> g_runs{0}, g_run_ns{0}, g_run_max_ns{0}, g_pages{0}, g_byt
 
 bool cold_enabled() {
     static const bool s_on = [] {
-        const char* v = std::getenv("MACHLATOR_CPU_COPY_COLD");
-        return !v || v[0] != '0';
+        const char* v = std::getenv("MACHLATOR_CPU_COPY_COLD");  // Debug, Runtime switches
+        return (!v || v[0] != '0') && ::sysconf(_SC_PAGESIZE) == static_cast<long>(BufferMirror::kPage);
     }();
     return s_on;
 }
 
-// core::g_mirror_fault_hook: async-signal-safe write-fault handler for cold mirror chunks.
+// core::g_mirror_fault_hook, in the crash handler of the thread that wrote.
 bool on_fault(void* addr) {
-    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
-    const uint32_t hi = g_watch_hi.load(std::memory_order_acquire);
-    for (uint32_t i = 0; i < hi; ++i) {
-        const uintptr_t e = g_watch[i].end.load(std::memory_order_acquire);
-        if (a >= e) continue;
-        const uintptr_t b = g_watch[i].begin.load(std::memory_order_relaxed);
-        if (a < b) continue;
-        BufferMirror* const m = g_watch[i].mirror.load(std::memory_order_acquire);
-        if (!m) return false;
-        const size_t c = (a - b) / (BufferMirror::kChunkPages * BufferMirror::kPage);
-        if (!m->wake_chunk(c)) return false;
-        g_wakes.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
-    return false;
+    if (!g_watch.on_fault(addr)) return false;
+    g_wakes.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
+// core::g_mirror_kernel_write_hook.
+void on_kernel_write(const void* addr, size_t len, bool begins) { g_watch.kernel_write(addr, len, begins); }
 
-// core::g_mirror_prepare_hook: wake any cold chunks before read()/pread() writes into them.
-void on_prepare(const void* addr, size_t len) {
-    const uint32_t hi = g_watch_hi.load(std::memory_order_acquire);
-    if (hi == 0) return;
-    const uintptr_t a = reinterpret_cast<uintptr_t>(addr), a_end = a + len;
-    for (uint32_t i = 0; i < hi; ++i) {
-        const uintptr_t e = g_watch[i].end.load(std::memory_order_acquire);
-        if (e == 0 || a >= e) continue;
-        const uintptr_t b = g_watch[i].begin.load(std::memory_order_relaxed);
-        if (a_end <= b) continue;
-        BufferMirror* const m = g_watch[i].mirror.load(std::memory_order_acquire);
-        if (!m) continue;
-        const uintptr_t s = a > b ? a : b;
-        const uintptr_t t = a_end < e ? a_end : e;
-        if (s < t) m->wake_range(static_cast<size_t>(s - b), static_cast<size_t>(t - b));
-    }
-}
-
+// g_mtx held.
 uint32_t register_watch(BufferMirror* m) {
-    if (!cold_enabled()) return kMaxWatch;
-    static bool s_hooked = false;
-    if (!s_hooked) {
-        s_hooked = true;
-        core::g_mirror_prepare_hook.store(&on_prepare, std::memory_order_release);
+    if (!cold_enabled()) return MirrorWatch::kMost;
+    const uint32_t slot = g_watch.add(m);
+    if (!core::g_mirror_fault_hook.load(std::memory_order_relaxed)) {
+        core::g_mirror_kernel_write_hook.store(&on_kernel_write, std::memory_order_release);
         core::g_mirror_fault_hook.store(&on_fault, std::memory_order_release);
     }
-    for (uint32_t step = 0; step < kMaxWatch; ++step) {
-        const uint32_t idx = (g_watch_cursor + step) % kMaxWatch;
-        if (g_watch[idx].end.load(std::memory_order_relaxed) != 0) continue;
-        const uintptr_t b = reinterpret_cast<uintptr_t>(m->cpu());
-        g_watch[idx].mirror.store(m, std::memory_order_relaxed);
-        g_watch[idx].begin.store(b, std::memory_order_relaxed);
-        g_watch[idx].end.store(b + m->room(), std::memory_order_release);
-        g_watch_cursor = (idx + 1) % kMaxWatch;
-        uint32_t hi = g_watch_hi.load(std::memory_order_relaxed);
-        if (idx + 1 > hi) g_watch_hi.store(idx + 1, std::memory_order_release);
-        return idx;
-    }
-    return kMaxWatch;
-}
-
-void unregister_watch(uint32_t slot, BufferMirror* m) {
-    if (slot < kMaxWatch) {
-        g_watch[slot].end.store(0, std::memory_order_release);
-        g_watch[slot].mirror.store(nullptr, std::memory_order_release);
-    }
-    m->uncool_all();
+    return slot;
 }
 
 bool wanted() {
@@ -195,7 +139,7 @@ void lay_out(const std::vector<Entry>& list, Steps& to) {
     to.begin.assign(1, 0);
     size_t in_step = 0;
     for (const Entry& e : list) {
-        const bool watchable = e.watch_slot < kMaxWatch;
+        const bool watchable = e.watch_slot < MirrorWatch::kMost;
         const size_t all = e.mirror->pages();
         if (all <= BufferMirror::kChunkPages) {
             if (in_step != 0 && in_step + all > kPartPages) {
@@ -288,8 +232,8 @@ std::shared_ptr<BufferMirror> detach(vk::VkAllocatedBuffer& b) {
     g_list.pop_back();
     g_steps.stale = true;
     g_count.fetch_sub(1, std::memory_order_release);
-    unregister_watch(gone.front().watch_slot, gone.front().mirror.get());
-    gone.front().watch_slot = kMaxWatch;
+    g_watch.remove(gone.front().watch_slot, gone.front().mirror.get());
+    gone.front().watch_slot = MirrorWatch::kMost;
     Steps last;
     lay_out(gone, last);
     hand_over(last, /*allow_cool=*/false);

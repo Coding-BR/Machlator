@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """BiNit single-instruction differential against the translator in `main`:
 
-  * binit_harness  — every row of a BiNit export line is run by the interpreter
+  * binit_harness  — every row of a BiNit export line is run by the JIT (BINIT_INTERP=1: by the interpreter)
     and its final state (8 GPRs, flags, mem0) compared with the dataset;
   * diff64         — the same row run twice (interpreter, JIT), the two results
     compared with each other (a disagreement is a JIT bug by construction);
@@ -22,7 +22,8 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 CORE = ROOT / "runtime" / "third_party" / "aarchx"
-OUT = pathlib.Path(os.environ.get("X86_TEST_OUT", str(ROOT / "work" / "test_x86")))
+# a folder of its own: run_core_test.py keeps objects of the same names there, built for Android
+OUT = pathlib.Path(os.environ.get("X86_TEST_OUT", str(ROOT / "work" / "test_x86"))) / "binit"
 DATA = pathlib.Path(os.environ.get("X86_TEST_DATA", str(ROOT / "work" / "test_data")))
 CLANG = os.environ.get("CLANG", "clang")
 QEMU = os.environ.get("QEMU_AARCH64", "qemu-aarch64")
@@ -81,7 +82,7 @@ def link(objs: list[pathlib.Path], src: pathlib.Path, name: str) -> pathlib.Path
 
 
 def cases_file(maxn: int) -> pathlib.Path:
-    out = OUT / "cases.txt"
+    out = OUT / (f"cases_{maxn}.txt" if maxn else "cases.txt")
     if out.exists() and out.stat().st_size > 0:
         return out
     run([sys.executable, str(HERE / "binit_export.py"), str(DATA / "binit"), str(out), "--all",
@@ -89,10 +90,10 @@ def cases_file(maxn: int) -> pathlib.Path:
     return out
 
 
-def run_exe(exe: pathlib.Path, *args: str) -> None:
+def run_exe(exe: pathlib.Path, *args: str) -> bool:
     cmd = [exe, *args] if not QEMU else [QEMU, exe, *args]
     print("+", " ".join(str(c) for c in cmd))
-    subprocess.run([str(c) for c in cmd], check=False)
+    return subprocess.run([str(c) for c in cmd], check=False).returncode == 0
 
 
 def main() -> int:
@@ -102,13 +103,15 @@ def main() -> int:
         maxn = int(sys.argv[sys.argv.index("--max") + 1])
     OUT.mkdir(parents=True, exist_ok=True)
     objs = build_objs()
-    cases = cases_file(maxn)
+    good = True
+    if which in ("binit", "diff64", "all"):
+        cases = cases_file(maxn)
     if which in ("binit", "all"):
         exe = link(objs, HERE / "binit_harness.c", "binit_harness")
-        run_exe(exe, str(cases), "0")
+        good &= run_exe(exe, str(cases), "0")
     if which in ("diff64", "all"):
         exe = link(objs, HERE / "diff64.c", "diff64")
-        run_exe(exe, str(cases), "0")
+        good &= run_exe(exe, str(cases), "0")
     if which in ("focaccia", "all"):
         fx = link(objs, HERE / "fxstep.c", "fxstep")
         fc = DATA / "focaccia"
@@ -116,9 +119,9 @@ def main() -> int:
         if not corpus.exists():
             run([sys.executable, str(HERE / "gen_corpus.py"), str(corpus)])
         with open(OUT / "focaccia_cases.jsonl", "wb") as f:
-            subprocess.run([str(fx), str(corpus)], stdout=f, check=True)
+            subprocess.run([str(c) for c in ([QEMU] if QEMU else []) + [fx, corpus]], stdout=f, check=True)
         run([sys.executable, str(HERE / "focaccia_check.py"), str(fc), str(OUT / "focaccia_cases.jsonl")])
-    return 0
+    return 0 if good else 1
 
 
 if __name__ == "__main__":

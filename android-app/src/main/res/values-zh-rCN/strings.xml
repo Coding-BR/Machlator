@@ -231,8 +231,10 @@
     <string name="switch_arm_fixes">在使用手机自带驱动的 Mali 上默认开启：在绘制、等待图形芯片以及着色器中绕过该驱动的已知错误。如果某个游戏在 0.6.41 中表现变差，请尝试关闭。下次启动会重新构建着色器。对其他图形芯片没有影响。</string>
     <string name="switch_uncached_atomics">在 Xclipse 以及 Mali 等芯片（处理器访问显存时不经过缓存）的手机上默认开启：游戏放在显存里的锁和计数器会以安全的方式处理。关闭后，NBA 2K 等游戏可能会闪退或使手机重启，与 0.6.42 及更早版本相同。只有当游戏从 0.6.43 起变慢时才需要尝试关闭。对骁龙手机没有影响。</string>
     <string name="switch_cpu_copy">用于测试在 Xclipse 或 Mali 手机上运行缓慢的游戏（这类芯片上处理器访问显存时不经过缓存）：游戏的大型共享缓冲区（32 MB 及以上）放在普通内存中，只有发生变化的内容才会传给图形芯片。最多会占用相当于这些缓冲区两倍大小的内存。如果游戏的着色器会写入这类缓冲区，可能会出现错误。</string>
+    <string name="switch_cpu_copy_cold">游戏有一段时间没有写入的副本部分会被跳过，直到再次写入为止，因此每帧需要比较的内容少得多。关闭后每次都会检查全部内容。仅与 MACHLATOR_CPU_COPY 一起使用时有效。</string>
     <string name="switch_cpu_copy_on">在处理器访问显存时不经过缓存的非骁龙手机上，NBA 2K 默认开启：游戏的对象放在普通内存中，只有发生变化的内容才会传给图形芯片。关闭后，游戏直接使用显存，与 0.6.43 及更早版本相同。</string>
-    <string name="switch_cpu_copy_small">用于测试 Mali 或 Xclipse 手机上的 NBA 2K：如果大型缓冲区已在普通内存中但游戏仍然很慢，则把游戏的所有共享缓冲区都放进普通内存，而不仅是最大的那个。大约多占用 200 MB 内存。必须与 MACHLATOR_CPU_COPY 一起使用：在其他游戏中请同时开启该项。</string>
+    <string name="switch_cpu_copy_small">与 MACHLATOR_CPU_COPY 一起使用的测试项，适用于大型缓冲区已在普通内存中但仍然很慢的游戏：把游戏的所有共享缓冲区都放进普通内存，而不仅是大型的。大约多占用 200 MB 内存。</string>
+    <string name="switch_cpu_copy_small_on">在非骁龙手机上的 NBA 2K 中默认开启：游戏的所有共享缓冲区都放在普通内存中，而不仅是最大的那个。大约多占用 200 MB 内存。关闭后只有最大的那个在普通内存中，与 0.6.66 及更早版本相同。</string>
     <string name="switch_mali_counters">仅用于 Mali：从图形芯片自带的计数器读取其负载和频率并写入日志。只有少数手机允许读取；不允许时日志会注明。对其他图形芯片没有影响。</string>
     <string name="switch_mali_const_hoist">针对使用手机自带驱动的 Mali 的速度测试。着色器会在用到常量时再读取，而不是在开始时全部读取；使用 PanVK 时一直如此。请在同一位置对比开启和不开启时的 FPS。开启后首次启动会重新构建着色器。</string>
     <string name="blue">蓝色</string>

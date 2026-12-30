@@ -115,6 +115,9 @@ int main(int argc, char **argv)
         memset(ocerz_g2h(MEM_WIN), 0, MEM_WIN_SIZE);
         *(uint64_t *)ocerz_g2h(MEM0_ADDR) = memv;
 
+        char mb0[33], ma0[33];
+        hex((unsigned char *)ocerz_g2h(MEM0_ADDR), 16, mb0);   /* before the step */
+
         ocerz_cpu_reset(cpu);
         for (int i = 0; i < 16; i++) cpu->gpr[RIDX[i]] = g[i];
         cpu->rflags = rflags;
@@ -131,8 +134,6 @@ int main(int argc, char **argv)
         }
         ocerz_flags_materialize(cpu);
 
-        char mb0[33], ma0[33];
-        hex((unsigned char *)ocerz_g2h(MEM0_ADDR), 16, mb0);
         hex((unsigned char *)ocerz_g2h(MEM0_ADDR), 16, ma0);
 
         printf("{\"id\":%lld,\"pc\":\"0x%llx\",\"bytes\":\"%s\",\"before_flags\":\"0x%llx\",\"after_flags\":\"0x%llx\","

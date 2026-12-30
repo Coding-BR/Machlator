@@ -1911,7 +1911,7 @@ bool ui_window_asked_size(const void* w, double* width, double* height) {
     return true;
 }
 
-// On Android the window keeps the screen's size. A game that asks for another size while it runs (NSWindow
+// On Android the window keeps the screen's size. A Godot game that asks for another size while it runs (NSWindow
 // setFrame:display:) is told on the next run loop tick that the window was resized, as AppKit would, so it reads the
 // screen's size back instead of keeping the size it asked for. Godot 3 takes its viewport and input size only from
 // windowDidResize: and otherwise stays at its project's test size (Luck be a Landlord: 600x600 in a 1920x1080 frame).

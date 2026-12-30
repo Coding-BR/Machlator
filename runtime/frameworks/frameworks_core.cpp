@@ -50,6 +50,7 @@
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
 #include "../core/thread_annotations.hpp"
+#include "../darwin/cold_memory.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "../darwin/darwin_sync.hpp"
@@ -5787,10 +5788,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                          "screen %ux%u", static_cast<void*>(w), r.x, r.y, r.w, r.h,
                          g_display.width, g_display.height);
             }
-            // A game that resizes its window while it runs is told on the next run loop tick that the window is
-            // still the screen's: Godot 3 sizes its viewport and input from windowDidResize:, and otherwise keeps the
-            // size it asked for (a 600x600 corner of the 1920x1080 frame).
-            if (ui_window_frame_asked(w, r.w, r.h)) {
+            // Godot 3 sizes its viewport and input from windowDidResize:, and otherwise keeps the size it asked for (a
+            // 600x600 corner of the 1920x1080 frame): it is told on the next run loop tick that the window is still the
+            // screen's. Not the other engines: Unreal and Unity read -frame, and would take the news for a wish of the
+            // player's to have another resolution than the one just chosen.
+            if (w && std::strncmp(objc_class_name(w), "Godot", 5) == 0 && ui_window_frame_asked(w, r.w, r.h)) {
                 g_shown_resize_pending.store(true, std::memory_order_release);
                 wake_main_run_loop();
             }

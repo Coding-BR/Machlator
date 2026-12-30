@@ -994,6 +994,7 @@ typedef struct JitBlock {
     uint64_t hoist_sig;
     X86Insn *insns;
     int n_insns;
+    uint8_t gone;                       /* Machlator: it has left the table (retired); never cleared (JitThr.last_blk) */
     JitInsnRef *iref;
     X86Insn *kept;
     uint16_t n_kept;
@@ -2587,6 +2588,8 @@ typedef struct JitThr {
     int tso_checked;            /* this thread asked for hardware TSO (ocerz_jit_hwtso_thread); its own field */
     uint64_t sr_gen;            /* the single-runner generation this thread last synced to */
     OcerzCPU *cpu;
+    JitBlock *last_blk;         /* Machlator: the block this thread ran last from ocerz_jit_step, and its key */
+    uint64_t last_key;
     struct JitThr *next;
 } JitThr;
 static JitThr *g_jit_thr;
@@ -30806,6 +30809,8 @@ void ocerz_jit_destroy(OcerzJit *jit)
         return;
     if (ocerz_perfstat > 0)
         ps_report(jit);
+    for (JitThr *t = __atomic_load_n(&g_jit_thr, __ATOMIC_ACQUIRE); t; t = t->next)
+        t->last_blk = NULL;
     for (unsigned i = 0; i < JIT_HASH_SIZE; i++)
         block_list_destroy(jit->buckets[i]);
     retired_list_destroy(jit->retired);
@@ -30937,6 +30942,7 @@ static void invalidate_all_locked(OcerzJit *jit)
     }
     for (size_t k = 0; k < jit->n_live; k++) {
         JitBlock *b = jit->live[k];
+        __atomic_store_n(&b->gone, 1, __ATOMIC_RELEASE);
         b->retired_next = jit->retired;
         jit->retired = b;
     }
@@ -31255,6 +31261,7 @@ static void retire_unlink_hits(OcerzJit *jit, JitBlock **hits, size_t n_hits)
             __atomic_store_n(pp, b->hnext, __ATOMIC_RELEASE);
         gran_block(b, -1);
         tc_noload_add(b->key);
+        __atomic_store_n(&b->gone, 1, __ATOMIC_RELEASE);
         b->retired_next = jit->retired;
         jit->retired = b;
     }
@@ -32694,6 +32701,7 @@ static void flip_retire_locked(struct OcerzVM *vm, OcerzJit *jit, JitBlock *blk)
     jit->n_live--;
     gran_block(blk, -1);
     tc_noload_add(blk->key);
+    __atomic_store_n(&blk->gone, 1, __ATOMIC_RELEASE);
     blk->retired_next = jit->retired;
     jit->retired = blk;
     for (unsigned i = 0; i < g_ras_slot_n; i++)
@@ -33033,6 +33041,7 @@ static void jit_arena_reset_locked(OcerzJit *jit)
     for (size_t k = 0; k < jit->n_live; k++) {
         JitBlock *b = jit->live[k];
         __atomic_store_n(&jit->buckets[hash_key(b->key)], (JitBlock *)NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&b->gone, 1, __ATOMIC_RELEASE);
         b->retired_next = jit->retired;
         jit->retired = b;
     }
@@ -33812,16 +33821,6 @@ int ocerz_jit_aot(struct OcerzVM *vm, const uint64_t *seed, size_t nseed, const 
     return rc;
 }
 
-/* One-entry per-thread cache of the last block looked up: the VM loop re-enters
-   the same block's first instruction after a ret (a host callback returns into
-   its guest caller, the caller's next instruction is translated again).  The key
-   and the flush / retire generations are kept with it; a hit needs no hash and
-   no bucket walk.  A miss falls back to cache_lookup as before. */
-static __thread JitBlock *t_last_blk;
-static __thread uint64_t t_last_key;
-static __thread uint64_t t_last_gen;
-static __thread uint64_t t_last_retire;
-
 int ocerz_jit_step(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     g_trip_jit = vm->jit;
@@ -33887,13 +33886,12 @@ int ocerz_jit_step(struct OcerzVM *vm, OcerzCPU *cpu)
             sr_sync(cpu);
     }
     uint64_t gen = __atomic_load_n(&g_flush_gen, __ATOMIC_SEQ_CST);
-    uint64_t retire = __atomic_load_n(&ocerz_jit_retire_count, __ATOMIC_ACQUIRE);
+    /* The block this thread ran last, when it is asked for again: a call from the host that comes back to one function
+       needs no look into the table.  A block that has left the table says so itself (gone), whichever way it left:
+       a flipped branch, a promotion or a placed continuation retires one block without a new generation. */
     uint64_t key = jit_key(cpu->rip, cpu->mode32);
-    JitBlock *b;
-    if (t_last_blk && t_last_key == key && t_last_gen == gen && t_last_retire == retire &&
-        !cpu->mode32 && !cpu->side_blk && t_last_blk->code)
-        b = t_last_blk;
-    else
+    JitBlock *b = t->last_blk;
+    if (!b || t->last_key != key || __atomic_load_n(&b->gone, __ATOMIC_ACQUIRE))
         b = cache_lookup(jit, cpu->rip, cpu->mode32);
     if (__builtin_expect(cpu->tier_budget == 0, 0) && tier_tick_on()) {
         cpu->tier_budget = (uint32_t)tier_budget_init();
@@ -34011,8 +34009,8 @@ int ocerz_jit_step(struct OcerzVM *vm, OcerzCPU *cpu)
         __atomic_store_n(&t->frames, base, __ATOMIC_SEQ_CST);
         return __atomic_load_n(&g_flush_req, __ATOMIC_SEQ_CST) ? OCERZ_EUNSUP : OCERZ_STEP_OK;
     }
-    t_last_blk = b; t_last_key = key; t_last_gen = gen;
-    t_last_retire = __atomic_load_n(&ocerz_jit_retire_count, __ATOMIC_ACQUIRE);
+    t->last_blk = b;
+    t->last_key = key;
     int r = b->code(vm, cpu);
     __atomic_store_n(&t->frames, base, __ATOMIC_SEQ_CST);
     return r;

@@ -2567,9 +2567,11 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         M(in, "read:maxLength:", +[](InputStreamObj* self, SEL, uint8_t* buf, uint64_t max) -> int64_t {
             if (!self || !buf || (self->status != 2 && self->status != 5)) return -1;
             if (self->fd >= 0) {
+                const auto most = static_cast<size_t>(std::min<uint64_t>(max, 1u << 30));
+                const darwin::cold::KernelWrite kernel_write(buf, most);
                 ssize_t n;
                 do {
-                    n = ::read(self->fd, buf, static_cast<size_t>(std::min<uint64_t>(max, 1u << 30)));
+                    n = ::read(self->fd, buf, most);
                 } while (n < 0 && errno == EINTR);
                 if (n < 0) {
                     self->error = errno;

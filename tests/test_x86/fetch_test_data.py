@@ -9,7 +9,7 @@ projects); this script downloads it into a local folder:
   DIR/               default: work/test_data (under the repo root)
     binit/           instructions.parquet, test_cases.parquet, test_results.parquet
                      from https://binit.wazab.in/data/ (the BiNit dataset)
-    focaccia/        TUM-DSE/focaccia source (the symbolic oracle)
+    focaccia/        TUM-DSE/focaccia source (the symbolic oracle), always the same commit
 
 `binit_export.py` turns the BiNit parquet into the line format that
 `binit_harness` and `diff64` read; both can then be run with
@@ -25,7 +25,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
 BINIT = ("instructions", "test_cases", "test_results")
-FOCACCIA = "https://codeload.github.com/TUM-DSE/focaccia/tar.gz/refs/heads/main"
+FOCACCIA = "https://codeload.github.com/TUM-DSE/focaccia/tar.gz/42764584d7cc8339d3777d25727a9d8f0ce20441"
 
 
 def wget(url: str, out: pathlib.Path) -> None:
@@ -35,12 +35,14 @@ def wget(url: str, out: pathlib.Path) -> None:
         return
     print(f"get  {url} -> {out}")
     req = urllib.request.Request(url, headers={"User-Agent": "machlator-test-data"})
-    with urllib.request.urlopen(req, timeout=300) as r, open(out, "wb") as f:
+    part = out.with_name(out.name + ".part")  # a download that breaks off is not taken for the file
+    with urllib.request.urlopen(req, timeout=300) as r, open(part, "wb") as f:
         while True:
             b = r.read(1 << 20)
             if not b:
                 break
             f.write(b)
+    part.replace(out)
 
 
 def main() -> int:

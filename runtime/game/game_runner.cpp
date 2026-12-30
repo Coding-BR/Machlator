@@ -778,12 +778,11 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
             errno = saved_errno;
             return;
         }
-        // Cold CPU-copy mirror chunk: restore write access on a write fault and retry.
-        if (fault_was_write(uctx_raw)) {
-            if (auto hook = core::g_mirror_fault_hook.load(std::memory_order_acquire); hook && hook(info->si_addr)) {
-                errno = saved_errno;
-                return;
-            }
+        // Cold CPU-copy mirror chunk: write access again, and the instruction once more. Such pages can always be read,
+        // so a fault there is a write, also on a kernel that does not say which it was.
+        if (auto hook = core::g_mirror_fault_hook.load(std::memory_order_acquire); hook && hook(info->si_addr)) {
+            errno = saved_errno;
+            return;
         }
         // Memory on its way to storage (cold_memory.hpp): the write waited.
         if (darwin::cold::on_fault(info->si_addr)) {

@@ -23,7 +23,7 @@ from focaccia.compare import compare_symbolic
 ARCH = x86.ArchX86()
 REGS = ["RAX","RBX","RCX","RDX","RSI","RDI","RBP","RSP",
         "R8","R9","R10","R11","R12","R13","R14","R15"]
-MEM0_ADDR = 0x666666010100
+MEM0_ADDR = 0x01000100  # fxstep.c
 MEM_BYTES = 16
 
 class S(ProgramState):
