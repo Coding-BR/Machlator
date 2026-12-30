@@ -15,7 +15,7 @@ namespace machlator::darwin {
 // log 174258; who imports what: docs/control_unresolved_imports.txt). Registered by register_darwin_compat_shims after
 // its own set, so these replace the fallbacks there of the same name:
 //   named semaphores over a futex; Mach thread suspend / resume / get_state / info by a signal that parks the thread
-//   and keeps its registers; get/make/setcontext with the Darwin ucontext layout (libplatform's arm64 code);
+//   and keeps its registers; get/make/set/swapcontext with the Darwin ucontext layout (libplatform's arm64 code);
 //   pthread *_np queries; mach_vm_remap, host_page_size, mlock; POSIX calls whose structures or constants differ
 //   (utimes, futimens, setitimer, termios, getifaddrs with sa_len, sendmsg / recvmsg control messages, uname, confstr,
 //   struct passwd); regex; clonefile / copyfile; exec of another macOS program (set_exec_handler), posix_spawn as the error macOS
@@ -113,4 +113,5 @@ void end_fork_child_on_exit(const char* what, int code);
 // arguments in an array, callable from host code.
 extern "C" int mlr_darwin_getcontext(void* ucp);
 extern "C" int mlr_darwin_setcontext(const void* ucp);
+extern "C" int mlr_darwin_swapcontext(void* oucp, const void* ucp);
 extern "C" void mlr_makecontext_args(void* ucp, void (*func)(), int argc, const uint64_t* args);
