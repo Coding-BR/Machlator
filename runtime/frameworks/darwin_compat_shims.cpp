@@ -4087,6 +4087,8 @@ uint32_t compat_steam_drm_auth_ticket(void*, void*, int32_t, uint32_t* pcb) {
 bool compat_steam_drm_true_v(void*) { return g_steam_drm_free; }
 uint64_t compat_steam_drm_steamid(void*) { return g_steam_drm_free ? g_steam_offline_id : 0; }
 const char* compat_steam_drm_name(void*) { return "Player"; }
+// ISteamFriends::GetFriendPersonaName: the player name Slay the Spire 2 asks for in combat hover tips.
+const char* compat_steam_drm_friend_name(void*, uint64_t) { return "Player"; }
 const char* compat_steam_drm_lang(void*) { return "english"; }
 const char* compat_steam_drm_ui_lang(void*) { return g_steam_offline_language.c_str(); }
 bool compat_steam_drm_false_v(void*) { return false; }
@@ -6747,6 +6749,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(st, "_SteamAPI_ISteamUser_BLoggedOn", &compat_steam_drm_true_v);
     reg(st, "_SteamAPI_ISteamUser_GetAuthSessionTicket", &compat_steam_drm_auth_ticket);
     reg(st, "_SteamAPI_ISteamFriends_GetPersonaName", &compat_steam_drm_name);
+    reg(st, "_SteamAPI_ISteamFriends_GetFriendPersonaName", &compat_steam_drm_friend_name);
     reg(st, "_SteamAPI_ISteamFriends_SetRichPresence", &compat_steam_drm_set_rich);
     reg(st, "_SteamAPI_ISteamFriends_GetFriendCount", &compat_steam_drm_zero_v);
     reg(st, "_SteamAPI_ISteamApps_GetCurrentGameLanguage", &compat_steam_drm_lang);
