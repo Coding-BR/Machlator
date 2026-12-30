@@ -300,6 +300,11 @@ class MainActivity : Activity(), TurnedScreen {
         setup.save()
     }
 
+    override fun onDestroy() {
+        if (::saves.isInitialized) saves.onDestroyed()
+        super.onDestroy()
+    }
+
     // ---------------------------------------------------------------- the page
 
     private val listHost = object : GameSettingsList.Host {

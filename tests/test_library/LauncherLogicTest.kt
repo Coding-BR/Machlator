@@ -666,11 +666,27 @@ private fun steamOfflineTests() {
     val a = 76561197960265729L + 1000
     val b = a + 1
     val support = "home/Library/Application Support"
+    val old = "$support/HelloGames/NMS/st_$own/save.hg"
+    val accountSave = "$support/HelloGames/NMS/st_$a/save.hg"
+    fun write(dir: java.io.File, files: List<String>) {
+        for (f in files) java.io.File(dir, f).let { if (f.endsWith("/")) it.mkdirs() else { it.parentFile.mkdirs(); it.writeText("x") } }
+    }
     // One game with these files in its data folder: what it is told by the starts after one another.
     fun starts(files: List<String>, vararg accounts: Long?): List<Long> {
         val dir = java.nio.file.Files.createTempDirectory("steamoffline").toFile()
         try {
-            for (f in files) java.io.File(dir, f).let { if (f.endsWith("/")) it.mkdirs() else { it.parentFile.mkdirs(); it.writeText("x") } }
+            write(dir, files)
+            return accounts.map { SteamOffline.steamId(dir, it) }
+        } finally { dir.deleteRecursively() }
+    }
+    // Account a was used and noted, then an import replaced the saves in home with these files.
+    fun imported(files: List<String>, vararg accounts: Long?): List<Long> {
+        val dir = java.nio.file.Files.createTempDirectory("steamoffline").toFile()
+        try {
+            write(dir, listOf(accountSave))
+            SteamOffline.steamId(dir, a)
+            java.io.File(dir, "home").deleteRecursively()
+            write(dir, files)
             return accounts.map { SteamOffline.steamId(dir, it) }
         } finally { dir.deleteRecursively() }
     }
@@ -679,7 +695,6 @@ private fun steamOfflineTests() {
     eq("steam offline: it stays after signing out", starts(emptyList(), a, null, a), listOf(a, a, a))
     eq("steam offline: another account's", starts(emptyList(), a, b, null), listOf(a, b, b))
     eq("steam offline: signed in later, nothing saved yet", starts(emptyList(), null, a, null), listOf(own, a, a))
-    val old = "$support/HelloGames/NMS/st_$own/save.hg"
     eq("steam offline: the saves of before are found", starts(listOf(old), a, null, a), listOf(own, own, own))
     eq("steam offline: also beside those of Steam mode", starts(listOf(old, "$support/HelloGames/NMS/st_$a/save.hg"), a), listOf(own))
     eq("steam offline: Steam mode's alone", starts(listOf("$support/SlayTheSpire2/steam/$a/profile1/saves/progress.save"), a), listOf(a))
@@ -688,6 +703,10 @@ private fun steamOfflineTests() {
     eq("steam offline: what is no save", listOf("$support/Game/$own/", "$support/Game/shader_cache/$own/1.bin", "$support/Game/139734273.dat", "logs/$own.txt")
         .map { starts(listOf(it), a).single() }, List(4) { a })
     eq("steam offline: a damaged note", starts(listOf("steam_offline_id"), a, null), listOf(a, a))
+    eq("steam offline: an import, signed in", imported(listOf(old), a), listOf(own))
+    eq("steam offline: an import, signed out", imported(listOf(old), null), listOf(own))
+    eq("steam offline: an import, another account signed in", imported(listOf(old), b), listOf(own))
+    eq("steam offline: both save kinds with the account noted", imported(listOf(old, accountSave), a, null), listOf(a, a))
 
     fun named(vararg tags: String) = tags.map { SteamOffline.language(java.util.Locale.forLanguageTag(it)) }
     eq("steam offline: languages of the launcher", named(*L10N_TAGS), listOf("english", "schinese", "brazilian", "spanish", "ukrainian", "russian"))
