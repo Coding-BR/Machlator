@@ -154,7 +154,11 @@ object SteamRuntime {
                 if (!SteamRuntimePackage.verify(zip, p)) throw IllegalStateException("the download does not match Valve's checksum")
                 val dir = File(runtimeDir(app), p.version)
                 val names = SteamRuntimePackage.unpack(zip, dir)
-                File(runtimeDir(app), "current.tmp").apply { writeText(p.version) }.renameTo(currentFile(app))
+                val tmp = File(runtimeDir(app), "current.tmp").apply { writeText(p.version) }
+                if (!tmp.renameTo(currentFile(app))) {
+                    tmp.delete()
+                    throw IllegalStateException("could not write current")
+                }
                 runtimeDir(app).listFiles()?.filter { it.isDirectory && it.name != p.version }?.forEach { it.deleteRecursively() }
                 Log.i(TAG, "steam runtime: client ${p.version} installed: ${names.joinToString()}")
             } catch (e: Throwable) {
