@@ -2,9 +2,7 @@ package com.K1rAQu.Machlator
 
 import android.content.Context
 import `in`.dragonbra.javasteam.steam.cdn.Server
-import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.io.File
-import java.security.Security
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
@@ -70,13 +68,6 @@ object SteamStore {
     fun load(ctx: Context) {
         if (loaded) return
         loaded = true
-        // Android's own "BC" provider is a cut-down one; JavaSteam needs the full Bouncy Castle under that name.
-        runCatching {
-            if (Security.getProvider("BC")?.javaClass != BouncyCastleProvider::class.java) {
-                Security.removeProvider("BC")
-                Security.addProvider(BouncyCastleProvider())
-            }
-        }.onFailure { log("security provider: $it") }
         val p = prefs(ctx)
         account = p.getString("account", null)
         if (account != null && p.getString("token", null) != null) auth = Auth.SIGNED_IN
