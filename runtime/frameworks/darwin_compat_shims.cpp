@@ -3862,10 +3862,15 @@ bool steam_input_version(const char* version) {
 // run were never found by the next. It is the id the flat SteamAPI_ISteamUser_GetSteamID has always given.
 static void* g_steam_user_vtable[512];
 static void* g_steam_client_vtable[512];
+static void* g_steam_utils_vtable[512];
 static SteamDrmIface g_steam_user_sentinel;
 static SteamDrmIface g_steam_client_sentinel;
+static SteamDrmIface g_steam_utils_sentinel;
 int32_t compat_steam_drm_handle();
 uint64_t compat_steam_drm_steamid(void*);
+bool compat_steam_drm_false_v(void*);
+int compat_steam_drm_zero_v(void*);
+const char* compat_steam_drm_ui_lang(void*);
 // Without Steam the questions below are answered with 0 or NULL. The first of each kind is logged: a program that stops over
 // such an answer looked in its log like one that never asked.
 void* steam_none(const char* what, const void* caller) {
@@ -3899,11 +3904,21 @@ void steam_drm_init_fake_object() {
     for (auto& slot : g_steam_drm_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
     for (auto& slot : g_steam_user_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
     for (auto& slot : g_steam_client_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
+    for (auto& slot : g_steam_utils_vtable) slot = reinterpret_cast<void*>(&compat_steam_drm_vtable_stub);
     g_steam_user_vtable[0] = reinterpret_cast<void*>(&compat_steam_drm_handle);       // GetHSteamUser
     g_steam_user_vtable[2] = reinterpret_cast<void*>(&compat_steam_drm_steamid);      // GetSteamID
     g_steam_client_vtable[5] = reinterpret_cast<void*>(&compat_steam_drm_user_iface);  // GetISteamUser
     g_steam_user_sentinel.vtable = g_steam_user_vtable;
     g_steam_client_sentinel.vtable = g_steam_client_vtable;
+    // ISteamUtils010, the interface C++ games call SteamUtils() for (GodotSteam, Source). The generic stub answers
+    // every call with its own non-null address, which made Godot games believe they run on a Steam Deck
+    // (Luck be a Landlord then forces 1280x800 on every start and enables Deck-only input). Answer the two hardware
+    // questions with false, the UI language with the same offline language the flat API returns, and app id with 0.
+    g_steam_utils_vtable[9] = reinterpret_cast<void*>(&compat_steam_drm_zero_v);          // GetAppID
+    g_steam_utils_vtable[23] = reinterpret_cast<void*>(&compat_steam_drm_ui_lang);         // GetSteamUILanguage
+    g_steam_utils_vtable[26] = reinterpret_cast<void*>(&compat_steam_drm_false_v);         // IsSteamInBigPictureMode
+    g_steam_utils_vtable[34] = reinterpret_cast<void*>(&compat_steam_drm_false_v);         // IsSteamRunningOnSteamDeck
+    g_steam_utils_sentinel.vtable = g_steam_utils_vtable;
     for (auto& slot : g_steam_input_vtable) slot = reinterpret_cast<void*>(&compat_steam_input_vtable_stub);
     g_steam_drm_sentinel.vtable = g_steam_drm_vtable;
     g_steam_input_sentinel.vtable = g_steam_input_vtable;
@@ -3912,6 +3927,7 @@ void* steam_drm_iface_for(const char* version) {
     if (!g_steam_drm_free) return nullptr;
     if (steam_version_of(version, "SteamUser")) return &g_steam_user_sentinel;
     if (steam_version_of(version, "SteamClient")) return &g_steam_client_sentinel;
+    if (steam_version_of(version, "SteamUtils")) return &g_steam_utils_sentinel;
     if (!steam_input_version(version)) return &g_steam_drm_sentinel;
     void* input = steam_input_interface(version);
     return input ? input : static_cast<void*>(&g_steam_input_sentinel);

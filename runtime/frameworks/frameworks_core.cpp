@@ -5787,6 +5787,13 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                          "screen %ux%u", static_cast<void*>(w), r.x, r.y, r.w, r.h,
                          g_display.width, g_display.height);
             }
+            // A game that resizes its window while it runs is told on the next run loop tick that the window is
+            // still the screen's: Godot 3 sizes its viewport and input from windowDidResize:, and otherwise keeps the
+            // size it asked for (a 600x600 corner of the 1920x1080 frame).
+            if (ui_window_frame_asked(w, r.w, r.h)) {
+                g_shown_resize_pending.store(true, std::memory_order_release);
+                wake_main_run_loop();
+            }
         }));
         objc::register_method(g_cls_nswindow, "setFrame:display:animate:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect, bool, bool) {}));
         objc::register_method(g_cls_nswindow, "standardWindowButton:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, uint64_t) -> void* { return nullptr; }));
