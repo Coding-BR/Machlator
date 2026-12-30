@@ -28,13 +28,22 @@
 
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#endif
+
+#if defined(__aarch64__) && defined(__linux__)
+#include <arm_acle.h>
+#include <sys/auxv.h>
+#ifndef HWCAP_CRC32
+#define HWCAP_CRC32 (1 << 7)
+#endif
 #endif
 
 namespace machlator::gfx::metal {
 
 class BufferMirror {
 public:
-    static constexpr size_t kPage = 4096, kLine = 64;
+    static constexpr size_t kPage = 4096, kLine = 64, kChunkPages = 256;
 
     struct Sent {
         uint64_t pages = 0, bytes = 0;
@@ -54,7 +63,72 @@ public:
     uint8_t* cpu() const { return cpu_; }
     uint8_t* gpu() const { return gpu_; }
     size_t bytes() const { return bytes_; }
+    size_t room() const { return room_; }
     size_t pages() const { return marks_.size(); }
+    size_t num_chunks() const { return num_chunks_; }
+
+    bool is_chunk_cold(size_t c) const { return c < num_chunks_ && chunks_[c].cold.load(std::memory_order_acquire) != 0; }
+
+    // Async-signal-safe: restores PROT_READ | PROT_WRITE on a cold chunk from the SIGSEGV handler or prepare_memory().
+    bool wake_chunk(size_t c) {
+        if (c >= num_chunks_) return false;
+        if (chunks_[c].cold.load(std::memory_order_acquire) == 0) return true;
+        const size_t off = c * kChunkPages * kPage;
+        const size_t len = room_ - off < kChunkPages * kPage ? room_ - off : kChunkPages * kPage;
+        if (::mprotect(cpu_ + off, len, PROT_READ | PROT_WRITE) != 0) return false;
+        chunks_[c].woken.store(1, std::memory_order_relaxed);
+        chunks_[c].cold.store(0, std::memory_order_release);
+        return true;
+    }
+
+    void wake_range(size_t byte_from, size_t byte_to) {
+        if (byte_from >= room_ || byte_to <= byte_from) return;
+        if (byte_to > room_) byte_to = room_;
+        const size_t c0 = byte_from / (kChunkPages * kPage);
+        const size_t c1 = (byte_to - 1) / (kChunkPages * kPage);
+        for (size_t c = c0; c <= c1 && c < num_chunks_; ++c) {
+            if (chunks_[c].cold.load(std::memory_order_acquire) != 0) wake_chunk(c);
+        }
+    }
+
+    void uncool_all() {
+        for (size_t c = 0; c < num_chunks_; ++c) {
+            if (chunks_[c].cold.exchange(0, std::memory_order_acq_rel) != 0) {
+                const size_t off = c * kChunkPages * kPage;
+                const size_t len = room_ - off < kChunkPages * kPage ? room_ - off : kChunkPages * kPage;
+                ::mprotect(cpu_ + off, len, PROT_READ | PROT_WRITE);
+            }
+        }
+    }
+
+    // Gives the GPU what the CPU changed in chunk `c` ([first, last)) since the last time; write-protects chunks that
+    // stay unchanged so static buffers cost nothing on later commits.
+    Sent hand_over_chunk(size_t c, size_t first, size_t last, bool allow_cool) {
+        Chunk& ch = chunks_[c];
+        if (ch.cold.load(std::memory_order_acquire) != 0) return {};
+        if (ch.woken.exchange(0, std::memory_order_relaxed) != 0) {
+            ch.clean_runs = 0;
+            ch.cold_after = ch.cold_after >= 128 ? 255 : static_cast<uint8_t>(ch.cold_after * 2);
+        }
+        Sent s = hand_over(first, last);
+        if (s.pages > 0) {
+            ch.clean_runs = 0;
+            return s;
+        }
+        if (allow_cool && ch.cold_after < 255 && ++ch.clean_runs >= ch.cold_after) {
+            ch.clean_runs = 0;
+            const size_t off = c * kChunkPages * kPage;
+            const size_t len = room_ - off < kChunkPages * kPage ? room_ - off : kChunkPages * kPage;
+            ch.cold.store(1, std::memory_order_release);
+            if (::mprotect(cpu_ + off, len, PROT_READ) != 0) {
+                ch.cold.store(0, std::memory_order_release);
+                return s;
+            }
+            // Catch any CPU write that landed between hand_over() above and mprotect() completing.
+            return hand_over(first, last);
+        }
+        return s;
+    }
 
     // Gives the GPU what the CPU changed in the pages [first, last) since the last time. The CPU may go on writing: a word
     // written meanwhile goes now or with the next call. Different pages may be handed over by several threads at once.
@@ -63,7 +137,10 @@ public:
         for (size_t p = first; p < last && p < marks_.size(); ++p) {
             const size_t from = p * kPage, to = from + kPage < bytes_ ? from + kPage : bytes_;
             if (mark_of(cpu_ + from) == marks_[p]) continue;
-            for (size_t at = from; at < to; at += kLine) sent.bytes += line(at, to - at < kLine ? to - at : kLine);
+            size_t page_bytes = 0;
+            for (size_t at = from; at < to; at += kLine) page_bytes += line(at, to - at < kLine ? to - at : kLine);
+            if (page_bytes == 0) continue;
+            sent.bytes += page_bytes;
             // Of what the GPU has now, not of the CPU's page, which may have changed since: the next look finds that.
             marks_[p] = mark_of(given_ + from);
             ++sent.pages;
@@ -76,6 +153,7 @@ public:
     void take_back(size_t at, size_t n) {
         if (at >= bytes_ || n == 0) return;
         if (n > bytes_ - at) n = bytes_ - at;
+        wake_range(at, at + n);
         for (size_t from = at, len = 0; from < at + n; from += len) {
             len = at + n - from < kLine ? at + n - from : kLine;
             uint8_t now[kLine] = {};
@@ -89,6 +167,36 @@ public:
     // carries a change up, the shift brings it down again: without it the signs of two numbers in one column, both changed,
     // would cancel each other.
     static uint64_t mark_of(const uint8_t* page) {
+#if defined(__aarch64__) && defined(__linux__)
+        static const bool s_crc32 = (::getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+        if (s_crc32) return mark_of_crc32(page);
+#endif
+        return mark_of_scalar(page);
+    }
+
+private:
+#if defined(__aarch64__) && defined(__linux__)
+    __attribute__((target("crc"))) static uint64_t mark_of_crc32(const uint8_t* page) {
+        uint32_t c0 = 0x9E3779B9u, c1 = 0x7F4A7C15u, c2 = 0xD6E8FEB8u, c3 = 0x6659FD93u;
+        for (size_t at = 0; at < kPage; at += 32) {
+            uint64_t w[4];
+            std::memcpy(w, page + at, sizeof(w));
+            c0 = __crc32cd(c0, w[0]);
+            c1 = __crc32cd(c1, w[1]);
+            c2 = __crc32cd(c2, w[2]);
+            c3 = __crc32cd(c3, w[3]);
+        }
+        constexpr uint64_t kOdd = 0xD6E8FEB86659FD93ull;
+        const uint64_t a = (static_cast<uint64_t>(c0) << 32) | c1;
+        const uint64_t b = (static_cast<uint64_t>(c2) << 32) | c3;
+        uint64_t x = (a ^ b) * kOdd;
+        x ^= x >> 29;
+        x = (x ^ b) * kOdd;
+        return x ^ (x >> 29);
+    }
+#endif
+
+    static uint64_t mark_of_scalar(const uint8_t* page) {
         constexpr size_t kLanes = 8;
         constexpr uint64_t kOdd = 0xD6E8FEB86659FD93ull;
         const auto step = [](uint64_t h, uint64_t w) {
@@ -107,7 +215,13 @@ public:
         return all;
     }
 
-private:
+    struct Chunk {
+        std::atomic<uint8_t> cold{0};   // 0 = RW (hot), 1 = PROT_READ (cold)
+        std::atomic<uint8_t> woken{0};  // set by wake_chunk() on a write fault
+        uint8_t clean_runs = 0;
+        uint8_t cold_after = 8;         // doubles on wake (8..128, 255 = stay hot)
+    };
+
     BufferMirror(uint8_t* gpu, size_t bytes) : gpu_(gpu), bytes_(bytes), room_((bytes + kPage - 1) & ~(kPage - 1)) {
         // Both copies in one mapping and under one name: those of many small buffers grow together in the kernel's list, of
         // which a process may have 65530.
@@ -121,7 +235,10 @@ private:
         given_ = cpu_ + room_;
         static constexpr uint8_t kZeros[kPage] = {};
         static const uint64_t s_zeros = mark_of(kZeros);
-        marks_.assign(room_ / kPage, s_zeros);
+        const size_t total_pages = room_ / kPage;
+        marks_.assign(total_pages, s_zeros);
+        num_chunks_ = (total_pages + kChunkPages - 1) / kChunkPages;
+        chunks_ = std::make_unique<Chunk[]>(num_chunks_);
     }
 
     // The words of `now`, `n` bytes of a line, that are not in `given`: put there, and to(offset, size) for each.
@@ -139,6 +256,22 @@ private:
 
     // One line to the GPU; `n` is less than a line at the end of the buffer only. The bytes written.
     size_t line(size_t at, size_t n) {
+        if (n == kLine) {
+            uint64_t now[8], gv[8];
+            std::memcpy(now, cpu_ + at, kLine);  // read once: what the GPU gets is what is kept
+            std::memcpy(gv, given_ + at, kLine);
+            const uint64_t diff = (now[0] ^ gv[0]) | (now[1] ^ gv[1]) | (now[2] ^ gv[2]) | (now[3] ^ gv[3]) |
+                                  (now[4] ^ gv[4]) | (now[5] ^ gv[5]) | (now[6] ^ gv[6]) | (now[7] ^ gv[7]);
+            if (diff == 0) return 0;
+            size_t sent = 0;
+            for (size_t i = 0; i < 8; ++i) {
+                if (now[i] == gv[i]) continue;
+                std::memcpy(given_ + at + i * 8, &now[i], 8);
+                std::memcpy(gpu_ + at + i * 8, &now[i], 8);
+                sent += 8;
+            }
+            return sent;
+        }
         uint8_t now[kLine] = {};
         std::memcpy(now, cpu_ + at, n);  // read once: what the GPU gets is what is kept
         size_t sent = 0;
@@ -154,6 +287,8 @@ private:
     uint8_t* cpu_ = nullptr;
     uint8_t* given_ = nullptr;     // what the GPU's memory holds as far as the CPU knows
     std::vector<uint64_t> marks_;  // of each page of given_
+    size_t num_chunks_ = 0;
+    std::unique_ptr<Chunk[]> chunks_;
 };
 
 // Work in parts for the calling thread and two helpers, which wait between two runs. One run at a time. Its threads are
@@ -188,6 +323,7 @@ private:
     void help() {
 #ifdef __linux__
         ::prctl(PR_SET_NAME, "mlr-buf-copy", 0, 0, 0);
+        ::setpriority(PRIO_PROCESS, 0, -4);
 #endif
         std::unique_lock lock(mtx_);
         for (uint64_t seen = 0;;) {

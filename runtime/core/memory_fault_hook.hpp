@@ -45,8 +45,15 @@ inline bool pages_must_stay(const void* addr, size_t len) {
 using MemoryTwiceHook = bool (*)(void* src, size_t len, void* dst);
 inline std::atomic<MemoryTwiceHook> g_memory_twice_hook{nullptr};
 
+// Cold CPU-copy buffers (graphics/metal mirrors): read-only until the game writes to them again.
+// A SIGSEGV (SEGV_ACCERR) write there goes to g_mirror_fault_hook on the faulting thread (async-signal safe);
+// prepare_memory() also wakes any cold pages before a Linux syscall (read/pread) writes into them.
+inline std::atomic<MemoryFaultHook> g_mirror_fault_hook{nullptr};
+inline std::atomic<MemoryPrepareHook> g_mirror_prepare_hook{nullptr};
+
 inline void prepare_memory(const void* addr, size_t len) {
     if (auto h = g_memory_prepare_hook.load(std::memory_order_acquire); h && addr && len) h(addr, len);
+    if (auto h = g_mirror_prepare_hook.load(std::memory_order_acquire); h && addr && len) h(addr, len);
 }
 
 }  // namespace machlator::core

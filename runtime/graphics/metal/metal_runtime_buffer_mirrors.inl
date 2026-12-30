@@ -18,25 +18,36 @@
 namespace mirrors {
 
 constexpr uint64_t kLargeBytes = 32ull << 20;
-constexpr size_t kPartPages = 256;  // of one step of a helper thread: 1 MiB
+constexpr size_t kPartPages = BufferMirror::kChunkPages;  // of one step of a helper thread: 1 MiB
+constexpr uint32_t kMaxWatch = 8192;
 
 struct Entry {
     uint64_t buffer;  // VkBuffer handle
     std::shared_ptr<BufferMirror> mirror;
+    uint32_t watch_slot = kMaxWatch;
 };
 struct GpuWrite {
     const MlrMTLCommandBuffer* cb;  // until it is committed
     uint64_t seq;                   // from then on: its submission number
     uint64_t buffer, at, bytes;
 };
+struct WatchSlot {
+    std::atomic<uintptr_t> begin{0};
+    std::atomic<uintptr_t> end{0};
+    std::atomic<BufferMirror*> mirror{nullptr};
+};
 // Leaf locks: g_mtx for the list and for both sides of every mirror, g_writes_mtx for g_writes. The two are never held together.
 std::mutex g_mtx, g_writes_mtx;
 std::vector<Entry>& g_list = *new std::vector<Entry>;  // never destroyed: the game's threads outlive main
+WatchSlot* const g_watch = new WatchSlot[kMaxWatch];
+std::atomic<uint32_t> g_watch_hi{0};
+uint32_t g_watch_cursor = 0;  // under g_mtx: round-robin slot allocation
 // g_list as work for the helper threads: pages of one mirror, and the pieces of each step (about kPartPages together). Made
 // anew after the list has changed.
 struct Piece {
     BufferMirror* mirror;
     size_t first, last;
+    bool watchable = false;
 };
 struct Steps {
     std::vector<Piece> pieces;
@@ -49,7 +60,84 @@ std::atomic<uint32_t> g_count{0}, g_writes_count{0};
 PartTeam& g_team = *new PartTeam;
 std::atomic<uint64_t> g_all_pages{0};  // of all the buffers there are
 // Since the last line of the log.
-std::atomic<uint64_t> g_runs{0}, g_run_ns{0}, g_run_max_ns{0}, g_pages{0}, g_bytes{0}, g_back{0}, g_back_bytes{0};
+std::atomic<uint64_t> g_runs{0}, g_run_ns{0}, g_run_max_ns{0}, g_pages{0}, g_bytes{0}, g_back{0}, g_back_bytes{0},
+    g_scanned_pages{0}, g_wakes{0};
+
+bool cold_enabled() {
+    static const bool s_on = [] {
+        const char* v = std::getenv("MACHLATOR_CPU_COPY_COLD");
+        return !v || v[0] != '0';
+    }();
+    return s_on;
+}
+
+// core::g_mirror_fault_hook: async-signal-safe write-fault handler for cold mirror chunks.
+bool on_fault(void* addr) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+    const uint32_t hi = g_watch_hi.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < hi; ++i) {
+        const uintptr_t e = g_watch[i].end.load(std::memory_order_acquire);
+        if (a >= e) continue;
+        const uintptr_t b = g_watch[i].begin.load(std::memory_order_relaxed);
+        if (a < b) continue;
+        BufferMirror* const m = g_watch[i].mirror.load(std::memory_order_acquire);
+        if (!m) return false;
+        const size_t c = (a - b) / (BufferMirror::kChunkPages * BufferMirror::kPage);
+        if (!m->wake_chunk(c)) return false;
+        g_wakes.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
+// core::g_mirror_prepare_hook: wake any cold chunks before read()/pread() writes into them.
+void on_prepare(const void* addr, size_t len) {
+    const uint32_t hi = g_watch_hi.load(std::memory_order_acquire);
+    if (hi == 0) return;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(addr), a_end = a + len;
+    for (uint32_t i = 0; i < hi; ++i) {
+        const uintptr_t e = g_watch[i].end.load(std::memory_order_acquire);
+        if (e == 0 || a >= e) continue;
+        const uintptr_t b = g_watch[i].begin.load(std::memory_order_relaxed);
+        if (a_end <= b) continue;
+        BufferMirror* const m = g_watch[i].mirror.load(std::memory_order_acquire);
+        if (!m) continue;
+        const uintptr_t s = a > b ? a : b;
+        const uintptr_t t = a_end < e ? a_end : e;
+        if (s < t) m->wake_range(static_cast<size_t>(s - b), static_cast<size_t>(t - b));
+    }
+}
+
+uint32_t register_watch(BufferMirror* m) {
+    if (!cold_enabled()) return kMaxWatch;
+    static bool s_hooked = false;
+    if (!s_hooked) {
+        s_hooked = true;
+        core::g_mirror_prepare_hook.store(&on_prepare, std::memory_order_release);
+        core::g_mirror_fault_hook.store(&on_fault, std::memory_order_release);
+    }
+    for (uint32_t step = 0; step < kMaxWatch; ++step) {
+        const uint32_t idx = (g_watch_cursor + step) % kMaxWatch;
+        if (g_watch[idx].end.load(std::memory_order_relaxed) != 0) continue;
+        const uintptr_t b = reinterpret_cast<uintptr_t>(m->cpu());
+        g_watch[idx].mirror.store(m, std::memory_order_relaxed);
+        g_watch[idx].begin.store(b, std::memory_order_relaxed);
+        g_watch[idx].end.store(b + m->room(), std::memory_order_release);
+        g_watch_cursor = (idx + 1) % kMaxWatch;
+        uint32_t hi = g_watch_hi.load(std::memory_order_relaxed);
+        if (idx + 1 > hi) g_watch_hi.store(idx + 1, std::memory_order_release);
+        return idx;
+    }
+    return kMaxWatch;
+}
+
+void unregister_watch(uint32_t slot, BufferMirror* m) {
+    if (slot < kMaxWatch) {
+        g_watch[slot].end.store(0, std::memory_order_release);
+        g_watch[slot].mirror.store(nullptr, std::memory_order_release);
+    }
+    m->uncool_all();
+}
 
 bool wanted() {
     static const int s_mode = [] {
@@ -86,7 +174,8 @@ void attach(vk::VkAllocatedBuffer& b, uint64_t unset) {
         MLR_LOGI(kTag, "CPU copies: the small Shared buffers too (MACHLATOR_CPU_COPY_SMALL), the first one of %.3f MiB", mib);
     }
     const std::lock_guard lock(g_mtx);
-    g_list.push_back({heapmem::handle_of(b.buffer), std::move(m)});
+    const uint32_t slot = register_watch(m.get());
+    g_list.push_back({heapmem::handle_of(b.buffer), std::move(m), slot});
     g_steps.stale = true;
     g_all_pages.fetch_add(g_list.back().mirror->pages(), std::memory_order_relaxed);
     g_count.fetch_add(1, std::memory_order_release);
@@ -106,14 +195,29 @@ void lay_out(const std::vector<Entry>& list, Steps& to) {
     to.begin.assign(1, 0);
     size_t in_step = 0;
     for (const Entry& e : list) {
-        for (size_t at = 0, all = e.mirror->pages(); at < all;) {
-            const size_t n = std::min(all - at, kPartPages - in_step);
-            to.pieces.push_back({e.mirror.get(), at, at + n});
-            at += n;
-            in_step += n;
-            if (in_step < kPartPages) continue;
+        const bool watchable = e.watch_slot < kMaxWatch;
+        const size_t all = e.mirror->pages();
+        if (all <= BufferMirror::kChunkPages) {
+            if (in_step != 0 && in_step + all > kPartPages) {
+                to.begin.push_back(to.pieces.size());
+                in_step = 0;
+            }
+            to.pieces.push_back({e.mirror.get(), 0, all, watchable});
+            in_step += all;
+            if (in_step >= kPartPages) {
+                to.begin.push_back(to.pieces.size());
+                in_step = 0;
+            }
+            continue;
+        }
+        if (in_step != 0) {
             to.begin.push_back(to.pieces.size());
             in_step = 0;
+        }
+        for (size_t at = 0; at < all; at += BufferMirror::kChunkPages) {
+            const size_t end = std::min(all, at + BufferMirror::kChunkPages);
+            to.pieces.push_back({e.mirror.get(), at, end, watchable});
+            to.begin.push_back(to.pieces.size());
         }
     }
     if (in_step != 0) to.begin.push_back(to.pieces.size());
@@ -122,28 +226,35 @@ void lay_out(const std::vector<Entry>& list, Steps& to) {
 
 struct Job {
     const Steps* steps;
-    std::atomic<uint64_t> pages{0}, bytes{0};
+    bool allow_cool = false;
+    std::atomic<uint64_t> pages{0}, bytes{0}, scanned{0};
 };
 void hand_over_part(void* ctx, size_t i) {
     auto* const j = static_cast<Job*>(ctx);
     BufferMirror::Sent all;
+    uint64_t scanned = 0;
     for (size_t k = j->steps->begin[i]; k < j->steps->begin[i + 1]; ++k) {
         const Piece& p = j->steps->pieces[k];
-        const BufferMirror::Sent s = p.mirror->hand_over(p.first, p.last);
+        const size_t c = p.first / BufferMirror::kChunkPages;
+        if (p.mirror->is_chunk_cold(c)) continue;
+        scanned += p.last - p.first;
+        const BufferMirror::Sent s = p.mirror->hand_over_chunk(c, p.first, p.last, j->allow_cool && p.watchable);
         all.pages += s.pages;
         all.bytes += s.bytes;
     }
+    if (scanned != 0) j->scanned.fetch_add(scanned, std::memory_order_relaxed);
     if (all.pages == 0) return;
     drain();
     j->pages.fetch_add(all.pages, std::memory_order_relaxed);
     j->bytes.fetch_add(all.bytes, std::memory_order_relaxed);
 }
 // g_mtx held.
-void hand_over(const Steps& steps) {
-    Job j{&steps};
+void hand_over(const Steps& steps, bool allow_cool = true) {
+    Job j{&steps, allow_cool && cold_enabled()};
     g_team.run(steps.begin.size() - 1, &hand_over_part, &j);
     g_pages.fetch_add(j.pages.load(std::memory_order_relaxed), std::memory_order_relaxed);
     g_bytes.fetch_add(j.bytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    g_scanned_pages.fetch_add(j.scanned.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 
 // The GPU is about to be given work, or a sign it waits for.
@@ -177,9 +288,11 @@ std::shared_ptr<BufferMirror> detach(vk::VkAllocatedBuffer& b) {
     g_list.pop_back();
     g_steps.stale = true;
     g_count.fetch_sub(1, std::memory_order_release);
+    unregister_watch(gone.front().watch_slot, gone.front().mirror.get());
+    gone.front().watch_slot = kMaxWatch;
     Steps last;
     lay_out(gone, last);
-    hand_over(last);
+    hand_over(last, /*allow_cool=*/false);
     std::shared_ptr<BufferMirror> m = std::move(gone.front().mirror);
     g_all_pages.fetch_sub(m->pages(), std::memory_order_relaxed);
     b.mapped = m->gpu();
@@ -244,11 +357,15 @@ void log_window(double seconds) {
     const uint64_t n = g_runs.exchange(0, std::memory_order_relaxed), ns = g_run_ns.exchange(0, std::memory_order_relaxed),
                    mx = g_run_max_ns.exchange(0, std::memory_order_relaxed), pages = g_pages.exchange(0, std::memory_order_relaxed),
                    bytes = g_bytes.exchange(0, std::memory_order_relaxed), back = g_back.exchange(0, std::memory_order_relaxed),
-                   back_bytes = g_back_bytes.exchange(0, std::memory_order_relaxed);
+                   back_bytes = g_back_bytes.exchange(0, std::memory_order_relaxed),
+                   scanned = g_scanned_pages.exchange(0, std::memory_order_relaxed),
+                   wakes = g_wakes.exchange(0, std::memory_order_relaxed);
     const double each = n ? 1.0 / static_cast<double>(n) : 0.0;
-    MLR_LOGI(kTag, "CPU copies %.1fs: %u buffers of %.1f MiB, handed over %llu times, %.2f ms each (%.2f at most), %.0f pages changed each time, "
+    MLR_LOGI(kTag, "CPU copies %.1fs: %u buffers of %.1f MiB (%.1f MiB hot, %llu wakes), handed over %llu times, %.2f ms each (%.2f at most), %.0f pages changed each time, "
              "%.0f KiB of them written | from the GPU: %llu times, %.1f KiB", seconds, g_count.load(std::memory_order_relaxed),
              static_cast<double>(g_all_pages.load(std::memory_order_relaxed) * BufferMirror::kPage) / (1 << 20),
+             static_cast<double>(scanned * BufferMirror::kPage) / (1 << 20) * each,
+             static_cast<unsigned long long>(wakes),
              static_cast<unsigned long long>(n), static_cast<double>(ns) / 1e6 * each, static_cast<double>(mx) / 1e6,
              static_cast<double>(pages) * each, static_cast<double>(bytes) / 1024.0 * each, static_cast<unsigned long long>(back),
              static_cast<double>(back_bytes) / 1024.0);
