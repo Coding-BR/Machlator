@@ -67,6 +67,7 @@
 #include "pad_tap_logic.hpp"
 #include "responder_logic.hpp"
 #include "secure_transport.hpp"
+#include "url_session_task.hpp"
 #include "vsync_pacer.hpp"
 #include "zip_extract.hpp"
 

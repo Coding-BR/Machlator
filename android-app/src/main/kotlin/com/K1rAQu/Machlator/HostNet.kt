@@ -11,14 +11,12 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
-import java.security.KeyStore
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
-import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 /**
@@ -188,20 +186,7 @@ object HostNet {
         return Result(code, conn.url.toString(), hn.toTypedArray(), hv.toTypedArray(), bytes, 0, "")
     }
 
-    private val systemTrust: X509TrustManager by lazy { trustManager(null) }
-
-    private fun trustManager(ks: KeyStore?): X509TrustManager {
-        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-        tmf.init(ks)
-        return tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
-    }
-
-    private fun anchorTrust(anchors: List<X509Certificate>): X509TrustManager {
-        val ks = KeyStore.getInstance(KeyStore.getDefaultType())
-        ks.load(null, null)
-        anchors.forEachIndexed { i, c -> ks.setCertificateEntry("anchor$i", c) }
-        return trustManager(ks)
-    }
+    private val systemTrust: X509TrustManager by lazy { TrustAnchors.trustManager(null) }
 
     /** The verified chain up to its trusted root (as far as the trust manager reports it). Throws when not trusted. */
     private fun check(tm: X509TrustManager, chain: Array<X509Certificate>, authType: String, host: String):
@@ -239,13 +224,7 @@ object HostNet {
                 }
             }
             val authType = if (certs[0].publicKey.algorithm.equals("EC", true)) "ECDHE_ECDSA" else "ECDHE_RSA"
-            val trusted = when {
-                own.isNotEmpty() && anchorsOnly -> runCatching { check(anchorTrust(own), certs, authType, h) }
-                else -> runCatching { check(systemTrust, certs, authType, h) }.recoverCatching {
-                    if (own.isEmpty()) throw it
-                    check(anchorTrust(own), certs, authType, h)
-                }
-            }
+            val trusted = TrustAnchors.verify(systemTrust, own, anchorsOnly) { tm -> check(tm, certs, authType, h) }
             trusted.exceptionOrNull()?.let { return it.message ?: it.javaClass.simpleName }
             if (h.isNotEmpty() && !TlsNames.certificateMatches(certs[0], h)) return "the certificate is not for $h"
             // Trusted: "+" and what the log shows of it (names of certificates are public, no keys).
