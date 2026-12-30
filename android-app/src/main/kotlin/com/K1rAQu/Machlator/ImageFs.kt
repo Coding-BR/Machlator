@@ -306,7 +306,8 @@ object BundleLinks {
         if (depth > 128) throw java.io.IOException("folders nested too deep under ${from.path}")
         if (from.isDirectory) {
             to.mkdirs()
-            for (child in from.listFiles().orEmpty()) copyTree(child, java.io.File(to, child.name), depth + 1)
+            val children = from.listFiles() ?: throw java.io.IOException("cannot list the folder ${from.path}")
+            for (child in children) copyTree(child, java.io.File(to, child.name), depth + 1)
         } else {
             copyFile(from, to)
         }
@@ -327,10 +328,20 @@ object BundleLinks {
                 if (!from.exists()) continue
                 if (pending.any { it !== l && (it.path == l.target || it.path.startsWith(l.target + "/")) }) continue
                 val to = java.io.File(dest, l.path)
-                if (to.exists()) to.deleteRecursively()
-                copyTree(from, to, 0)
-                pending.remove(l)
-                progress = true
+                var part: java.io.File? = null
+                try {
+                    to.parentFile?.mkdirs()
+                    val copy = java.io.File.createTempFile(".link-copy", ".part", to.parentFile)
+                    part = copy
+                    if (!copy.delete()) throw java.io.IOException("cannot prepare ${copy.path}")
+                    copyTree(from, copy, 0)
+                    if (to.exists() && !to.deleteRecursively()) throw java.io.IOException("cannot replace ${to.path}")
+                    if (!copy.renameTo(to)) throw java.io.IOException("cannot move the copy to ${to.path}")
+                    pending.remove(l)
+                    progress = true
+                } catch (e: java.io.IOException) {
+                    part?.deleteRecursively()
+                }
             }
         }
         return pending.map { it.path }

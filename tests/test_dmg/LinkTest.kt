@@ -102,6 +102,39 @@ fun main(args: Array<String>) {
             !File(dest, "Contents/Frameworks/up").exists())
         check("round $round: no copy nested inside itself", !File(dest, "$fw/Versions/Current/Versions").exists())
     }
+
+    // A folder that cannot be listed is not an empty one. Its copy must not be said to be made, and what was copied
+    // of it before the failure must not stay behind as if it were whole.
+    val good = File(dest, "Contents/Good")
+    good.mkdirs()
+    File(good, "file.txt").writeText("whole")
+    val unlistable = File(dest, "Contents/Unlistable")
+    val closed = File(unlistable, "closed")
+    closed.mkdirs()
+    File(unlistable, "first.txt").writeText("copied before the failure")
+    File(closed, "inside.txt").writeText("not listable")
+    val unreadable = closed.setReadable(false, false) && closed.listFiles() == null
+    if (!unreadable) {
+        println("-- this machine still lists a folder without its read permission: unlistable-folder checks skipped")
+    } else {
+        val bad = File(dest, "Contents/BadCopy")
+        var unmade = emptyList<String>()
+        var threw: Exception? = null
+        try {
+            unmade = BundleLinks.materialize(dest, listOf(
+                BundleLinks.Link("Contents/BadCopy", "Contents/Unlistable"),
+                BundleLinks.Link("Contents/GoodCopy", "Contents/Good"),
+            ))
+        } catch (e: Exception) {
+            threw = e
+        } finally {
+            closed.setReadable(true, false)
+        }
+        check("unlistable folder: the link stays unmade", threw == null && unmade == listOf("Contents/BadCopy"),
+            "threw $threw, unmade $unmade")
+        check("unlistable folder: no half copy is left behind", !bad.exists(), bad.list()?.toList().toString())
+        check("unlistable folder: later copies are still made", text("Contents/GoodCopy/file.txt") == "whole")
+    }
     dest.deleteRecursively()
     println(if (failures == 0) "links: OK, $checks checks" else "links: FAILED $failures of $checks")
     exitProcess(if (failures == 0) 0 else 1)
