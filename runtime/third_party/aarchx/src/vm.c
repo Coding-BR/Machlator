@@ -395,6 +395,10 @@ static OcerzCPU *g_cpus[OCERZ_MAX_CPUS];
 static pthread_t g_cpu_threads[OCERZ_MAX_CPUS];
 static int g_cpus_n;
 static pthread_mutex_t g_cpus_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* gettid is a syscall on bionic (measured 146-180 ns on the phone): a thread's id never changes, so it is asked
+   once per thread and kept.  A forked child is a new task: ocerz_vm_atfork_child clears it. */
+static __thread uint64_t t_host_tid;
 static void guestprof_start(OcerzVM *vm);
 static void tier_start(OcerzVM *vm);
 uint64_t ocerz_exc_trap_rip;
@@ -1550,6 +1554,7 @@ void ocerz_vm_atfork_parent(void)
 void ocerz_vm_atfork_child(void)
 {
     OcerzCPU *survivor = g_fork_surviving_cpu;
+    t_host_tid = 0;
 
     if (g_tier_started)
         ocerz_tier_forked = 1;
@@ -4108,6 +4113,13 @@ static void call_sentinel_init(void)
     OCERZ_LOG("vm: call sentinel page at %#llx\n", (unsigned long long)g_call_sentinel);
 }
 
+static uint64_t host_tid(void)
+{
+    if (!t_host_tid)
+        pthread_threadid_np(NULL, &t_host_tid);
+    return t_host_tid;
+}
+
 uint64_t ocerz_vm_call_sentinel(void)
 {
     pthread_once(&g_call_sentinel_once, call_sentinel_init);
@@ -4156,7 +4168,7 @@ static int vm_call_core(OcerzVM *vm, uint64_t func, OcerzGuestCall *call, int ng
     local.host_kport = pthread_mach_thread_np(pthread_self());
     local.bridge_depth = ocerz_bridge_depth_ptr();
     local.jit_lock_depth = ocerz_jit_lock_depth_ptr();
-    pthread_threadid_np(NULL, &local.host_tid);
+    local.host_tid = host_tid();
     uint32_t prev_kport = prev_cpu ? prev_cpu->host_kport : 0;
     for (int i = 0; i < ngpr && i < 6; i++)
         local.gpr[ar[i]] = call->gpr[i];
@@ -4243,7 +4255,7 @@ static int vm_call_core(OcerzVM *vm, uint64_t func, OcerzGuestCall *call, int ng
     ocerz_jit_thread_restore(jmark);
     g_cur_cpu = &local;
     ocerz_apply_mxcsr_round(local.mxcsr);
-    if (prev_cpu) {
+    if (prev_cpu && prev_kport) {   /* 0 off macOS (pthread_mach_thread_np): nothing to hide */
         pthread_mutex_lock(&g_cpus_lock);
         prev_cpu->host_kport = 0;
         pthread_mutex_unlock(&g_cpus_lock);
@@ -4397,7 +4409,7 @@ static int vm_call_core(OcerzVM *vm, uint64_t func, OcerzGuestCall *call, int ng
     if (local.sig_stop_n)
         ocerz_jit_signal_unstop(vm, &local);
     ocerz_cpu_unregister(&local);
-    if (prev_cpu) {
+    if (prev_cpu && prev_kport) {
         pthread_mutex_lock(&g_cpus_lock);
         prev_cpu->host_kport = prev_kport;
         pthread_mutex_unlock(&g_cpus_lock);
@@ -4910,7 +4922,7 @@ static int vm_run_cpu(OcerzVM *vm, OcerzCPU *cpu)
     g_sig_recover = &jb;
 
     ocerz_cpu_register(cpu);
-    pthread_threadid_np(NULL, &cpu->host_tid);
+    cpu->host_tid = host_tid();
     cpu->cur_sys_class = -1;
     ocerz_host_sigmask_clear("run_cpu");
     const int outer_loops = t_guest_loops;
