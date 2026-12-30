@@ -111,6 +111,11 @@ std::atomic<uint32_t> g_vis_pools_created{0};
 // reserves (and resets) queries only if the pass with the same attachments (att_hash) did last time: this many.
 // A pass that begins queries without a reservation writes its slots "visible" once and reserves from then on.
 std::unordered_map<uint64_t, uint32_t> g_vis_pass_need;  // guarded by g_vis_mtx
+// Do passes with these attachments ask for visibility results?
+bool pass_join::expected_to_ask(uint64_t att_hash) {
+    std::lock_guard lock(g_vis_mtx);
+    return g_vis_pass_need.find(att_hash) != g_vis_pass_need.end();
+}
 // The encoder whose pool and slots the queries of `enc` use.
 MlrMTLRenderCommandEncoder* vis_owner(MlrMTLRenderCommandEncoder* enc) {
     return enc->parallel_child && enc->parallel_root ? enc->parallel_root : enc;
@@ -1409,7 +1414,7 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
         shadowed[i] = true;
         enc->shadow3d[enc->shadow3d_n++] = s;
     }
-    shadow3d::load(cb->cmd, loads, loads_n);
+    if (loads_n != 0) shadow3d::load(cb->cmd, loads, loads_n);  // taking the handle ends a pass left open (CmdHandle)
 
     // Fixed capacity (R10, 2026-11-30: these were four heap allocations per pass begin): n_color colours + depth/stencil.
     PassAttList<VkAttachmentDescription> ads;

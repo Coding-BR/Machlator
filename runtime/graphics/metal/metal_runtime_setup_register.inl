@@ -399,6 +399,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             auto* t = static_cast<MlrMTLTexture*>(reinterpret_cast<void* (*)(void*, objc::SEL, void*)>(
                 objc::mlr_objc_msgSend)(h->device, objc::register_selector("newTextureWithDescriptor:"), td));
             if (t) {
+                t->heap = h;
+                tex_hold_heap(t);
                 // Until 0.1.214 usedSize counted the heap's buffers only. A texture of a placement heap has memory of
                 // its own next to the heap's block (heapmem::place_fixed_locked): -[MTLDevice currentAllocatedSize]
                 // counts it with the heap, as on a Mac (heap_use::g_outside). A texture buffer's backing lies in the block.
@@ -1616,7 +1618,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_texture, "isAliasable", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, objc::SEL) -> bool {
         return t && heapmem::is_aliasable(heapmem::handle_of(t->vk_img.image));
     }));
-    objc::register_method(g_cls_texture, "heap", ::machlator::x86::host_fn(+[](MlrMTLTexture*, objc::SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls_texture, "heap", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, objc::SEL) -> void* { return t ? t->heap : nullptr; }));
     // Until 0.4.53 always 0. The first call with a non-zero offset is logged: whether a game asks at all.
     objc::register_method(g_cls_texture, "heapOffset", ::machlator::x86::host_fn(+[](MlrMTLTexture* t, objc::SEL) -> uint64_t {
         const uint64_t off = t ? t->heap_offset : 0;

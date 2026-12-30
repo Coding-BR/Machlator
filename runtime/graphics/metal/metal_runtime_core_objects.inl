@@ -56,6 +56,7 @@ constexpr uint32_t kTexSwizzleIdentity = 0x05040302u;
 
 struct MlrMTLTexture : objc::ObjcObject {
     MlrMTLDevice* device = nullptr;
+    void* heap = nullptr;  // retained MlrMTLHeap* when allocated from an MTLHeap
     vk::VkAllocatedImage vk_img{};
     VkImageView array_view = VK_NULL_HANDLE;
     uint64_t mtl_pixel_format = 80;  // BGRA8Unorm
@@ -188,6 +189,16 @@ inline void tex_cpu_copy_whole(MlrMTLTexture* t) { __atomic_store_n(&t->cpu_shad
 constexpr uint8_t kTexOwnImageRef = 1;     // holds a reference on vk_img.image (g_image_owners)
 constexpr uint8_t kTexOwnSlot = 2;         // gpu_id's bindless slot returns to the free list on release
 constexpr uint8_t kTexOwnTbufBacking = 4;  // holds a reference on tbuf_backing, dropped on release
+
+inline void tex_hold_heap(MlrMTLTexture* t) {
+    if (t && t->heap) objc::retain_object(static_cast<objc::ObjcObject*>(t->heap));
+}
+inline void tex_drop_heap(MlrMTLTexture* t) {
+    if (!t || !t->heap) return;
+    void* h = t->heap;
+    t->heap = nullptr;
+    objc::release_object(static_cast<objc::ObjcObject*>(h));
+}
 
 // Layout a texture rests in between commands (sampling/storage access happen in this layout).
 VkImageLayout tex_home_layout(const MlrMTLTexture* t) {
