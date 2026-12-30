@@ -840,10 +840,7 @@ void invalidate_url_session(UrlSessionObj* s, bool cancel) {
         s->invalidated = true;
         if (cancel) {
             for (UrlTaskObj* t : s->tasks) {
-                int64_t state = 0;
-                if (t->state.compare_exchange_strong(state, 2)) continue;  // running: its thread reports the cancellation
-                state = 1;
-                if (t->state.compare_exchange_strong(state, 2)) unstarted.push_back(t);
+                if (url_task_cancel_state(t->state) == UrlTaskCancel::kUnstarted) unstarted.push_back(t);
             }
         }
         idle = s->tasks.empty();
@@ -2718,15 +2715,12 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                return task_obj;
            });
         M(task, "resume", +[](UrlTaskObj* t, SEL) {
-            if (!t) return;
-            int64_t expected = 1;
-            if (!t->state.compare_exchange_strong(expected, 0)) return;
+            if (!t || !url_task_resume_state(t->state)) return;
             start_url_task(t);
         });
         M(task, "cancel", +[](UrlTaskObj* t, SEL) {
             if (!t) return;
-            int64_t running = 0;
-            t->state.compare_exchange_strong(running, 2);
+            if (url_task_cancel_state(t->state) == UrlTaskCancel::kUnstarted) start_url_task(t);
         });
         M(task, "suspend", +[](UrlTaskObj*, SEL) {});
         M(task, "state", +[](UrlTaskObj* t, SEL) -> int64_t { return t ? t->state.load() : 3; });
