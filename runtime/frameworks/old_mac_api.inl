@@ -5,6 +5,10 @@
 
 namespace old_mac {
 
+using machlator::frameworks::old_mac_logic::DisplayModeValues;
+using machlator::frameworks::old_mac_logic::display_mode_exact;
+using machlator::frameworks::old_mac_logic::window_level;
+
 // ---- Multiprocessing Services: a Duration is milliseconds, or microseconds when negative; 0x7FFFFFFF waits for ever
 constexpr int32_t kForever = 0x7FFFFFFF, kParamErr = -50, kInvalidId = -29299, kTimeout = -29296, kNoResources = -29298;
 struct MpObject {
@@ -94,38 +98,39 @@ int32_t mp_event_wait(void* id, uint32_t* flags, int32_t timeout) {  // takes th
 }
 
 // ---- the display's mode as a dictionary (up to 10.6; CGDisplayMode after that)
-void* display_mode(loader::SymbolResolver& resolver) {
-    static void* const s_mode = [&] {
+DisplayModeValues display_mode_values(loader::SymbolResolver& resolver) {
+    static const DisplayModeValues s_values = [&] {
         const auto side = [&](const char* name) {
             auto fn = reinterpret_cast<size_t (*)(uint32_t)>(resolver.find("CoreGraphics", name));
             return fn ? fn(1) : size_t{0};
         };
         const size_t w = side("_CGDisplayPixelsWide"), h = side("_CGDisplayPixelsHigh");
+        return DisplayModeValues{static_cast<uint64_t>(w), static_cast<uint64_t>(h), 32, 60.0};
+    }();
+    return s_values;
+}
+void* display_mode(loader::SymbolResolver& resolver) {
+    static void* const s_mode = [&] {
+        const DisplayModeValues mode = display_mode_values(resolver);
         void* const d = msg(objc::lookup_class("NSMutableDictionary"), "new");
         const auto put = [d](const char* key, double v) {
             void* const n = v == std::floor(v) ? msg(objc::lookup_class("NSNumber"), "numberWithLongLong:", static_cast<long long>(v))
                                                : msg(objc::lookup_class("NSNumber"), "numberWithDouble:", v);
             msg<void>(d, "setObject:forKey:", n, framework_string_constant(key));
         };
-        put("Width", static_cast<double>(w));
-        put("Height", static_cast<double>(h));
+        put("Width", static_cast<double>(mode.width));
+        put("Height", static_cast<double>(mode.height));
         put("Mode", 1);
-        put("BitsPerPixel", 32);
+        put("BitsPerPixel", static_cast<double>(mode.bits_per_pixel));
         put("BitsPerSample", 8);
         put("SamplesPerPixel", 3);
-        put("RefreshRate", 60);
+        put("RefreshRate", mode.refresh_rate);
         put("UsableForDesktopGUI", 1);
         put("IOFlags", 7);
-        put("kCGDisplayBytesPerRow", static_cast<double>(w * 4));
+        put("kCGDisplayBytesPerRow", static_cast<double>(mode.width * (mode.bits_per_pixel / 8)));
         return d;
     }();
     return s_mode;
-}
-int32_t window_level(int32_t key) {
-    // CGWindowLevel.h, by CGWindowLevelKey
-    static constexpr int32_t levels[] = {INT32_MIN, INT32_MIN + 5, INT32_MIN + 20, -20, 0, 3, 3, 20, 24, 25, 101, 0, 1000,
-                                         INT32_MAX - 16, 8, 500, 102, 200, INT32_MIN + 40, 1500, INT32_MAX - 3};
-    return key >= 0 && key < static_cast<int32_t>(std::size(levels)) ? levels[key] : 0;
 }
 
 // ---- message boxes: their text goes to the log and the default button answers, as with NSAlert
@@ -346,12 +351,12 @@ void register_all(loader::SymbolResolver& resolver) {
         static void* const s_all = msg(msg(objc::lookup_class("NSArray"), "arrayWithObject:", display_mode(*s_resolver)), "retain");
         return s_all;
     });
-    reg(cg, "_CGDisplayBestModeForParameters", [](uint32_t, uint64_t, uint64_t, uint64_t, uint32_t* exact) -> void* {
-        if (exact) *exact = 0;
+    reg(cg, "_CGDisplayBestModeForParameters", [](uint32_t, uint64_t width, uint64_t height, uint64_t depth, uint32_t* exact) -> void* {
+        if (exact) *exact = display_mode_exact(display_mode_values(*s_resolver), width, height, depth, 0.0, false) ? 1 : 0;
         return display_mode(*s_resolver);
     });
-    reg(cg, "_CGDisplayBestModeForParametersAndRefreshRate", [](uint32_t, uint64_t, uint64_t, uint64_t, double, uint32_t* exact) -> void* {
-        if (exact) *exact = 0;
+    reg(cg, "_CGDisplayBestModeForParametersAndRefreshRate", [](uint32_t, uint64_t width, uint64_t height, uint64_t depth, double rate, uint32_t* exact) -> void* {
+        if (exact) *exact = display_mode_exact(display_mode_values(*s_resolver), width, height, depth, rate, true) ? 1 : 0;
         return display_mode(*s_resolver);
     });
     reg(cg, "_CGDisplaySwitchToMode", [](uint32_t, const void*) -> int32_t { return 0; });
