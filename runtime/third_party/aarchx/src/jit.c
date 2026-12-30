@@ -33812,6 +33812,16 @@ int ocerz_jit_aot(struct OcerzVM *vm, const uint64_t *seed, size_t nseed, const 
     return rc;
 }
 
+/* One-entry per-thread cache of the last block looked up: the VM loop re-enters
+   the same block's first instruction after a ret (a host callback returns into
+   its guest caller, the caller's next instruction is translated again).  The key
+   and the flush / retire generations are kept with it; a hit needs no hash and
+   no bucket walk.  A miss falls back to cache_lookup as before. */
+static __thread JitBlock *t_last_blk;
+static __thread uint64_t t_last_key;
+static __thread uint64_t t_last_gen;
+static __thread uint64_t t_last_retire;
+
 int ocerz_jit_step(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     g_trip_jit = vm->jit;
@@ -33877,7 +33887,14 @@ int ocerz_jit_step(struct OcerzVM *vm, OcerzCPU *cpu)
             sr_sync(cpu);
     }
     uint64_t gen = __atomic_load_n(&g_flush_gen, __ATOMIC_SEQ_CST);
-    JitBlock *b = cache_lookup(jit, cpu->rip, cpu->mode32);
+    uint64_t retire = __atomic_load_n(&ocerz_jit_retire_count, __ATOMIC_ACQUIRE);
+    uint64_t key = jit_key(cpu->rip, cpu->mode32);
+    JitBlock *b;
+    if (t_last_blk && t_last_key == key && t_last_gen == gen && t_last_retire == retire &&
+        !cpu->mode32 && !cpu->side_blk && t_last_blk->code)
+        b = t_last_blk;
+    else
+        b = cache_lookup(jit, cpu->rip, cpu->mode32);
     if (__builtin_expect(cpu->tier_budget == 0, 0) && tier_tick_on()) {
         cpu->tier_budget = (uint32_t)tier_budget_init();
         if (b) {
@@ -33994,6 +34011,8 @@ int ocerz_jit_step(struct OcerzVM *vm, OcerzCPU *cpu)
         __atomic_store_n(&t->frames, base, __ATOMIC_SEQ_CST);
         return __atomic_load_n(&g_flush_req, __ATOMIC_SEQ_CST) ? OCERZ_EUNSUP : OCERZ_STEP_OK;
     }
+    t_last_blk = b; t_last_key = key; t_last_gen = gen;
+    t_last_retire = __atomic_load_n(&ocerz_jit_retire_count, __ATOMIC_ACQUIRE);
     int r = b->code(vm, cpu);
     __atomic_store_n(&t->frames, base, __ATOMIC_SEQ_CST);
     return r;
